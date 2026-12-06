@@ -1092,6 +1092,7 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
                 cwd: None,
                 env: Default::default(),
                 pty: None,
+                detach_descendants: false,
             },
         )
         .await

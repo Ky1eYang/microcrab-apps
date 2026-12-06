@@ -745,6 +745,7 @@ async fn process_spawn_executes_real_shell_and_respects_no_process() {
         cwd: None,
         env: Default::default(),
         pty: None,
+        detach_descendants: false,
     };
     let started: ProcessStarted = serde_json::from_value(
         rpc(&bridge, &lease, HostRequest::ProcessSpawn(spec.clone()))
