@@ -59,7 +59,7 @@ fn definition() -> ToolDefinition {
     ToolDefinition {
         attachment_types: Vec::new(),
         name: NAME.into(),
-        description: "Append a reply to this Turn's admitted external dialogue. Normal assistant text is not relayed. `is_final` closes only this dialogue's append stream; the Turn owns terminal settlement.".into(),
+        description: "Append a reply to an admitted external dialogue. Normal assistant text is not relayed. A dialogue_id may be either (1) a one-shot external request whose peer disconnects after receiving a reply (if a subsequent call returns a stale/disconnected error, stop retrying), or (2) an ongoing topic such as Teamwork coordination that accepts follow-up across Turns. Avoid redundant replies when there is no important update, and set `is_final` to true once the topic is fully resolved. `is_final` closes only this dialogue's append stream; the Turn owns terminal settlement.".into(),
         parameters: json!({
             "type":"object",
             "properties":{
@@ -198,7 +198,15 @@ impl DialogueReplyAdapter for Scope {
         let manager = self.manager()?;
         let authority = manager.speaker_gate(&self.owner).lock_owned().await;
         match self.enabled(&manager).await {
-            Ok(true) => admitted.commit(request, authority).await,
+            Ok(true) => {
+                if let Some(reason) = manager.is_dialogue_stale(&self.session, &request.dialogue_id) {
+                    manager
+                        .settle_session_external_dialogue(&self.session, &request.dialogue_id)
+                        .await;
+                    return Err(Error::tool(reason));
+                }
+                admitted.commit(request, authority).await
+            }
             Ok(false) => Err(Error::denied("Project external messaging is disabled")),
             Err(cause) => Err(Error::config_with_private(
                 "Project external messaging reply authority is unavailable",

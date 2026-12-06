@@ -62,7 +62,7 @@ async fn read(
     }
     let reader = state
         .manager
-        .external_reply_reader(id, key, alias.into())
+        .external_reply_reader(id.clone(), key, alias.into())
         .map_err(Error::from)?;
     if !wants_sse(headers) {
         if headers.contains_key(LAST_EVENT_ID) {
@@ -91,20 +91,24 @@ async fn read(
         .observe(|snapshot| replay::Cursor::after(after, &snapshot))
         .await
         .map_err(Error::from)??;
+    let listener_guard = state.manager.register_sse_listener(&id, alias);
     let max_frame_bytes = state.manager.config.max_frame_bytes;
     let stream = stream::unfold(
-        (reader, cursor, false),
-        move |(reader, cursor, done)| async move {
+        (reader, listener_guard, cursor, false),
+        move |(reader, listener_guard, cursor, done)| async move {
             if done {
                 return None;
             }
             Some(match next_event(&reader, cursor, max_frame_bytes).await? {
-                Ok(Some(frame)) => (Ok(frame.event), (reader, frame.next, frame.done)),
+                Ok(Some(frame)) => (
+                    Ok(frame.event),
+                    (reader, listener_guard, frame.next, frame.done),
+                ),
                 Ok(None) => (
                     Ok(Bytes::from_static(b": keep-alive\n\n")),
-                    (reader, cursor, false),
+                    (reader, listener_guard, cursor, false),
                 ),
-                Err(error) => (Err(error), (reader, cursor, true)),
+                Err(error) => (Err(error), (reader, listener_guard, cursor, true)),
             })
         },
     );
@@ -179,6 +183,35 @@ async fn next_event(
             _ = tokio::time::sleep_until(keep_alive_at.min(tokio::time::Instant::now() + POLL)) => (),
         }
     }
+}
+
+pub(crate) async fn close_by_path(
+    State(state): State<Arc<Application>>,
+    Path((id, dialogue_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let key = bearer(&headers)?;
+    if dialogue_id.len() != 8
+        || !dialogue_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::invalid(
+            "Dialogue ID must be eight lowercase hexadecimal characters",
+        ));
+    }
+    state
+        .manager
+        .close_external_dialogue_by_bearer(&id, &key, &dialogue_id)
+        .await
+        .map_err(Error::from)?;
+    Ok(body_frames::json_response(
+        serde_json::json!({
+            "status": "closed",
+            "dialogue_id": dialogue_id,
+        }),
+        state.manager.config.max_frame_bytes,
+    ))
 }
 
 fn status_reason(snapshot: &ReplySnapshot) -> (&'static str, Option<&'static str>) {

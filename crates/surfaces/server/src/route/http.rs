@@ -47,6 +47,10 @@ pub(super) fn router(state: Arc<Application>) -> Router<Arc<Application>> {
             "/api/v1/sessions/{session_id}/inbox/dialogues/{dialogue_id}/reply",
             get(inbox::reply::by_path).options(inbox::observe_preflight),
         )
+        .route(
+            "/api/v1/sessions/{session_id}/inbox/replies/{dialogue_id}/close",
+            axum::routing::post(inbox::reply::close_by_path).options(inbox::observe_preflight),
+        )
         .route_layer(axum::middleware::from_fn_with_state(state, inbox::cors));
     let mut router = bearer_routes
         .route(

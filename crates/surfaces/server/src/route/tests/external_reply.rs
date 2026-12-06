@@ -517,3 +517,283 @@ async fn stream_contract(storage: crate::config::Storage, frame_limit: Option<us
     );
     fixture.state.manager.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() {
+    struct ScriptedReplyClient {
+        steps: std::sync::Mutex<std::collections::VecDeque<Vec<microcrab_protocol::ToolCall>>>,
+        observed_tool_results: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl microcrab_session::Client for ScriptedReplyClient {
+        async fn complete(
+            &self,
+            content: &microcrab_transport::Content,
+            _: &dyn microcrab_auditor::Auditor,
+            _: &dyn microcrab_auditor::VariableView,
+            _: tokio_util::sync::CancellationToken,
+        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+            let reply_tool = content
+                .tools
+                .iter()
+                .find(|tool| tool.name == "reply_external_dialogue")
+                .expect("reply_external_dialogue should be advertised");
+            assert!(reply_tool.description.contains("one-shot"));
+            assert!(reply_tool.description.contains("Teamwork"));
+            for item in &content.items {
+                if let microcrab_transport::ContentItem::Tool { content, .. } = item {
+                    self.observed_tool_results
+                        .lock()
+                        .unwrap()
+                        .push(content.clone());
+                }
+            }
+            let tool_calls = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(microcrab_protocol::Response {
+                content: "internal assistant".into(),
+                provider_metadata: None,
+                tool_calls,
+                usage: Default::default(),
+            })
+        }
+    }
+
+    let client = Arc::new(ScriptedReplyClient {
+        steps: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        observed_tool_results: std::sync::Mutex::new(Vec::new()),
+    });
+    let fixture = Fixture::with_storage_and_frame(
+        true,
+        Some(client.clone()),
+        crate::config::Storage::Sqlite,
+        None,
+    )
+    .await;
+    let key = "c".repeat(43);
+    let set = fixture
+        .request(
+            "PUT",
+            SPEAKERS,
+            Some(json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "expected_revision": 0,
+                "enabled": true,
+                "speakers": {
+                    "monitor": {"action":"set","key":{"kind":"custom","value":key}}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(set.status(), StatusCode::OK);
+    let session = body(
+        fixture
+            .request(
+                "POST",
+                "/api/v1/sessions",
+                Some(json!({
+                    "project_id":"workspace",
+                    "operation_id":uuid::Uuid::new_v4().to_string()
+                })),
+            )
+            .await,
+    )
+    .await;
+    let id = session["id"].as_str().unwrap();
+    let inbox = format!("/api/v1/sessions/{id}/inbox");
+
+    let owner = fixture
+        .state
+        .auth
+        .authenticate(&{
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "cookie",
+                format!("microcrab_session={}", fixture.token)
+                    .parse()
+                    .unwrap(),
+            );
+            headers
+        })
+        .unwrap();
+
+    // 1. Enqueue first dialogue, emit non-final chunk in Turn 1, then close via /close.
+    let first_receipt = body(
+        send(
+            &fixture,
+            observe(&inbox, &key)
+                .method("POST")
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+                .header("content-type", "application/json"),
+            Body::from(r#"{"body":"topic one"}"#),
+        )
+        .await,
+    )
+    .await;
+    let alias_one = first_receipt["dialogue_id"].as_str().unwrap().to_owned();
+    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
+        provider_metadata: None,
+        id: "t1-nonfinal".into(),
+        name: "reply_external_dialogue".into(),
+        arguments: json!({"dialogue_id": alias_one, "message": "turn 1 progress", "is_final": false}),
+    }]);
+    client.steps.lock().unwrap().push_back(Vec::new());
+
+    let reply_path_one = format!("{inbox}/dialogues/{alias_one}/reply");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = body(send(&fixture, observe(&reply_path_one, &key), Body::empty()).await).await;
+            if snap["chunks"].as_array().is_some_and(|c| c.len() == 1) {
+                assert_eq!(snap["status"], "consumed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let close_path = format!("{inbox}/replies/{alias_one}/close");
+    let closed = send(
+        &fixture,
+        observe(&close_path, &key).method("POST"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(closed.status(), StatusCode::OK);
+    let closed_json = body(closed).await;
+    assert_eq!(closed_json["status"], "closed");
+    let after_close =
+        body(send(&fixture, observe(&reply_path_one, &key), Body::empty()).await).await;
+    assert_eq!(after_close["status"], "completed");
+
+    let wait_idle = async || {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(view) = fixture.inspect(id).await
+                    && view["session"]["status"] == "idle"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_idle().await;
+
+    // 2. User turn tries to reply to the closed dialogue -> dialogue_stale tool exception.
+    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
+        provider_metadata: None,
+        id: "t2-stale-close".into(),
+        name: "reply_external_dialogue".into(),
+        arguments: json!({"dialogue_id": alias_one, "message": "late reply", "is_final": true}),
+    }]);
+    client.steps.lock().unwrap().push_back(Vec::new());
+    let send_cmd: microcrab_protocol::application::Command = serde_json::from_value(json!({
+        "v":1, "type":"command", "request_id":uuid::Uuid::new_v4().to_string(),
+        "method":"turn.submit", "session_id":id, "params":{
+            "input": microcrab_session::SessionInput::text("follow up"),
+            "operation_id": uuid::Uuid::new_v4().to_string()
+        }
+    }))
+    .unwrap();
+    fixture.state.manager.command(&owner, &send_cmd).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .observed_tool_results
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.contains("dialogue_finalized"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Second dialogue: simulate SSE peer disconnect past grace window -> dialogue_stale.
+    let second_receipt = body(
+        send(
+            &fixture,
+            observe(&inbox, &key)
+                .method("POST")
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+                .header("content-type", "application/json"),
+            Body::from(r#"{"body":"topic two"}"#),
+        )
+        .await,
+    )
+    .await;
+    let alias_two = second_receipt["dialogue_id"].as_str().unwrap().to_owned();
+    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
+        provider_metadata: None,
+        id: "t3-nonfinal".into(),
+        name: "reply_external_dialogue".into(),
+        arguments: json!({"dialogue_id": alias_two, "message": "initial", "is_final": false}),
+    }]);
+    client.steps.lock().unwrap().push_back(Vec::new());
+    let reply_path_two = format!("{inbox}/dialogues/{alias_two}/reply");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = body(send(&fixture, observe(&reply_path_two, &key), Body::empty()).await).await;
+            if snap["chunks"].as_array().is_some_and(|c| c.len() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    fixture.state.manager.mark_dialogue_disconnected_for_test(
+        id,
+        &alias_two,
+        Duration::from_secs(31),
+    );
+    wait_idle().await;
+    client.observed_tool_results.lock().unwrap().clear();
+    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
+        provider_metadata: None,
+        id: "t4-stale-drop".into(),
+        name: "reply_external_dialogue".into(),
+        arguments: json!({"dialogue_id": alias_two, "message": "after disconnect", "is_final": true}),
+    }]);
+    client.steps.lock().unwrap().push_back(Vec::new());
+    let send_cmd_two: microcrab_protocol::application::Command = serde_json::from_value(json!({
+        "v":1, "type":"command", "request_id":uuid::Uuid::new_v4().to_string(),
+        "method":"turn.submit", "session_id":id, "params":{
+            "input": microcrab_session::SessionInput::text("follow up 2"),
+            "operation_id": uuid::Uuid::new_v4().to_string()
+        }
+    }))
+    .unwrap();
+    fixture
+        .state
+        .manager
+        .command(&owner, &send_cmd_two)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .observed_tool_results
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|item| item.contains("dialogue_stale"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.state.manager.close().await.unwrap();
+}

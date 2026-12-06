@@ -95,10 +95,20 @@ use tokio::{
     task::JoinSet,
 };
 
+#[derive(Clone, Debug, Default)]
+pub(in crate::manager) struct DialogueLiveness {
+    pub(in crate::manager) sse_count: usize,
+    pub(in crate::manager) internal_subscribers: usize,
+    pub(in crate::manager) disconnected_at: Option<std::time::Instant>,
+    pub(in crate::manager) closed: bool,
+}
+
 struct ExternalMessagingState {
     speaker_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     markers: Mutex<HashMap<(String, String), std::sync::Weak<()>>>,
     quarantine: Mutex<std::collections::HashSet<String>>,
+    dialogue_liveness: Mutex<HashMap<(String, String), DialogueLiveness>>,
+    dialogue_grace: std::time::Duration,
 }
 struct AdmissionPermits {
     library: Arc<Semaphore>,
@@ -737,6 +747,8 @@ impl Manager {
                 speaker_gates: Mutex::new(HashMap::new()),
                 markers: Mutex::new(HashMap::new()),
                 quarantine: Mutex::new(std::collections::HashSet::new()),
+                dialogue_liveness: Mutex::new(HashMap::new()),
+                dialogue_grace: std::time::Duration::from_secs(30),
             },
             deployment: Mutex::new(deployment),
             next_route: AtomicU64::new(1),
