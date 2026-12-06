@@ -90,7 +90,7 @@ pub(super) async fn insert(
     {
         Ok(receipt) => receipt,
         Err(_) => {
-            managed.faulted.store(true, Ordering::Release);
+            managed.flags.faulted.store(true, Ordering::Release);
             managed
                 .hub
                 .publish(super::super::SessionRuntimeEvent::ResyncRequired(
@@ -102,7 +102,7 @@ pub(super) async fn insert(
             ));
         }
     };
-    if receipt.status == "completed" && managed.auto_naming.load(Ordering::Acquire) {
+    if receipt.status == "completed" && managed.naming.auto.load(Ordering::Acquire) {
         super::super::naming::start_admitted(
             managed.clone(),
             manager.directory.clone(),
@@ -267,7 +267,7 @@ pub(super) async fn mutate(
     {
         Ok(receipt) => receipt,
         Err(_) => {
-            managed.faulted.store(true, Ordering::Release);
+            managed.flags.faulted.store(true, Ordering::Release);
             managed
                 .hub
                 .publish(super::super::SessionRuntimeEvent::ResyncRequired(

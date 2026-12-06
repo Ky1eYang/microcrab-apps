@@ -1,6 +1,6 @@
 //! Best-effort transport of safe diagnostic facts. Local persistence happens
 //! before enqueue; telemetry cannot block replies, cancellation or lease pings.
-use microcrab_host_protocol::{BridgeDiagnostic, BridgeDiagnosticPhase, WireFrame};
+use microcrab_host_protocol::{BridgeDiagnostic, BridgeDiagnosticPhase, HostFrame};
 use tokio::sync::mpsc;
 
 pub(crate) fn event(
@@ -31,7 +31,7 @@ pub(crate) fn safe_id(value: &str) -> &str {
         "invalid_id"
     }
 }
-pub(crate) fn emit(outgoing: &mpsc::Sender<WireFrame>, mut event: BridgeDiagnostic) {
+pub(crate) fn emit(outgoing: &mpsc::Sender<HostFrame>, mut event: BridgeDiagnostic) {
     event.request_id = event
         .request_id
         .filter(|id| uuid::Uuid::parse_str(id).is_ok());
@@ -47,7 +47,7 @@ pub(crate) fn emit(outgoing: &mpsc::Sender<WireFrame>, mut event: BridgeDiagnost
             "Host diagnostic observation lost"
         ),
     }
-    if let Err(error) = outgoing.try_send(WireFrame::Diagnostic { event }) {
+    if let Err(error) = outgoing.try_send(HostFrame::Diagnostic { event }) {
         let reason = match error {
             mpsc::error::TrySendError::Full(_) => "diagnostic_queue_full",
             mpsc::error::TrySendError::Closed(_) => "diagnostic_connection_closed",

@@ -10,7 +10,9 @@
 //! Each client frame is decoded once: the shared `Command` envelope, then its
 //! `method` into the socket's closed method enum. Dispatch is a `match` on that
 //! enum. An unknown method fails with `unsupported_method` naming the method.
+mod bootstrap;
 mod display;
+mod fragment;
 mod global;
 mod session;
 #[cfg(all(test, feature = "storage-file"))]
@@ -23,7 +25,7 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use microcrab_protocol::application::{Command, MAX_FRAME_BYTES, VERSION, WireError};
+use microcrab_protocol::application::{Command, VERSION, WireError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::sync::Arc;
@@ -56,8 +58,10 @@ pub(crate) enum GlobalMethod {
 pub(crate) enum SessionMethod {
     #[serde(rename = "session.blocks")]
     SessionBlocks,
-    #[serde(rename = "display.subscribe")]
-    DisplaySubscribe,
+    #[serde(rename = "display.blocks")]
+    DisplayBlocks,
+    #[serde(rename = "display.ack")]
+    DisplayAck,
     #[serde(rename = "session.interrupt")]
     SessionInterrupt,
     #[serde(rename = "turn.submit")]
@@ -90,8 +94,6 @@ pub(crate) enum SessionMethod {
     ClientToolsPrepare,
     #[serde(rename = "client_tools.output")]
     ClientToolsOutput,
-    #[serde(rename = "client_tools.takeover")]
-    ClientToolsTakeover,
     #[serde(rename = "client_tools.arguments")]
     ClientToolsArguments,
     #[serde(rename = "client_tools.secret")]
@@ -121,6 +123,8 @@ pub(crate) struct SubscriptionResume {
 pub(crate) enum ServerFrame {
     Result {
         v: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
         request_id: String,
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +145,12 @@ pub(crate) enum ServerFrame {
         resume: SubscriptionResume,
         initial_events: usize,
     },
+    SubscriptionBootstrap {
+        #[serde(flatten)]
+        boundary: bootstrap::SocketBoundary,
+        #[serde(flatten)]
+        stage: bootstrap::Stage,
+    },
     Event {
         v: u16,
         subscription_id: String,
@@ -158,6 +168,8 @@ pub(crate) enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<Value>,
     },
+    /// Unsequenced liveness while the authenticated Session view is being prepared.
+    SubscriptionPending { v: u16, session_id: String },
     /// A session socket that cannot subscribe sends this once, then closes.
     Error { v: u16, error: WireError },
 }
@@ -169,6 +181,7 @@ impl ServerFrame {
         };
         Self::Result {
             v: VERSION,
+            sequence: None,
             request_id,
             ok,
             data,
@@ -177,14 +190,19 @@ impl ServerFrame {
     }
 }
 
-/// Session socket query: the reconnect watermark for display catch-up.
+/// A reconnect can reuse the published barrier when the selected lineage agrees.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionQuery {
-    #[serde(default)]
-    display_watermark: u64,
+    protocol: u16,
     #[serde(default)]
     history_lineage: Option<String>,
+    #[serde(default)]
+    delivery_progress: bool,
+    #[serde(default)]
+    bootstrap_batches: bool,
+    #[serde(default)]
+    bootstrap_cursor: Option<String>,
 }
 
 /// Why a client frame was not dispatched.
@@ -199,6 +217,7 @@ pub(crate) enum Rejected {
 /// Decode one client frame into the envelope plus the socket's closed method.
 /// Both sockets take their scope from the socket itself, so `session_id` in a
 /// frame is a contract error rather than a second Session authority.
+#[cfg(test)]
 pub(crate) fn decode<M: DeserializeOwned>(text: &str) -> Result<(Command, M), Rejected> {
     let value = serde_json::from_str(text).map_err(|_| Rejected::Malformed)?;
     decode_value(value)
@@ -241,7 +260,7 @@ pub(crate) fn params<T: DeserializeOwned>(command: &Command) -> Result<T, WireEr
 /// The method is logged only after it decoded into a closed enum.
 pub(crate) fn command_span(command: &Command, socket_id: &str) -> tracing::Span {
     let request_id = uuid::Uuid::parse_str(&command.request_id).unwrap_or(uuid::Uuid::nil());
-    tracing::info_span!("ws_command", request_id = %request_id, method = %command.method, socket_id, project_id = tracing::field::Empty, session_id = tracing::field::Empty, carrier = tracing::field::Empty, has_token = tracing::field::Empty, revoke = tracing::field::Empty, allow_legacy_binding = tracing::field::Empty)
+    tracing::info_span!("ws_command", request_id = %request_id, method = %command.method, socket_id, project_id = tracing::field::Empty, session_id = tracing::field::Empty, carrier = tracing::field::Empty, has_token = tracing::field::Empty, revoke = tracing::field::Empty)
 }
 pub(crate) fn command_completed<T>(result: &Result<T, WireError>, started: std::time::Instant) {
     tracing::info!(
@@ -280,6 +299,7 @@ impl DeliveryEvidence {
 pub(super) struct ConnectionLog {
     started: std::time::Instant,
     pub(super) reason: &'static str,
+    peer_close_code: Option<u16>,
     evidence: DeliveryEvidence,
 }
 impl ConnectionLog {
@@ -288,6 +308,7 @@ impl ConnectionLog {
         Self {
             started: std::time::Instant::now(),
             reason: "connection_ended",
+            peer_close_code: None,
             evidence: DeliveryEvidence::default(),
         }
     }
@@ -298,6 +319,7 @@ impl Drop for ConnectionLog {
             event = "ws.close",
             reason = self.evidence.0.first.get().copied().unwrap_or(self.reason),
             teardown = self.reason,
+            peer_close_code = self.peer_close_code,
             last_enqueued_seq = self.evidence.0.enqueued.load(std::sync::atomic::Ordering::Relaxed),
             last_written_seq = self.evidence.0.written.load(std::sync::atomic::Ordering::Relaxed),
             elapsed_ms = self.started.elapsed().as_millis() as u64,
@@ -314,9 +336,12 @@ fn connection_span(
     tracing::info_span!("ws_connection", socket_id, owner_prefix = %super::provenance::owner_prefix(&principal.owner), session_id = if session_id.is_empty() { "" } else { super::provenance::identity(session_id) }, tab_id = %super::provenance::tab_id(headers))
 }
 
+const HOST_TEXT_FRAME_BYTES: usize = microcrab_host_protocol::MAX_FRAME_BYTES + 4096;
+
 /// `/api/v1/ws`: authenticated app lifetime, Conversation Host lane only.
 pub(crate) async fn global(
     State(state): State<Arc<Application>>,
+    cached: Option<axum::Extension<super::provenance::CachedAuth>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Response> {
@@ -324,19 +349,17 @@ pub(crate) async fn global(
         .auth
         .check_origin(&headers)
         .map_err(super::provenance::auth_error)?;
-    let principal = state
-        .auth
-        .authenticate(&headers)
-        .map_err(super::provenance::auth_error)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(super::provenance::auth_error)?;
+    let principal = super::guard::authenticate_active(
+        &state,
+        &headers,
+        cached.as_ref().map(|axum::Extension(auth)| auth),
+    )?;
     let socket_id = uuid::Uuid::new_v4().to_string();
     let span = connection_span(&principal, "", &headers, &socket_id);
+    let physical_cap = state.manager.config.max_frame_bytes.max(HOST_TEXT_FRAME_BYTES);
     Ok(ws
-        .max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+        .max_message_size(physical_cap)
+        .max_frame_size(physical_cap)
         .on_upgrade(move |socket| {
             global::connection(state, principal, socket, socket_id).instrument(span)
         }))
@@ -348,28 +371,35 @@ pub(crate) async fn global(
 pub(crate) async fn session(
     State(state): State<Arc<Application>>,
     Path(session_id): Path<String>,
+    cached: Option<axum::Extension<super::provenance::CachedAuth>>,
     query: Result<Query<SessionQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     use axum::response::IntoResponse;
-    let principal = match state
-        .auth
-        .check_origin(&headers)
-        .and_then(|_| state.auth.authenticate(&headers))
-        .and_then(|principal| state.auth.check_active(&principal).map(|_| principal))
-    {
+    if let Err(error) = state.auth.check_origin(&headers) {
+        return super::provenance::auth_error(error);
+    }
+    let principal = match super::guard::authenticate_active(
+        &state,
+        &headers,
+        cached.as_ref().map(|axum::Extension(auth)| auth),
+    ) {
         Ok(principal) => principal,
-        Err(error) => return super::provenance::auth_error(error),
+        Err(response) => return response,
     };
     let Query(query) = match query {
         Ok(query) => query,
         Err(error) => return super::error::Error::query(error).into_response(),
     };
+    if query.protocol != 2 {
+        return (axum::http::StatusCode::BAD_REQUEST, "Expected Session socket protocol 2").into_response();
+    }
     let socket_id = uuid::Uuid::new_v4().to_string();
     let span = connection_span(&principal, &session_id, &headers, &socket_id);
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+    let cap = state.manager.config.max_frame_bytes;
+    ws.max_message_size(cap)
+        .max_frame_size(cap)
         .on_upgrade(move |socket| {
             session::connection(state, principal, session_id, query, socket, socket_id)
                 .instrument(span)

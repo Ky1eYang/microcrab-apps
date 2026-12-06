@@ -15,6 +15,8 @@ struct ListQuery {
 struct DetailQuery {
     limit: Option<usize>,
     before_cursor: Option<usize>,
+    lineage: Option<String>,
+    before_message_id: Option<String>,
 }
 fn list_query(uri: &axum::http::Uri) -> Result<Value, super::error::Error> {
     parse_query::<ListQuery>(uri)
@@ -55,5 +57,15 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         commands::SESSION_CHILD,
     )
     .with_query(detail_query)
+    .with_path_mapper(detail_path),
+    Endpoint::get(
+        "/api/v1/sessions/{session_id}/children/{child_id}/permission",
+        commands::CHILD_PERMISSION_GET,
+    )
+    .with_path_mapper(detail_path),
+    Endpoint::put(
+        "/api/v1/sessions/{session_id}/children/{child_id}/permission",
+        commands::CHILD_PERMISSION_SET,
+    )
     .with_path_mapper(detail_path),
 ];

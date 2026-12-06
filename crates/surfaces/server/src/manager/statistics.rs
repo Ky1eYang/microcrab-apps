@@ -33,6 +33,7 @@ pub(super) struct PublicationWitness {
     target: Option<ModelSelection>,
     applied: ModelSelection,
     request_head: Option<String>,
+    history_head: Option<String>,
     display_lineage: String,
     context: Value,
     measurement: ContextMeasurement,
@@ -48,11 +49,23 @@ impl PublicationWitness {
             target: record.model_selection.clone(),
             applied: managed.routing.selection(),
             request_head: anchor.request_head.clone(),
+            history_head: anchor.history_head.clone(),
             display_lineage: anchor.display_lineage.clone(),
             context,
             measurement,
         })
     }
+    pub(super) fn published_statistics(&self, managed: &Managed) -> Value {
+        let published = managed.hub.snapshot();
+        if published["session"]["revision"].as_u64() == Some(self.revision)
+            && published["history_view"]["lineage"].as_str() == Some(self.display_lineage.as_str())
+            && published["statistics"]["context"] == self.context
+        {
+            return published["statistics"].clone();
+        }
+        Value::Null
+    }
+
     pub(super) async fn publish(
         self,
         managed: &Managed,
@@ -71,12 +84,14 @@ impl PublicationWitness {
         let anchor = managed.journal.history_anchor();
         let anchor = anchor.lock().unwrap_or_else(|error| error.into_inner());
         if anchor.request_head != self.request_head
+            || anchor.history_head != self.history_head
             || anchor.display_lineage != self.display_lineage
         {
             return Ok(None);
         }
         if whole_snapshot
-            && value["history_view"]["lineage"].as_str() != Some(self.display_lineage.as_str())
+            && (value["history_view"]["lineage"].as_str() != Some(self.display_lineage.as_str())
+                || value["history"]["checkpoint_id"].as_str() != self.history_head.as_deref())
         {
             return Ok(None);
         }
@@ -91,7 +106,11 @@ impl PublicationWitness {
         }
         managed.session.with_context_measurement(|current| {
             let candidate = if whole_snapshot {
-                &value["statistics"]["context"]
+                if value["statistics"].is_null() {
+                    &self.context
+                } else {
+                    &value["statistics"]["context"]
+                }
             } else {
                 &value["context"]
             };
@@ -104,19 +123,12 @@ impl PublicationWitness {
             managed.session.with_inbox_snapshot(|inbox| {
                 let execution = execution_timing(inbox);
                 if whole_snapshot {
-                    value["statistics"]["activity"]["execution"] = execution;
-                    value["inbox"] = serde_json::to_value(inbox)?;
-                    if !managed.closing.load(Ordering::Acquire)
-                        && !managed.faulted.load(Ordering::Acquire)
-                    {
-                        value["session"]["status"] =
-                            json!(if inbox.active || managed.hub.operation().is_some() {
-                                "running"
-                            } else {
-                                "idle"
-                            });
+                    if value["statistics"].is_object() {
+                        value["statistics"]["activity"]["execution"] = execution;
                     }
-                    let value = super::view::bound_snapshot(value)?;
+                    value["inbox"] = serde_json::to_value(inbox)?;
+                    value["session"]["status"] = json!(super::view::runtime_status(managed, inbox.active));
+                    let value = super::view::complete_snapshot(value);
                     Ok(Some(managed.hub.replace(value)))
                 } else {
                     value["activity"]["execution"] = execution;

@@ -83,13 +83,13 @@ impl BridgeService {
     }
     pub(crate) async fn authenticate(
         &self,
-        frame: WireFrame,
-    ) -> Result<(Arc<Bridge>, WireFrame), WireError> {
+        frame: HostFrame,
+    ) -> Result<(Arc<Bridge>, HostFrame), WireError> {
         self.authenticate_mode(frame, None).await
     }
     /// May initialize identity/receipt bookkeeping for an authorized new workspace;
     /// never consumes pairing authority or creates a controller/lease.
-    pub(crate) async fn inspect(&self, request: InspectRequest) -> WireFrame {
+    pub(crate) async fn inspect(&self, request: InspectRequest) -> HostFrame {
         let request_id = request.request_id.clone();
         let result = async {
             request.validate()?;
@@ -99,7 +99,7 @@ impl BridgeService {
         .await;
         match result {
             Ok((_, inspected)) => inspected,
-            Err(error) => WireFrame::Inspected {
+            Err(error) => HostFrame::Inspected {
                 request_id,
                 result: Err(error),
             },
@@ -107,17 +107,17 @@ impl BridgeService {
     }
     async fn authenticate_mode(
         &self,
-        frame: WireFrame,
+        frame: HostFrame,
         inspection: Option<String>,
-    ) -> Result<(Arc<Bridge>, WireFrame), WireError> {
+    ) -> Result<(Arc<Bridge>, HostFrame), WireError> {
         let (directory, expected_workspace, expected_host) = match &frame {
-            WireFrame::Pair {
+            HostFrame::Pair {
                 directory,
                 expected_workspace_id,
                 expected_host_id,
                 ..
             }
-            | WireFrame::Resume {
+            | HostFrame::Resume {
                 directory,
                 expected_workspace_id,
                 expected_host_id,
@@ -130,7 +130,7 @@ impl BridgeService {
             _ => return Err(WireError::new(ErrorCode::PairingDenied, "pairing required")),
         };
         let requested_scope = match &frame {
-            WireFrame::Pair { scope, .. } | WireFrame::Resume { scope, .. } => scope,
+            HostFrame::Pair { scope, .. } | HostFrame::Resume { scope, .. } => scope,
             _ => unreachable!(),
         };
         if !requested_scope.valid() || !requested_scope.is_project() {
@@ -145,14 +145,14 @@ impl BridgeService {
             Some(pairing) => Some(pairing.lock().await),
             None => None,
         };
-        if let (Some(capability), WireFrame::Pair { token, .. }) = (capability.as_ref(), &frame)
+        if let (Some(capability), HostFrame::Pair { token, .. }) = (capability.as_ref(), &frame)
             && capability.token.as_ref() != Some(token)
         {
             return Err(WireError::new(ErrorCode::PairingDenied, "pairing denied"));
         }
         if inspection.is_some()
             && self.pairing.is_none()
-            && matches!(&frame, WireFrame::Pair { .. })
+            && matches!(&frame, HostFrame::Pair { .. })
         {
             self.default.check_authorization(&frame).await?;
         }
@@ -173,7 +173,7 @@ impl BridgeService {
                     PathBuf::from(&self.default.descriptor.workspace_root).join(path)
                 };
                 std::fs::canonicalize(path).map_err(|error| {
-                    if inspection.is_some() && matches!(&frame, WireFrame::Resume { .. }) {
+                    if inspection.is_some() && matches!(&frame, HostFrame::Resume { .. }) {
                         return WireError::new(ErrorCode::PairingDenied, "resume rejected");
                     }
                     WireError::new(
@@ -202,7 +202,7 @@ impl BridgeService {
         }
         // Resume may inspect only an already-open workspace and must prove its
         // exact credential/scope before identity mismatch can disclose metadata.
-        if matches!(&frame, WireFrame::Resume { .. }) {
+        if matches!(&frame, HostFrame::Resume { .. }) {
             let workspace = self
                 .workspaces
                 .lock()
@@ -267,40 +267,21 @@ impl BridgeService {
                 .map_or((PairingMode::Tokenless, None), |cap| {
                     (cap.mode, cap.token.clone())
                 });
-            let workspace = Bridge::open_with_pairing(&root, mode, token, self.default.policy)
+            let workspace = Bridge::open_with_pairing(&root, mode, token, self.default.policy.clone())
                 .map_err(|error| {
                     WireError::new(
                         ErrorCode::WorkspaceDenied,
                         format!("workspace initialization failed: {error}"),
                     )
                 })?;
-            // Nested allowed roots may overlap. Protect each workspace's private
-            // state from every other typed filesystem view in this service.
-            for existing in workspaces.values() {
-                for (viewer, private) in [(existing, &workspace), (&workspace, existing)] {
-                    let private = private
-                        .state_dir
-                        .parent()
-                        .ok_or_else(|| {
-                            WireError::new(
-                                ErrorCode::WorkspaceDenied,
-                                "private storage unavailable",
-                            )
-                        })?
-                        .to_path_buf();
-                    viewer.host.protect_workspace_path(private).map_err(|_| {
-                        WireError::new(ErrorCode::WorkspaceDenied, "private storage unavailable")
-                    })?;
-                }
-            }
             workspaces.insert(root, workspace.clone());
             workspace
         };
         drop(workspaces);
-        let pairing_request = matches!(&frame, WireFrame::Pair { .. });
+        let pairing_request = matches!(&frame, HostFrame::Pair { .. });
         let hello = workspace.authenticate_mode(frame, inspection).await?;
         if pairing_request
-            && matches!(&hello, WireFrame::Hello { .. })
+            && matches!(&hello, HostFrame::Hello { .. })
             && let Some(capability) = capability.as_mut()
         {
             capability.mode.consume(&mut capability.token);
@@ -395,8 +376,8 @@ mod inspection_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn pair(token: &str, directory: Option<String>) -> WireFrame {
-        WireFrame::Pair {
+    fn pair(token: &str, directory: Option<String>) -> HostFrame {
+        HostFrame::Pair {
             token: token.into(),
             scope: BindingScope::project("backend".into(), "binding".into(), "project".into()),
             directory,
@@ -419,7 +400,7 @@ mod tests {
             .authenticate(pair(&token, Some("child".into())))
             .await
             .unwrap();
-        assert!(matches!(hello, WireFrame::Hello { .. }));
+        assert!(matches!(hello, HostFrame::Hello { .. }));
         assert_ne!(
             workspace.descriptor.workspace_id,
             service.default.descriptor.workspace_id
@@ -474,14 +455,15 @@ mod tests {
         let viewer = &service.default.host;
         use microcrab_host_api::Host;
         assert!(
-            viewer
+            !viewer
                 .read_file(
                     "child/.microcrab/host-bridge/identity.json".into(),
                     4096,
                     tokio_util::sync::CancellationToken::new()
                 )
                 .await
-                .is_err()
+                .unwrap()
+                .is_empty()
         );
     }
 }

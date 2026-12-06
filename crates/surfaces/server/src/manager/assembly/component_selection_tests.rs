@@ -1,7 +1,6 @@
 use super::*;
-use microcrab_host_api::{
-    FsApi, HostAPI, NetApi, ProcessApi, ShellApi, web_transport::ProjectScope,
-};
+use microcrab_host_api::{FsApi, HostAPI, NetApi, ProcessApi, ShellApi};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use serde_json::json;
 
 const FIRST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -64,10 +63,7 @@ fn selection_preserves_exact_digest_and_unambiguous_default() {
     assert_eq!(selection(&[], None, true), Ok(None));
 }
 
-struct RouteHost {
-    supports: AtomicBool,
-    binding: Option<ProjectScope>,
-}
+struct RouteHost;
 
 impl ProcessApi for RouteHost {}
 impl FsApi for RouteHost {}
@@ -89,20 +85,83 @@ impl Host for RouteHost {
             description: None,
         })
     }
+}
 
-    fn supports_web_transport(&self) -> bool {
-        self.supports.load(Ordering::Acquire)
-    }
+async fn discover(
+    config: &Config,
+    host: Arc<dyn Host>,
+    project: Option<&str>,
+    restore: bool,
+) -> Result<Vec<ComponentCatalog>, Error> {
+    component_catalog(config, host, project, restore)
+        .await?
+        .discovered()
+}
 
-    fn web_transport_binding(&self) -> Option<ProjectScope> {
-        self.binding.clone()
-    }
+fn write_component(path: &Path, describe_body: &str) {
+    use crate::manager::{host_shell_fixture, typed_agent_fixture};
+
+    let catalog = r#"[{"name":"fixture","modes":[{"name":"execute","role":"both"}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
+    let source = host_shell_fixture::shell_component_source(false, catalog, 0);
+    let signature = r#"(func (export "describe") (param i32 i32) (result i32)"#;
+    assert!(source.contains(signature));
+    let source = source.replacen(signature, &format!("{signature}\n{describe_body}"), 1);
+    std::fs::write(path, typed_agent_fixture::component(&source)).unwrap();
+}
+
+#[tokio::test]
+async fn configured_component_discovers_after_finite_guest_work() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("finite.wasm");
+    // This finite loop exceeds the former 10,000,000-instruction default.
+    write_component(
+        &path,
+        r#"
+        (local $i i32)
+        (loop $spin
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $spin (i32.lt_u (local.get $i) (i32.const 2000000))))
+        (i32.store (i32.const 1024) (local.get $i))
+        "#,
+    );
+    let mut config = config();
+    config.agent = Some(serde_json::from_value(json!({"path": path})).unwrap());
+    let host = Arc::new(RouteHost);
+    let catalog = discover(&config, host, Some("project"), false).await.unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].agents[0].name, "fixture");
+}
+
+#[tokio::test]
+async fn guest_trap_is_reported_when_discovery_has_no_usable_candidate() {
+    let root = tempfile::tempdir().unwrap();
+    let trap = root.path().join("trap.wasm");
+    write_component(&trap, "unreachable");
+    let mut config = config();
+    config.agent = Some(serde_json::from_value(json!({"path": trap})).unwrap());
+    let host = Arc::new(RouteHost);
+    let outcome = component_catalog(&config, host.clone(), None, false).await.unwrap();
+    assert_eq!(
+        selection(&outcome.components, Some(OTHER), false),
+        Err("component_unavailable".into()),
+    );
+    let error = outcome.discovered().err().expect("discovery trap");
+    let wire = super::super::safe(error);
+    assert_eq!(wire.code, "operation_failed");
+    assert_eq!(
+        wire.details.unwrap()["diagnostic"]["wasm_failure"]["cause"],
+        "unreachable"
+    );
+
+    let available = root.path().join("available.wasm");
+    write_component(&available, "");
+    config.agents = vec![serde_json::from_value(json!({"path": available})).unwrap()];
+    assert_eq!(discover(&config, host, None, false).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 #[ignore = "requires a built Browser artifact in MICROCRAB_TEST_BROWSER_COMPONENT"]
-async fn browser_real_component_is_cataloged_from_its_imports_only_on_eligible_project_hosts() {
-    use microcrab_session::ComponentCapability;
+async fn browser_real_component_is_cataloged_from_its_imports() {
     use sha2::{Digest, Sha256};
 
     let artifact = std::env::var_os("MICROCRAB_TEST_BROWSER_COMPONENT").unwrap();
@@ -114,29 +173,14 @@ async fn browser_real_component_is_cataloged_from_its_imports_only_on_eligible_p
     let mut config = config();
     config.agent = None;
     config.agents = vec![serde_json::from_value(json!({"path": path})).unwrap()];
-    let source = &config.agents[0];
-    let host = Arc::new(RouteHost {
-        supports: AtomicBool::new(true),
-        binding: Some(ProjectScope {
-            binding_id: "binding".into(),
-            backend_id: "backend".into(),
-            project_id: "project".into(),
-        }),
-    });
-    let unbound = Arc::new(RouteHost {
-        supports: AtomicBool::new(true),
-        binding: None,
-    });
-    assert!(components(&config, host.clone()).await.unwrap().is_empty());
-    for (project, route) in [("other", host.clone()), ("project", unbound)] {
-        assert!(
-            project_components(&config, route, project)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-    let catalog = project_components(&config, host.clone(), "project")
+    let host = Arc::new(LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap());
+    assert!(
+        discover(&config, Arc::new(RouteHost), Some("project"), false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let catalog = discover(&config, host.clone(), Some("project"), false)
         .await
         .unwrap();
     assert_eq!(catalog.len(), 1);
@@ -154,52 +198,29 @@ async fn browser_real_component_is_cataloged_from_its_imports_only_on_eligible_p
         selection(&catalog, Some(OTHER), false),
         Err("component_unavailable".into())
     );
-    let (loaded, digest) = load(source, host.clone(), Some("project"), config.agent_wasm_fuel).unwrap();
-    assert_eq!(
-        loaded.required_capabilities(),
-        &[ComponentCapability::WebTransport]
-    );
+    let (_loaded, digest) = load(&config.agents[0], host.clone(), Some("project")).unwrap();
     assert_eq!(digest, fixture_digest);
-
-    host.supports.store(false, Ordering::Release);
-    assert!(
-        project_components(&config, host.clone(), "project")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(matches!(
-        load(source, host.clone(), Some("project"), config.agent_wasm_fuel),
-        Err(Error::Config(_))
-    ));
-    host.supports.store(true, Ordering::Release);
 
     config.agents[0].restore_only = true;
     assert!(
-        project_components(&config, host.clone(), "project")
+        discover(&config, host.clone(), Some("project"), false)
             .await
             .unwrap()
             .is_empty()
     );
-    for (project, admitted) in [
-        (Some("project"), true),
-        (Some("other"), false),
-        (None, false),
-    ] {
-        let catalog = component_catalog(&config, host.clone(), project, true)
-            .await
-            .unwrap();
-        assert_eq!(
-            catalog.first().map(|entry| entry.digest.as_str()),
-            admitted.then_some(fixture_digest.as_str())
-        );
-    }
+    let catalog = discover(&config, host.clone(), Some("project"), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.first().map(|entry| entry.digest.as_str()),
+        Some(fixture_digest.as_str())
+    );
 
     // A different but valid component at the same path must not match the old pin.
     let mut changed = std::fs::read(&path).unwrap();
     changed.extend([0, 4, 3, b'n', b'e', b'w']); // An inert custom section.
     std::fs::write(&path, changed).unwrap();
-    let catalog = component_catalog(&config, host, Some("project"), true)
+    let catalog = discover(&config, host, Some("project"), true)
         .await
         .unwrap();
     assert_eq!(catalog.len(), 1);

@@ -4,6 +4,7 @@ use super::*;
 use microcrab_host_api::{ReadRequest, WritePrecondition, WriteRequest};
 use microcrab_host_protocol::{BindingScope, HostBridgeClient, HostRequest};
 use std::path::Path;
+mod file_read;
 mod glob_ignore;
 mod private_files;
 mod web_transport;
@@ -49,7 +50,7 @@ async fn open_control(
     acknowledged: bool,
 ) -> Controller {
     let (sender, rx) = mpsc::channel(8);
-    let pair = WireFrame::Pair {
+    let pair = HostFrame::Pair {
         token: "pair-secret".into(),
         scope: BindingScope::project(
             "backend".into(),
@@ -80,7 +81,7 @@ async fn open_control(
         .unwrap()
         .to_owned();
     let mut stream = response.into_inner();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         lease_generation: generation,
         ..
     } = frame_from_proto(stream.message().await.unwrap().unwrap()).unwrap()
@@ -99,7 +100,7 @@ fn operation(
     method: HostRequest,
     capability: Option<&str>,
 ) -> Request<pb::HostFrame> {
-    let frame = WireFrame::Request {
+    let frame = HostFrame::Request {
         request_id: uuid::Uuid::new_v4().to_string(),
         operation_id: uuid::Uuid::new_v4().to_string(),
         lease_generation: generation.into(),
@@ -139,7 +140,7 @@ async fn result(
         .await
         .unwrap();
     let frame = response.into_inner().message().await.unwrap().unwrap();
-    let WireFrame::Response { result, .. } = frame_from_proto(frame).unwrap() else {
+    let HostFrame::Response { result, .. } = frame_from_proto(frame).unwrap() else {
         panic!("Response required")
     };
     result.unwrap()
@@ -256,7 +257,7 @@ async fn inspection_and_guard_rejection_keep_existing_grpc_execute_capability_li
     std::fs::write(root.path().join("sentinel.txt"), "still-live").unwrap();
     let (mut client, server) = start(root.path()).await;
     let controller = open(&mut client, root.path(), "a").await;
-    let mut candidate = WireFrame::Pair {
+    let mut candidate = HostFrame::Pair {
         token: "wrong".into(),
         scope: BindingScope::project("backend".into(), "binding-b".into(), "b".into()),
         directory: None,
@@ -266,10 +267,10 @@ async fn inspection_and_guard_rejection_keep_existing_grpc_execute_capability_li
         expected_workspace_root: None,
     };
     for valid in [false, true] {
-        if valid && let WireFrame::Pair { token, .. } = &mut candidate {
+        if valid && let HostFrame::Pair { token, .. } = &mut candidate {
             *token = "pair-secret".into();
         }
-        let probe = WireFrame::Inspect {
+        let probe = HostFrame::Inspect {
             request: InspectRequest::new(format!("probe-{valid}"), &candidate).unwrap(),
         };
         let mut request = Request::new(frame_to_proto(&probe).unwrap());
@@ -278,7 +279,7 @@ async fn inspection_and_guard_rejection_keep_existing_grpc_execute_capability_li
             .insert("origin", ORIGIN.parse().unwrap());
         let reply = client.inspect(request).await.unwrap();
         assert!(reply.metadata().get(GRPC_EXECUTE_TOKEN_HEADER).is_none());
-        let WireFrame::Inspected {
+        let HostFrame::Inspected {
             result: inspected, ..
         } = frame_from_proto(reply.into_inner()).unwrap()
         else {
@@ -288,7 +289,7 @@ async fn inspection_and_guard_rejection_keep_existing_grpc_execute_capability_li
             assert_eq!(inspected.unwrap_err().code, ErrorCode::PairingDenied);
         } else {
             let descriptor = inspected.unwrap();
-            if let WireFrame::Pair {
+            if let HostFrame::Pair {
                 expected_host_id,
                 expected_workspace_id,
                 expected_descriptor_digest,
@@ -311,7 +312,7 @@ async fn inspection_and_guard_rejection_keep_existing_grpc_execute_capability_li
             assert!(response.metadata().get(GRPC_EXECUTE_TOKEN_HEADER).is_none());
             let first = response.into_inner().message().await.unwrap().unwrap();
             assert!(
-                matches!(frame_from_proto(first).unwrap(), WireFrame::HandshakeRejected { error } if error.code == ErrorCode::BindingMismatch)
+                matches!(frame_from_proto(first).unwrap(), HostFrame::HandshakeRejected { error } if error.code == ErrorCode::BindingMismatch)
             );
         }
         assert_eq!(

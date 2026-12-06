@@ -61,6 +61,200 @@ fn direct_provider_protocol_and_auth_are_effective_not_display_metadata() {
 }
 
 #[test]
+fn single_provider_request_budget_maps_to_transport() {
+    use serde_json::json;
+    for (setting, expected) in [
+        (None, None),
+        (Some(json!(null)), None),
+        (Some(json!(u64::MAX)), Some(u64::MAX)),
+    ] {
+        let mut value = example();
+        let provider = value["provider"].as_object_mut().unwrap();
+        provider.remove("max_request_bytes");
+        if let Some(setting) = setting {
+            provider.insert("max_request_bytes".into(), setting);
+        }
+        let config: Config = serde_json::from_value(value).unwrap();
+        let transport = config.provider.client_transport_config();
+        assert_eq!(transport.max_request_bytes, expected);
+        transport.validate().unwrap();
+    }
+
+    let mut value = example();
+    value["provider"]["max_request_bytes"] = json!(0);
+    let config: Config = serde_json::from_value(value).unwrap();
+    assert!(
+        config
+            .provider
+            .client_transport_config()
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn startup_ignores_only_named_retired_provider_and_relay_keys() {
+    use serde_json::json;
+    for catalog in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut value = example();
+        value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
+        value["provider"]["timeout_ms"] = json!(100);
+        value["provider"]["max_response_bytes"] = json!(4096);
+        let request_budget = catalog.then_some(37);
+        let fields = value["provider"].as_object_mut().unwrap();
+        if let Some(budget) = request_budget {
+            fields.insert("max_request_bytes".into(), json!(budget));
+        } else {
+            fields.remove("max_request_bytes");
+        }
+        value["relay"] = json!({
+            "enabled": true,
+            "max_request_bytes": 262144,
+            "deadline_ms": 120000,
+            "max_concurrent_per_owner": 4,
+        });
+        if catalog {
+            let entry = value.as_object_mut().unwrap().remove("provider").unwrap();
+            value["providers"] = json!({"fixture":entry});
+        }
+        let path = write_config(root.path(), "server.jsonc", &value);
+        let original = std::fs::read(&path).unwrap();
+        let config = Config::read_at(&path, root.path()).unwrap();
+        assert_eq!(
+            config.provider.client_transport_config().max_request_bytes,
+            request_budget
+        );
+        assert!(config.relay.enabled);
+        assert_eq!(config.relay.max_concurrent_per_owner, 4);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let provider = if catalog {
+            &mut value["providers"]["fixture"]
+        } else {
+            &mut value["provider"]
+        };
+        provider["max_response_byte"] = json!("synthetic-private-value");
+        write_config(root.path(), "server.jsonc", &value);
+        let (stage, code, known_fields) = if catalog {
+            ("provider_catalog", "invalid_format", 11)
+        } else {
+            ("configuration", "invalid_fields", 9)
+        };
+        assert_redacted_unknown_field(
+            Config::read_at(&path, root.path()).err().unwrap(),
+            stage,
+            code,
+            known_fields,
+            "max_response_byte",
+        );
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut value = example();
+    value["relay"] = json!({"deadline_ms": 120000, "deadline_millis": "synthetic-private-value"});
+    let path = write_config(root.path(), "server.jsonc", &value);
+    assert_redacted_unknown_field(
+        Config::read_at(&path, root.path()).err().unwrap(),
+        "configuration",
+        "invalid_fields",
+        7,
+        "deadline_millis",
+    );
+}
+
+#[test]
+fn startup_discards_only_retired_owner_limits_in_the_parsed_copy() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut value = example();
+    let mut ceilings = settings::projected_limits(&settings::hard_limits()).unwrap();
+    ceilings["output_buffer_bytes"] = json!(16384);
+    value["limit_ceilings"] = ceilings;
+    value["session_defaults"] = json!({"limits":{"max_rounds":12,"output_buffer_bytes":8192}});
+    for key in [
+        "max_tool_calls_per_round",
+        "max_context_bytes",
+        "max_tool_output_bytes",
+        "max_tool_image_bytes",
+    ] {
+        value["limit_ceilings"][key] = json!(1);
+        value["session_defaults"]["limits"][key] = json!(1);
+    }
+    let path = write_config(root.path(), "server.jsonc", &value);
+    let original = std::fs::read(&path).unwrap();
+    let config = Config::read_at(&path, root.path()).unwrap();
+    assert_eq!(config.limit_ceilings.output_buffer_bytes, 16384);
+    assert_eq!(
+        config.limit_ceilings.max_context_bytes,
+        settings::hard_limits().max_context_bytes
+    );
+    assert_eq!(config.session_defaults.limits.len(), 2);
+    assert_eq!(config.session_defaults.limits["max_rounds"], 12);
+    assert_eq!(config.session_defaults.limits["output_buffer_bytes"], 8192);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    for ceiling in [false, true] {
+        let mut invalid = value.clone();
+        let limits = if ceiling {
+            &mut invalid["limit_ceilings"]
+        } else {
+            &mut invalid["session_defaults"]["limits"]
+        };
+        limits["max_tool_image_byte"] = json!(1);
+        write_config(root.path(), "server.jsonc", &invalid);
+        assert_redacted_unknown_field(
+            Config::read_at(&path, root.path()).err().unwrap(),
+            "configuration",
+            "invalid_fields",
+            settings::OWNER_LIMIT_FIELDS.len(),
+            "max_tool_image_byte",
+        );
+    }
+}
+
+fn assert_redacted_unknown_field(
+    error: Box<dyn std::error::Error>,
+    stage: &str,
+    code: &str,
+    known_fields: usize,
+    unknown_field: &str,
+) {
+    let error = error.downcast_ref::<ConfigError>().unwrap();
+    let expected_fields = vec!["[redacted]"; known_fields].join(", ");
+    let cause = format!(
+        "unknown field [redacted], expected one of {expected_fields} (line 0, column 0)"
+    );
+    assert_eq!(error.stage, stage);
+    assert_eq!(error.code, code);
+    assert_eq!(error.cause, cause);
+    let display = error.to_string();
+    assert_eq!(display, format!("{stage}: {code}: {cause}"));
+    for diagnostic in [display, format!("{error:?}")] {
+        assert!(!diagnostic.contains(unknown_field));
+        assert!(!diagnostic.contains("synthetic-private-value"));
+    }
+}
+
+#[test]
+fn frame_bytes_defaults_and_rejects_an_unusable_cap() {
+    let mut value = example();
+    value.as_object_mut().unwrap().remove("max_frame_bytes");
+    let config: Config = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(config.max_frame_bytes, 1024 * 1024);
+    value["max_frame_bytes"] = serde_json::json!(MIN_FRAME_BYTES);
+    let config: Config = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(config.max_frame_bytes, MIN_FRAME_BYTES);
+    config.validate_frame_bytes().unwrap();
+    value["max_frame_bytes"] = serde_json::json!(MIN_FRAME_BYTES - 1);
+    let mut config: Config = serde_json::from_value(value).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let error = config.resolve(root.path()).unwrap_err();
+    assert_safe_error(error, "invalid_max_frame_bytes", "at least 1024");
+    assert!(!root.path().join(".microcrab").exists());
+}
+
+#[test]
 fn private_layout_and_host_anchor_follow_startup() {
     let startup = tempfile::tempdir().unwrap();
     let mut value = example();
@@ -229,17 +423,15 @@ fn jsonc_rejects_invalid_grammar_and_unterminated_comments_without_input_diagnos
 }
 
 #[test]
-fn default_discovery_prefers_jsonc_and_falls_back_only_when_absent() {
+fn default_discovery_requires_jsonc_without_legacy_json_fallback() {
     let startup = tempfile::tempdir().unwrap();
     let mut legacy = example();
     legacy["listen"] = "127.0.0.1:4100".into();
-    let legacy_path = write_config(startup.path(), LEGACY_CONFIG_PATH, &legacy);
-    let loaded = Config::read_default_at(startup.path()).unwrap();
-    assert_eq!(loaded.listen, "127.0.0.1:4100");
-    assert!(
-        loaded
-            .private_paths
-            .contains(&legacy_path.canonicalize().unwrap())
+    write_config(startup.path(), ".microcrab/config.json", &legacy);
+    assert_safe_error(
+        Config::read_default_at(startup.path()).err().unwrap(),
+        "file_not_found",
+        "kind=NotFound; os_error=",
     );
 
     let preferred = write_config(startup.path(), DEFAULT_CONFIG_PATH, &example());
@@ -273,19 +465,15 @@ async fn renamed_defaults_ignore_retired_configuration_and_keep_it_private() {
     let loaded = Config::read_default_at(startup.path()).unwrap();
     assert_eq!(loaded.listen, "127.0.0.1:4096");
     let host = crate::host::startup_local_host(&loaded).unwrap();
-    let error = host
+    let bytes = host
         .read_file(
             retired_path.canonicalize().unwrap(),
             1024,
             tokio_util::sync::CancellationToken::new(),
         )
         .await
-        .unwrap_err();
-    assert_eq!(
-        error.public_reason(),
-        Some("target path is protected by Host private-directory policy")
-    );
-    assert_eq!(std::fs::read(retired_path).unwrap(), original);
+        .unwrap();
+    assert_eq!(bytes, original);
 }
 
 #[tokio::test]
@@ -294,7 +482,7 @@ async fn default_private_directory_protects_preferred_legacy_and_backup_copies()
     let mut value = example();
     value.as_object_mut().unwrap().remove("agent");
     let preferred = write_config(startup.path(), DEFAULT_CONFIG_PATH, &value);
-    let legacy = startup.path().join(LEGACY_CONFIG_PATH);
+    let legacy = startup.path().join(".microcrab/config.json");
     let backup = startup.path().join(".microcrab/config.json.pre-jsonc.bak");
     let archived = startup.path().join(".microcrab/backups/config.json");
     std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
@@ -311,31 +499,22 @@ async fn default_private_directory_protects_preferred_legacy_and_backup_copies()
     );
     let host = crate::host::startup_local_host(&config).unwrap();
     for path in [preferred, legacy, backup, archived] {
-        let error = host
+        let bytes = host
             .read_file(
                 path.canonicalize().unwrap(),
                 1024,
                 tokio_util::sync::CancellationToken::new(),
             )
             .await
-            .unwrap_err();
-        assert!(matches!(
-            &error,
-            microcrab_host_api::ToolError::Host(cause)
-                if cause.category == microcrab_host_api::ErrorCategory::Permission
-        ));
-        assert_eq!(
-            error.public_reason(),
-            Some("target path is protected by Host private-directory policy")
-        );
-        assert!(!error.to_string().contains("synthetic-private-backup"));
+            .unwrap();
+        assert!(!bytes.is_empty());
     }
 }
 
 #[test]
 fn explicit_paths_do_not_fall_back_and_legacy_json_remains_readable() {
     let startup = tempfile::tempdir().unwrap();
-    let legacy = write_config(startup.path(), LEGACY_CONFIG_PATH, &example());
+    let legacy = write_config(startup.path(), ".microcrab/config.json", &example());
     assert_eq!(
         Config::read_at(&legacy, startup.path()).unwrap().listen,
         "127.0.0.1:4096"
@@ -481,6 +660,8 @@ fn in_memory_zero_model_context_is_rejected_before_creating_private_directories(
         protocol: config.provider.protocol,
         variants: vec!["default".into()],
         context_window_tokens: Some(0),
+        max_output_tokens: None,
+        provider_output_token_limit: None,
     }];
     assert_safe_error(
         config.resolve(startup.path()).err().unwrap(),
@@ -566,43 +747,11 @@ fn sqlite_selection_diagnoses_old_namespaces_without_changing_source_bytes() {
 }
 
 #[test]
-fn agent_wasm_fuel_defaults_ceiling_and_startup_validation() {
-    let startup = tempfile::tempdir().unwrap();
-    let base: Config = serde_json::from_value(example()).unwrap();
-    assert_eq!(
-        base.agent_wasm_fuel,
-        microcrab_session::runtime::wasm::WasmLimits::default().fuel
-    );
-    assert_eq!(base.agent_wasm_fuel_max, None);
-    assert_eq!(base.effective_agent_wasm_fuel_max(), base.agent_wasm_fuel);
-    base.validate_agent_wasm_fuel().unwrap();
-
-    let mut custom_default = example();
-    custom_default["agent_wasm_fuel"] = 20_000_000u64.into();
-    let mut cfg: Config = serde_json::from_value(custom_default).unwrap();
-    cfg.resolve(startup.path()).unwrap();
-    assert_eq!(cfg.effective_agent_wasm_fuel_max(), 20_000_000);
-
-    let mut raised = example();
-    raised["agent_wasm_fuel"] = 10_000_000u64.into();
-    raised["agent_wasm_fuel_max"] = 50_000_000u64.into();
-    let mut cfg: Config = serde_json::from_value(raised).unwrap();
-    cfg.resolve(startup.path()).unwrap();
-    assert_eq!(cfg.effective_agent_wasm_fuel_max(), 50_000_000);
-
-    for invalid_patch in [
-        serde_json::json!({"agent_wasm_fuel": 0}),
-        serde_json::json!({"agent_wasm_fuel_max": 0}),
-        serde_json::json!({"agent_wasm_fuel": MAX_SAFE_AGENT_WASM_FUEL + 1}),
-        serde_json::json!({"agent_wasm_fuel_max": MAX_SAFE_AGENT_WASM_FUEL + 1}),
-        serde_json::json!({"agent_wasm_fuel": 20_000_000, "agent_wasm_fuel_max": 10_000_000}),
-        serde_json::json!({"session_defaults": {"agent_wasm_fuel": 5_000_000}}),
-    ] {
+fn startup_settings_reject_retired_agent_budget_fields() {
+    for field in ["agent_wasm_fuel", "agent_wasm_fuel_max"] {
         let mut raw = example();
-        for (k, v) in invalid_patch.as_object().unwrap() {
-            raw[k] = v.clone();
-        }
-        let mut bad: Config = serde_json::from_value(raw).unwrap();
-        assert!(bad.resolve(startup.path()).is_err(), "{invalid_patch}");
+        raw[field] = 10_000_000.into();
+        let error = serde_json::from_value::<Config>(raw).err().unwrap();
+        assert!(error.to_string().contains(&format!("unknown field `{field}`")));
     }
 }

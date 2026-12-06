@@ -83,7 +83,19 @@ async fn context_budget_migration_requires_both_legacy_defaults_and_preserves_no
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
             .unwrap();
-        let migrate = !explicit && state_budget == LEGACY && context_budget == LEGACY;
+        let migrate = state_budget == LEGACY && context_budget == LEGACY;
+        if explicit {
+            let original = manager
+                .configuration
+                .get("owner", "session_effective", &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                original.value.unwrap()["limits"]["max_context_bytes"],
+                LEGACY
+            );
+        }
         assert_eq!(
             managed.session.state().limits.max_context_bytes,
             if migrate { CURRENT } else { state_budget }

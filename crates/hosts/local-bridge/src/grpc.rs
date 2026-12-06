@@ -6,9 +6,9 @@ use crate::{BridgeService, session::Live};
 use microcrab_host_protocol::{
     GRPC_EXECUTE_TOKEN_HEADER, GRPC_GLOB_IGNORE_HEADER, GRPC_GLOB_IGNORE_V1,
     GRPC_GLOB_PATHS_HEADER, GRPC_GLOB_PATHS_V1, HostBridge, HostBridgeServer, MAX_FRAME_BYTES,
-    MAX_PENDING_REQUESTS, WireFrame, frame_from_proto,
-    frame_from_proto_with_web_transport_features, frame_to_proto,
-    frame_to_proto_with_web_transport_features, pb,
+    MAX_PENDING_REQUESTS, HostFrame, frame_from_proto,
+    frame_from_proto_with_native_control_features, frame_to_proto,
+    frame_to_proto_with_native_control_features, pb,
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore, mpsc};
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming, metadata::MetadataMap};
 
 const HTTP2_WINDOW: u32 = 1024 * 1024;
-const MAX_STREAMS: u32 = 1 + 32 + 8;
+const MAX_STREAMS: u32 = 1024;
 
 /// One process-wide gRPC service. Tonic holds it behind its own `Arc`.
 struct Service {
@@ -44,8 +44,8 @@ pub(crate) async fn serve(
     let private_files = private_file::Lane {
         origin: origin.clone(),
         sessions: sessions.clone(),
-        reads: Arc::new(Semaphore::new(MAX_PENDING_REQUESTS)),
-        bytes: Arc::new(Semaphore::new(microcrab_host_protocol::MAX_TRANSFER_BYTES)),
+        reads: Arc::new(Semaphore::new(64)),
+        bytes: Arc::new(Semaphore::new(256 * 1024 * 1024)),
     };
     let service = Service {
         bridge,
@@ -99,9 +99,9 @@ fn status_for(error: microcrab_host_protocol::WireError) -> Status {
 }
 
 async fn forward_frames(
-    mut control: mpsc::Receiver<WireFrame>,
-    mut chunks: mpsc::Receiver<WireFrame>,
-    mut diagnostics: mpsc::Receiver<WireFrame>,
+    mut control: mpsc::Receiver<HostFrame>,
+    mut chunks: mpsc::Receiver<HostFrame>,
+    mut diagnostics: mpsc::Receiver<HostFrame>,
     outbound: mpsc::Sender<Result<pb::HostFrame, Status>>,
 ) {
     loop {
@@ -139,7 +139,7 @@ impl HostBridge for Service {
         request: Request<pb::HostFrame>,
     ) -> Result<Response<pb::HostFrame>, Status> {
         same_origin(request.metadata(), &self.origin)?;
-        let WireFrame::Inspect { request } =
+        let HostFrame::Inspect { request } =
             frame_from_proto(request.into_inner()).map_err(status_for)?
         else {
             return Err(Status::invalid_argument(
@@ -177,7 +177,7 @@ impl HostBridge for Service {
             ));
         };
         let (frame, offer) =
-            frame_from_proto_with_web_transport_features(first).map_err(status_for)?;
+            frame_from_proto_with_native_control_features(first).map_err(status_for)?;
         let (bridge, hello) = match self.bridge.authenticate(frame).await {
             Ok(value) => value,
             Err(error) => {
@@ -185,14 +185,14 @@ impl HostBridge for Service {
                 // No Execute capability or Live owner exists on this path.
                 let (tx, rx) = mpsc::channel(1);
                 tx.send(Ok(
-                    frame_to_proto(&WireFrame::HandshakeRejected { error }).map_err(status_for)?
+                    frame_to_proto(&HostFrame::HandshakeRejected { error }).map_err(status_for)?
                 ))
                 .await
                 .map_err(|_| Status::unavailable("cannot queue handshake rejection"))?;
                 return Ok(Response::new(ReceiverStream::new(rx)));
             }
         };
-        let WireFrame::Hello {
+        let HostFrame::Hello {
             lease_generation: generation,
             ..
         } = &hello
@@ -204,7 +204,9 @@ impl HostBridge for Service {
         let (control_tx, control_rx) = mpsc::channel(MAX_PENDING_REQUESTS);
         let (chunk_tx, chunk_rx) = mpsc::channel(8);
         let (diagnostic_tx, diagnostic_rx) = mpsc::channel(8);
-        let (ack, browser) = crate::session::negotiate_browser(&bridge, &generation, offer).await;
+        let (ack, features) = crate::session::negotiate_control(&bridge, &generation, offer)
+            .await
+            .map_err(status_for)?;
         let live = Live::new(
             bridge,
             generation.clone(),
@@ -212,7 +214,7 @@ impl HostBridge for Service {
             chunk_tx,
             diagnostic_tx,
             false,
-            (glob_ignore, glob_paths, browser),
+            (glob_ignore, glob_paths, features),
         );
         let capability = uuid::Uuid::new_v4().to_string();
         let mut capability_metadata: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
@@ -231,7 +233,7 @@ impl HostBridge for Service {
             }),
         );
         let (out_tx, out_rx) = mpsc::channel(32);
-        let hello_proto = match frame_to_proto_with_web_transport_features(&hello, ack) {
+        let hello_proto = match frame_to_proto_with_native_control_features(&hello, ack) {
             Ok(frame) => frame,
             Err(error) => {
                 self.sessions.lock().await.remove(&capability);
@@ -253,7 +255,7 @@ impl HostBridge for Service {
             loop {
                 tokio::select! {
                     biased;
-                    _ = live.browser_lease_replaced() => {
+                    _ = live.route_stopped() => {
                         close_reason = "lease_expired_or_replaced";
                         break;
                     }
@@ -346,7 +348,7 @@ impl HostBridge for Service {
                 Status::unauthenticated("Execute capability is unknown or its Control has closed")
             })?;
         let frame = frame_from_proto(request.into_inner()).map_err(status_for)?;
-        if !matches!(&frame, WireFrame::Request { .. }) {
+        if !matches!(&frame, HostFrame::Request { .. }) {
             return Err(Status::invalid_argument(
                 "Execute accepts one Host request frame",
             ));

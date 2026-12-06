@@ -141,7 +141,11 @@ async fn frontend_defined_tool_runs_through_runtime_and_survives_restore() {
         .iter()
         .find(|message| message["role"] == "tool")
         .unwrap();
-    assert_eq!(output["content_truncated"], true);
+    let expected_reply = request.result.as_ref().unwrap().to_string();
+    assert_eq!(output["text"], expected_reply);
+    assert_eq!(output["call_id"], call["call_id"]);
+    let row_id = output["id"].as_str().unwrap();
+    assert!(!row_id.is_empty());
     assert_eq!(output["client_invocation_id"], request.invocation_id);
     assert_eq!(
         canonical["client_tools"]["selected_invocation_ids"],
@@ -159,12 +163,26 @@ async fn frontend_defined_tool_runs_through_runtime_and_survives_restore() {
         .await
         .unwrap();
     assert_eq!(restored.client_tools.snapshot().await.calls.len(), 1);
+    let restored_snapshot = restored.hub.snapshot();
+    let restored_output = restored_snapshot["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert_eq!(restored_output["id"], row_id);
+    assert_eq!(restored_output["call_id"], call["call_id"]);
     assert_eq!(
-        restored.hub.snapshot()["client_tools"]["selected_invocation_ids"],
+        restored_output["client_invocation_id"],
+        request.invocation_id
+    );
+    assert_eq!(restored_output["text"], expected_reply);
+    assert_eq!(
+        restored_snapshot["client_tools"]["selected_invocation_ids"],
         json!([request.invocation_id])
     );
     assert_eq!(
-        restored.hub.snapshot()["client_tools"]["definitions"][0]["name"],
+        restored_snapshot["client_tools"]["definitions"][0]["name"],
         "client_echo"
     );
     reopened.close().await.unwrap();
@@ -351,14 +369,11 @@ async fn oversized_state_does_not_break_canonical_subscription_or_full_reads() {
         .await
         .unwrap();
     let snapshot = manager.refresh(&active).await.unwrap();
-    assert_eq!(snapshot["state_omitted"], true);
-    assert!(snapshot["state"].is_null());
+    assert_eq!(snapshot["state"]["large_value"], large);
     assert_eq!(snapshot["session"]["id"], id);
     assert!(snapshot["messages"].is_array());
-    assert!(
-        serde_json::to_vec(&snapshot).unwrap().len()
-            < microcrab_protocol::application::MAX_FRAME_BYTES - 16 * 1024
-    );
+    assert!(serde_json::to_vec(&snapshot).unwrap().len()
+        > microcrab_protocol::application::MAX_FRAME_BYTES);
     assert_eq!(
         active.session.state_view().unwrap()["large_value"]
             .as_str()
@@ -366,6 +381,6 @@ async fn oversized_state_does_not_break_canonical_subscription_or_full_reads() {
             .len(),
         large.len()
     );
-    assert_eq!(active.hub.subscribe().snapshot["state_omitted"], true);
+    assert_eq!(active.hub.subscribe().snapshot["state"]["large_value"], large);
     manager.close().await.unwrap();
 }

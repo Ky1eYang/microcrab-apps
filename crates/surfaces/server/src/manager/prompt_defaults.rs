@@ -2,7 +2,7 @@
 use crate::config::settings::SettingsOverrides;
 use microcrab_session::context::system::PromptConfig;
 
-pub(super) const DEFAULT_CLIENT_PROMPT: &str = "The frontend client environment renders rich GitHub-Flavored Markdown (GFM), inline SVG graphics, code visualizers (```svg, ```mermaid, ```echarts), and KaTeX math ($...$, $$...$$). Format structured replies with appropriate headings, lists, tables, and visual code blocks.\n\nWhen facing tool capability bottlenecks or when specialized integrations are requested by the user, proactively check available frontend plugins to discover relevant client tools that satisfy the user's requirements.";
+pub(super) const DEFAULT_CLIENT_PROMPT: &str = "The frontend client environment renders rich GitHub-Flavored Markdown (GFM), inline SVG graphics, code visualizers (```svg, ```mermaid, ```echarts), and KaTeX math ($...$, $$...$$). Format structured replies with appropriate headings, lists, tables, and visual code blocks. When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.\n\nWhen facing tool capability bottlenecks or when specialized integrations are requested by the user, proactively check available frontend plugins to discover relevant client tools that satisfy the user's requirements.";
 
 /// Presence of a selected recovery is authoritative even when its old schema
 /// omitted the snapshot: Core restore deliberately chooses its legacy baseline.
@@ -54,6 +54,7 @@ mod tests {
             "```echarts",
             "KaTeX math ($...$, $$...$$)",
             "headings, lists, tables, and visual code blocks",
+            "When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.",
             "tool capability bottlenecks",
             "specialized integrations are requested by the user",
             "proactively check available frontend plugins",

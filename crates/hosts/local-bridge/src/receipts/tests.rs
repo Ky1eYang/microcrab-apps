@@ -324,118 +324,67 @@ fn suffix_settlement_cannot_change_original_reason_even_with_valid_checksums() {
 }
 
 #[test]
-fn legacy_migration_keeps_bytes_and_indexless_log_never_reimports_stale_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = receipt("old");
-    let original = WireError::new(ErrorCode::Timeout, "legacy owner timeout");
-    legacy::save_fixture(dir.path(), &old, "intent");
-    legacy::save_reason_fixture(dir.path(), &old, original.clone());
-    let before = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            let bytes = std::fs::read(&path).unwrap();
-            (path, bytes)
-        })
-        .collect::<Vec<_>>();
-    let mut store = open(dir.path());
-    assert_eq!(store.unknown_reason(&old).unwrap(), Some(original));
-    store.intent(&receipt("new")).unwrap();
-    store.complete(&done("new")).unwrap();
-    let index_path = store.dir.join("fence.index");
-    drop(store);
-    for (path, bytes) in before {
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
-    }
-    std::fs::remove_file(index_path).unwrap();
-    let mut recovered = open(dir.path());
-    assert_eq!(recovered.len(), 2);
-    assert!(matches!(
-        recovered.get("new").unwrap().unwrap().state,
-        ReceiptState::Completed(Ok(_))
-    ));
-    assert!(matches!(
-        recovered.get("old").unwrap().unwrap().state,
-        ReceiptState::Indeterminate
-    ));
-}
-
-#[test]
-fn interrupted_import_temp_is_ignored_and_only_complete_log_is_published() {
-    let dir = tempfile::tempdir().unwrap();
-    legacy::save_fixture(dir.path(), &receipt("old"), "intent");
-    let receipts = dir.path().join("receipts");
-    storage::ensure_dir(&receipts).unwrap();
-    let unfinished = receipts.join(".import-interrupted.tmp");
-    create_durable(&unfinished, b"partial import").unwrap();
-    let mut recovered = open(dir.path());
-    assert_eq!(recovered.len(), 1);
-    assert!(recovered.get("old").unwrap().is_some());
-    assert_eq!(std::fs::read(unfinished).unwrap(), b"partial import");
-}
-
-#[test]
-fn bad_legacy_reason_prevents_publishing_a_partial_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = receipt("old");
-    legacy::save_fixture(dir.path(), &old, "intent");
-    let mut foreign = old;
-    foreign.payload_digest = "b".repeat(64);
-    legacy::save_reason_fixture(
-        dir.path(),
-        &foreign,
-        WireError::new(ErrorCode::Io, "wrong digest"),
-    );
-    assert!(ReceiptStore::open(dir.path(), WORKSPACE).is_err());
-    assert!(!dir.path().join("receipts/active.log").exists());
-    assert!(!dir.path().join("receipts/fence.index").exists());
-}
-
-#[test]
-fn capacity_counts_distinct_retained_ids_and_does_not_block_existing_completion() {
+fn receipts_cross_4096_and_16mib_without_blocking_new_admissions_or_completions() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open(dir.path());
     let mut index = store.index.clone();
     store.log.seek(SeekFrom::Start(index.watermark)).unwrap();
-    // One batch fixture avoids 4096 unrelated filesystem checkpoint syncs. The
-    // actual new-ID and completion paths below use the public store operations.
-    for id in 0..MAX_RECEIPTS {
+    // Simulate a legacy incident-style full fence.index exceeding both 4,096
+    // receipts and the former 16 MiB index ceiling, including unresolved intents.
+    for id in 0..42_000 {
         ReceiptStore::import_record(
             &mut store.log,
             &mut index,
-            declaration(receipt(&format!("op-{id}")), Phase::Intent),
+            declaration(receipt(&format!("op-{id:05}")), Phase::Intent),
         )
         .unwrap();
     }
     store.log.sync_all().unwrap();
+    let encoded_index = serde_json::to_vec(&index).unwrap();
+    assert!(
+        encoded_index.len() > 16 * 1024 * 1024,
+        "legacy index must exceed former 16 MiB ceiling (got {} bytes)",
+        encoded_index.len()
+    );
     storage::publish_index(&store.dir, &index).unwrap();
     drop(store);
+
     let mut recovered = open(dir.path());
-    assert_eq!(recovered.len(), MAX_RECEIPTS);
-    assert_eq!(
-        recovered.intent(&receipt("overflow")).unwrap_err().code,
-        ErrorCode::Limit
-    );
-    recovered.complete(&done("op-0")).unwrap();
-    assert_eq!(recovered.len(), MAX_RECEIPTS);
+    assert_eq!(recovered.len(), 42_000);
+    assert_eq!(recovered.unresolved_fences().count(), 42_000);
+    // Crossing 4,096 receipts succeeds via O(1) WAL append without rewriting fence.index.
+    let overflow_id = "op-42000";
+    recovered.intent(&receipt(overflow_id)).unwrap();
+    assert_eq!(recovered.len(), 42_001);
+    recovered.complete(&done("op-00000")).unwrap();
+    recovered.complete(&done(overflow_id)).unwrap();
+    assert_eq!(recovered.unresolved_fences().count(), 41_999);
+    drop(recovered);
+
+    let mut reopened = open(dir.path());
+    assert_eq!(reopened.len(), 42_001);
+    assert_eq!(reopened.unresolved_fences().count(), 41_999);
     assert!(matches!(
-        recovered.get("op-0").unwrap().unwrap().state,
+        reopened.get(overflow_id).unwrap().unwrap().state,
         ReceiptState::Completed(Ok(_))
     ));
 }
 
 #[test]
-fn checkpoint_publication_failure_poisons_owner_without_publishing_memory_success() {
+fn wal_publication_failure_poisons_owner_without_publishing_memory_success() {
     for completing in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open(dir.path());
         if completing {
             store.intent(&receipt("op")).unwrap();
         }
-        let path = store.dir.join("fence.index");
-        let saved = store.dir.join("previous.index");
-        std::fs::rename(&path, &saved).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        // Simulate an outside-owner write on fence.wal so append_wal_frame fails.
+        let wal_path = store.dir.join("fence.wal");
+        {
+            let mut extra = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            extra.write_all(b"tamper").unwrap();
+            extra.sync_all().unwrap();
+        }
         let result = if completing {
             store.complete(&done("op"))
         } else {
@@ -450,8 +399,6 @@ fn checkpoint_publication_failure_poisons_owner_without_publishing_memory_succes
             assert!(store.fence("op").is_none());
         }
         drop(store);
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::rename(saved, path).unwrap();
         let mut recovered = open(dir.path());
         let state = recovered.get("op").unwrap().unwrap().state;
         if completing {
@@ -500,24 +447,11 @@ async fn concurrent_effect_owners_publish_noninterleaved_frames() {
 
 #[cfg(unix)]
 #[test]
-fn linked_receipt_storage_and_legacy_files_fail_closed() {
+fn linked_receipt_storage_fails_closed() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     symlink(outside.path(), dir.path().join("receipts")).unwrap();
-    assert!(ReceiptStore::open(dir.path(), WORKSPACE).is_err());
-    let dir = tempfile::tempdir().unwrap();
-    let old = receipt("old");
-    legacy::save_fixture(dir.path(), &old, "intent");
-    let path = std::fs::read_dir(dir.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let target = outside.path().join("intent.json");
-    std::fs::rename(&path, &target).unwrap();
-    symlink(target, path).unwrap();
     assert!(ReceiptStore::open(dir.path(), WORKSPACE).is_err());
 }
 
@@ -540,4 +474,72 @@ fn output_scope_survives_unknown_receipt_restart() {
     let fence = store.fence("consumption").unwrap();
     assert_eq!(fence.consumption_key.as_deref(), Some("shell:7"));
     assert!(fence.phase.unresolved());
+}
+
+#[test]
+fn replay_1_incident_4096_fixture_reconciles_2_unresolved_admits_4097_and_rejects_corrupt_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let mut index = store.index.clone();
+    store.log.seek(SeekFrom::Start(index.watermark)).unwrap();
+    // Exact incident shape: 4,096 receipts in full legacy fence.index = 4,094 terminal + 2 unresolved output intents.
+    for id in 0..4_094usize {
+        let op = format!("inc-done-{id:04}");
+        ReceiptStore::import_record(
+            &mut store.log,
+            &mut index,
+            declaration(receipt(&op), Phase::Intent),
+        )
+        .unwrap();
+        ReceiptStore::import_record(
+            &mut store.log,
+            &mut index,
+            declaration(done(&op), Phase::Done),
+        )
+        .unwrap();
+    }
+    for u in 0..2usize {
+        ReceiptStore::import_record(
+            &mut store.log,
+            &mut index,
+            Record {
+                version: 1,
+                phase: Phase::Intent,
+                receipt: receipt(&format!("inc-unresolved-{u}")),
+                original_reason: None,
+                consumption_key: Some(format!("pipe:{u}")),
+            },
+        )
+        .unwrap();
+    }
+    store.log.sync_all().unwrap();
+    storage::publish_index(&store.dir, &index).unwrap();
+    drop(store);
+
+    let mut recovered = open(dir.path());
+    assert_eq!(recovered.len(), 4_096);
+    assert_eq!(recovered.unresolved_fences().count(), 2);
+
+    // Reconcile the 2 unresolved output intents + release cleanup, then admit operation 4,097+.
+    recovered.complete(&done("inc-unresolved-0")).unwrap();
+    recovered.complete(&done("inc-unresolved-1")).unwrap();
+    assert_eq!(recovered.unresolved_fences().count(), 0);
+    recovered.intent(&receipt("inc-new-4097")).unwrap();
+    recovered.complete(&done("inc-new-4097")).unwrap();
+    drop(recovered);
+
+    let reopened = open(dir.path());
+    assert_eq!(reopened.len(), 4_097);
+    assert_eq!(reopened.unresolved_fences().count(), 0);
+    assert!(matches!(
+        reopened.fence("inc-new-4097").map(|f| f.phase),
+        Some(Phase::Done)
+    ));
+    drop(reopened);
+
+    // Irreconcilable truncated/corrupted receipt log surfaces a concrete error instead of hanging.
+    let bad_dir = tempfile::tempdir().unwrap();
+    let _ = open(bad_dir.path());
+    std::fs::write(bad_dir.path().join("receipts/active.log"), b"corrupt-incident-log").unwrap();
+    assert!(ReceiptStore::open(bad_dir.path(), WORKSPACE).is_err());
 }

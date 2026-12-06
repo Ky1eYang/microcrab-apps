@@ -9,8 +9,6 @@ use std::collections::BTreeSet;
 pub(super) const MAX_JSON_BYTES: usize = 64 * 1024;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 192 * 1024;
 pub(super) const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const MAX_STORE_BYTES: usize = 32 * 1024 * 1024;
-pub(super) const MAX_CALLS: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ClientToolDefinition {

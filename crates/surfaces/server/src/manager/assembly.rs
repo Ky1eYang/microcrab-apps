@@ -18,7 +18,7 @@ use microcrab_session::{
     Error, Session,
     runtime::{BuiltinTool, Runtime, ToolRegistration, wasm::WasmAgent},
 };
-use microcrab_storage::{CreatorJournal, SessionRecord};
+use microcrab_storage::{CreatorJournal, SessionRecord, history::JournalOptions};
 #[cfg(feature = "storage-sqlite")]
 use std::path::PathBuf;
 use std::{
@@ -42,20 +42,20 @@ pub(super) struct ComponentCatalog {
     pub agents: Vec<AgentInfo>,
 }
 
-#[derive(Clone, serde::Serialize)]
-pub(super) struct CatalogFailure {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    pub cause: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fuel_limit: Option<u64>,
-    pub phase: microcrab_session::observation::diagnostics::DiagnosticPhase,
-}
-
 pub(super) struct CatalogOutcome {
     pub components: Vec<ComponentCatalog>,
-    pub failures: Vec<CatalogFailure>,
-    pub out_of_fuel_error: Option<Error>,
+    execution_failure: Option<Error>,
+}
+
+impl CatalogOutcome {
+    pub(super) fn discovered(self) -> Result<Vec<ComponentCatalog>, Error> {
+        if self.components.is_empty()
+            && let Some(error) = self.execution_failure
+        {
+            return Err(error);
+        }
+        Ok(self.components)
+    }
 }
 
 impl ComponentCatalog {
@@ -96,68 +96,11 @@ pub(super) fn select_component<'a>(
     }
 }
 
-pub(super) async fn components(
-    config: &Config,
-    host: Arc<dyn Host>,
-) -> Result<Vec<ComponentCatalog>, Error> {
-    components_outcome(config, host)
-        .await
-        .map(|outcome| outcome.components)
-}
-
-pub(super) async fn components_outcome(
-    config: &Config,
-    host: Arc<dyn Host>,
-) -> Result<CatalogOutcome, Error> {
-    components_with_fuel(config, host, config.agent_wasm_fuel).await
-}
-
-pub(super) async fn components_with_fuel(
-    config: &Config,
-    host: Arc<dyn Host>,
-    fuel: u64,
-) -> Result<CatalogOutcome, Error> {
-    component_catalog_outcome(config, host, None, false, fuel).await
-}
-
-#[allow(dead_code)]
-pub(super) async fn project_components(
-    config: &Config,
-    host: Arc<dyn Host>,
-    project: &str,
-) -> Result<Vec<ComponentCatalog>, Error> {
-    project_components_with_fuel(config, host, project, config.agent_wasm_fuel)
-        .await
-        .map(|outcome| outcome.components)
-}
-
-pub(super) async fn project_components_with_fuel(
-    config: &Config,
-    host: Arc<dyn Host>,
-    project: &str,
-    fuel: u64,
-) -> Result<CatalogOutcome, Error> {
-    component_catalog_outcome(config, host, Some(project), false, fuel).await
-}
-
-#[allow(dead_code)]
-async fn component_catalog(
+pub(super) async fn component_catalog(
     config: &Config,
     host: Arc<dyn Host>,
     project: Option<&str>,
     restore: bool,
-) -> Result<Vec<ComponentCatalog>, Error> {
-    component_catalog_outcome(config, host, project, restore, config.agent_wasm_fuel)
-        .await
-        .map(|outcome| outcome.components)
-}
-
-async fn component_catalog_outcome(
-    config: &Config,
-    host: Arc<dyn Host>,
-    project: Option<&str>,
-    restore: bool,
-    fuel: u64,
 ) -> Result<CatalogOutcome, Error> {
     let candidates: Vec<_> = config
         .configured_agents()
@@ -167,10 +110,9 @@ async fn component_catalog_outcome(
     let project = project.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let mut catalogs = Vec::<ComponentCatalog>::new();
-        let mut failures = Vec::<CatalogFailure>::new();
-        let mut out_of_fuel_error: Option<Error> = None;
+        let mut execution_failure = None;
         for source in candidates {
-            match load(&source, host.clone(), project.as_deref(), fuel) {
+            match load(&source, host.clone(), project.as_deref()) {
                 Ok((agent, digest)) => {
                     if !catalogs.iter().any(|entry| entry.digest == digest) {
                         catalogs.push(ComponentCatalog {
@@ -180,49 +122,27 @@ async fn component_catalog_outcome(
                         });
                     }
                 }
-                Err(err) => {
-                    if let Error::Diagnostic(diagnostic) = &err
-                        && let Some(microcrab_session::observation::diagnostics::WasmFailure::OutOfFuel { fuel_limit }) = diagnostic.wasm_failure
-                    {
-                        let effective_limit = fuel_limit.unwrap_or(fuel);
-                        tracing::warn!(
-                            cause = "out_of_fuel",
-                            fuel_limit = effective_limit,
-                            phase = ?diagnostic.phase,
-                            agent = ?source.name,
-                            path = ?source.path,
-                            "Agent component ran out of WASM fuel during load"
-                        );
-                        failures.push(CatalogFailure {
-                            agent: source.name.clone(),
-                            cause: "out_of_fuel",
-                            fuel_limit: Some(effective_limit),
-                            phase: diagnostic.phase,
-                        });
-                        if out_of_fuel_error.is_none() {
-                            out_of_fuel_error = Some(err);
-                        }
-                    } else {
-                        tracing::warn!(
-                            reason = %err.diagnostic_reason(),
-                            configured_fuel = fuel,
-                            agent = ?source.name,
-                            path = ?source.path,
-                            "Skipping incompatible agent component"
-                        );
+                Err(error) => {
+                    let wasm_failure = match &error {
+                        Error::Diagnostic(diagnostic) => diagnostic.wasm_failure,
+                        _ => None,
+                    };
+                    tracing::warn!(
+                        reason = %error.diagnostic_reason(),
+                        wasm_failure = ?wasm_failure,
+                        agent = ?source.name,
+                        path = ?source.path,
+                        "Skipping unavailable Agent component"
+                    );
+                    if wasm_failure.is_some() && execution_failure.is_none() {
+                        execution_failure = Some(error);
                     }
                 }
             }
         }
-        if catalogs.is_empty()
-            && let Some(error) = out_of_fuel_error
-        {
-            return Err(error);
-        }
         Ok(CatalogOutcome {
             components: catalogs,
-            failures,
-            out_of_fuel_error,
+            execution_failure,
         })
     })
     .await
@@ -232,24 +152,9 @@ async fn component_catalog_outcome(
 fn load(
     source: &Agent,
     host: Arc<dyn Host>,
-    project: Option<&str>,
-    fuel: u64,
+    _project: Option<&str>,
 ) -> Result<(WasmAgent, String), Error> {
-    let mut limits = microcrab_session::runtime::wasm::WasmLimits::default();
-    limits.fuel = fuel;
-    let (agent, digest) =
-        microcrab_app_bootstrap::agent::load_with_limits(&source.path, limits, host.clone())?;
-    // Only the bound Server Project route supplies a Project identity. Use
-    // the requirements Core discovered in the actual bytes, not registration metadata.
-    if !agent
-        .required_capabilities()
-        .iter()
-        .all(|capability| capability.available_on_project(host.as_ref(), project))
-    {
-        return Err(Error::config(
-            "Component requires capabilities unavailable on this Host",
-        ));
-    }
+    let (agent, digest) = microcrab_app_bootstrap::agent::load(&source.path, host)?;
     if agent
         .tools()
         .iter()
@@ -306,9 +211,11 @@ fn pinned_component_unavailable(digest: &str) -> Error {
     const PUBLIC_REMEDY: &str = "Restore the exact Agent component to the configured Server catalog, or start a new Session with the current Agent. The saved Agent pin has not changed.";
     const PRIVATE_REMEDY: &str = "Restore the exact Agent component to the Server's configured Agent catalog, or start a new Session with the current Agent. This Session's Agent pin has not changed.";
 
-    let short = (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| format!(" (SHA-256 {}…)", digest[..16].to_ascii_lowercase()))
-        .unwrap_or_default();
+    let short = if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!(" (SHA-256 {}…)", digest[..16].to_ascii_lowercase())
+    } else {
+        String::new()
+    };
     Error::Config(ErrorReason::with_private(
         &format!("pinned agent component unavailable{short}. {PUBLIC_REMEDY}"),
         format!("pinned agent component unavailable (SHA-256 {digest}). {PRIVATE_REMEDY}"),
@@ -355,29 +262,27 @@ pub(super) async fn create_from(
     } else {
         record.project_id.as_deref()
     };
-    let agent_wasm_fuel = manager
-        .resolve_agent_wasm_fuel(&record.owner, project)
-        .await?;
-    let mut catalog_outcome = component_catalog_outcome(
+    let catalog = component_catalog(
         &manager.config,
         host.clone(),
         project,
         restore && component_identity.is_some(),
-        agent_wasm_fuel,
     )
     .await?;
-    let catalogs = &catalog_outcome.components;
+    let catalogs = if component_identity.is_some() {
+        // A failed candidate has no verified digest in the catalog.
+        catalog.components
+    } else {
+        catalog.discovered()?
+    };
     let component = if let Some((digest, _)) = component_identity {
         match digest {
-            Some(digest) => match catalogs.iter().find(|component| &component.digest == digest) {
-                Some(component) => Some(component),
-                None => {
-                    if let Some(error) = catalog_outcome.out_of_fuel_error.take() {
-                        return Err(error);
-                    }
-                    return Err(pinned_component_unavailable(digest));
-                }
-            },
+            Some(digest) => Some(
+                catalogs
+                    .iter()
+                    .find(|component| &component.digest == digest)
+                    .ok_or_else(|| pinned_component_unavailable(digest))?,
+            ),
             None => None,
         }
     } else if manager.embedded {
@@ -418,7 +323,7 @@ pub(super) async fn create_from(
         std::fs::create_dir_all(&storage)?;
         let loaded = source
             .as_ref()
-            .map(|source| load(source, host.clone(), project.as_deref(), agent_wasm_fuel))
+            .map(|source| load(source, host.clone(), project.as_deref()))
             .transpose()?;
         if loaded.as_ref().map(|(_, digest)| digest) != expected_digest.as_ref() {
             return Err(Error::config("agent component changed during assembly"));
@@ -432,18 +337,19 @@ pub(super) async fn create_from(
                 "pinned agent discovery differs from session identity",
             ));
         }
+        let max_frame_bytes = usage_config.max_frame_bytes;
         let (ledger, aggregate) = match usage_config.storage {
             Storage::File => (
-                UsageLedger::open(Some(&storage))?,
-                UsageLedger::open_named(Some(&storage), "aggregate_usage.jsonl")?,
+                UsageLedger::open_named_with_frame_bytes(Some(&storage), "usage.jsonl", max_frame_bytes)?,
+                UsageLedger::open_named_with_frame_bytes(Some(&storage), "aggregate_usage.jsonl", max_frame_bytes)?,
             ),
             Storage::Sqlite => {
                 #[cfg(feature = "storage-sqlite")]
                 {
                     let database = usage_config.data_dir.join("storage.sqlite");
                     (
-                        UsageLedger::open_sqlite(&database, usage_scope.clone(), "usage.jsonl")?,
-                        UsageLedger::open_sqlite(&database, usage_scope, "aggregate_usage.jsonl")?,
+                        UsageLedger::open_sqlite_with_frame_bytes(&database, usage_scope.clone(), "usage.jsonl", max_frame_bytes)?,
+                        UsageLedger::open_sqlite_with_frame_bytes(&database, usage_scope, "aggregate_usage.jsonl", max_frame_bytes)?,
                     )
                 }
                 #[cfg(not(feature = "storage-sqlite"))]
@@ -482,17 +388,19 @@ pub(super) async fn create_from(
         .map(|loaded| loaded.tools())
         .unwrap_or_default();
     let model_admission = super::external_speakers::admission::Admission::new(manager, &record);
+    let journal_options = JournalOptions { max_frame_bytes: manager.config.max_frame_bytes };
     let (journal, mut recover) = match manager.config.storage {
         Storage::File => {
             #[cfg(feature = "storage-file")]
             {
-                CreatorJournal::open(
+                CreatorJournal::open_with_options(
                     directory
                         .to_str()
                         .ok_or_else(|| Error::config("storage path is not UTF8"))?,
                     record.id.clone(),
                     true,
                     restore,
+                    journal_options,
                 )
                 .await?
             }
@@ -504,10 +412,11 @@ pub(super) async fn create_from(
         Storage::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                CreatorJournal::open_sqlite(
+                CreatorJournal::open_sqlite_with_options(
                     manager.config.data_dir.join("storage.sqlite"),
                     record.id.clone(),
                     restore,
+                    journal_options,
                 )
                 .await?
             }
@@ -539,10 +448,9 @@ pub(super) async fn create_from(
         tools.push(ToolRegistration::DialogueReply(reply));
     }
     tools.extend([
-        ToolRegistration::Builtin(BuiltinTool::Expand),
+        ToolRegistration::Builtin(BuiltinTool::Reference),
         ToolRegistration::Builtin(BuiltinTool::Job),
         ToolRegistration::Builtin(BuiltinTool::Sleep),
-        ToolRegistration::Builtin(BuiltinTool::ViewImage),
     ]);
     // Core retains the exact frozen definitions on restore/fork and rejects
     // unadvertised calls; this only registers the applicable native wiring.
@@ -568,8 +476,11 @@ pub(super) async fn create_from(
     );
     let round_limit =
         super::round_limit::RoundLimit::new(record.id.clone(), client_tools.clone(), hub.clone());
-    let attachments =
-        super::attachments::SessionAttachments::new(&manager.config.data_dir, &record.id);
+    let attachments = super::attachments::SessionAttachments::new(
+        &manager.config.data_dir,
+        &record.id,
+        manager.config.max_frame_bytes,
+    );
     let runtime = Runtime::new(tools, permission_ask.clone())?;
     let permissions = runtime.permission_controller();
     let tool_hub = hub.clone();
@@ -628,7 +539,10 @@ pub(super) async fn create_from(
             directory.clone(),
         ),
         journal.history_anchor(),
-        RecorderOptions::default(),
+        RecorderOptions {
+            max_frame_bytes: manager.config.max_frame_bytes,
+            ..Default::default()
+        },
         Some(super::audit::observer(hub.clone())),
     )
     .await
@@ -659,7 +573,7 @@ pub(super) async fn create_from(
     let display_hub = Arc::downgrade(&hub);
     let committed_hub = Arc::downgrade(&hub);
     let failed_hub = Arc::downgrade(&hub);
-    let recorder = microcrab_creator::display::DisplayRecorder::open(
+    let recorder = microcrab_creator::display::DisplayRecorder::open_with_frame_bytes(
         display_source.clone(),
         Arc::new(move |observation| {
             let anchor = display_anchor.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -670,6 +584,7 @@ pub(super) async fn create_from(
         }),
         Arc::new(move |record| {if let Some(hub)=committed_hub.upgrade(){hub.recorded(record);}}),
         Arc::new(move |message| {if let Some(hub)=failed_hub.upgrade(){hub.display_failed(message);}}),
+        manager.config.max_frame_bytes,
     ).await;
     let mut anchors = None;
     match (recorder, display_high) {
@@ -701,7 +616,7 @@ pub(super) async fn create_from(
     }
     let routing = super::model::Routing::new(
         super::model::target(manager, &record.owner, &applied_selection, hub.clone()).await?,
-    );
+    ).with_dashboard(super::dashboard::SessionSink::new(manager.dashboard.clone(), &record.owner, &record.id));
     routing.pin_epoch(recover.as_ref().map_or(0, |recover| recover.context.epoch));
     let route_admission = super::model::admission::Admission::new(
         manager,
@@ -729,7 +644,7 @@ pub(super) async fn create_from(
         .get(&record.owner, "session_effective", &record.id)
         .await?
         .and_then(|record| record.value)
-        .map(serde_json::from_value::<crate::config::settings::SettingsOverrides>)
+        .map(crate::config::settings::SettingsOverrides::from_stored)
         .transpose()?;
     let limits = match saved_settings.as_ref() {
         Some(settings) => {
@@ -780,6 +695,14 @@ pub(super) async fn create_from(
         }
     }
     let child_client = routing.client(false);
+    let live_child_controllers: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::Weak<microcrab_session::policy::PermissionController>,
+            >,
+        >,
+    > = Arc::default();
     let child_factory = Arc::new(
         NativeChildFactory::new(NativeDelegateConfig {
             children: children.clone(),
@@ -808,11 +731,14 @@ pub(super) async fn create_from(
             })),
             journals: Some(Arc::new(JournalFactory {
                 restore: false,
+                parent_id: record.id.clone(),
+                child_indexes: Some(manager.child_indexes.clone()),
                 #[cfg(feature = "storage-sqlite")]
                 owner: record.owner.clone(),
                 #[cfg(feature = "storage-sqlite")]
                 root: record.id.clone(),
                 storage: manager.config.storage,
+                journal_options: JournalOptions { max_frame_bytes: manager.config.max_frame_bytes },
                 #[cfg(feature = "storage-sqlite")]
                 database: manager.config.data_dir.join("storage.sqlite"),
             })),
@@ -826,6 +752,10 @@ pub(super) async fn create_from(
                 manager: manager.self_ref.clone(),
             },
             tools: client_tools.clone(),
+            owner: record.owner.clone(),
+            project_id: record.project_id.clone(),
+            configuration: manager.configuration.clone(),
+            live_controllers: live_child_controllers.clone(),
         }))
         .with_external_source(Arc::new(ClientToolSource(client_tools.clone())))
         .with_permission_adapter(permission_ask.clone())
@@ -878,18 +808,9 @@ pub(super) async fn create_from(
             &manager.config,
             &record,
         ));
-    let reference_sources: Vec<microcrab_session::state::reference::ReferenceSource> = manager
-        .configuration
-        .get(&record.owner, "session_references", &record.id)
-        .await?
-        .and_then(|r| r.value)
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    let builder = builder.markdown_references("references", reference_sources);
     let builder = if let Some(selection) = &record.review_model {
         builder.review_client(
-            super::model::review_target(manager, &record.owner, selection, hub.clone()).await?,
+            super::model::review_target(manager, &record.owner, &record.id, selection, hub.clone()).await?,
         )
     } else {
         builder
@@ -908,6 +829,20 @@ pub(super) async fn create_from(
         None if recover.is_none() => record.mode.as_deref(),
         None => None,
     };
+    let fresh_session = fork_source.is_none() && recover.is_none();
+    if fresh_session
+        && let Some(project_id) = record.project_id.as_deref()
+    {
+        manager
+            .personal_library
+            .mount_project_to_session(&record.owner, project_id, &record.id)
+            .await?;
+    }
+    let assembled_refs = assemble_session_references(manager, &record, host.clone()).await?;
+    let builder = builder
+        .references(assembled_refs)
+        .default_writable_reference("references");
+
     let initialized = async {
         let preparation = match (fork_source, recover) {
             (Some(source), _) => {
@@ -919,6 +854,16 @@ pub(super) async fn create_from(
             (None, None) => microcrab_app_bootstrap::session::Preparation::Create,
         };
         let session = microcrab_app_bootstrap::session::prepare(builder, preparation).await?;
+        if let Err(error) = session
+            .permission_controller()
+            .bind_project_id(record.project_id.as_deref())
+        {
+            let _ = session.close().await;
+            return Err(Error::config_with_private(
+                error.public_reason(),
+                error.to_string(),
+            ));
+        }
         // A fork retains its historical mode, even if the source's live/manual
         // selection or the copied creator configuration has since changed.
         // Restore already applies the exact saved policy in Core.
@@ -1013,23 +958,27 @@ pub(super) async fn create_from(
         worker: Mutex::new(None),
         child_drivers: Mutex::new(tokio::task::JoinSet::new()),
         child_factory,
+        live_child_controllers,
         tool_task_events: Mutex::new(None),
-        naming: Mutex::new(None),
-        auto_naming: AtomicBool::new(
-            saved_settings
-                .as_ref()
-                .and_then(|settings| settings.auto_naming)
-                .unwrap_or(manager.config.auto_rename),
-        ),
-        naming_admission: naming_admission.clone(),
-        naming_token: tokio_util::sync::CancellationToken::new(),
+        naming: super::NamingState {
+            task: Mutex::new(None),
+            auto: AtomicBool::new(
+                saved_settings
+                    .as_ref()
+                    .and_then(|settings| settings.auto_naming)
+                    .unwrap_or(manager.config.auto_rename),
+            ),
+            admission: naming_admission.clone(),
+            token: tokio_util::sync::CancellationToken::new(),
+        },
         hub,
-        closing: AtomicBool::new(false),
-        close_token: tokio_util::sync::CancellationToken::new(),
-        faulted: AtomicBool::new(false),
-        suspended: AtomicBool::new(false),
+        flags: super::ManagedFlags {
+            closing: AtomicBool::new(false),
+            close_token: tokio_util::sync::CancellationToken::new(),
+            faulted: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+        },
         component: component_digest,
-        agent_wasm_fuel,
         default_mode,
         cleanup: Mutex::new(None),
     });
@@ -1047,16 +996,21 @@ pub(super) async fn create_from(
     let mut conversation_changes = managed.session.context_measurement_changes();
     let mut executor_changes = managed.client_tools.executor_changes();
     let task_client_tools = Arc::downgrade(&managed.client_tools);
-    let mut turn_events = managed.hub.subscribe().receiver;
+    let mut turn_changes = managed.hub.turn_changes();
     let task_hub = managed.hub.clone();
-    let task_close = managed.close_token.clone();
+    let task_close = managed.flags.close_token.clone();
     let task_owner = Arc::downgrade(&managed);
     let task_manager = manager.self_ref.clone();
+    let child_status_owner = record.owner.clone();
+    let child_status_parent = record.id.clone();
     *managed.tool_task_events.lock().await = Some(tokio::spawn(async move {
         let mut projection = ProjectionRetry::default();
+        let mut last_child_statuses: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
+        let mut last_synced_revs: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
         loop {
             let mut notification = true;
-            let mut lagged = false;
             tokio::select! {
                 biased;
                 _ = task_close.cancelled() => break,
@@ -1065,15 +1019,92 @@ pub(super) async fn create_from(
                 _ = ProjectionRetry::wait(projection.deadline()) => notification = false,
                 changed = task_changes.changed() => {
                     if changed.is_err() { break; }
-                    match super::presentation::executions(&task_registry.snapshot(), &presentations) {
+                    let snapshots = task_registry.snapshot();
+                    match super::presentation::executions(&snapshots, &presentations) {
                         Ok(rows) => task_hub.executions(rows),
                         Err(error) => tracing::warn!(reason = %microcrab_protocol::diagnostic::json_reason(&error), "Tool task projection failed"),
+                    }
+                    let owner_opt = task_owner.upgrade();
+                    let manager_opt = task_manager.upgrade();
+                    for row in snapshots {
+                        let Some(binding) = row.delegate_child else {
+                            continue;
+                        };
+                        let live = owner_opt
+                            .as_ref()
+                            .and_then(|o| o.session.inspect_child(&binding.session_id, &binding.target).ok());
+                        let ctrl = owner_opt
+                            .as_ref()
+                            .and_then(|o| {
+                                o.live_child_controllers
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&binding.session_id)
+                                    .and_then(std::sync::Weak::upgrade)
+                            })
+                            .or_else(|| live.as_ref().map(|s| s.permission_controller()));
+                        if let (Some(ctrl), Some(mgr)) = (ctrl, manager_opt.as_ref())
+                            && let Ok(snap) = ctrl.snapshot()
+                            && last_synced_revs.get(&binding.session_id).copied() != Some(snap.revision)
+                        {
+                            match super::child_permissions::sync_live_child_permissions(
+                                mgr.configuration.as_ref(),
+                                &child_status_owner,
+                                &binding.session_id,
+                                &ctrl,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    last_synced_revs.insert(binding.session_id.clone(), snap.revision);
+                                }
+                                Err(err) => {
+                                    tracing::debug!(error = %err, child_id = %binding.session_id, "Child permission sync skipped");
+                                }
+                            }
+                        }
+                        let interaction = live
+                            .as_ref()
+                            .and_then(|s| s.communication_identity().map(|c| c.interaction));
+                        let mode = live.as_ref().and_then(|s| s.state().selected_mode);
+                        let accepts_user_input = owner_opt
+                            .as_ref()
+                            .and_then(|o| o.session.child_accepts_user_input(&binding.session_id).ok())
+                            .unwrap_or(false);
+                        let status_str = serde_json::to_value(row.status)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "unknown".into());
+                        let editable = super::child_permissions::is_child_editable(
+                            &status_str,
+                            interaction,
+                            accepts_user_input,
+                            true,
+                        );
+                        let payload = serde_json::json!({
+                            "parent_session_id": child_status_parent,
+                            "controlling_session_id": child_status_parent,
+                            "child_id": binding.session_id,
+                            "name": binding.target,
+                            "target": binding.target,
+                            "execution_id": row.execution_id.0,
+                            "call_id": row.call_id,
+                            "status": status_str,
+                            "interaction": interaction,
+                            "mode": mode,
+                            "accepts_user_input": accepts_user_input,
+                            "editable": editable,
+                            "history_path": format!("/api/v1/sessions/{child_status_parent}/children/{}", binding.session_id),
+                        });
+                        if last_child_statuses.get(&binding.session_id) != Some(&payload) {
+                            last_child_statuses.insert(binding.session_id, payload.clone());
+                            task_hub.publish(super::SessionRuntimeEvent::ChildStatus(payload));
+                        }
                     }
                 }
                 turn = completed_turns.recv() => {
                     match turn {
-                        Ok(_) => {},
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => lagged = true,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1093,13 +1124,8 @@ pub(super) async fn create_from(
                 changed = conversation_changes.changed() => {
                     if changed.is_err() { break; }
                 }
-                event = turn_events.recv() => {
-                    match event {
-                        Ok(event) if matches!(&event.event, super::SessionRuntimeEvent::Turn(_)) => {},
-                        Ok(_) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => lagged = true,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
+                changed = turn_changes.changed() => {
+                    if changed.is_err() { break; }
                 }
                 _ = client_tool_changes.notified() => {}
             }
@@ -1110,15 +1136,8 @@ pub(super) async fn create_from(
             else {
                 break;
             };
-            if owner.closing.load(Ordering::Acquire) {
+            if owner.flags.closing.load(Ordering::Acquire) {
                 break;
-            }
-            if lagged {
-                owner
-                    .hub
-                    .publish(super::SessionRuntimeEvent::ResyncRequired(
-                        super::ResyncReason::SlowConsumer,
-                    ));
             }
             let settlement = tokio::select! {
                 biased;
@@ -1142,7 +1161,7 @@ pub(super) async fn create_from(
             let refreshed = tokio::select! {
                 biased;
                 _ = task_close.cancelled() => break,
-                result = manager.refresh(&owner) => result,
+                result = view::refresh_for_observer(manager.directory.as_ref(), &owner, &manager.config.provider.model) => result,
             };
             let resync = projection.finished(
                 generation,
@@ -1162,7 +1181,7 @@ pub(super) async fn create_from(
     let mut measurement_changes = managed.session.context_measurement_changes();
     let mut metadata_changes = manager.model_metadata.changes();
     let mut statistics_notifications = managed.hub.subscribe().receiver;
-    let statistics_close = managed.close_token.clone();
+    let statistics_close = managed.flags.close_token.clone();
     let statistics_owner = Arc::downgrade(&managed);
     let statistics_manager = manager.self_ref.clone();
     *managed.statistics_events.lock().await = Some(tokio::spawn(async move {
@@ -1253,12 +1272,41 @@ impl microcrab_creator::delegate::ExternalToolSource for ClientToolSource {
 struct InteractionChildConfiguration {
     grants: super::settings::grants::Grants,
     tools: Arc<super::client_tools::ClientTools>,
+    owner: String,
+    project_id: Option<String>,
+    configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
+    live_controllers: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::Weak<microcrab_session::policy::PermissionController>,
+            >,
+        >,
+    >,
 }
 #[async_trait::async_trait]
 impl microcrab_creator::delegate::ChildConfiguration for InteractionChildConfiguration {
     async fn apply(&self, child: &Session) -> Result<(), Error> {
         self.grants.restore(child).await?;
-        self.tools.install_secret_state(child).await
+        self.tools.install_secret_state(child).await?;
+        child
+            .permission_controller()
+            .bind_project_id(self.project_id.as_deref())
+            .map_err(|error| Error::config_with_private(error.public_reason(), error.to_string()))?;
+        super::child_permissions::hydrate_live_child(
+            self.configuration.as_ref(),
+            &self.owner,
+            child,
+        )
+        .await?;
+        self.live_controllers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                child.process_control().session_id().to_owned(),
+                Arc::downgrade(&child.permission_controller()),
+            );
+        Ok(())
     }
 }
 
@@ -1271,7 +1319,10 @@ pub(super) async fn restore_child(
     let record = parent.record.lock().await.clone();
     let factory = JournalFactory {
         restore: true,
+        parent_id: record.id.clone(),
+        child_indexes: Some(manager.child_indexes.clone()),
         storage: manager.config.storage,
+                journal_options: JournalOptions { max_frame_bytes: manager.config.max_frame_bytes },
         #[cfg(feature = "storage-sqlite")]
         owner: record.owner,
         #[cfg(feature = "storage-sqlite")]
@@ -1291,7 +1342,12 @@ pub(super) async fn restore_child(
 
 struct JournalFactory {
     restore: bool,
+    parent_id: String,
+    child_indexes: Option<
+        Arc<std::sync::Mutex<std::collections::HashMap<String, super::child_inspection::ChildIndex>>>,
+    >,
     storage: Storage,
+    journal_options: JournalOptions,
     #[cfg(feature = "storage-sqlite")]
     owner: String,
     #[cfg(feature = "storage-sqlite")]
@@ -1301,11 +1357,18 @@ struct JournalFactory {
 }
 #[async_trait]
 impl ChildJournalFactory for JournalFactory {
-    async fn usage(&self, session_id: &str) -> Result<Option<UsageLedger>, Error> {
+    async fn usage(&self, directory: &Path, session_id: &str) -> Result<Option<UsageLedger>, Error> {
         #[cfg(not(feature = "storage-sqlite"))]
         let _ = session_id;
+        let max_frame_bytes = self.journal_options.max_frame_bytes;
         if self.storage == Storage::File {
-            return Ok(None);
+            let directory = directory.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                UsageLedger::open_named_with_frame_bytes(Some(&directory), "usage.jsonl", max_frame_bytes)
+            })
+            .await
+            .map_err(|_| Error::audit("child usage open worker failed"))?
+            .map(Some);
         }
         #[cfg(feature = "storage-sqlite")]
         {
@@ -1313,7 +1376,7 @@ impl ChildJournalFactory for JournalFactory {
             let scope =
                 microcrab_storage::audit::AuditScope::new(&self.owner, &self.root, session_id);
             tokio::task::spawn_blocking(move || {
-                UsageLedger::open_sqlite(&database, scope, "usage.jsonl")
+                UsageLedger::open_sqlite_with_frame_bytes(&database, scope, "usage.jsonl", max_frame_bytes)
             })
             .await
             .map_err(|_| Error::audit("child usage open worker failed"))?
@@ -1326,24 +1389,26 @@ impl ChildJournalFactory for JournalFactory {
     }
 
     async fn open(&self, directory: &Path, session_id: &str) -> Result<CreatorJournal, Error> {
-        match self.storage {
+        let newly_created = !self.restore && !directory.join("creator.json").exists();
+        let journal = match self.storage {
             Storage::File => {
                 #[cfg(feature = "storage-file")]
                 {
-                    Ok(CreatorJournal::open(
+                    CreatorJournal::open_with_options(
                         directory
                             .to_str()
                             .ok_or_else(|| Error::config("child path is not UTF8"))?,
                         session_id.into(),
                         true,
                         self.restore,
+                        self.journal_options,
                     )
                     .await?
-                    .0)
+                    .0
                 }
                 #[cfg(not(feature = "storage-file"))]
                 {
-                    Err(Error::config("File storage support is not compiled"))
+                    return Err(Error::config("File storage support is not compiled"));
                 }
             }
             Storage::Sqlite => {
@@ -1362,22 +1427,33 @@ impl ChildJournalFactory for JournalFactory {
                     tokio::task::spawn_blocking(move || source.open().map(drop))
                         .await
                         .map_err(|_| Error::audit("child scope worker failed"))??;
-                    Ok(
-                        CreatorJournal::open_sqlite(
-                            &self.database,
-                            session_id.into(),
-                            self.restore,
-                        )
-                        .await?
-                        .0,
+                    CreatorJournal::open_sqlite_with_options(
+                        &self.database,
+                        session_id.into(),
+                        self.restore,
+                        self.journal_options,
                     )
+                    .await?
+                    .0
                 }
                 #[cfg(not(feature = "storage-sqlite"))]
                 {
-                    Err(Error::config("SQLite support is not compiled"))
+                    return Err(Error::config("SQLite support is not compiled"));
                 }
             }
+        };
+        if newly_created && let Some(cache) = &self.child_indexes {
+            let cache = cache.clone();
+            let parent_id = self.parent_id.clone();
+            let directory = directory.to_owned();
+            let child_id = session_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                super::child_inspection::record_child_index(&cache, &parent_id, &directory, &child_id)
+            })
+            .await
+            .map_err(|_| Error::audit("child index worker failed"))??;
         }
+        Ok(journal)
     }
 }
 struct AuditFactory {
@@ -1425,7 +1501,10 @@ impl ChildAuditorFactory for AuditFactory {
         NativeAuditor::open_source_with_observer(
             source,
             journal.history_anchor(),
-            RecorderOptions::default(),
+            RecorderOptions {
+                max_frame_bytes: self.config.max_frame_bytes,
+                ..Default::default()
+            },
             Some(observer),
         )
         .await
@@ -1437,4 +1516,97 @@ impl ChildAuditorFactory for AuditFactory {
             )
         })
     }
+}
+
+async fn assemble_session_references(
+    manager: &Manager,
+    record: &microcrab_storage::directory::SessionRecord,
+    host: Arc<dyn Host>,
+) -> Result<Vec<microcrab_session::DynReference>, Error> {
+    use microcrab_host_api::{
+        CompositeReference, DynReference, GlobRequest, HostMarkdownReference, HostSkillsReference,
+    };
+    use super::library::{MediaReference, PersonalLibraryReference, SessionLibraryBacking};
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let backing = Arc::new(SessionLibraryBacking::new(
+        manager.self_ref.clone(),
+        record.owner.clone(),
+        record.id.clone(),
+        record.project_id.clone(),
+        host.clone(),
+        manager.personal_library.clone(),
+        manager.config.personal_library.limits(),
+    ));
+    let personal_ref = DynReference::new(PersonalLibraryReference::new(backing.clone()))?;
+    let media_ref = DynReference::new(MediaReference::new(backing))?;
+
+    let caps = host.tool_capabilities();
+    let has_fs = caps.iter().any(|c| c == "read") && caps.iter().any(|c| c == "glob");
+
+    let mut reference_members = vec![personal_ref];
+    let mut skill_members = vec![DynReference::new(manager.build_git_skills_reference(
+        &record.owner,
+        manager
+            .git_skill_repos_for_owner(&record.owner)
+            .await
+            .unwrap_or_default(),
+    ))?];
+
+    if record.project_id.is_some() && has_fs {
+        if let Ok(found_agents) = host
+            .glob(
+                GlobRequest {
+                    root: PathBuf::from("."),
+                    pattern: "AGENTS.md".into(),
+                    include_hidden: false,
+                    include_ignored: false,
+                    include_directories: false,
+                    max_results: 4,
+                },
+                cancel.clone(),
+            )
+            .await
+            && !found_agents.entries.is_empty()
+        {
+            reference_members.push(DynReference::new(HostMarkdownReference::from_host(
+                "host_markdown",
+                host.clone(),
+                vec![PathBuf::from("AGENTS.md")],
+            ))?);
+        }
+        if let Ok(found_skills) = host
+            .glob(
+                GlobRequest {
+                    root: PathBuf::from("."),
+                    pattern: "**/SKILL.md".into(),
+                    include_hidden: false,
+                    include_ignored: false,
+                    include_directories: false,
+                    max_results: 64,
+                },
+                cancel,
+            )
+            .await
+            && !found_skills.entries.is_empty()
+        {
+            skill_members.push(DynReference::new(HostSkillsReference::from_host(
+                "host_skills",
+                host,
+                vec![PathBuf::from(".")],
+            ))?);
+        }
+    }
+
+    let references_kind = if reference_members.len() == 1 {
+        reference_members.pop().expect("one member")
+    } else {
+        DynReference::new(CompositeReference::new("references", reference_members))?
+    };
+    let skills_kind = if skill_members.len() == 1 {
+        skill_members.pop().expect("one member")
+    } else {
+        DynReference::new(CompositeReference::new("skills", skill_members))?
+    };
+
+    Ok(vec![references_kind, skills_kind, media_ref])
 }

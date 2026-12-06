@@ -3,7 +3,7 @@
 //! Provides durable CRUD, checkpointing, compaction, permission tuning,
 //! background job inspection, and workspace queries for sessions.
 use super::endpoint::{Endpoint, parse_query};
-use crate::manager::commands;
+use crate::manager::{client_tools::ClientCallsQuery, commands};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,16 +22,10 @@ fn parse_files_query(uri: &axum::http::Uri) -> Result<Value, super::error::Error
     parse_query::<FilesQuery>(uri)
 }
 
-fn map_turn_get_path(path: &HashMap<String, String>, params: &mut Value) {
+fn map_operation_path(path: &HashMap<String, String>, params: &mut Value) {
     params["operation_id"] = json!(path.get("operation_id"));
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ClientCallsQuery {
-    pub(crate) cursor: Option<usize>,
-    pub(crate) limit: Option<usize>,
-}
 fn parse_client_calls_query(uri: &axum::http::Uri) -> Result<Value, super::error::Error> {
     parse_query::<ClientCallsQuery>(uri)
 }
@@ -107,6 +101,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     // Create a new session record and initialize session state.
     // Request Body: [`commands::Create`]
     Endpoint::post("/api/v1/sessions", commands::SESSION_CREATE),
+    Endpoint::get(
+        "/api/v1/sessions/operations/{operation_id}",
+        commands::SESSION_CREATE_OPERATION,
+    )
+    .with_path_mapper(map_operation_path),
     Endpoint::post("/api/v1/sessions/{session_id}/fork", commands::SESSION_FORK),
     // Rename session title with optimistic revision check.
     // Request Body: [`commands::Rename`]
@@ -191,5 +190,5 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/sessions/{session_id}/operations/{operation_id}",
         commands::TURN_GET,
     )
-    .with_path_mapper(map_turn_get_path),
+    .with_path_mapper(map_operation_path),
 ];

@@ -189,7 +189,12 @@ pub(super) async fn query(
                 live = true;
             }
         }
-        if !live && let Some(point) = manager.child_checkpoint(&directory, &audit_id).await? {
+        if !live
+            && let Some(point) = manager
+                .child_checkpoint(&directory, &audit_id)
+                .await
+                .map_err(|_| WireError::new("audit_unavailable", "Selected Journal head is unavailable"))?
+        {
             anchor.history_head = Some(point.cursor.checkpoint_id);
             anchor.request_head = point.checkpoint.request_head;
         }

@@ -1,6 +1,15 @@
-mod binary_logging;
+use microcrab_app_bootstrap::logging::{ConsoleSink, FlushGuard, LogConfig, PersistentWriter};
+use microcrab_host_local::ResourceLimits;
 use microcrab_local_bridge::{BridgePolicy, BridgeService};
 use std::{net::SocketAddr, path::PathBuf};
+
+const LOG_CONFIG: LogConfig = LogConfig {
+    file_stem: "bridge",
+    thread_name: "local-bridge-logging",
+    log_prefix: "local_bridge_log",
+    create_state_dir: false,
+    console: ConsoleSink::Stderr,
+};
 
 #[tokio::main]
 async fn main() {
@@ -10,7 +19,7 @@ async fn main() {
             .downcast_ref::<std::io::Error>()
             .map(|error| format!("{:?}", error.kind()))
             .unwrap_or_else(|| "configuration_or_workspace_state".into());
-        let cause = microcrab_host_api::FailureReason::from(error.to_string());
+        let cause = microcrab_host_api::ErrorReason::from(error.to_string());
         let cause = cause.public_reason().unwrap_or("bridge failure");
         eprintln!(
             "Local host bridge startup or listener failed error_kind={category} cause={cause}"
@@ -22,7 +31,7 @@ async fn main() {
 }
 
 async fn run(
-    logging_guard: &mut Option<binary_logging::FlushGuard>,
+    logging_guard: &mut Option<FlushGuard>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut args = std::env::args().skip(1);
     let mut root = None;
@@ -45,23 +54,54 @@ async fn run(
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "microcrab-local-bridge --root PATH --origin ORIGIN [--allow-root PATH]... [--unrestricted-fs] [--listen 127.0.0.1:8788] [--grpc-listen 127.0.0.1:8789] [--no-token] [--require-token] [--token TOKEN] [--ready-file .microcrab/ready.json]\n\
+                    "microcrab-local-bridge --root PATH --origin ORIGIN [--allow-root PATH]... [--unrestricted-fs] [--max-cpu-percent N] [--max-cores N] [--max-memory-mb N] [--unlimited-resources] [--listen 127.0.0.1:8788] [--grpc-listen 127.0.0.1:8789] [--no-token] [--require-token] [--token TOKEN] [--ready-file .microcrab/ready.json]\n\
                      Device Host service with isolated workspaces inside configured allowed roots.\n\
                      WebSocket /host stays loopback for the client relay. gRPC is the direct carrier the server dials.\n\
                      A non-loopback gRPC bind requires --require-token. Default mode: no-token.\n\
                      Token mode: pass --require-token or --token <KEY>.\n\
-                     Restrictions: --read-only disables typed writes/cache points and all new shell/process starts.\n\
-                     --no-shell and --no-process independently disable those launch capabilities.\n\
+                     Restrictions: --read-only disables typed writes/cache points and all new process starts.\n\
+                     --no-process disables process and shell launch capabilities.\n\
+                     --no-net disables network primitives; --allow-net RULE grants outbound (host/IP, port) access.\n\
+                     Resource limits (default: 200% CPU, 50% RAM): --max-cpu-percent N, --max-cores N, --max-memory-mb N, --unlimited-resources.\n\
                      Repeat --allow-root for workspace-selection grants; an explicit drive/filesystem root grants broad selection.\n\
-                     Typed filesystem paths are workspace-confined by default. --unrestricted-fs permits absolute outside paths and relative parent traversal.\n\
-                     Private paths, device/ADS and link/reparse safety checks remain enforced. Shell/process authorization is independent; execution is NOT an OS filesystem sandbox."
+                     Filesystem access is governed by OS ACLs; device/ADS and link/reparse safety checks remain enforced."
                 );
                 return Ok(());
             }
             "--unrestricted-fs" => policy.unrestricted_fs = true,
+            "--max-cpu-percent" => {
+                let raw = args.next().ok_or("--max-cpu-percent needs a value")?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-cpu-percent value '{raw}'"))?;
+                policy.resource_limits.max_cpu_percent = Some(val);
+            }
+            "--max-cores" => {
+                let raw = args.next().ok_or("--max-cores needs a value")?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-cores value '{raw}'"))?;
+                policy.resource_limits.max_logical_cores = Some(val);
+            }
+            "--max-memory-mb" => {
+                let raw = args.next().ok_or("--max-memory-mb needs a value")?;
+                let mb: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-memory-mb value '{raw}'"))?;
+                policy.resource_limits.max_memory_bytes = Some(mb.saturating_mul(1024 * 1024));
+            }
+            "--unlimited-resources" => {
+                policy.resource_limits = ResourceLimits::unlimited();
+            }
             "--read-only" => policy.read_only = true,
-            "--no-shell" => policy.no_shell = true,
             "--no-process" => policy.no_process = true,
+            "--no-net" => policy.no_net = true,
+            "--allow-net" => {
+                let raw = args.next().ok_or("--allow-net needs a value")?;
+                let rule = microcrab_host_api::NetRule::parse(&raw)
+                    .map_err(|err| format!("invalid --allow-net rule '{raw}': {err}"))?;
+                policy.allowed_net.push(rule);
+            }
             "--allow-root" => allowed_roots.push(PathBuf::from(args.next().ok_or("--allow-root needs a value")?)),
             "--root" => root = Some(PathBuf::from(args.next().ok_or("--root needs a value")?)),
             "--allowed-origin" | "--origin" => {
@@ -116,15 +156,15 @@ async fn run(
         &allowed_roots,
         require_token,
         custom_token,
-        policy,
+        policy.clone(),
     )?;
-    let writer = binary_logging::PersistentWriter::open(&root.join(".microcrab/host-bridge"))?;
+    let writer = PersistentWriter::open(&root.join(".microcrab/host-bridge"), LOG_CONFIG)?;
     // main emits terminal failures before dropping this bounded flush guard.
     *logging_guard = Some(writer.guard());
     const DEFAULT_LOG_FILTER: &str = if cfg!(debug_assertions) {
-        "microcrab_host_bridge=info,microcrab_local_bridge=info,microcrab_host_local=debug,microcrab_local_bridge::web_io::text_socket=debug"
+        "microcrab_local_bridge=info,microcrab_host_local=debug,microcrab_local_bridge::web_io::text_socket=debug"
     } else {
-        "microcrab_host_bridge=info,microcrab_local_bridge=info,microcrab_host_local=debug"
+        "microcrab_local_bridge=info,microcrab_host_local=debug"
     };
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()))
@@ -200,8 +240,8 @@ async fn run(
         require_token = require_token,
         unrestricted_fs = policy.unrestricted_fs,
         read_only = policy.read_only,
-        no_shell = policy.no_shell,
         no_process = policy.no_process,
+        no_net = policy.no_net,
         mode = "local-host",
         "Local host bridge listening"
     );
@@ -230,6 +270,10 @@ async fn run(
             let _ = (grpc_listener, grpc_bridge, grpc_origin);
             std::future::pending::<Result<(), String>>().await
         } => result.map_err(std::io::Error::other)?,
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            tracing::info!("Local host bridge received Ctrl-C, shutting down");
+        }
     }
     Ok(())
 }

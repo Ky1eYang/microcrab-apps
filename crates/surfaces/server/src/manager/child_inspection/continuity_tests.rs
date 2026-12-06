@@ -42,6 +42,7 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
     let mut actual = Context::new(
         "private-system-marker".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "inspect".into(),
             description: "child inspection fixture".into(),
             parameters: json!({"type":"object"}),
@@ -235,30 +236,24 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
     )
     .unwrap();
     let expected_first: Value = serde_json::from_slice(&first_bytes).unwrap();
-    let rref = &first_node["checkpoint"]["recover_ref"];
-    let tail_blob: Value = serde_json::from_slice(
+    assert_eq!(first_node["version"], 6);
+    assert_eq!(first_node["payload"]["kind"], "epoch_baseline");
+    let baseline_hash = first_node["payload"]["digest"].as_str().unwrap();
+    let baseline_blob: Value = serde_json::from_slice(
         &std::fs::read(
             child
                 .join("journal")
                 .join("blobs")
-                .join(format!("{}.json", rref["tail_hash"].as_str().unwrap())),
+                .join(format!("{baseline_hash}.json")),
         )
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(tail_blob["state"], expected_first["state"]);
-    let chunk_hash = rref["item_chunk_hashes"][0].as_str().unwrap();
-    let chunk_blob: Value = serde_json::from_slice(
-        &std::fs::read(
-            child
-                .join("journal")
-                .join("blobs")
-                .join(format!("{chunk_hash}.json")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(chunk_blob["items"], expected_first["context"]["items"]);
+    assert_eq!(baseline_blob["state"], expected_first["state"]);
+    assert_eq!(
+        baseline_blob["context"]["items"],
+        expected_first["context"]["items"]
+    );
     manager.child_journals.lock().unwrap().clear();
     let fallback = manager
         .inspect_child("owner", detail("parent", &id))

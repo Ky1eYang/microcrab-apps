@@ -36,6 +36,9 @@ struct SnapshotDirectory {
     entered: Semaphore,
     release: CancellationToken,
     fail_with_worker: std::sync::Mutex<Option<std::sync::Weak<Managed>>>,
+    watcher: std::sync::OnceLock<tokio::task::Id>,
+    watcher_busy: Semaphore,
+    allow_watcher: AtomicBool,
     rejected: AtomicUsize,
     fail_projection: AtomicBool,
 }
@@ -62,6 +65,22 @@ impl Directory for SnapshotDirectory {
         self.inner.get_operation(owner, id).await
     }
     async fn list_operations(&self, owner: &str, id: &str) -> Result<Vec<OperationRecord>, Error> {
+        if self.fail_projection.load(Ordering::Acquire) {
+            self.rejected.fetch_add(1, Ordering::SeqCst);
+            return Err(Error::protocol("fixture snapshot read failed"));
+        }
+        if self
+            .watcher
+            .get()
+            .copied()
+            .is_some_and(|watcher| Some(watcher) == tokio::task::try_id())
+        {
+            if !self.allow_watcher.load(Ordering::Acquire) {
+                self.watcher_busy.add_permits(1);
+                return Err(Error::Busy);
+            }
+            return self.inner.list_operations(owner, id).await;
+        }
         let managed = self
             .fail_with_worker
             .lock()
@@ -72,7 +91,7 @@ impl Directory for SnapshotDirectory {
             Some(managed) => managed.worker.lock().await.is_some(),
             None => false,
         };
-        if worker_owned || self.fail_projection.load(Ordering::Acquire) {
+        if worker_owned {
             self.rejected.fetch_add(1, Ordering::SeqCst);
             return Err(Error::Busy);
         }
@@ -135,6 +154,9 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
         entered: Semaphore::new(0),
         release: CancellationToken::new(),
         fail_with_worker: std::sync::Mutex::new(None),
+        watcher: std::sync::OnceLock::new(),
+        watcher_busy: Semaphore::new(0),
+        allow_watcher: AtomicBool::new(false),
         rejected: AtomicUsize::new(0),
         fail_projection: AtomicBool::new(false),
     });
@@ -306,6 +328,9 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         entered: Semaphore::new(0),
         release: CancellationToken::new(),
         fail_with_worker: std::sync::Mutex::new(None),
+        watcher: std::sync::OnceLock::new(),
+        watcher_busy: Semaphore::new(0),
+        allow_watcher: AtomicBool::new(false),
         rejected: AtomicUsize::new(0),
         fail_projection: AtomicBool::new(false),
     });
@@ -326,10 +351,15 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         .await
         .unwrap();
     let mut events = managed.hub.subscribe().receiver;
-    // The pre-start refresh sees no registered worker. The post-start refresh
-    // deterministically sees this exact slot and fails, independent of scheduling.
+    // The command's pre-start projection can succeed. The registered worker
+    // fences its post-start projection, while the observer has its own fence.
+    directory
+        .watcher
+        .set(managed.tool_task_events.lock().await.as_ref().unwrap().id())
+        .unwrap();
     *directory.fail_with_worker.lock().unwrap() = Some(Arc::downgrade(&managed));
-    let submit = insertion("turn.submit", &id, "accepted despite projection conflict");
+    let text = "accepted despite projection conflict";
+    let submit = insertion("turn.submit", &id, text);
     let accepted = manager.command(&owner, &submit).await.unwrap();
     assert_eq!(accepted["status"], "accepted");
     assert!(directory.rejected.load(Ordering::SeqCst) > 0);
@@ -338,7 +368,7 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         .unwrap();
     assert!(managed.session.inbox_snapshot().active);
     assert_eq!(managed.hub.operation().as_deref(), accepted["id"].as_str());
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     assert_eq!(
         serde_json::to_value(
             directory
@@ -350,26 +380,45 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         .unwrap(),
         accepted
     );
-    let mut resync = false;
+    // Discard attempts that could have preceded the admitted model request.
+    while let Ok(permit) = directory.watcher_busy.try_acquire() {
+        permit.forget();
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        directory.watcher_busy.acquire(),
+    )
+    .await
+    .expect("owned observer did not encounter Busy with the model blocked")
+    .unwrap()
+    .forget();
+    let admitted = |snapshot: &Value| {
+        snapshot["messages"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["role"] == "user" && row["text"] == text)
+        })
+    };
+    assert!(!admitted(&managed.hub.snapshot()));
+    directory.allow_watcher.store(true, Ordering::Release);
+    published(&managed, admitted).await;
+    assert!(managed.session.inbox_snapshot().active);
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     while let Ok(event) = events.try_recv() {
-        resync |= matches!(
-            &event.event,
-            super::super::SessionRuntimeEvent::ResyncRequired(
-                super::super::ResyncReason::SnapshotFailed
-            )
+        assert!(
+            !matches!(
+                &event.event,
+                super::super::SessionRuntimeEvent::ResyncRequired(_)
+            ),
+            "Busy projection emitted a resync event"
         );
     }
-    assert!(
-        resync,
-        "accepted projection conflict must request resynchronization"
-    );
     assert_eq!(manager.command(&owner, &submit).await.unwrap(), accepted);
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
 
-    // Keep projection Busy through the driver's final refresh as well. Its
-    // completed durable receipt remains authoritative and the Session stays usable.
+    // Fail the driver's post-settlement projection with a non-Busy error.
+    // The completed receipt remains authoritative and the Session stays usable.
     *directory.fail_with_worker.lock().unwrap() = None;
     directory.fail_projection.store(true, Ordering::Release);
+    let rejected_before_settlement = directory.rejected.load(Ordering::SeqCst);
     model.release.add_permits(1);
     let worker = managed.worker.lock().await.take().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), worker)
@@ -382,7 +431,17 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         .unwrap()
         .unwrap();
     assert_eq!(terminal.status, "completed");
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(directory.rejected.load(Ordering::SeqCst) > rejected_before_settlement);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            &event.event,
+            super::super::SessionRuntimeEvent::ResyncRequired(
+                super::super::ResyncReason::SnapshotFailed
+            )
+        )),
+        "hard post-settlement projection failure must request resynchronization"
+    );
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     directory.fail_projection.store(false, Ordering::Release);
     manager.refresh(&managed).await.unwrap();

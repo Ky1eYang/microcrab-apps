@@ -6,13 +6,20 @@ use microcrab_host_api::{BoxStream, Bytes, HandleId, OpContext, ProcessApi, Shel
 use microcrab_host_protocol::{
     BindingScope, ErrorCode, HostRequest, MAX_CHUNK_BYTES, ProcessChunk, ProcessStarted, WireError,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
+const MAX_PIPE_RING_BYTES: usize = 4 * 1024 * 1024;
+
 struct Pipe {
     stream: BoxStream<Bytes>,
-    pending: Bytes,
+    ring: VecDeque<u8>,
+    base_offset: u64,
+    next_offset: u64,
     eof: bool,
 }
 pub(crate) struct OwnedProcess {
@@ -54,12 +61,6 @@ impl Bridge {
             .run(async { Ok(self.processes.start_admission.lock().await) })
             .await
             .map_err(host_error)?;
-        if self.processes.entries.lock().await.len() >= 1024 {
-            return Err(WireError::new(
-                ErrorCode::Limit,
-                "Host process handle limit reached",
-            ));
-        }
         let native = match method {
             HostRequest::ProcessSpawn(spec) => self.host.spawn(ctx, spec).await,
             HostRequest::ShellLaunch(request) => self.host.launch(ctx, request).await,
@@ -219,7 +220,9 @@ impl Bridge {
         .map_err(host_error)?;
         *pipe = Some(Pipe {
             stream,
-            pending: Bytes::new(),
+            ring: VecDeque::new(),
+            base_offset: 0,
+            next_offset: 0,
             eof: false,
         });
         Ok(())
@@ -229,6 +232,7 @@ impl Bridge {
         id: ProcessHandle,
         scope: &BindingScope,
         stderr: bool,
+        offset: Option<u64>,
         max_bytes: u32,
         ctx: &OpContext,
     ) -> Result<ProcessChunk, WireError> {
@@ -246,21 +250,78 @@ impl Bridge {
         let pipe = pipe
             .as_mut()
             .ok_or_else(|| WireError::new(ErrorCode::Conflict, "process pipe not taken"))?;
-        if pipe.pending.is_empty() && !pipe.eof {
+        let cursor = offset.unwrap_or(pipe.next_offset);
+        if cursor > pipe.next_offset {
+            return Err(WireError::new(
+                ErrorCode::InvalidRequest,
+                "process stream cursor exceeds produced bytes",
+            ));
+        }
+        if cursor < pipe.base_offset {
+            return Err(WireError::new(
+                ErrorCode::OperationConflict,
+                "process stream cursor expired from bounded ring buffer",
+            ));
+        }
+        while cursor == pipe.next_offset && !pipe.eof {
             match ctx
                 .run(async { Ok(pipe.stream.next().await) })
                 .await
                 .map_err(host_error)?
             {
-                Some(chunk) => pipe.pending = chunk.map_err(host_error)?,
+                Some(chunk) => {
+                    let chunk = chunk.map_err(host_error)?;
+                    if !chunk.is_empty() {
+                        pipe.ring.extend(chunk.iter().copied());
+                        pipe.next_offset = pipe
+                            .next_offset
+                            .checked_add(chunk.len() as u64)
+                            .ok_or_else(|| WireError::new(ErrorCode::Limit, "stream offset overflow"))?;
+                        while pipe.ring.len() > MAX_PIPE_RING_BYTES && pipe.base_offset < cursor {
+                            let drop_count = (pipe.ring.len() - MAX_PIPE_RING_BYTES)
+                                .min((cursor - pipe.base_offset) as usize);
+                            if drop_count == 0 {
+                                break;
+                            }
+                            pipe.ring.drain(..drop_count);
+                            pipe.base_offset += drop_count as u64;
+                        }
+                        break;
+                    }
+                }
                 None => pipe.eof = true,
             }
         }
-        let count = pipe.pending.len().min(max_bytes as usize);
-        let data = pipe.pending.split_to(count).to_vec();
+        let available_start = (cursor - pipe.base_offset) as usize;
+        let available = pipe.ring.len().saturating_sub(available_start);
+        let count = available.min(max_bytes as usize);
+        let data: Vec<u8> = pipe
+            .ring
+            .iter()
+            .skip(available_start)
+            .take(count)
+            .copied()
+            .collect();
+        let next_offset = cursor + data.len() as u64;
+        let eof = pipe.eof && next_offset == pipe.next_offset;
+        // Legacy offset-less reads remain consuming; trim drained prefix immediately.
+        if offset.is_none() && count > 0 {
+            let trim = (next_offset - pipe.base_offset) as usize;
+            if trim > 0 && trim <= pipe.ring.len() {
+                pipe.ring.drain(..trim);
+                pipe.base_offset = next_offset;
+            }
+        }
+        while pipe.ring.len() > MAX_PIPE_RING_BYTES {
+            let excess = pipe.ring.len() - MAX_PIPE_RING_BYTES;
+            pipe.ring.drain(..excess);
+            pipe.base_offset += excess as u64;
+        }
         Ok(ProcessChunk {
             data,
-            eof: pipe.eof && pipe.pending.is_empty(),
+            eof,
+            next_offset,
+            dropped: false,
         })
     }
 }

@@ -1,17 +1,21 @@
 //! Reverse carrier lifecycle against a real loopback WebSocket, no live service.
 use super::*;
-use crate::manager::direct::{Connect, outbound::AttemptParams};
+use crate::manager::direct::{
+    Connect,
+    outbound::{AttemptParams, OutboundByteTransport, OutboundClaim},
+};
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade},
+    extract::{State, WebSocketUpgrade, ws::WebSocket},
     http::HeaderMap,
     response::IntoResponse,
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
 use microcrab_host_protocol::{
-    HostFrame, WebTransportFeatures, decode_frame, decode_frame_with_web_transport_features,
-    encode_frame, encode_frame_with_web_transport_features,
+    FILE_READ_V1, FileReadReply, FileReadRequest, HostFrame, NativeControlFeatures,
+    WebTransportFeatures, decode_frame, decode_frame_with_native_control_features, encode_frame,
+    encode_frame_with_native_control_features,
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
@@ -21,7 +25,6 @@ fn connect() -> Connect {
         url: "ws://127.0.0.1:8788/host".into(),
         token: Some("one-use-token".into()),
         directory: None,
-        allow_legacy_binding: true,
         only_if_unattached: false,
     }
 }
@@ -44,17 +47,67 @@ fn headers(start: &serde_json::Value) -> HeaderMap {
     );
     value
 }
+fn claim(headers: &HeaderMap) -> OutboundClaim<'_> {
+    OutboundClaim {
+        origin: headers.get("origin").and_then(|v| v.to_str().ok()),
+        attempt_id: headers
+            .get("x-host-attempt-id")
+            .and_then(|v| v.to_str().ok()),
+        authorization: headers.get("authorization").and_then(|v| v.to_str().ok()),
+    }
+}
+fn test_transport(socket: WebSocket) -> OutboundByteTransport {
+    let closed = CancellationToken::new();
+    let (outbound_tx, mut bytes_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (bytes_tx, inbound_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let wire_stop = closed.clone();
+    tokio::spawn(async move {
+        let (mut sink, mut stream) = socket.split();
+        let writer = async {
+            while let Some(bytes) = bytes_rx.recv().await {
+                sink.send(axum::extract::ws::Message::Binary(bytes.into()))
+                    .await
+                    .map_err(|_| ())?;
+            }
+            Ok::<(), ()>(())
+        };
+        let reader = async {
+            while let Some(message) = stream.next().await {
+                match message {
+                    Ok(axum::extract::ws::Message::Binary(bytes)) => {
+                        bytes_tx.send(bytes.to_vec()).await.map_err(|_| ())?;
+                    }
+                    Ok(
+                        axum::extract::ws::Message::Ping(_)
+                        | axum::extract::ws::Message::Pong(_),
+                    ) => (),
+                    _ => break,
+                }
+            }
+            Ok::<(), ()>(())
+        };
+        tokio::select! { _ = wire_stop.cancelled() => (), _ = writer => (), _ = reader => () }
+        wire_stop.cancel();
+    });
+    OutboundByteTransport {
+        outbound_tx,
+        inbound_rx,
+        closed,
+    }
+}
 async fn upgrade(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    let attempt = match manager.claim_outbound_host(&headers) {
+    let attempt = match manager.claim_outbound_host(claim(&headers)) {
         Ok(a) => a,
         Err(_) => return axum::http::StatusCode::FORBIDDEN.into_response(),
     };
     ws.on_upgrade(move |socket| async move {
-        manager.accept_outbound_host(attempt, socket).await;
+        manager
+            .accept_outbound_host(attempt, test_transport(socket))
+            .await;
     })
 }
 async fn socket(
@@ -87,8 +140,8 @@ async fn inspect_before_pair(
     let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
         panic!("Inspect required")
     };
-    let (inspect, offer) = decode_frame_with_web_transport_features(&bytes).unwrap();
-    assert_eq!(offer, WebTransportFeatures::default());
+    let (inspect, offer) = decode_frame_with_native_control_features(&bytes).unwrap();
+    assert_eq!(offer, NativeControlFeatures::default());
     let HostFrame::Inspect { request } = inspect else {
         panic!("Inspect required")
     };
@@ -115,16 +168,17 @@ async fn attempts_are_owner_project_scoped_single_use_and_cancelled_before_pair(
         .unwrap();
     let mut wrong = headers(&start);
     wrong.insert("origin", "https://other.example".parse().unwrap());
-    assert!(manager.claim_outbound_host(&wrong).is_err());
+    assert!(manager.claim_outbound_host(claim(&wrong)).is_err());
     assert!(
         manager
             .finish_outbound_host(&Principal::for_test("other"), params(&start))
             .await
             .is_err()
     );
-    let claimed = manager.claim_outbound_host(&headers(&start)).unwrap();
+    let ok_headers = headers(&start);
+    let claimed = manager.claim_outbound_host(claim(&ok_headers)).unwrap();
     drop(claimed);
-    assert!(manager.claim_outbound_host(&headers(&start)).is_err());
+    assert!(manager.claim_outbound_host(claim(&ok_headers)).is_err());
     let cancelled = manager
         .cancel_outbound_host(&owner, params(&start))
         .await
@@ -184,7 +238,6 @@ async fn automatic_outbound_cannot_replace_a_relay_published_after_the_offer() {
     let owner = Principal::for_test("owner");
     let mut automatic = connect();
     automatic.token = None;
-    automatic.allow_legacy_binding = false;
     automatic.only_if_unattached = true;
     let offer = manager
         .start_outbound_host(&owner, automatic)
@@ -293,7 +346,8 @@ async fn lost_hello_requires_fresh_pairing_and_never_publishes_a_route() {
         .unwrap_err();
     assert_eq!(error.code, "host_pairing_outcome_unknown");
     assert!(manager.routes.lock().await.get("a").is_none());
-    assert!(manager.claim_outbound_host(&headers(&start)).is_err());
+    let check_headers = headers(&start);
+    assert!(manager.claim_outbound_host(claim(&check_headers)).is_err());
     server.abort();
     manager.close().await.unwrap();
 }
@@ -315,18 +369,24 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
     let Message::Binary(first) = socket.next().await.unwrap().unwrap() else {
         panic!("handshake required")
     };
-    let (handshake, offer) = decode_frame_with_web_transport_features(&first).unwrap();
+    let (handshake, offer) = decode_frame_with_native_control_features(&first).unwrap();
     assert!(matches!(handshake, HostFrame::Pair { .. }));
-    assert_eq!(offer, WebTransportFeatures::V1);
+    assert_eq!(
+        offer,
+        NativeControlFeatures {
+            web_transport: WebTransportFeatures::V1,
+            file_read_version: Some(FILE_READ_V1),
+        },
+    );
     socket
         .send(Message::Binary(
-            encode_frame_with_web_transport_features(
+            encode_frame_with_native_control_features(
                 &HostFrame::Hello {
                     descriptor: descriptor("native-host"),
                     credential: "native-resume".into(),
                     lease_generation: "1".into(),
                 },
-                WebTransportFeatures::V1,
+                offer,
             )
             .unwrap()
             .into(),
@@ -337,6 +397,8 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
     let commit_start = start.clone();
     let native = tokio::spawn(async move {
         let principal = Principal::for_test("owner");
+        let mut file_reader = super::direct::FileReadPeer::default();
+        let mut unconfirmed_retirement = false;
         while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
             let response = match decode_frame(&bytes).unwrap() {
                 HostFrame::Request {
@@ -362,6 +424,23 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
                     }
                 }
                 HostFrame::Ping { lease_generation } => HostFrame::Pong { lease_generation },
+                frame @ HostFrame::FileReadRequest { .. } => {
+                    if let HostFrame::FileReadRequest {
+                        request: FileReadRequest::Open { path },
+                        ..
+                    } = &frame
+                    {
+                        unconfirmed_retirement = path == "unconfirmed-retirement.bin";
+                    }
+                    let mut response = file_reader.reply(frame);
+                    if unconfirmed_retirement
+                        && let HostFrame::FileReadReply { reply, .. } = &mut response
+                        && matches!(reply, FileReadReply::Retired)
+                    {
+                        *reply = FileReadReply::Opened(Ok(()));
+                    }
+                    response
+                }
                 _ => continue,
             };
             if socket
@@ -383,6 +462,7 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
     assert_eq!(finish["transport"], "outbound_wss");
     assert_eq!(finish["ready"], true);
     super::direct::assert_web_transport_features(&manager, true, true).await;
+    super::direct::assert_native_file_read(&manager, true).await;
     assert!(finish.get("observed_existing").is_none());
     let generation = manager.routes.lock().await.get("a").unwrap().generation;
     let view = manager.host_state(&owner, "a").await.unwrap();
@@ -395,7 +475,6 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
     assert!(view.get("capability").is_none());
     let mut automatic = connect();
     automatic.token = None;
-    automatic.allow_legacy_binding = false;
     automatic.only_if_unattached = true;
     let conflict = manager
         .start_outbound_host(&owner, automatic)
@@ -438,9 +517,35 @@ async fn authenticated_native_route_survives_observation_and_stale_attempt_cance
             .unwrap()["transport"],
         "outbound_wss"
     );
+    let host = manager.project_host("owner", "a").await.unwrap();
+    let context = microcrab_host_api::OpContext::default();
+    let mut bytes = Vec::new();
+    let timeout = std::time::Duration::from_secs(3);
+    let error = tokio::time::timeout(
+        timeout,
+        host.read_file_into(
+            &context,
+            std::path::Path::new("unconfirmed-retirement.bin"),
+            &mut bytes,
+        ),
+    )
+    .await
+    .expect("a wrong retirement acknowledgment must fail the read")
+    .unwrap_err();
+    assert!(error.to_string().contains("unexpected action or offset"));
+    assert!(!bytes.is_empty());
+    tokio::time::timeout(timeout, native)
+        .await
+        .expect("failed retirement must stop the captured outbound WebSocket")
+        .unwrap();
+    assert!(!host.supports_file_read());
+    assert_eq!(
+        manager.routes.lock().await.get("a").unwrap().generation,
+        generation
+    );
     manager.close().await.unwrap();
-    native.abort();
     server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]

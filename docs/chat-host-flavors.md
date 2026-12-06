@@ -38,9 +38,9 @@ native Host retains the linked shell tool. When multiple components are availabl
 Session creation selects the exact `component` digest from `agent.catalog` together
 with the agent and mode names.
 
-From the superproject root, set `MICROCRAB_TEST_CODING_COMPONENT` and
-`MICROCRAB_TEST_UNIVERSAL_COMPONENT` to the prepared maintained component paths,
-then run:
+From the superproject root, set `MICROCRAB_TEST_ZIG_CODING_COMPONENT` and
+`MICROCRAB_TEST_UNIVERSAL_COMPONENT` to the prepared Zig Coding and Universal
+component paths, then run:
 
 ```sh
 cargo xtask integration setup

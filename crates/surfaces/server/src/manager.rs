@@ -9,12 +9,14 @@ pub(crate) mod bindings;
 mod cancellation;
 mod child_input;
 mod child_inspection;
+mod child_permissions;
 pub(crate) mod citations;
 pub(crate) mod client_tools;
 pub(crate) mod commands;
 mod compaction;
 mod conversation_flavors;
 pub(crate) mod conversations;
+pub(crate) mod dashboard;
 mod deletion;
 mod detached;
 pub(crate) mod direct;
@@ -22,7 +24,8 @@ mod display;
 pub(crate) mod execution_history;
 pub(crate) mod external_inbox;
 pub(crate) mod external_speakers;
-mod fork;
+pub(crate) mod fork;
+pub(crate) mod git_skills;
 mod host_inspection;
 #[cfg(test)]
 #[path = "../tests/support/host_shell_fixture.rs"]
@@ -32,6 +35,7 @@ mod host_tests;
 mod hub;
 mod images;
 mod inbox;
+pub(crate) mod library;
 mod model;
 mod model_metadata;
 #[cfg(test)]
@@ -40,13 +44,18 @@ mod naming;
 mod observation;
 mod permission_ask;
 mod presentation;
+pub(crate) mod preferences;
 mod prompt_defaults;
 pub(crate) mod prompt_history;
-mod providers;
+pub(crate) mod providers;
 pub(crate) mod question_images;
+pub(crate) mod relay_keys;
+pub(crate) mod relay_runtime;
 mod round_limit;
 pub(crate) mod session_watch;
 pub(crate) mod settings;
+#[cfg(feature = "storage-sqlite")]
+mod sqlite;
 mod statistics;
 #[cfg(test)]
 mod tests;
@@ -62,8 +71,10 @@ use crate::{
     auth::Principal,
     config::{Config, Storage},
 };
-pub(crate) use hub::publication;
-pub use hub::{Notification, ResyncReason, SessionRuntimeEvent, Subscription};
+pub(crate) use hub::{Reception, preview_delta_field, publication};
+#[cfg(test)]
+pub(crate) use hub::Hub;
+pub use hub::{Notification, ResyncReason, SessionRuntimeEvent, Subscription, SubscriptionReceiver};
 pub use model::image_hosting::{PreparedImageHostingRoute, ProviderImageHosting};
 use microcrab_creator::{Children, UsageLedger, audit::NativeAuditor};
 use microcrab_host_api::Host;
@@ -84,9 +95,44 @@ use tokio::{
     task::JoinSet,
 };
 
+struct ExternalMessagingState {
+    speaker_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
+    markers: Mutex<HashMap<(String, String), std::sync::Weak<()>>>,
+    quarantine: Mutex<std::collections::HashSet<String>>,
+}
+struct AdmissionPermits {
+    library: Arc<Semaphore>,
+    citation: Arc<Semaphore>,
+    external_reply: Arc<Semaphore>,
+    external_reply_stop: tokio_util::sync::CancellationToken,
+    session: Arc<Semaphore>,
+    control: Arc<Semaphore>,
+}
+struct ShutdownState {
+    closed: AtomicBool,
+    tasks: Mutex<JoinSet<()>>,
+    gate: AsyncMutex<()>,
+    result: Mutex<Option<Result<(), String>>>,
+}
+struct NamingState {
+    task: AsyncMutex<Option<naming::Task>>,
+    auto: AtomicBool,
+    admission: Arc<naming::Admission>,
+    token: tokio_util::sync::CancellationToken,
+}
+struct ManagedFlags {
+    closing: AtomicBool,
+    close_token: tokio_util::sync::CancellationToken,
+    faulted: AtomicBool,
+    suspended: AtomicBool,
+}
+
 pub struct Manager {
     pub(crate) config: Config,
     model_metadata: Arc<model_metadata::ModelMetadata>,
+    pub(crate) dashboard: dashboard::Dashboard,
+    pub(crate) relay_keys: relay_keys::RelayKeys,
+    pub(crate) relay_runtime: relay_runtime::RelayRuntime,
     pub(crate) projects: crate::project::ProjectRegistry,
     host: Arc<dyn Host>,
     embedded: bool,
@@ -98,9 +144,7 @@ pub struct Manager {
     conversation_routes: AsyncMutex<HashMap<String, bindings::Route>>,
     // Serialize canonical identity lookup, immutable pin publication and metadata finalization.
     identity_gate: AsyncMutex<()>,
-    speaker_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
-    external_messaging_markers: Mutex<HashMap<(String, String), std::sync::Weak<()>>>,
-    external_messaging_quarantine: Mutex<std::collections::HashSet<String>>,
+    external_messaging: ExternalMessagingState,
     deployment: Mutex<Option<crate::deployment::DeploymentGuard>>,
     next_route: AtomicU64,
     directory: Arc<dyn Directory>,
@@ -115,25 +159,21 @@ pub struct Manager {
     )]
     child_journals:
         Arc<Mutex<HashMap<(String, String, String), microcrab_storage::CreatorJournal>>>,
+    child_indexes: Arc<Mutex<HashMap<String, child_inspection::ChildIndex>>>,
     /// Dormant journal projections keyed by exact manifest bytes (bounded LRU).
     dormant_views: Mutex<std::collections::VecDeque<Arc<detached::Dormant>>>,
+    display_windows: Arc<display::window::Cache>,
     /// Owner-level `sessions.changed` publication.
     session_watch: session_watch::SessionWatch,
     client_tool_owners:
         Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<client_tools::ClientTools>>>>>,
-    closed: AtomicBool,
     instance: String,
     self_ref: std::sync::Weak<Manager>,
     client_override: Option<Arc<dyn microcrab_session::Client>>,
-    bytes_ingress_admission: Arc<Semaphore>,
-    citation_admission: Arc<Semaphore>,
-    external_reply_admission: Arc<Semaphore>,
-    external_reply_stop: tokio_util::sync::CancellationToken,
-    admission: Arc<Semaphore>,
-    control_admission: Arc<Semaphore>,
-    tasks: Mutex<JoinSet<()>>,
-    shutdown: AsyncMutex<()>,
-    shutdown_result: Mutex<Option<Result<(), String>>>,
+    pub(crate) personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary>,
+    pub(crate) git_skills: git_skills::GitSkillsService,
+    permits: AdmissionPermits,
+    shutdown: ShutdownState,
 }
 struct Slot {
     project_id: Option<String>,
@@ -166,7 +206,7 @@ impl Slot {
             tracing::info!(event="session.suspended_interrupt", project_id=self.project_id.as_deref(),
                 session_id=%self.session_id, cause_code=detail["cancel_reason"].as_str(),
                 host_detach_code=detail["host_detach_code"].as_str(), had_active_turn);
-            managed.suspended.store(true, Ordering::Release);
+            managed.flags.suspended.store(true, Ordering::Release);
             managed.session.interrupt_with_reason(reason);
         }
         true
@@ -194,18 +234,14 @@ struct Managed {
     worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     child_drivers: AsyncMutex<JoinSet<Result<(), WireError>>>,
     child_factory: Arc<microcrab_creator::delegate::NativeChildFactory>,
+    live_child_controllers: Arc<
+        Mutex<HashMap<String, std::sync::Weak<microcrab_session::policy::PermissionController>>>,
+    >,
     tool_task_events: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
-    naming: AsyncMutex<Option<naming::Task>>,
-    auto_naming: AtomicBool,
-    naming_admission: Arc<naming::Admission>,
-    naming_token: tokio_util::sync::CancellationToken,
+    naming: NamingState,
     hub: Arc<hub::Hub>,
-    closing: AtomicBool,
-    close_token: tokio_util::sync::CancellationToken,
-    faulted: AtomicBool,
-    suspended: AtomicBool,
+    flags: ManagedFlags,
     component: Option<String>,
-    agent_wasm_fuel: u64,
     /// Resolved only from this assembly's exact component and fixed Agent.
     default_mode: Result<Option<String>, String>,
     cleanup: AsyncMutex<Option<ManagedCleanup>>,
@@ -342,7 +378,7 @@ impl Manager {
         command: &Command,
     ) -> Result<Value, WireError> {
         let id = command.session_id.as_deref().ok_or_else(unavailable)?;
-        let record = self.record(&principal.owner, id).await?;
+        let _record = self.record(&principal.owner, id).await?;
         let tools = self.client_tools(id).await.map_err(safe)?;
         match command.method.as_str() {
             "client_tools.decision" => {
@@ -378,26 +414,6 @@ impl Manager {
                             })
                     })
                     .await
-            }
-            "client_tools.takeover" => {
-                let params = commands::parse::<client_tools::BindRequest>(command)?;
-                // Compatibility for older frontends. This explicit command may
-                // not replace the executor selected by an active input owner.
-                let slot = self.registry.lock().unwrap_or_else(|error| error.into_inner()).get(&record.id).cloned();
-                let active = match slot {
-                    Some(slot) => slot.active.lock().await.clone(),
-                    None => None,
-                };
-                let _gate = match active.as_ref() {
-                    Some(managed) => {
-                        let gate = managed.commands.lock().await;
-                        commands::idle(managed)?;
-                        Some(gate)
-                    }
-                    None => None,
-                };
-                serde_json::to_value(tools.takeover_idle(socket_id, &params).await.map_err(safe)?)
-                    .map_err(|_| unavailable())
             }
             "client_tools.arguments" => {
                 #[derive(serde::Deserialize)]
@@ -543,9 +559,10 @@ impl Manager {
                 #[cfg(feature = "storage-file")]
                 {
                     Arc::new(
-                        microcrab_storage::FileDirectory::open_with_history(
+                        microcrab_storage::FileDirectory::open_with_history_and_frame_bytes(
                             config.data_dir.join("directory"),
                             config.data_dir.join("sessions"),
+                            config.max_frame_bytes,
                         )
                         .await?,
                     )
@@ -559,8 +576,9 @@ impl Manager {
                 #[cfg(feature = "storage-sqlite")]
                 {
                     Arc::new(
-                        microcrab_storage::SqliteDirectory::open(
+                        microcrab_storage::SqliteDirectory::open_with_frame_bytes(
                             config.data_dir.join("storage.sqlite"),
+                            config.max_frame_bytes,
                         )
                         .await?,
                     )
@@ -632,9 +650,39 @@ impl Manager {
                     }
                 }
             };
-        config
-            .validate_agent_wasm_fuel()
-            .map_err(|e| Error::Config(e.to_string().into()))?;
+        let personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary> =
+            match config.storage {
+                Storage::File => {
+                    #[cfg(feature = "storage-file")]
+                    {
+                        Arc::new(
+                            microcrab_storage::library::FilePersonalLibrary::open(
+                                config.data_dir.join("storage"),
+                            )
+                            .await?,
+                        )
+                    }
+                    #[cfg(not(feature = "storage-file"))]
+                    {
+                        return Err(Error::config("File storage support is not compiled"));
+                    }
+                }
+                Storage::Sqlite => {
+                    #[cfg(feature = "storage-sqlite")]
+                    {
+                        Arc::new(
+                            microcrab_storage::library::SqlitePersonalLibrary::open(
+                                config.data_dir.join("storage.sqlite"),
+                            )
+                            .await?,
+                        )
+                    }
+                    #[cfg(not(feature = "storage-sqlite"))]
+                    {
+                        return Err(Error::config("SQLite support is not compiled"));
+                    }
+                }
+            };
         config
             .session_defaults
             .validate(&config.limit_ceilings)
@@ -646,9 +694,13 @@ impl Manager {
                 "Directory contains unavailable records without valid owner attribution; original bytes retained"
             );
         }
-        // Explicit embeddings still fail startup for invalid configured bytes;
-        // discovery itself is performed against the selected Host at admission.
-        if embedded && let Err(error) = assembly::components(&config, host.clone()).await {
+        // Explicit embeddings report a guest execution failure when no candidate loads.
+        // Native discovery runs against the selected Host at admission.
+        if embedded
+            && let Err(error) = assembly::component_catalog(&config, host.clone(), None, false)
+                .await
+                .and_then(assembly::CatalogOutcome::discovered)
+        {
             let _ = directory.close().await;
             return Err(error);
         }
@@ -657,6 +709,9 @@ impl Manager {
         let conversation_flavors = Arc::new(conversation_flavors::Flavors::open(&config.data_dir)?);
         let projects = crate::project::ProjectRegistry::new(&config.data_dir)?;
         let model_metadata = model_metadata::ModelMetadata::open(&config).await?;
+        let dashboard = dashboard::Dashboard::open(&config).await?;
+        let relay_keys = relay_keys::RelayKeys::open(&config).await?;
+        let relay_runtime = relay_runtime::RelayRuntime::new(&config.relay);
         let session_watch = session_watch::SessionWatch::new();
         let directory: Arc<dyn Directory> = Arc::new(session_watch::WatchedDirectory {
             inner: directory,
@@ -665,6 +720,9 @@ impl Manager {
         let manager = Arc::new_cyclic(|weak| Self {
             config,
             model_metadata,
+            dashboard,
+            relay_keys,
+            relay_runtime,
             projects,
             host,
             embedded,
@@ -675,9 +733,11 @@ impl Manager {
             direct_hosts: direct::Hosts::default(),
             conversation_routes: AsyncMutex::new(HashMap::new()),
             identity_gate: AsyncMutex::new(()),
-            speaker_gates: Mutex::new(HashMap::new()),
-            external_messaging_markers: Mutex::new(HashMap::new()),
-            external_messaging_quarantine: Mutex::new(std::collections::HashSet::new()),
+            external_messaging: ExternalMessagingState {
+                speaker_gates: Mutex::new(HashMap::new()),
+                markers: Mutex::new(HashMap::new()),
+                quarantine: Mutex::new(std::collections::HashSet::new()),
+            },
             deployment: Mutex::new(deployment),
             next_route: AtomicU64::new(1),
             directory,
@@ -686,22 +746,30 @@ impl Manager {
             journal_open_gates: Mutex::new(HashMap::new()),
             read_hubs: Mutex::new(HashMap::new()),
             child_journals: Arc::new(Mutex::new(HashMap::new())),
+            child_indexes: Arc::new(Mutex::new(HashMap::new())),
             dormant_views: Mutex::new(std::collections::VecDeque::new()),
+            display_windows: Arc::default(),
             session_watch,
             client_tool_owners: Mutex::new(HashMap::new()),
-            closed: AtomicBool::new(false),
             instance: uuid::Uuid::new_v4().to_string(),
             self_ref: weak.clone(),
             client_override,
-            bytes_ingress_admission: Arc::new(Semaphore::new(4)),
-            citation_admission: Arc::new(Semaphore::new(4)),
-            external_reply_admission: Arc::new(Semaphore::new(32)),
-            external_reply_stop: tokio_util::sync::CancellationToken::new(),
-            admission: Arc::new(Semaphore::new(128)),
-            control_admission: Arc::new(Semaphore::new(16)),
-            tasks: Mutex::new(JoinSet::new()),
-            shutdown: AsyncMutex::new(()),
-            shutdown_result: Mutex::new(None),
+            personal_library,
+            git_skills: git_skills::GitSkillsService::new(),
+            permits: AdmissionPermits {
+                library: Arc::new(Semaphore::new(4)),
+                citation: Arc::new(Semaphore::new(4)),
+                external_reply: Arc::new(Semaphore::new(32)),
+                external_reply_stop: tokio_util::sync::CancellationToken::new(),
+                session: Arc::new(Semaphore::new(128)),
+                control: Arc::new(Semaphore::new(16)),
+            },
+            shutdown: ShutdownState {
+                closed: AtomicBool::new(false),
+                tasks: Mutex::new(JoinSet::new()),
+                gate: AsyncMutex::new(()),
+                result: Mutex::new(None),
+            },
         });
         manager.session_watch.start(Arc::downgrade(&manager));
         deletion::resume_pending_cleanup(&manager)
@@ -737,8 +805,8 @@ impl Manager {
         &self,
         future: impl Future<Output = T> + Send + 'static,
     ) -> Result<oneshot::Receiver<T>, WireError> {
-        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
-        if self.closed.load(Ordering::Acquire) {
+        let mut tasks = self.shutdown.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        if self.shutdown.closed.load(Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         while tasks.try_join_next().is_some() {}
@@ -754,7 +822,7 @@ impl Manager {
         principal: &Principal,
         command: &Command,
     ) -> Result<Value, WireError> {
-        self.command_with_sender(principal, command, None).await
+        Box::pin(self.command_with_sender(principal, command, None)).await
     }
 
     /// Socket identity comes from the authenticated connection, never parameters.
@@ -768,15 +836,30 @@ impl Manager {
         if principal.expires_at <= now() / 1000 {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }
-        let lane = if command.method == "session.interrupt" {
-            &self.control_admission
+        let lane = if matches!(
+            command.method.as_str(),
+            "session.interrupt"
+                | "session.subscribe"
+                | "session.unsubscribe"
+                | "session.blocks"
+                | "session.display_blocks"
+                | "session.get"
+                | "session.list"
+                | "session.status"
+                | "session.pending"
+                | "permission.reply"
+                | "permission.proposal_reply"
+                | "round_limit.reply"
+        ) {
+            &self.permits.control
         } else {
-            &self.admission
+            &self.permits.session
         };
         let permit = lane
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "Command capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let manager = self
             .self_ref
             .upgrade()
@@ -785,7 +868,7 @@ impl Manager {
         let command = command.clone();
         self.track(async move {
             let _permit = permit;
-            commands::execute_with_sender(&manager, &principal, &command, sender_socket).await
+            Box::pin(commands::execute_with_sender(&manager, &principal, &command, sender_socket)).await
         })?
         .await
         .map_err(|_| WireError::new("operation_failed", "Command owner failed"))?
@@ -875,29 +958,81 @@ impl Manager {
             let _activation_marker = manager.reserve_project_catalog_operation(&record).await?;
             loop {
                 let slot = {
-                    let mut registry = manager
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if let Some(slot) = registry.get(&record.id) {
-                        slot.clone()
-                    } else {
-                        if registry.len() >= manager.config.max_active_sessions {
-                            return Err(WireError::new(
-                                "capacity",
-                                "Active session capacity reached",
-                            ));
+                    let existing_or_candidates: Result<Arc<Slot>, Vec<(String, Arc<Slot>)>> = {
+                        let registry = manager
+                            .registry
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(slot) = registry.get(&record.id) {
+                            Ok(slot.clone())
+                        } else if registry.len() >= manager.config.max_active_sessions {
+                            Err(registry
+                                .iter()
+                                .filter(|(id, _)| *id != &record.id)
+                                .map(|(id, slot)| (id.clone(), slot.clone()))
+                                .collect())
+                        } else {
+                            Err(Vec::new())
                         }
-                        let slot = Arc::new(Slot {
-                            project_id: record.project_id.clone(),
-                            session_id: record.id.clone(),
-                            active: AsyncMutex::new(None),
-                            pending_suspension: Mutex::new(None),
-                            initializing: AtomicBool::new(false),
-                            initialization_deferred: AtomicBool::new(false),
-                        });
-                        registry.insert(record.id.clone(), slot.clone());
-                        slot
+                    };
+                    match existing_or_candidates {
+                        Ok(slot) => slot,
+                        Err(candidates) => {
+                            for (idle_id, candidate) in candidates {
+                                let evicted = if let Ok(mut active) = candidate.active.try_lock() {
+                                    if let Some(managed) = active.as_ref() {
+                                        let is_idle = managed.hub.subscriber_count() == 0
+                                            && managed.hub.operation().is_none()
+                                            && managed.worker.try_lock().is_ok_and(|w| w.is_none())
+                                            && !managed.session.inbox_snapshot().active;
+                                        if is_idle && manager.close_managed(managed).await.is_ok() {
+                                            *active = None;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        !candidate.initializing.load(Ordering::Acquire)
+                                    }
+                                } else {
+                                    false
+                                };
+                                if evicted {
+                                    let mut registry = manager
+                                        .registry
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    if registry
+                                        .get(&idle_id)
+                                        .is_some_and(|current| Arc::ptr_eq(current, &candidate))
+                                        && candidate.active.try_lock().is_ok_and(|a| a.is_none())
+                                    {
+                                        registry.remove(&idle_id);
+                                    }
+                                    if registry.len() < manager.config.max_active_sessions {
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut registry = manager
+                                .registry
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if let Some(slot) = registry.get(&record.id) {
+                                slot.clone()
+                            } else {
+                                let slot = Arc::new(Slot {
+                                    project_id: record.project_id.clone(),
+                                    session_id: record.id.clone(),
+                                    active: AsyncMutex::new(None),
+                                    pending_suspension: Mutex::new(None),
+                                    initializing: AtomicBool::new(false),
+                                    initialization_deferred: AtomicBool::new(false),
+                                });
+                                registry.insert(record.id.clone(), slot.clone());
+                                slot
+                            }
+                        }
                     }
                 };
                 let mut active = slot.active.lock().await;
@@ -936,10 +1071,10 @@ impl Manager {
                     if slot.initializing.load(Ordering::Acquire) && !allow_blocked_init {
                         return Err(agent_init::pending_error());
                     }
-                    if session.closing.load(Ordering::Acquire) {
+                    if session.flags.closing.load(Ordering::Acquire) {
                         return Err(WireError::new("closed", "Session is closing"));
                     }
-                    if session.suspended.load(Ordering::Acquire) {
+                    if session.flags.suspended.load(Ordering::Acquire) {
                         if session.hub.operation().is_some() {
                             return Err(WireError::new(
                                 "busy",
@@ -948,7 +1083,7 @@ impl Manager {
                         }
                         // Host identity/root/component pins remain authoritative. Old
                         // full-workspace bytes are historical data, not attach gates.
-                        session.suspended.store(false, Ordering::Release);
+                        session.flags.suspended.store(false, Ordering::Release);
                     }
                     if !allow_blocked_init
                         && let Some(error) = agent_init::failure(&session.session)
@@ -957,17 +1092,25 @@ impl Manager {
                     }
                     return Ok(session.clone());
                 }
-                if manager.closed.load(Ordering::Acquire) {
+                if manager.shutdown.closed.load(Ordering::Acquire) {
                     return Err(WireError::new("closed", "Server is shutting down"));
                 }
                 let speaker_owner = record.owner.clone();
                 let speaker_project = record.project_id.clone();
                 let speaker_session = record.id.clone();
-                let managed = match fork_source.as_ref() {
+                let assembly_started = std::time::Instant::now();
+                let assembled = match fork_source.as_ref() {
                     Some(source) => assembly::create_from(&manager, record, restore, Some(source)).await,
                     None => assembly::create(&manager, record, restore).await,
-                }
-                .map_err(safe)?;
+                };
+                tracing::info!(
+                    event = "session.activation.assembled",
+                    elapsed_ms = assembly_started.elapsed().as_millis() as u64,
+                    restore,
+                    success = assembled.is_ok(),
+                    "Session runtime assembly finished"
+                );
+                let managed = assembled.map_err(safe)?;
                 let speakers = {
                     let _owner = manager.speaker_gate(&speaker_owner).lock_owned().await;
                     manager.synchronize_external_speakers_locked(&speaker_owner,speaker_project.as_deref(),&speaker_session,&managed.session).await
@@ -985,7 +1128,9 @@ impl Manager {
                 // under the existing locks, so concurrent opens reuse its result.
                 let eager = managed.session.agent_initialization_complete();
                 if eager {
-                    managed.session.start().await.map_err(safe)?;
+                    agent_init::start(&managed.session, "already_initialized")
+                        .await
+                        .map_err(safe)?;
                     if fork_source.is_some() {
                         microcrab_session::Journal::commit(
                             &managed.journal,
@@ -1019,7 +1164,7 @@ impl Manager {
                     && (!allow_blocked_init || agent_init::failure(&managed.session).is_none())
                 {
                     let started = async {
-                        managed.session.start().await?;
+                        agent_init::start(&managed.session, "activation").await?;
                         if fork_source.is_some() {
                             microcrab_session::Journal::commit(
                                 &managed.journal,
@@ -1034,25 +1179,25 @@ impl Manager {
                         if let Some(failure) = agent_init::failure(&managed.session) {
                             return Err(failure);
                         }
-                        managed.faulted.store(true, Ordering::Release);
+                        managed.flags.faulted.store(true, Ordering::Release);
                         let _ = manager.close_managed(&managed).await;
                         return Err(safe(error));
                     }
                 }
                 drop(initialization);
-                if managed.closing.load(Ordering::Acquire) {
+                if managed.flags.closing.load(Ordering::Acquire) {
                     return Err(WireError::new("closed", "Session is closing"));
                 }
                 let current_record = managed.record.lock().await.clone();
                 if !manager.record_allowed(&current_record) {
-                    managed.suspended.store(true, Ordering::Release);
+                    managed.flags.suspended.store(true, Ordering::Release);
                     managed.session.interrupt_with_reason(microcrab_session::InterruptReason::HostDetached {
                         code: microcrab_session::HostDetachCode::Unavailable,
                     });
                     return Err(unavailable());
                 }
                 if slot.take_pending_suspension(Some(&managed))
-                    || managed.suspended.load(Ordering::Acquire)
+                    || managed.flags.suspended.load(Ordering::Acquire)
                 {
                     managed.hub.publish(SessionRuntimeEvent::HostConnection(
                         serde_json::json!({"state":"detached","reason":"explicit_reopen_required"}),
@@ -1089,12 +1234,13 @@ impl Manager {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }
         let permit = self
-            .admission
+            .permits.control
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "Command capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let _permit = permit;
-        if self.closed.load(Ordering::Acquire) {
+        if self.shutdown.closed.load(Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         if !crate::config::valid_id(id) {
@@ -1244,11 +1390,11 @@ impl Manager {
             };
         }
         // Foreground cancellation cannot wait behind a submitted naming CAS.
-        managed.closing.store(true, Ordering::Release);
+        managed.flags.closing.store(true, Ordering::Release);
         managed
             .session
             .interrupt_with_reason(microcrab_session::InterruptReason::SessionClosed);
-        managed.close_token.cancel();
+        managed.flags.close_token.cancel();
         managed.hub.interrupt_operation();
         let gate = managed.commands.lock().await;
         let naming_result = naming::stop(managed).await;
@@ -1301,8 +1447,8 @@ impl Manager {
             CleanupStage::ClientTools,
             managed.client_tools.settle_all("session_closed").await,
         );
-        result.retain(CleanupStage::Ledger, managed.ledger.flush().await);
-        result.retain(CleanupStage::Aggregate, managed.aggregate.flush().await);
+        result.retain(CleanupStage::Ledger, managed.ledger.close().await);
+        result.retain(CleanupStage::Aggregate, managed.aggregate.close().await);
         if let Some(recorder) = managed.hub.recording()
             && let Err(error) = recorder.close().await
         {
@@ -1331,6 +1477,11 @@ impl Manager {
         ));
         outcome
     }
+    /// Stop stateless relay requests before HTTP graceful drain.
+    pub fn stop_relay(&self) {
+        self.relay_runtime.stop();
+    }
+
     pub async fn close(&self) -> Result<(), Error> {
         let manager = self.self_ref.upgrade().ok_or(Error::Closed)?;
         tokio::spawn(async move { manager.shutdown_inner().await })
@@ -1338,10 +1489,11 @@ impl Manager {
             .map_err(|_| Error::Protocol("shutdown owner failed".into()))?
     }
     async fn shutdown_inner(&self) -> Result<(), Error> {
+        self.stop_relay();
         self.stop_external_reply_reads();
-        let _shutdown = self.shutdown.lock().await;
+        let _shutdown = self.shutdown.gate.lock().await;
         if let Some(result) = self
-            .shutdown_result
+            .shutdown.result
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
@@ -1351,10 +1503,10 @@ impl Manager {
                 .map_err(|error| Error::Lifecycle(error.into()));
         }
         let mut tasks = {
-            let mut accepted = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
-            self.closed.store(true, Ordering::Release);
-            self.admission.close();
-            self.control_admission.close();
+            let mut accepted = self.shutdown.tasks.lock().unwrap_or_else(|error| error.into_inner());
+            self.shutdown.closed.store(true, Ordering::Release);
+            self.permits.session.close();
+            self.permits.control.close();
             std::mem::replace(&mut *accepted, JoinSet::new())
         };
         let initial: Vec<_> = self
@@ -1415,6 +1567,16 @@ impl Manager {
                 route.remote.detach(route.generation);
             }
         }
+        if let Err(error) = self.relay_keys.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.dashboard.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
         if let Err(error) = self.model_metadata.close().await
             && failure.is_none()
         {
@@ -1430,6 +1592,11 @@ impl Manager {
         {
             failure = Some(error);
         }
+        if let Err(error) = self.personal_library.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
         let result = failure.map_or(Ok(()), Err);
         if result.is_ok() {
             self.deployment
@@ -1438,7 +1605,7 @@ impl Manager {
                 .take();
         }
         *self
-            .shutdown_result
+            .shutdown.result
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(
             result
@@ -1449,7 +1616,7 @@ impl Manager {
         result
     }
 }
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
@@ -1493,6 +1660,21 @@ fn safe(error: Error) -> WireError {
         Error::Closed => WireError::new("closed", &description),
         Error::Cancelled => WireError::new("cancelled", &description),
         Error::ExecutionInterrupted => WireError::new("execution_interrupted", &description),
+        Error::Config(reason)
+            if reason.public_reason() == Some("session faulted; create a new session") =>
+        {
+            WireError::new("session_faulted", "Session recovery is required")
+        }
+        Error::Config(reason)
+            if reason.public_reason()
+                == Some(microcrab_storage::history::UNSUPPORTED_V5_FORMAT) =>
+        {
+            let mut error = WireError::new("history_format_unsupported", &description);
+            error.details = Some(Box::new(
+                serde_json::json!({"format":5,"required_format":6}),
+            ));
+            error
+        }
         Error::Config(_) => WireError::new("invalid_request", &description),
         Error::Denied(_) => WireError::new("permission_denied", &description),
         Error::Transport | Error::TransportFailure(_) => WireError::new("transport", &description),
@@ -1509,6 +1691,14 @@ fn safe(error: Error) -> WireError {
                 &description,
             );
             let mut details = serde_json::json!({"reason":description});
+            if let Some(limit) = cause.output_limit_details() {
+                details["provider_code"] = serde_json::json!("model_output_limit");
+                details["finish_reason"] = serde_json::json!(limit.finish_reason);
+                details["max_output_tokens"] = serde_json::json!(limit.max_output_tokens);
+                if let Some(tokens) = limit.output_tokens {
+                    details["output_tokens"] = serde_json::json!(tokens);
+                }
+            }
             if let Some(empty) = cause.empty_completion_details() {
                 details["provider_code"] = serde_json::json!("empty_assistant_response");
                 details["reasoning_present"] = serde_json::json!(empty.reasoning_present);
@@ -1558,29 +1748,13 @@ fn safe(error: Error) -> WireError {
             wire
         }
         Error::Diagnostic(diagnostic) => {
-            let mut diagnostic = diagnostic.clone();
+            let mut diagnostic = diagnostic.as_ref().clone();
             diagnostic.reason = diagnostic.reason.as_ref().map(|reason| {
                 microcrab_session::observation::diagnostics::SafeDiagnosticReason::new(
                     reason.as_str(),
                 )
             });
-            let mut message = diagnostic.summary().to_owned();
-            if let Some(microcrab_session::observation::diagnostics::WasmFailure::OutOfFuel {
-                fuel_limit,
-            }) = diagnostic.wasm_failure
-            {
-                let phase = serde_json::to_value(diagnostic.phase)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "unknown".into());
-                let limit = fuel_limit
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "unknown".into());
-                message.push_str(&format!(
-                    " [cause=out_of_fuel, fuel_limit={limit}, phase={phase}]"
-                ));
-            }
-            let mut wire = WireError::new("operation_failed", message);
+            let mut wire = WireError::new("operation_failed", diagnostic.summary());
             wire.details = Some(Box::new(serde_json::json!({"diagnostic":diagnostic})));
             wire
         }
@@ -1614,7 +1788,15 @@ fn safe(error: Error) -> WireError {
                     details[name] = serde_json::json!(value);
                 }
             }
-            let mut wire = WireError::new("limit", limit.safe_message());
+            let code = if limit.kind == microcrab_session::LimitKind::ProviderRequest
+                && limit.is_pre_effect()
+            {
+                details["sent"] = serde_json::json!(false);
+                "request_too_large"
+            } else {
+                "limit"
+            };
+            let mut wire = WireError::new(code, limit.safe_message());
             wire.details = Some(Box::new(details));
             wire
         }

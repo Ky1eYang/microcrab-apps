@@ -97,7 +97,7 @@ fn invalid(reason: &'static str) -> WireError {
 }
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WireError> {
     serde_json::from_value(params).map_err(|error| {
-        crate::route::error::json_error(
+        crate::wire_error::json_error(
             "Speaker parameters must match the schema",
             "params",
             &error,
@@ -120,7 +120,7 @@ impl Manager {
     /// read cache after an ambiguous replace. That cache is not authority. Block
     /// model/inbox/reply/key actions until this Manager reopens durable storage.
     fn mark_external_messaging_uncertain(&self, owner: &str) {
-        self.external_messaging_quarantine
+        self.external_messaging.quarantine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(owner.to_owned());
@@ -128,7 +128,7 @@ impl Manager {
 
     fn ensure_external_messaging_available(&self, owner: &str) -> Result<(), WireError> {
         if self
-            .external_messaging_quarantine
+            .external_messaging.quarantine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(owner)
@@ -160,7 +160,7 @@ impl Manager {
 
     pub(super) fn speaker_gate(&self, owner: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         let mut gates = self
-            .speaker_gates
+            .external_messaging.speaker_gates
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);
@@ -219,7 +219,7 @@ impl Manager {
             if let Some(managed) = active {
                 let record = managed.record.lock().await.clone();
                 if record.owner == owner
-                    && !managed.closing.load(std::sync::atomic::Ordering::Acquire)
+                    && !managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let speaker = self.speaker_gate(owner).lock_owned().await;
                     let result = self
@@ -234,11 +234,11 @@ impl Manager {
                     if let Err(error) = result {
                         tracing::warn!(session = %record.id, code = %error.code, "External messaging bindings require reconciliation");
                     }
-                    if toggled_project.is_some() && record.project_id.as_deref() == toggled_project
+                    if toggled_project.is_some()
+                        && record.project_id.as_deref() == toggled_project
+                        && let Err(error) = managed.session.reconcile_model_catalog().await
                     {
-                        if let Err(error) = managed.session.reconcile_model_catalog().await {
-                            tracing::warn!(session = %record.id, code = %safe(error).code, "External messaging catalog requires reconciliation");
-                        }
+                        tracing::warn!(session = %record.id, code = %safe(error).code, "External messaging catalog requires reconciliation");
                     }
                 }
             }
@@ -395,13 +395,54 @@ fn operation_id(value: &str) -> Result<(), WireError> {
     }
     Ok(())
 }
+fn check_receipt_scope(
+    receipt: model::Operation,
+    project: Option<&str>,
+    session: Option<&str>,
+) -> Result<model::Operation, WireError> {
+    if receipt.project_id.as_deref() != project || receipt.session_id.as_deref() != session {
+        return Err(WireError::new(
+            "operation_conflict",
+            "Speaker operation belongs to another resource",
+        ));
+    }
+    Ok(receipt)
+}
+async fn find_receipt(
+    storage: &dyn microcrab_storage::configuration::Configuration,
+    owner: &str,
+    config: &Configuration,
+    operation: &str,
+    project: Option<&str>,
+    session: Option<&str>,
+) -> Result<Option<model::Operation>, WireError> {
+    if let Some((last_id, last_op)) = &config.last_operation
+        && last_id == operation
+    {
+        return check_receipt_scope(last_op.clone(), project, session).map(Some);
+    }
+    if let Some(receipt) = config.operations.get(operation) {
+        return check_receipt_scope(receipt.clone(), project, session).map(Some);
+    }
+    if let Some(receipt) = store::load_operation(storage, owner, operation).await? {
+        return check_receipt_scope(receipt, project, session).map(Some);
+    }
+    Ok(None)
+}
+#[cfg(test)]
 fn receipt<'a>(
     config: &'a Configuration,
     operation: &str,
     project: Option<&str>,
     session: Option<&str>,
 ) -> Result<Option<&'a model::Operation>, WireError> {
-    let Some(receipt) = config.operations.get(operation) else {
+    let found = config
+        .last_operation
+        .as_ref()
+        .filter(|(id, _)| id == operation)
+        .map(|(_, op)| op)
+        .or_else(|| config.operations.get(operation));
+    let Some(receipt) = found else {
         return Ok(None);
     };
     if receipt.project_id.as_deref() != project || receipt.session_id.as_deref() != session {
@@ -539,7 +580,16 @@ pub(super) async fn command(
     }
     let (revision, mut config) = store::load(manager.configuration.as_ref(), owner).await?;
     if let Some(operation) = operation.as_deref() {
-        if let Some(receipt) = receipt(&config, operation, project.as_deref(), session)? {
+        if let Some(receipt) = find_receipt(
+            manager.configuration.as_ref(),
+            owner,
+            &config,
+            operation,
+            project.as_deref(),
+            session,
+        )
+        .await?
+        {
             if request_fingerprint
                 .as_ref()
                 .is_some_and(|fingerprint| fingerprint != &receipt.request_fingerprint)
@@ -566,12 +616,6 @@ pub(super) async fn command(
         if toggle && let Some(project) = project.as_deref() {
             manager.require_quiet_external_messaging(owner, project)?;
         }
-        if config.operations.len() >= 4096 {
-            return Err(WireError::new(
-                "capacity",
-                "External speaker operation receipt capacity reached",
-            ));
-        }
         let layer = Layer::from_changes(
             changes,
             session.is_some(),
@@ -590,7 +634,7 @@ pub(super) async fn command(
                 config.enabled_projects.remove(project);
             }
         }
-        config.validate()?;
+        config.validate_scope(project.as_deref(), session)?;
         let operation = operation.ok_or_else(|| invalid("operation_id required"))?;
         let next = revision.checked_add(1).ok_or_else(store::conflict)?;
         let result = snapshot(
@@ -600,17 +644,15 @@ pub(super) async fn command(
             session,
             Some(operation.clone()),
         )?;
-        config.operations.insert(
-            operation.clone(),
-            model::Operation {
-                project_id: project.clone(),
-                session_id: session.map(str::to_owned),
-                request_fingerprint: request_fingerprint
-                    .clone()
-                    .ok_or_else(|| invalid("Mutation fingerprint required"))?,
-                result: result.clone(),
-            },
-        );
+        let op_record = model::Operation {
+            project_id: project.clone(),
+            session_id: session.map(str::to_owned),
+            request_fingerprint: request_fingerprint
+                .clone()
+                .ok_or_else(|| invalid("Mutation fingerprint required"))?,
+            result: result.clone(),
+        };
+        config.last_operation = Some((operation.clone(), op_record.clone()));
         match store::save(
             manager.configuration.as_ref(),
             owner,
@@ -621,6 +663,20 @@ pub(super) async fn command(
         .await
         {
             Ok(_) => {
+                if let Err(err) = store::save_operation(
+                    manager.configuration.as_ref(),
+                    owner,
+                    &operation,
+                    &op_record,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        operation = %operation,
+                        code = %err.code,
+                        "Failed to archive standalone external speaker operation receipt"
+                    );
+                }
                 drop(admission);
                 // Acknowledging the durable CAS is independent of checkpointing
                 // each live catalog. Fanout reloads the current configuration;
@@ -636,7 +692,15 @@ pub(super) async fn command(
             Err(error) if error.code == "revision_conflict" => {
                 // Observe a concurrent same-operation winner; never regenerate or replay uncertain writes.
                 let (_, committed) = store::load(manager.configuration.as_ref(), owner).await?;
-                if let Some(receipt) = receipt(&committed, &operation, project.as_deref(), session)?
+                if let Some(receipt) = find_receipt(
+                    manager.configuration.as_ref(),
+                    owner,
+                    &committed,
+                    &operation,
+                    project.as_deref(),
+                    session,
+                )
+                .await?
                 {
                     if request_fingerprint.as_ref() == Some(&receipt.request_fingerprint) {
                         return encode(&receipt.result);

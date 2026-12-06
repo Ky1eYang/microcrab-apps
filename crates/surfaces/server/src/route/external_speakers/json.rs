@@ -2,7 +2,7 @@
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::fmt;
-struct Unique(Value);
+pub(in crate::route) struct Unique(pub(in crate::route) Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Json;
@@ -54,7 +54,8 @@ impl<'de> Deserialize<'de> for Unique {
         deserializer.deserialize_any(Json)
     }
 }
-pub(super) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<Unique>(bytes).map(|value| value.0)
 }
 #[cfg(test)]

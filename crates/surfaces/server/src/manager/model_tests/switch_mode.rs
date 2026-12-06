@@ -259,6 +259,7 @@ struct BufferedProbe(Arc<PublicationProbe>);
 impl Tool for BufferedProbe {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "buffered_probe".into(),
             description: "Produce terminal retained output".into(),
             parameters: json!({"type":"object","additionalProperties":false}),

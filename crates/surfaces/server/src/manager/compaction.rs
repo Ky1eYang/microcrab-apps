@@ -93,7 +93,7 @@ pub(super) async fn start(
             json!({"operation_id":operation.id,"status":"running"}),
         ));
         let result = AssertUnwindSafe(async {
-            if owned.close_token.is_cancelled() || cancellation.is_cancelled() {
+            if owned.flags.close_token.is_cancelled() || cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             owned
@@ -171,7 +171,7 @@ async fn settle(
     .await;
     managed.hub.set_operation(None);
     if persisted.is_err() {
-        managed.faulted.store(true, Ordering::Release);
+        managed.flags.faulted.store(true, Ordering::Release);
         managed
             .hub
             .publish(super::SessionRuntimeEvent::ResyncRequired(
@@ -189,8 +189,10 @@ async fn settle(
             serde_json::to_value(&operation).unwrap_or(Value::Null),
         ));
     }
-    if view::refresh(directory, managed, model).await.is_err() {
-        managed.faulted.store(true, Ordering::Release);
+    if let Err(error) = view::refresh(directory, managed, model).await
+        && !matches!(&error, Error::Busy)
+    {
+        tracing::warn!(error_code = %super::safe(error).code, "Compaction snapshot refresh failed");
         managed
             .hub
             .publish(super::SessionRuntimeEvent::ResyncRequired(

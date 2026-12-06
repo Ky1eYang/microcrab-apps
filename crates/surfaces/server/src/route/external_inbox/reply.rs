@@ -1,24 +1,23 @@
 //! Project only authenticated, committed dialogue data. Never use owner streams.
+mod replay;
+mod snapshot;
+use super::super::body_frames;
 use super::{Application, Error, bearer, single};
 use crate::manager::external_inbox::reply::{ReplyReader, ReplySnapshot};
 use axum::{
-    Json,
+    body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderMap, header},
-    response::{
-        IntoResponse, Response, Sse,
-        sse::{Event, KeepAlive},
-    },
+    response::{IntoResponse, Response},
 };
+use futures_util::stream;
 use microcrab_session::state::communication::reply::DialogueTerminalReason;
-use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc, time::Duration};
-use tokio::time::Instant;
+use std::{io, sync::Arc, time::Duration};
 
 const DIALOGUE_HEADER: &str = "x-microcrab-dialogue-id";
 const LAST_EVENT_ID: &str = "last-event-id";
 const POLL: Duration = Duration::from_millis(500);
-const MAX_WAIT: Duration = Duration::from_secs(300);
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 pub(crate) async fn by_header(
     State(state): State<Arc<Application>>,
@@ -72,57 +71,50 @@ async fn read(
             ));
         }
         let value = reader
-            .observe(|snapshot| json_snapshot(alias, snapshot))
+            .observe(|snapshot| snapshot::JsonReply {
+                alias: alias.to_owned(),
+                snapshot,
+            })
             .await
             .map_err(Error::from)?;
-        return Ok(Json(value).into_response());
-    }
-    let after = if headers.contains_key(LAST_EVENT_ID) {
-        let input =
-            single(headers, LAST_EVENT_ID).map_err(|_| Error::invalid("Invalid Last-Event-ID"))?;
-        Some(
-            input
-                .parse::<usize>()
-                .ok()
-                .filter(|index| index.to_string() == input)
-                .ok_or_else(|| {
-                    Error::invalid("Last-Event-ID must be a canonical decimal replay index")
-                })?,
-        )
-    } else {
-        None
-    };
-    let last = reader
-        .observe(|snapshot| last_event_index(&snapshot))
-        .await
-        .map_err(Error::from)?;
-    if after.is_some_and(|after| after > last) {
-        return Err(Error::invalid(
-            "Last-Event-ID exceeds the committed dialogue events",
+        return Ok(body_frames::json_response(
+            value,
+            state.manager.config.max_frame_bytes,
         ));
     }
-    let stream = futures_util::stream::unfold(
-        (
-            reader,
-            after.map_or(0, |index| index + 1),
-            Instant::now() + MAX_WAIT,
-            false,
-        ),
-        |(reader, index, deadline, done)| async move {
+    let after = headers
+        .contains_key(LAST_EVENT_ID)
+        .then(|| single(headers, LAST_EVENT_ID))
+        .transpose()
+        .map_err(|_| Error::invalid("Invalid Last-Event-ID"))?;
+    let cursor = reader
+        .observe(|snapshot| replay::Cursor::after(after, &snapshot))
+        .await
+        .map_err(Error::from)??;
+    let max_frame_bytes = state.manager.config.max_frame_bytes;
+    let stream = stream::unfold(
+        (reader, cursor, false),
+        move |(reader, cursor, done)| async move {
             if done {
                 return None;
             }
-            let (event, done) = tokio::time::timeout_at(deadline, next_event(&reader, index))
-                .await
-                .ok()??;
-            Some((
-                Ok::<Event, Infallible>(event),
-                (reader, index + 1, deadline, done),
-            ))
+            Some(match next_event(&reader, cursor, max_frame_bytes).await? {
+                Ok(Some(frame)) => (Ok(frame.event), (reader, frame.next, frame.done)),
+                Ok(None) => (
+                    Ok(Bytes::from_static(b": keep-alive\n\n")),
+                    (reader, cursor, false),
+                ),
+                Err(error) => (Err(error), (reader, cursor, true)),
+            })
         },
     );
-    Ok(Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(stream),
+    )
         .into_response())
 }
 
@@ -153,78 +145,40 @@ fn wants_sse(headers: &HeaderMap) -> bool {
         })
 }
 
-async fn next_event(reader: &ReplyReader, index: usize) -> Option<(Event, bool)> {
+async fn next_event(
+    reader: &ReplyReader,
+    cursor: replay::Cursor,
+    max_frame_bytes: usize,
+) -> Option<io::Result<Option<replay::Frame>>> {
     let stop = reader.stop();
+    let keep_alive_at = tokio::time::Instant::now() + KEEP_ALIVE;
     loop {
-        // Recheck each event, including historical replay and terminal output.
-        // Never buffer private chunks between observations or after backpressure.
-        let next = reader
+        // Observe again before every event or fragment, including historical replay.
+        let (terminal, frame) = reader
             .observe(|snapshot| {
                 let terminal = snapshot
                     .reply
                     .as_ref()
                     .is_some_and(|record| record.terminal().is_some());
-                match indexed_event(&reader.dialogue_id, &snapshot, index) {
-                    Some((name, data)) => Some(Some((
-                        Event::default()
-                            .id(index.to_string())
-                            .event(name)
-                            .data(data.to_string()),
-                        name == "done",
-                    ))),
-                    None if terminal => Some(None), // reconnect after already-observed done
-                    None => None,
-                }
+                let frame = replay::frame(&reader.dialogue_id, &snapshot, cursor, max_frame_bytes);
+                (terminal, frame)
             })
             .await
             .ok()?;
-        if let Some(result) = next {
-            return result;
+        match frame {
+            Ok(Some(frame)) => return Some(Ok(Some(frame))),
+            Err(error) => return Some(Err(error)),
+            Ok(None) if terminal => return None,
+            // Even connection keep-alives follow a current credential observation.
+            Ok(None) if tokio::time::Instant::now() >= keep_alive_at => return Some(Ok(None)),
+            Ok(None) => {}
         }
         tokio::select! {
             biased;
             _ = stop.cancelled() => return None,
-            _ = tokio::time::sleep(POLL) => (),
+            _ = tokio::time::sleep_until(keep_alive_at.min(tokio::time::Instant::now() + POLL)) => (),
         }
     }
-}
-
-fn last_event_index(snapshot: &ReplySnapshot) -> usize {
-    usize::from(snapshot.consumed)
-        + snapshot.reply.as_ref().map_or(0, |reply| {
-            reply.chunks().len() + usize::from(reply.terminal().is_some())
-        })
-}
-
-fn indexed_event(
-    alias: &str,
-    snapshot: &ReplySnapshot,
-    index: usize,
-) -> Option<(&'static str, Value)> {
-    if index == 0 {
-        return Some(("queued", json!({"dialogue_id": alias, "status":"queued"})));
-    }
-    if index == 1 && snapshot.consumed {
-        return Some((
-            "consumed",
-            json!({"dialogue_id":alias, "status":"consumed"}),
-        ));
-    }
-    let reply = snapshot.reply.as_ref()?;
-    let chunk_index = index.checked_sub(2)?;
-    if let Some(chunk) = reply.chunks().get(chunk_index) {
-        let mut value = chunk_json(chunk);
-        value["dialogue_id"] = json!(alias);
-        return Some(("chunk", value));
-    }
-    if chunk_index != reply.chunks().len() {
-        return None;
-    }
-    let (status, reason) = status_reason(snapshot);
-    reply.terminal().map(|_| ("done", json!({
-        "dialogue_id": alias, "status": status, "reason": reason,
-        "total_chunks": reply.chunks().len(), "settled_turn": reply.binding().turn().number(),
-    })))
 }
 
 fn status_reason(snapshot: &ReplySnapshot) -> (&'static str, Option<&'static str>) {
@@ -240,21 +194,4 @@ fn status_reason(snapshot: &ReplySnapshot) -> (&'static str, Option<&'static str
         None if snapshot.consumed => ("consumed", None),
         None => ("queued", None),
     }
-}
-
-fn chunk_json(chunk: &microcrab_session::state::communication::reply::DialogueReplyChunk) -> Value {
-    json!({"index":chunk.index(), "message":chunk.message(), "is_final":chunk.is_final(), "at_ms":chunk.at_ms()})
-}
-
-fn json_snapshot(alias: &str, snapshot: ReplySnapshot) -> Value {
-    let (status, reason) = status_reason(&snapshot);
-    let reply = snapshot.reply.as_ref();
-    let chunks = reply.map_or(&[][..], |record| record.chunks());
-    json!({
-        "dialogue_id":alias, "speaker_identity":snapshot.speaker_identity, "status":status,
-        "settled_turn":reply.filter(|record| record.terminal().is_some()).map(|record| record.binding().turn().number()),
-        "chunks":chunks.iter().map(chunk_json).collect::<Vec<_>>(),
-        "aggregated_reply":(!chunks.is_empty()).then(|| chunks.iter().map(|chunk| chunk.message()).collect::<Vec<_>>().join("\n\n")),
-        "reason":reason,
-    })
 }

@@ -10,7 +10,7 @@ fn scope() -> BindingScope {
 }
 async fn pair(bridge: &Bridge, token: String) -> (String, String) {
     match bridge
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             directory: None,
             expected_host_id: None,
             expected_workspace_id: None,
@@ -22,7 +22,7 @@ async fn pair(bridge: &Bridge, token: String) -> (String, String) {
         .await
         .expect("valid pair")
     {
-        WireFrame::Hello {
+        HostFrame::Hello {
             credential,
             lease_generation,
             ..
@@ -55,7 +55,7 @@ async fn one_controller_and_project_scope_are_fenced() {
     let (credential, first) = pair(&bridge, token.clone()).await;
     assert!(
         bridge
-            .authenticate(WireFrame::Pair {
+            .authenticate(HostFrame::Pair {
                 directory: None,
                 expected_host_id: None,
                 expected_workspace_id: None,
@@ -68,7 +68,7 @@ async fn one_controller_and_project_scope_are_fenced() {
             .is_err()
     );
     let second = bridge
-        .authenticate(WireFrame::Resume {
+        .authenticate(HostFrame::Resume {
             directory: None,
             expected_host_id: None,
             expected_workspace_id: None,
@@ -80,11 +80,11 @@ async fn one_controller_and_project_scope_are_fenced() {
         .await
         .expect("resume");
     assert!(bridge.check_lease(&first).await.is_err());
-    assert!(matches!(second, WireFrame::Hello { .. }));
+    assert!(matches!(second, HostFrame::Hello { .. }));
     let other = BindingScope::project("backend".into(), "binding".into(), "other".into());
     assert!(
         bridge
-            .authenticate(WireFrame::Resume {
+            .authenticate(HostFrame::Resume {
                 directory: None,
                 expected_host_id: None,
                 expected_workspace_id: None,
@@ -160,7 +160,7 @@ async fn expired_capabilities_and_restarted_binding_remain_scoped() {
     bridge.authority.lock().await.credential_deadline = Instant::now();
     assert!(
         bridge
-            .authenticate(WireFrame::Resume {
+            .authenticate(HostFrame::Resume {
                 directory: None,
                 expected_host_id: None,
                 expected_workspace_id: None,
@@ -186,7 +186,7 @@ async fn expired_capabilities_and_restarted_binding_remain_scoped() {
     );
     let other = BindingScope::project("other-backend".into(), "binding".into(), "project".into());
     let hello = restarted
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             directory: None,
             expected_host_id: Some(identity.host_id),
             expected_workspace_id: Some(identity.workspace_id),
@@ -197,7 +197,7 @@ async fn expired_capabilities_and_restarted_binding_remain_scoped() {
         })
         .await
         .expect("fresh pairing permits another backend registration");
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         lease_generation, ..
     } = hello
     else {
@@ -217,7 +217,7 @@ async fn pairing_requires_the_exact_token_and_consumes_only_generated_tokens() {
         let (bridge, token) =
             Bridge::open_with_options(dir.path(), true, custom_token.clone()).unwrap();
         let token = token.unwrap();
-        let request = |token| WireFrame::Pair {
+        let request = |token| HostFrame::Pair {
             directory: None,
             expected_host_id: None,
             expected_workspace_id: None,
@@ -340,7 +340,7 @@ async fn selected_cache_point_is_chunked_and_never_scans_unrelated_files() {
     let mut payload = Vec::new();
     let count = chunks.len();
     for (index, frame) in chunks.into_iter().enumerate() {
-        let WireFrame::TransferChunk {
+        let HostFrame::TransferChunk {
             transfer_id,
             sequence,
             data,
@@ -434,9 +434,9 @@ async fn selected_reads_remain_live_while_mutation_admission_and_transfer_are_bu
     assert_eq!(result.unwrap(), json!("chosen"));
 }
 
-fn selected_pair(directory: Option<String>, project: &str) -> WireFrame {
+fn selected_pair(directory: Option<String>, project: &str) -> HostFrame {
     let selected = BindingScope::project("backend".into(), "binding".into(), project.into());
-    WireFrame::Pair {
+    HostFrame::Pair {
         token: String::new(),
         scope: selected,
         directory,
@@ -463,7 +463,7 @@ async fn device_service_scopes_two_directories_and_restart_identity() {
         .authenticate(selected_pair(Some(b.to_string_lossy().into()), "b"))
         .await
         .unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         descriptor: da,
         lease_generation: ga,
         ..
@@ -471,7 +471,7 @@ async fn device_service_scopes_two_directories_and_restart_identity() {
     else {
         panic!("hello")
     };
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         descriptor: db,
         lease_generation: gb,
         ..
@@ -553,7 +553,7 @@ async fn directory_escape_and_wrong_workspace_pin_create_no_private_state() {
     assert!(!outside.path().join(".microcrab").exists());
     let child = allowed.path().join("child");
     std::fs::create_dir(&child).unwrap();
-    let WireFrame::Pair {
+    let HostFrame::Pair {
         token,
         scope,
         directory,
@@ -563,7 +563,7 @@ async fn directory_escape_and_wrong_workspace_pin_create_no_private_state() {
         unreachable!()
     };
     let denied = service
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             token,
             scope,
             directory,
@@ -617,8 +617,8 @@ async fn legacy_uuid_pin_is_readable_without_rewriting_identity() {
     std::fs::write(state.join("identity.json"), &bytes).unwrap();
     let (bridge, _) = Bridge::open_with_options(&root, false, None).unwrap();
     assert_ne!(bridge.descriptor.host_id, old.host_id);
-    let hello = bridge
-        .authenticate(WireFrame::Pair {
+    let error = bridge
+        .authenticate(HostFrame::Pair {
             token: String::new(),
             scope: scope(),
             directory: None,
@@ -628,12 +628,8 @@ async fn legacy_uuid_pin_is_readable_without_rewriting_identity() {
             expected_workspace_root: None,
         })
         .await
-        .unwrap();
-    let WireFrame::Hello { descriptor, .. } = hello else {
-        panic!("hello")
-    };
-    assert_eq!(descriptor.host_id, old.host_id);
-    assert_eq!(descriptor.workspace_id, old.workspace_id);
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BindingMismatch);
     assert_eq!(std::fs::read(state.join("identity.json")).unwrap(), bytes);
 }
 
@@ -648,7 +644,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
         "recreated-project".into(),
     );
     let wrong = bridge
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             token: "wrong".into(),
             scope: other.clone(),
             directory: None,
@@ -666,7 +662,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
         (None, Some("foreign-workspace".into())),
     ] {
         let denied = bridge
-            .authenticate(WireFrame::Pair {
+            .authenticate(HostFrame::Pair {
                 token: "fresh".into(),
                 scope: other.clone(),
                 directory: None,
@@ -682,7 +678,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
     }
     assert!(
         bridge
-            .authenticate(WireFrame::Resume {
+            .authenticate(HostFrame::Resume {
                 credential: credential.clone(),
                 scope: other.clone(),
                 directory: None,
@@ -695,7 +691,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
             .is_err()
     );
     let hello = bridge
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             token: "fresh".into(),
             scope: other.clone(),
             directory: None,
@@ -706,7 +702,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
         })
         .await
         .unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         credential: new_credential,
         lease_generation,
         ..
@@ -719,7 +715,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
     assert_eq!(bridge.check_lease(&lease_generation).await.unwrap(), other);
     assert!(
         bridge
-            .authenticate(WireFrame::Resume {
+            .authenticate(HostFrame::Resume {
                 credential,
                 scope: scope(),
                 directory: None,
@@ -1047,11 +1043,11 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     std::fs::write(state.join("binding-host.json"), &host_bytes).unwrap();
     let (bridge, token) = Bridge::open(&root).unwrap();
     let mut request = selected_pair(None, "recreated-project");
-    if let WireFrame::Pair { token: value, .. } = &mut request {
+    if let HostFrame::Pair { token: value, .. } = &mut request {
         *value = token;
     }
     let hello = bridge.authenticate(request).await.unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         descriptor,
         credential,
         lease_generation,
@@ -1073,7 +1069,7 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     );
     assert!(
         bridge
-            .authenticate(WireFrame::Resume {
+            .authenticate(HostFrame::Resume {
                 credential,
                 scope: scope(),
                 directory: None,
@@ -1087,19 +1083,37 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     );
     drop(bridge);
     let (bridge, token) = Bridge::open(&root).unwrap();
+    let expected_host = bridge.descriptor.host_id.clone();
+    assert!(matches!(
+        bridge
+            .authenticate(HostFrame::Pair {
+                token: token.clone(),
+                scope: scope(),
+                directory: None,
+                expected_host_id: Some(old.host_id.clone()),
+                expected_workspace_id: Some(old.workspace_id.clone()),
+                expected_descriptor_digest: None,
+                expected_workspace_root: None,
+            })
+            .await,
+        Err(WireError {
+            code: ErrorCode::BindingMismatch,
+            ..
+        })
+    ));
     let hello = bridge
-        .authenticate(WireFrame::Pair {
+        .authenticate(HostFrame::Pair {
             token,
             scope: scope(),
             directory: None,
-            expected_host_id: Some(old.host_id.clone()),
+            expected_host_id: Some(expected_host.clone()),
             expected_workspace_id: Some(old.workspace_id.clone()),
             expected_descriptor_digest: None,
             expected_workspace_root: None,
         })
         .await
         .unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         descriptor,
         credential,
         ..
@@ -1107,9 +1121,9 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     else {
         panic!("hello")
     };
-    assert_eq!(descriptor.host_id, old.host_id);
+    assert_eq!(descriptor.host_id, expected_host);
     let resumed = bridge
-        .authenticate(WireFrame::Resume {
+        .authenticate(HostFrame::Resume {
             credential,
             scope: scope(),
             directory: None,
@@ -1121,7 +1135,7 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
         .await
         .unwrap();
     assert!(
-        matches!(resumed, WireFrame::Hello { descriptor, .. } if descriptor.host_id == old.host_id)
+        matches!(resumed, HostFrame::Hello { descriptor, .. } if descriptor.host_id == expected_host)
     );
     assert_eq!(
         std::fs::read(state.join("identity.json")).unwrap(),
@@ -1142,7 +1156,7 @@ async fn initial_tokenless_resume_uses_only_in_memory_binding_scope() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, _) = Bridge::open_with_options(dir.path(), false, None).unwrap();
     let hello = bridge
-        .authenticate(WireFrame::Resume {
+        .authenticate(HostFrame::Resume {
             credential: "browser-capability".into(),
             scope: scope(),
             directory: None,
@@ -1153,7 +1167,7 @@ async fn initial_tokenless_resume_uses_only_in_memory_binding_scope() {
         })
         .await
         .unwrap();
-    assert!(matches!(hello, WireFrame::Hello { .. }));
+    assert!(matches!(hello, HostFrame::Hello { .. }));
     assert_eq!(
         bridge.authority.lock().await.bound_host_id.as_deref(),
         Some(bridge.descriptor.host_id.as_str())
@@ -1270,10 +1284,14 @@ async fn failed_receipt_publication_prevents_dispatch_and_poison_fences_followin
     let dir = tempfile::tempdir().unwrap();
     let (bridge, token) = Bridge::open(dir.path()).unwrap();
     let (_, lease) = pair(&bridge, token).await;
-    let index = bridge.state_dir.join("receipts/fence.index");
-    let previous = bridge.state_dir.join("receipts/previous.index");
-    std::fs::rename(&index, &previous).unwrap();
-    std::fs::create_dir(&index).unwrap();
+    let wal = bridge.state_dir.join("receipts/fence.wal");
+    let wal_len = std::fs::metadata(&wal).unwrap().len();
+    {
+        use std::io::Write;
+        let mut extra = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        extra.write_all(&[0xff]).unwrap();
+        extra.sync_all().unwrap();
+    }
     let request = HostRequest::Write(WriteRequest {
         path: "must-not-be-written".into(),
         content: "bytes".into(),
@@ -1306,8 +1324,10 @@ async fn failed_receipt_publication_prevents_dispatch_and_poison_fences_followin
     assert_eq!(refused.code, ErrorCode::OutcomeUnknown);
     assert!(!dir.path().join("must-not-be-written").exists());
     drop(bridge);
-    std::fs::remove_dir(&index).unwrap();
-    std::fs::rename(previous, index).unwrap();
+    let restored = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+    restored.set_len(wal_len).unwrap();
+    restored.sync_all().unwrap();
+    drop(restored);
     let (recovered, _) = Bridge::open(dir.path()).unwrap();
     let mut receipts = recovered.receipts.lock().await;
     assert!(matches!(

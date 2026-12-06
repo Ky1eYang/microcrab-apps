@@ -20,14 +20,16 @@ const DORMANT_NODE_BYTES: u64 = 16 * 1024 * 1024;
 /// the manifest's redo stack; it is filled lazily.
 pub(super) struct Dormant {
     session_id: String,
-    manifest: Option<Vec<u8>>,
+    manifest: Option<(Vec<u8>, Option<Vec<u8>>)>,
     recover: Option<microcrab_session::Recover>,
     history: Option<microcrab_storage::JournalCursor>,
+    travel_failure: Option<microcrab_session::runtime::journal::TravelFailureRecord>,
     model_selection: Option<microcrab_storage::ModelSelection>,
     request_head: Option<String>,
     measurement: Option<microcrab_session::context::ContextMeasurement>,
     messages: Vec<Value>,
     historical_heads: Vec<(u64, Option<String>)>,
+    page_error: Option<Value>,
     history_available: std::sync::OnceLock<microcrab_storage::history::HistoryAvailable>,
 }
 /// History page identity for a non-active Session, based on the published head.
@@ -51,6 +53,7 @@ impl Dormant {
             messages: self.messages.clone(),
             historical_heads: self.historical_heads.clone(),
             legacy_completions: Default::default(),
+            projection_error: self.page_error.clone(),
         }
     }
 }
@@ -69,7 +72,7 @@ impl Manager {
         record: &SessionRecord,
         params: &super::commands::Messages,
     ) -> Result<Value, WireError> {
-        let _journal_open = self.journal_open_gate(&record.id).lock_owned().await;
+        let journal_open = self.journal_open_gate(&record.id).lock_owned().await;
         let slot = self
             .registry
             .lock()
@@ -77,12 +80,28 @@ impl Manager {
             .get(&record.id)
             .cloned();
         if let Some(slot) = slot {
-            let active = slot.active.lock().await;
-            if let Some(managed) = active.as_ref() {
-                return view::live_message_page(managed, &record.id, params).await;
+            let active = slot.active.lock().await.clone();
+            if let Some(managed) = active {
+                // The expensive projection has its own lineage/Context witness.
+                // Do not hold the activation gate or Slot::active during its IO.
+                drop(journal_open);
+                let page = view::live_message_page(&managed, &record.id, params).await?;
+                let current = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&record.id)
+                    .cloned();
+                if current.is_none_or(|current| !Arc::ptr_eq(&slot, &current))
+                    || slot.active.lock().await.as_ref().is_none_or(|current| !Arc::ptr_eq(&managed, current))
+                {
+                    return Err(WireError::new("stale_history", "The Session runtime changed while reading history"));
+                }
+                return Ok(page);
             }
         }
-        let (display, lineage, epoch, head) = self.inspect_message_source(record).await?;
+        drop(journal_open);
+        let (display, lineage, epoch, head) = self.dormant_message_source(record, false).await?;
         let items = display.messages;
         let mut page = view::message_page(
             items.clone(),
@@ -114,6 +133,18 @@ impl Manager {
                 &mut page["history_view"],
             )
             .await;
+        let active = self.registry.lock().unwrap_or_else(|error| error.into_inner()).get(&record.id).cloned();
+        if let Some(slot) = active
+            && slot.active.lock().await.is_some()
+        {
+            return Err(WireError::new("stale_history", "The Session activated while reading history"));
+        }
+        let cursor = self.inspect_detached_cursor(&record.id).await.map_err(safe)?;
+        if lineage != detached_lineage(&self.instance, cursor.as_ref())
+            || !self.project_visible(record).await
+        {
+            return Err(WireError::new("stale_history", "The selected Session history changed while reading the page"));
+        }
         Ok(page)
     }
     pub(super) async fn inspect_message_source(
@@ -131,18 +162,19 @@ impl Manager {
             None => None,
         };
         if let Some(managed) = active.as_ref() {
-            let (messages, lineage, epoch) = view::coherent_messages(managed, &record.id)
+            let capture = view::coherent_messages(managed, &record.id)
                 .await
                 .map_err(safe)?;
-            let head = managed
-                .journal
-                .history_anchor()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .request_head
-                .clone();
-            return Ok((messages, lineage, epoch, head));
+            return Ok((capture.display, capture.journal.lineage, capture.epoch, capture.request_head));
         }
+        self.dormant_message_source(record, true).await
+    }
+
+    async fn dormant_message_source(
+        &self,
+        record: &SessionRecord,
+        annotate: bool,
+    ) -> Result<(view::DisplayMessages, String, u64, Option<String>), WireError> {
         let dormant = self.dormant(record, false).await.map_err(safe)?;
         let lineage = dormant.lineage(&self.instance);
         let epoch = dormant
@@ -150,9 +182,9 @@ impl Manager {
             .as_ref()
             .map_or(0, |recover| recover.state.epoch_id);
         let mut display = dormant.display();
-        display.legacy_completions = self
-            .annotate_detached_display(record, &mut display.messages)
-            .await;
+        if annotate {
+            display.legacy_completions = self.annotate_detached_display(record, &mut display.messages).await;
+        }
         let request_head = dormant.request_head.clone();
         let bridge = self.client_tools(&record.id).await.map_err(safe)?;
         view::link_client_results(&bridge, &record.id, &mut display.messages).await;
@@ -181,24 +213,67 @@ impl Manager {
             }
         }
     }
-    /// Published manifest bytes of a file journal; `None` (never cached) for
-    /// SQLite storage, a missing journal, or a linked manifest.
-    async fn dormant_manifest(&self, id: &str) -> Option<Vec<u8>> {
+    /// Published manifest and optional mutation-ledger bytes of a file journal;
+    /// `None` (never cached) for SQLite storage, a missing journal, or a linked file.
+    async fn dormant_manifest(&self, id: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         if !matches!(self.config.storage, Storage::File) {
             return None;
         }
-        let path = self
+        let journal = self
             .config
             .data_dir
             .join("sessions")
             .join(id)
-            .join("journal")
-            .join("manifest.json");
+            .join("journal");
+        let path = journal.join("manifest.json");
         let metadata = tokio::fs::symlink_metadata(&path).await.ok()?;
         if !metadata.is_file() || metadata.len() > 64 * 1024 {
             return None;
         }
-        tokio::fs::read(path).await.ok()
+        let manifest = tokio::fs::read(path).await.ok()?;
+        let ledger_witness = Self::mutation_ledger_witness(&journal).await?;
+        Some((manifest, ledger_witness))
+    }
+    /// Build an O(1) cache-invalidation witness across mutation-ledger.json and
+    /// mutation-ledger.wal using file metadata plus the WAL's trailing 64 bytes.
+    async fn mutation_ledger_witness(journal: &std::path::Path) -> Option<Option<Vec<u8>>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut witness = Vec::new();
+        let mut any = false;
+        for name in ["mutation-ledger.json", "mutation_ledger.wal"] {
+            let file_path = journal.join(name);
+            match tokio::fs::symlink_metadata(&file_path).await {
+                Ok(meta) => {
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    any = true;
+                    witness.extend_from_slice(&meta.len().to_le_bytes());
+                    let nanos = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0u128, |d| d.as_nanos());
+                    witness.extend_from_slice(&nanos.to_le_bytes());
+                    if name == "mutation-ledger.json" && meta.len() <= 64 * 1024 {
+                        witness.extend_from_slice(&tokio::fs::read(&file_path).await.ok()?);
+                    } else if let Ok(mut file) = tokio::fs::File::open(&file_path).await {
+                        let tail_start = meta.len().saturating_sub(64);
+                        if file.seek(std::io::SeekFrom::Start(tail_start)).await.is_ok() {
+                            let mut tail = Vec::new();
+                            let _ = file.read_to_end(&mut tail).await;
+                            witness.extend_from_slice(&tail);
+                        }
+                    }
+                    witness.push(0xff);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    witness.push(0x00);
+                }
+                Err(_) => return None,
+            }
+        }
+        Some(any.then_some(witness))
     }
     /// Drop a session's resident projection (deletion, privacy).
     pub(super) fn forget_dormant(&self, id: &str) {
@@ -242,6 +317,7 @@ impl Manager {
             Some(entry) if opened.is_some() && entry.manifest == opened => entry,
             _ => {
                 let history_cursor = journal.cursor().await;
+                let travel_failure = journal.travel_failure().await?;
                 let request_head = journal
                     .history_anchor()
                     .lock()
@@ -298,20 +374,24 @@ impl Manager {
                     manifest: if resident { opened } else { None },
                     recover,
                     history: history_cursor,
+                    travel_failure,
                     model_selection: journal.model_selection().await,
                     request_head,
                     measurement,
                     messages: display.messages,
                     historical_heads: display.historical_heads,
+                    page_error: display.projection_error,
                     history_available: std::sync::OnceLock::new(),
                 })
             }
         };
         if history && entry.history_available.get().is_none() {
-            let available = journal.history_available().await?;
-            let _ = entry.history_available.set(available);
+            let available = journal.history_available().await;
+            journal.close().await?;
+            let _ = entry.history_available.set(available?);
+        } else {
+            journal.close().await?;
         }
-        journal.close().await?;
         if entry.manifest.is_some() {
             let mut views = self
                 .dormant_views
@@ -363,7 +443,7 @@ impl Manager {
         self.inspect_view(record, false).await
     }
     /// With `lazy_history`, a dormant view reports `history_available: null`;
-    /// the attach path probes undo/redo (one full parent read each) after the
+    /// the attach path probes navigation metadata after the
     /// subscription is already answered.
     async fn inspect_view(
         &self,
@@ -405,7 +485,7 @@ impl Manager {
             self.config.data_dir.join("sessions").join(&record.id),
         );
         let (dormant, pin, conversation_pin, bridge, operations, display_revision) = tokio::try_join!(
-            async { self.dormant(record, !lazy_history).await.map_err(safe) },
+            async { Ok::<_, WireError>(self.dormant(record, !lazy_history).await) },
             async { self.pins.session(&record.id).await.map_err(safe) },
             async {
                 self.pins
@@ -428,6 +508,37 @@ impl Manager {
                     })
             },
         )?;
+        let dormant = match dormant {
+            Ok(dormant) => dormant,
+            Err(error) if lazy_history => {
+                let diagnostic = view::history_diagnostic(error, "recovery");
+                let status = if diagnostic["code"] == "history_format_unsupported" {
+                    "closed"
+                } else {
+                    "faulted"
+                };
+                let mut session = view::session(self, record, &self.config.provider.model, status);
+                session["accepts_user_input"] = json!(false);
+                let lineage = format!("unavailable:{}:{}", self.instance, record.id);
+                return Ok(view::complete_snapshot(json!({
+                    "session":session,
+                    "history":null,
+                    "history_available":null,
+                    "travel_failure":null,
+                    "history_recovery_error":diagnostic,
+                    "history_view":{"lineage":lineage,"epoch":0,"message_count":0,
+                        "start_cursor":0,"end_cursor":0,"turns":[]},
+                    "messages":[],
+                    "messages_truncated":false,
+                    "executions":null,
+                    "executions_omitted":true,
+                    "permission":{"config":record.permissions,"revision":0},
+                    "operations":[],
+                    "inbox":{"items":[],"active":false,"paused":false},
+                })));
+            }
+            Err(error) => return Err(safe(error)),
+        };
         let mut operations = operations;
         let recover = dormant.recover.as_ref();
         let history = dormant.history.clone();
@@ -440,7 +551,11 @@ impl Manager {
         let measurement = dormant.measurement.as_ref();
         let display = dormant.display();
         let mut messages = display.messages;
-        let legacy_completions = self.annotate_detached_display(record, &mut messages).await;
+        let legacy_completions = if lazy_history {
+            Default::default()
+        } else {
+            self.annotate_detached_display(record, &mut messages).await
+        };
         let mut session = view::session(
             self,
             record,
@@ -482,7 +597,7 @@ impl Manager {
         view::link_client_results(&bridge, &record.id, &mut messages).await;
         let selected_invocation_ids = view::selected_client_invocations(&messages);
         let compactions = view::compactions(marker.as_ref(), &messages);
-        let statistics = if let Some(measurement) = measurement {
+        let statistics = if !lazy_history && let Some(measurement) = measurement {
             super::statistics::Statistics::with_metadata(
                 &self.config,
                 &record.id,
@@ -582,11 +697,37 @@ impl Manager {
         let mut state = dormant_current_state(recover).map_err(safe)?;
         state["agent_init"] = json!(agent_init);
         state["agent_initialization_pending"] = json!(agent_initialization_pending);
-        view::bound_snapshot(
-            json!({"display":display,"inbox":{"items":[],"active":false,"paused":false},"statistics":statistics,"compactions":compactions,"history_available":history_available,"client_tools":client_tools,"session":session,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"history_view":history_view,"history":history,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":truncated,"state":state,"executions":executions,"host_connected":false}),
-        )
-        .map_err(safe)
+        Ok(view::complete_snapshot(
+            json!({"history_page_error":dormant.page_error,"display":display,"inbox":{"items":[],"active":false,"paused":false},"statistics":statistics,"compactions":compactions,"history_available":history_available,"travel_failure":dormant.travel_failure,"client_tools":client_tools,"session":session,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"history_view":history_view,"history":history,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":truncated,"state":state,"executions":executions,"host_connected":false}),
+        ))
     }
+    pub(super) async fn inspect_detached_cursor(&self, id: &str) -> Result<Option<microcrab_storage::JournalCursor>, Error> {
+        let cursor = match self.config.storage {
+            Storage::File => {
+                #[cfg(feature = "storage-file")]
+                {
+                    let directory = self.config.data_dir.join("sessions").join(id);
+                    if !tokio::fs::try_exists(&directory).await? { return Ok(None); }
+                    microcrab_storage::history::FileJournal::inspect_cursor(directory).await?
+                }
+                #[cfg(not(feature = "storage-file"))]
+                return Err(Error::config("File storage is not compiled"));
+            }
+            Storage::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    microcrab_storage::history::SqliteJournal::inspect_cursor(self.config.data_dir.join("storage.sqlite"), id.to_owned()).await?
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                return Err(Error::config("SQLite storage is not compiled"));
+            }
+        };
+        if cursor.as_ref().is_some_and(|cursor| cursor.session_id != id) {
+            return Err(Error::protocol("Journal cursor belongs to another Session"));
+        }
+        Ok(cursor)
+    }
+
     /// Inspect a selected head without opening or creating a journal. Callers
     /// hold journal-open admission and verify the checkpoint's Session identity.
     pub(super) async fn inspect_detached_head(
@@ -623,6 +764,39 @@ impl Manager {
         }
     }
 
+    pub(super) async fn inspect_last_travel(
+        &self,
+        id: &str,
+    ) -> Result<Option<microcrab_storage::history::TravelCommit>, Error> {
+        match self.config.storage {
+            Storage::File => {
+                #[cfg(feature = "storage-file")]
+                {
+                    let directory = self.config.data_dir.join("sessions").join(id);
+                    microcrab_storage::history::FileJournal::inspect_last_travel(
+                        directory,
+                        id.to_owned(),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "storage-file"))]
+                Err(Error::config("File storage is not compiled"))
+            }
+            Storage::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    microcrab_storage::history::SqliteJournal::inspect_last_travel(
+                        self.config.data_dir.join("storage.sqlite"),
+                        id.to_owned(),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                Err(Error::config("SQLite storage is not compiled"))
+            }
+        }
+    }
+
     /// Both callers retain journal-open admission until the returned Journal is
     /// closed. This helper must not be used by unguarded transport handlers.
     pub(super) async fn inspect_journal(
@@ -634,13 +808,14 @@ impl Manager {
                 #[cfg(feature = "storage-file")]
                 {
                     let directory = self.config.data_dir.join("sessions").join(&record.id);
-                    CreatorJournal::open(
+                    CreatorJournal::open_with_options(
                         directory
                             .to_str()
                             .ok_or_else(|| Error::config("storage path is not UTF8"))?,
                         record.id.clone(),
                         true,
                         true,
+                        microcrab_storage::history::JournalOptions { max_frame_bytes: self.config.max_frame_bytes },
                     )
                     .await
                 }
@@ -652,10 +827,11 @@ impl Manager {
             Storage::Sqlite => {
                 #[cfg(feature = "storage-sqlite")]
                 {
-                    CreatorJournal::open_sqlite(
+                    CreatorJournal::open_sqlite_with_options(
                         self.config.data_dir.join("storage.sqlite"),
                         record.id.clone(),
                         true,
+                        microcrab_storage::history::JournalOptions { max_frame_bytes: self.config.max_frame_bytes },
                     )
                     .await
                 }
@@ -717,14 +893,55 @@ impl Manager {
             // the published barrier directly. The existing transition publisher
             // is the sole background refresh owner and supplies later increments.
             let refresh_started = std::time::Instant::now();
-            let refresh = self.refresh(managed).await;
-            tracing::info!(event = "ws.attach.phase", path = "initial_refresh", gate_wait_ms,
-                refresh_ms = refresh_started.elapsed().as_millis() as u64, ok = refresh.is_ok(), "Prepared Session subscription");
+            let refresh = view::refresh_for_attach(
+                self.directory.as_ref(),
+                managed,
+                &self.config.provider.model,
+            )
+            .await;
+            tracing::info!(
+                event = "ws.attach.phase",
+                path = "initial_refresh",
+                gate_wait_ms,
+                refresh_ms = refresh_started.elapsed().as_millis() as u64,
+                ok = refresh.is_ok(),
+                "Prepared Session subscription"
+            );
             refresh.map_err(super::safe)?;
-            return Ok(managed.hub.subscribe());
+            let subscription = managed.hub.subscribe();
+            let history_pending = subscription.snapshot["history_available"].is_null();
+            if let Some(manager) = self.self_ref.upgrade() {
+                let managed = managed.clone();
+                let expected = subscription.snapshot["history"].clone();
+                let lineage = view_lineage(&subscription.snapshot);
+                let _ = self.track(async move {
+                    let before = managed.journal.display_witness().await;
+                    if lineage.as_deref() != Some(before.lineage.as_str())
+                        || serde_json::to_value(&before.cursor).ok().as_ref() != Some(&expected)
+                    {
+                        return;
+                    }
+                    if history_pending {
+                        let result = managed.journal.history_available().await;
+                        let travel_failure = managed.journal.travel_failure().await;
+                        if managed.journal.display_witness().await == before {
+                            managed.hub.patch_history(
+                                &expected,
+                                lineage.as_deref(),
+                                view::history_fields(result, travel_failure),
+                            );
+                        }
+                    }
+                    if let Err(error) = manager.refresh(&managed).await {
+                        tracing::debug!(reason = %error.diagnostic_reason(), "deferred active Session projection unavailable");
+                    }
+                });
+            }
+            return Ok(subscription);
         }
         let snapshot = self.inspect_view(record, true).await?;
-        let deferred = snapshot["history_available"].is_null();
+        let deferred = snapshot["history_recovery_error"].is_null()
+            && (snapshot["history_available"].is_null() || snapshot["statistics"].is_null());
         let (hub, subscription) = {
             let mut hubs = self
                 .read_hubs
@@ -742,9 +959,7 @@ impl Manager {
                 None => false,
             });
             let existing = hubs.get(&record.id).and_then(std::sync::Weak::upgrade);
-            if existing.is_none() && hubs.len() >= self.config.max_active_sessions {
-                return Err(WireError::new("capacity", "Observation capacity reached"));
-            }
+            let _ = &self.config.max_active_sessions;
             let hub = existing.unwrap_or_else(|| Arc::new(Hub::new()));
             hubs.insert(record.id.clone(), Arc::downgrade(&hub));
             hub.replace(snapshot);
@@ -753,16 +968,30 @@ impl Manager {
             (hub, subscription)
         };
         if deferred && let Some(manager) = self.self_ref.upgrade() {
-            self.probe_history(manager, record.clone(), hub);
+            self.probe_history(
+                manager,
+                record.clone(),
+                hub,
+                subscription.snapshot["history"].clone(),
+                view_lineage(&subscription.snapshot),
+            );
         }
         Ok(subscription)
     }
-    /// Undo/redo availability costs one full parent read per direction, so a
+    /// Undo/redo availability can traverse several headers, so a
     /// dormant attach answers first and publishes it as a `session.meta` patch.
     /// The probe re-enters journal-open admission, so it is ordered against
     /// activation, archive and deletion; a hub that is no longer the session's
     /// read hub (activated or retired meanwhile) is left untouched.
-    fn probe_history(&self, manager: Arc<Manager>, record: SessionRecord, hub: Arc<Hub>) {
+    fn probe_history(
+        &self,
+        manager: Arc<Manager>,
+        record: SessionRecord,
+        hub: Arc<Hub>,
+        expected: Value,
+        lineage: Option<String>,
+    ) {
+        let hub = Arc::downgrade(&hub);
         let _ = self.track(async move {
             let _journal_open = manager.journal_open_gate(&record.id).lock_owned().await;
             let current = manager
@@ -770,28 +999,68 @@ impl Manager {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&record.id)
-                .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|current| Arc::ptr_eq(&current, &hub));
+                .is_some_and(|current| current.ptr_eq(&hub) && current.strong_count() > 0);
             if !current {
                 return;
             }
-            let available = manager.dormant(&record, true).await.and_then(|dormant| {
-                dormant
-                    .history_available
-                    .get()
-                    .copied()
-                    .ok_or_else(|| Error::protocol("history availability is unresolved"))
-            });
-            match available {
-                Ok(available) => {
-                    let mut fields = serde_json::Map::new();
-                    fields.insert("history_available".into(), json!(available));
-                    hub.patch(fields);
+            let dormant = match manager.dormant(&record, true).await {
+                Ok(dormant) => dormant,
+                Err(error) => {
+                    if let Some(hub) = hub.upgrade() {
+                        hub.patch_history(
+                            &expected,
+                            lineage.as_deref(),
+                            view::history_fields(Err(error), Ok(None)),
+                        );
+                    }
+                    return;
                 }
-                Err(error) => tracing::debug!(reason=%error.diagnostic_reason(), "deferred history availability failed"),
+            };
+            if lineage.as_deref() != Some(dormant.lineage(&manager.instance).as_str())
+                || serde_json::to_value(&dormant.history).ok().as_ref() != Some(&expected)
+            {
+                return;
+            }
+            if let Some(available) = dormant.history_available.get().copied()
+                && let Some(hub) = hub.upgrade()
+            {
+                hub.patch_history(
+                    &expected,
+                    lineage.as_deref(),
+                    view::history_fields(Ok(available), Ok(dormant.travel_failure.clone())),
+                );
+            }
+            drop(_journal_open);
+            let Some(measurement) = dormant.measurement.as_ref() else { return; };
+            let optional = async {
+                let operations = manager.directory.list_operations(&record.owner, &record.id).await?;
+                super::statistics::Statistics::with_metadata(
+                    &manager.config, &record.id, manager.model_metadata.clone(),
+                ).scoped(&record.owner).detached(
+                    &record, measurement, dormant.request_head.clone(), &operations,
+                    dormant.model_selection.as_ref(),
+                ).await
+            }.await;
+            let mut fields = serde_json::Map::new();
+            match optional {
+                Ok(statistics) => { fields.insert("statistics".to_string(), statistics); }
+                Err(error) => {
+                    tracing::debug!(reason = %error.diagnostic_reason(), "deferred detached Session statistics unavailable");
+                    fields.insert("statistics_error".to_string(), json!({"code":"history_statistics_unavailable","stage":"statistics"}));
+                }
+            }
+            let still_current = manager.read_hubs.lock().unwrap_or_else(|error| error.into_inner())
+                .get(&record.id)
+                .is_some_and(|published| published.ptr_eq(&hub));
+            if still_current && let Some(hub) = hub.upgrade() {
+                hub.patch_history(&expected, lineage.as_deref(), fields);
             }
         });
     }
+}
+
+fn view_lineage(snapshot: &Value) -> Option<String> {
+    super::publication::lineage(snapshot).map(str::to_owned)
 }
 
 /// A dormant Session has no live resource producer. Reuse execution recovery's

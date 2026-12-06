@@ -84,6 +84,7 @@ async fn init_retry_requires_owner_and_never_replays_an_admitted_receipt() {
         generation: 1,
         attempt: 1,
         cache_points: vec![],
+        excluded_tools: vec![],
         status: AgentInitStatus::Failed {
             failure: ToolFailure::failed(
                 "workspace_denied",
@@ -141,6 +142,7 @@ async fn cold_failure(pending_empty: bool) {
             generation: 1,
             attempt: 1,
             cache_points: vec![],
+            excluded_tools: vec![],
             status: AgentInitStatus::Failed {
                 failure: ToolFailure::failed(
                     "init_denied",

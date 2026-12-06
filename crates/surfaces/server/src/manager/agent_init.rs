@@ -1,7 +1,7 @@
 //! Explicit owner-admitted Agent initialization retry. Durable receipts fence HTTP
 //! retries before effects; blocked Sessions remain inspectable without resetting
 //! failed/unknown attempts during ordinary open or turn submission.
-use super::{Manager, commands, now, safe, view};
+use super::{Manager, commands, now, safe};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{
     Session,
@@ -10,7 +10,27 @@ use microcrab_session::{
 use microcrab_storage::{OperationRecord, RECORD_VERSION, SessionRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
+
+pub(super) async fn start(
+    session: &Session,
+    phase: &'static str,
+) -> Result<(), microcrab_session::Error> {
+    let started = Instant::now();
+    let result = session.start().await;
+    tracing::info!(
+        event = "session.start.finished",
+        phase,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        success = result.is_ok(),
+        "Session startup finished"
+    );
+    result
+}
+
 /// Slot owns initialization admission. Dropping a command never authorizes
 /// replay: Session's already-durable Intent/Failed evidence remains authoritative.
 pub(super) struct Admission(Arc<super::Slot>);
@@ -106,9 +126,9 @@ pub(super) async fn open_deferred(
         return Ok(None);
     }
     if record.archived
-        || managed.closing.load(Ordering::Acquire)
-        || managed.faulted.load(Ordering::Acquire)
-        || managed.suspended.load(Ordering::Acquire)
+        || managed.flags.closing.load(Ordering::Acquire)
+        || managed.flags.faulted.load(Ordering::Acquire)
+        || managed.flags.suspended.load(Ordering::Acquire)
     {
         return Err(WireError::new(
             "closed",
@@ -146,7 +166,7 @@ pub(super) async fn open_deferred(
     let admission = Admission::acquire(slot.clone())?;
     slot.initialization_deferred.store(false, Ordering::Release);
     drop(command);
-    let result = managed.session.start().await;
+    let result = start(&managed.session, "deferred_open").await;
     drop(admission);
     match result {
         Ok(()) => Ok(Some(managed)),
@@ -247,7 +267,7 @@ pub(super) async fn retry(
     if receipt(manager, owner, &record, &params, &digest).await? {
         return manager.inspect(&record).await;
     }
-    let managed = manager.activate(record, true, None, true).await?;
+    let managed = Box::pin(manager.activate(record, true, None, true)).await?;
     let _command = managed.commands.lock().await;
     let record = managed.record.lock().await.clone();
     if receipt(manager, owner, &record, &params, &digest).await? {
@@ -257,9 +277,9 @@ pub(super) async fn retry(
         return manager.inspect(&record).await;
     }
     if record.archived
-        || managed.closing.load(Ordering::Acquire)
-        || managed.faulted.load(Ordering::Acquire)
-        || managed.suspended.load(Ordering::Acquire)
+        || managed.flags.closing.load(Ordering::Acquire)
+        || managed.flags.faulted.load(Ordering::Acquire)
+        || managed.flags.suspended.load(Ordering::Acquire)
     {
         return Err(WireError::new(
             "closed",
@@ -315,9 +335,7 @@ pub(super) async fn retry(
     let operation_owner = ReceiptOwner(managed.hub.clone());
     drop(_command);
     let result = async {
-        managed
-            .session
-            .retry_agent_init()
+        Box::pin(managed.session.retry_agent_init())
             .await
             .map_err(|error| failure(&managed.session).unwrap_or_else(|| safe(error)))?;
         if let Some(error) = failure(&managed.session) {
@@ -349,7 +367,7 @@ pub(super) async fn retry(
     drop(initialization);
     let snapshot = manager.refresh(&managed).await.map_err(safe)?;
     result?;
-    view::bound_snapshot(snapshot).map_err(safe)
+    Ok(snapshot)
 }
 
 #[cfg(test)]

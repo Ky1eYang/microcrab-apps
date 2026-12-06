@@ -8,6 +8,8 @@ pub mod manager;
 mod noop;
 pub(crate) mod project;
 mod route;
+pub(crate) mod wal;
+pub(crate) mod wire_error;
 
 use axum::Router;
 use std::sync::Arc;
@@ -44,8 +46,10 @@ async fn assemble_application(
     host: Option<Arc<dyn microcrab_host_api::Host>>,
     address: Option<std::net::SocketAddr>,
 ) -> Result<(Router, Arc<Application>), Box<dyn std::error::Error>> {
+    config.validate_frame_bytes()?;
     let deployment = deployment::DeploymentGuard::acquire(&config.data_dir, &config.startup_dir)?;
     let authentication = auth::Auth::for_listener(config.auth.clone(), address).await?;
+    authentication.load_browser_sessions(&config.data_dir)?;
     let manager = manager::Manager::for_application(config.clone(), host, deployment).await?;
     #[cfg(not(test))]
     manager.start_model_metadata();

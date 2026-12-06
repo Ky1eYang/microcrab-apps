@@ -1,16 +1,36 @@
 //! Bounded per-session durable file, shared by every Journal storage mode.
 //! Replacement is written and synced before rename; memory advances only after
 //! commit, so a persistence failure never acknowledges an unrecorded result.
-use super::model::{Catalog, Durable, MAX_STORE_BYTES, bounded, identifier, invalid};
+use super::model::{CallRecord, Catalog, Durable, SecretOperation, identifier, invalid};
 use microcrab_session::Error;
+use serde::{Deserialize, Serialize};
 use std::{
-    fs::OpenOptions,
-    io::{Read, Write},
+    collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum ClientToolWalEntry {
+    Catalogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        configured: Option<Catalog>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged: Option<Catalog>,
+        catalogs: Vec<Catalog>,
+    },
+    Calls(Vec<CallRecord>),
+    SecretOp(SecretOperation),
+    Batch {
+        calls: Vec<CallRecord>,
+        secret_ops: Vec<SecretOperation>,
+    },
+}
+
+#[derive(Clone)]
 pub(super) struct Store {
     path: PathBuf,
+    wal_path: PathBuf,
 }
 impl Store {
     pub fn open(root: &Path, session_id: &str) -> Result<(Self, Durable), Error> {
@@ -22,40 +42,92 @@ impl Store {
         std::fs::create_dir_all(&directory)?;
         let store = Self {
             path: directory.join("client_tools.json"),
+            wal_path: directory.join("client_tools.wal"),
         };
         reject_symlink(&store.path)?;
-        let durable = match std::fs::File::open(&store.path) {
-            Ok(file) => {
+        let mut durable = match std::fs::File::open(&store.path) {
+            Ok(mut file) => {
                 let mut bytes = Vec::new();
-                file.take(MAX_STORE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_STORE_BYTES {
-                    return Err(invalid("client tool store exceeds size limit"));
-                }
+                file.read_to_end(&mut bytes)?;
                 decode(&bytes)?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Durable::default(),
             Err(error) => return Err(error.into()),
         };
+        let frames: Vec<ClientToolWalEntry> = crate::wal::read_frames(&store.wal_path)?;
+        if !frames.is_empty() {
+            let mut call_idx: HashMap<String, usize> = durable
+                .calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.invocation_id.clone(), i))
+                .collect();
+            let mut op_idx: HashMap<String, usize> = durable
+                .secret_operations
+                .iter()
+                .enumerate()
+                .map(|(i, o)| (o.operation_id.clone(), i))
+                .collect();
+            let mut apply_calls = |calls: Vec<CallRecord>| {
+                for call in calls {
+                    if let Some(&idx) = call_idx.get(&call.invocation_id) {
+                        durable.calls[idx] = call;
+                    } else {
+                        let idx = durable.calls.len();
+                        call_idx.insert(call.invocation_id.clone(), idx);
+                        durable.calls.push(call);
+                    }
+                }
+            };
+            let mut apply_op = |op: SecretOperation| {
+                if let Some(&idx) = op_idx.get(&op.operation_id) {
+                    durable.secret_operations[idx] = op;
+                } else {
+                    let idx = durable.secret_operations.len();
+                    op_idx.insert(op.operation_id.clone(), idx);
+                    durable.secret_operations.push(op);
+                }
+            };
+            for frame in frames {
+                match frame {
+                    ClientToolWalEntry::Catalogs {
+                        configured,
+                        staged,
+                        catalogs,
+                    } => {
+                        durable.configured = configured;
+                        durable.staged = staged;
+                        durable.catalogs = catalogs;
+                    }
+                    ClientToolWalEntry::Calls(calls) => apply_calls(calls),
+                    ClientToolWalEntry::SecretOp(op) => apply_op(op),
+                    ClientToolWalEntry::Batch { calls, secret_ops } => {
+                        apply_calls(calls);
+                        for op in secret_ops {
+                            apply_op(op);
+                        }
+                    }
+                }
+            }
+        }
         Ok((store, durable))
     }
-    pub fn commit(&self, durable: &Durable) -> Result<(), Error> {
-        let bytes = bounded(durable, MAX_STORE_BYTES)?;
-        // A fixed temporary name is safe: one bridge is owned by one Manager
-        // per session, and its state mutex serializes every transaction.
-        let temporary = self.path.with_extension("json.tmp");
+    pub fn commit_entry(&self, entry: &ClientToolWalEntry) -> Result<(), Error> {
         reject_symlink(&self.path)?;
-        reject_symlink(&temporary)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &self.path)?;
+        if self.path.is_dir() {
+            return Err(invalid("client tool store path cannot be a directory"));
+        }
+        if !self.path.try_exists()? {
+            microcrab_app_bootstrap::fs::write_atomic(&self.path, b"{\"catalogs\":[],\"calls\":[]}")?;
+        }
+        crate::wal::append_frame(&self.wal_path, entry)?;
         Ok(())
+    }
+    pub async fn commit_entry_async(&self, entry: ClientToolWalEntry) -> Result<(), Error> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.commit_entry(&entry))
+            .await
+            .map_err(|_| invalid("client tool store worker failed"))?
     }
 }
 
@@ -103,7 +175,7 @@ fn decode_catalog(value: &serde_json::Value, location: &str) -> Result<(), Error
 
 pub(super) fn reject_symlink(path: &Path) -> Result<(), Error> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(invalid(
+        Ok(metadata) if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata) => Err(invalid(
             "client tool storage paths cannot be symbolic links",
         )),
         Ok(_) => Ok(()),

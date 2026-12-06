@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SPEAKERS: usize = 128;
-const MAX_LAYERS: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -177,8 +176,10 @@ pub(super) struct Configuration {
     pub(super) sessions: BTreeMap<String, SessionLayer>,
     #[serde(default)]
     pub(super) operations: BTreeMap<String, Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_operation: Option<(String, Operation)>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Operation {
     pub(super) project_id: Option<String>,
@@ -267,6 +268,14 @@ impl Configuration {
             .retain(|_, row| row.project_id.as_deref() != Some(project));
         self.operations
             .retain(|_, row| row.project_id.as_deref() != Some(project));
+        if self
+            .last_operation
+            .as_ref()
+            .is_some_and(|(_, op)| op.project_id.as_deref() == Some(project))
+        {
+            self.last_operation = None;
+            changed = true;
+        }
         changed || count != self.sessions.len() + self.operations.len()
     }
 
@@ -539,12 +548,82 @@ impl Configuration {
         Ok(Some((SpeakerCredential { identity, witness }, true)))
     }
 
-    pub(super) fn validate(&self) -> Result<(), WireError> {
-        if self.projects.len() + self.sessions.len() > MAX_LAYERS {
-            return Err(invalid(
-                "External speaker resource exceeds 4096 configuration layers",
-            ));
+    /// Validate only the edited project/session layer and check its keys/witnesses.
+    pub(super) fn validate_scope(
+        &self,
+        project: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(), WireError> {
+        let target_layer = self.layer(project, session);
+        let mut target_fingerprints = BTreeSet::new();
+        let mut target_witnesses = BTreeSet::new();
+        if let Some(layer) = target_layer {
+            if layer.0.len() > MAX_SPEAKERS {
+                return Err(invalid("External speaker layer exceeds 128 identities"));
+            }
+            for (identity, binding) in &layer.0 {
+                validate_identity(identity)?;
+                if let Binding::Set { key, witness } = binding {
+                    if let Some(witness) = witness
+                        && !target_witnesses.insert(witness)
+                    {
+                        return Err(inconsistent_witnesses());
+                    }
+                    SecretKey::custom(key.0.clone())?;
+                    if !target_fingerprints.insert(key.fingerprint()) {
+                        return Err(invalid(
+                            "Duplicate external speaker key origin; inherit the project binding instead",
+                        ));
+                    }
+                }
+            }
         }
+        if !target_fingerprints.is_empty() || !target_witnesses.is_empty() {
+            for (proj_id, layer) in &self.projects {
+                if session.is_none() && project == Some(proj_id.as_str()) {
+                    continue;
+                }
+                for binding in layer.0.values() {
+                    if let Binding::Set { key, witness } = binding {
+                        if witness.as_ref().is_some_and(|w| target_witnesses.contains(w)) {
+                            return Err(inconsistent_witnesses());
+                        }
+                        if target_fingerprints.contains(&key.fingerprint()) {
+                            return Err(invalid(
+                                "Duplicate external speaker key origin; inherit the project binding instead",
+                            ));
+                        }
+                    }
+                }
+            }
+            for (sess_id, local) in &self.sessions {
+                if session == Some(sess_id.as_str()) {
+                    continue;
+                }
+                for witness in local.inherited_rebinds.values() {
+                    if target_witnesses.contains(witness) {
+                        return Err(inconsistent_witnesses());
+                    }
+                }
+                for binding in local.speakers.0.values() {
+                    if let Binding::Set { key, witness } = binding {
+                        if witness.as_ref().is_some_and(|w| target_witnesses.contains(w)) {
+                            return Err(inconsistent_witnesses());
+                        }
+                        if target_fingerprints.contains(&key.fingerprint()) {
+                            return Err(invalid(
+                                "Duplicate external speaker key origin; inherit the project binding instead",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.effective(project, session)?;
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<(), WireError> {
         // A project key may be inherited by many Sessions, but each stored key has one origin.
         // This prevents a Session custom key from becoming a cross-Session credential.
         let mut origins = BTreeSet::new();
@@ -574,9 +653,6 @@ impl Configuration {
                 }
             }
         }
-        for project in self.projects.keys() {
-            self.effective(Some(project), None)?;
-        }
         for (session, local) in &self.sessions {
             let project = local
                 .project_id
@@ -601,7 +677,7 @@ impl Configuration {
                     ));
                 }
             }
-            self.effective(local.project_id.as_deref(), Some(session))?;
+            let _ = session;
         }
         Ok(())
     }

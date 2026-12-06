@@ -33,6 +33,7 @@ fn input(value: Value) -> SessionInput {
 fn plugin_definition() -> super::super::ClientToolDefinition {
     super::super::ClientToolDefinition {
         definition: ToolDefinition {
+            attachment_types: Vec::new(),
             name: PLUGIN_TOOL.into(),
             description: "Fixture browser plugin".into(),
             parameters: json!({"type":"object"}),

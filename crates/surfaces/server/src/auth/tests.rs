@@ -43,33 +43,18 @@ async fn development_selection_is_rejected_and_auth_router_has_no_mock_endpoints
 }
 
 #[test]
-fn application_session_lifetime_is_bounded_and_explicit_values_remain_authoritative() {
-    let default_config = config();
-    assert_eq!(default_config.session_ttl_seconds, 12 * 3600);
-    for lifetime in [1, 3600, 12 * 3600, 7 * 24 * 3600] {
-        let mut selected = default_config.clone();
-        selected.session_ttl_seconds = lifetime;
-        let auth = Auth::new(selected).unwrap();
-        let token = auth.issue("alice".into(), "Alice".into()).unwrap();
-        let claims: Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token.split('.').nth(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
-            lifetime
-        );
-        if lifetime > 1 {
-            assert!(auth.authenticate(&headers(&token)).is_ok());
-        }
-    }
-    for lifetime in [0, 7 * 24 * 3600 + 1] {
-        let mut invalid = default_config.clone();
-        invalid.session_ttl_seconds = lifetime;
-        assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
-    }
+fn application_login_has_no_fixed_expiry() {
+    let mut selected = config();
+    selected._legacy_session_ttl_seconds = Some(900);
+    let auth = Auth::new(selected.clone()).unwrap();
+    let issued = auth.issue("alice".into(), "Alice".into()).unwrap();
+    let mut claims: Value = jwt::payload(&issued).unwrap();
+    assert!(claims.get("exp").is_none());
+    let before_old_expiry = now().unwrap() - 3600;
+    claims["iat"] = json!(before_old_expiry);
+    claims["nbf"] = json!(before_old_expiry);
+    let token = jwt::sign_hs256(&claims, selected.jwt_secret.as_bytes()).unwrap();
+    assert!(auth.authenticate(&headers(&token)).is_ok());
 }
 
 fn headers(token: &str) -> HeaderMap {
@@ -133,7 +118,7 @@ fn signed_but_invalid_claims_and_algorithms_are_not_accepted() {
         let token = jwt::sign_hs256(&claims, config.jwt_secret.as_bytes()).unwrap();
         result_is_unauthorized(auth.authenticate(&headers(&token)));
     }
-    for field in ["exp", "nbf", "iat", "iss", "aud", "sub"] {
+    for field in ["nbf", "iat", "iss", "aud", "sub"] {
         let mut missing = body.clone();
         missing.as_object_mut().unwrap().remove(field);
         let token = jwt::sign_hs256(&missing, config.jwt_secret.as_bytes()).unwrap();
@@ -147,9 +132,11 @@ fn signed_but_invalid_claims_and_algorithms_are_not_accepted() {
     result_is_unauthorized(auth.authenticate(&headers(&wrong_key)));
 }
 #[test]
-fn logout_revocation_affects_existing_principals_and_restart_requires_login() {
+fn logout_revocation_affects_existing_principals_and_survives_restart() {
+    let data = tempfile::tempdir().unwrap();
     let config = config();
     let auth = Auth::new(config.clone()).unwrap();
+    auth.load_browser_sessions(data.path()).unwrap();
     let token = auth.issue("alice".into(), "Alice".into()).unwrap();
     let principal = auth.authenticate(&headers(&token)).unwrap();
     let other = auth.issue("bob".into(), "Bob".into()).unwrap();
@@ -158,11 +145,42 @@ fn logout_revocation_affects_existing_principals_and_restart_requires_login() {
     result_is_unauthorized(auth.check_active(&principal));
     assert!(auth.authenticate(&headers(&other)).is_ok());
     let restarted = Auth::new(config).unwrap();
+    restarted.load_browser_sessions(data.path()).unwrap();
     result_is_unauthorized(restarted.authenticate(&headers(&token)));
-    result_is_unauthorized(restarted.authenticate(&headers(&other)));
+    assert!(restarted.authenticate(&headers(&other)).is_ok());
     let mut expired = principal;
     expired.expires_at = 0;
     result_is_unauthorized(auth.check_active(&expired));
+}
+#[test]
+fn browser_sessions_cross_4096_and_4mib() {
+    let data = tempfile::tempdir().unwrap();
+    // Seed legacy JSON past 4,096 hints and >4 MiB, then append new WAL revocations.
+    let ids: Vec<String> = (0..115_000)
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect();
+    let legacy_bytes = serde_json::to_vec(&ids).unwrap();
+    assert!(legacy_bytes.len() > 4 * 1024 * 1024);
+    std::fs::write(data.path().join("browser-sessions.json"), &legacy_bytes).unwrap();
+
+    let config = config();
+    let auth = Auth::new(config.clone()).unwrap();
+    auth.load_browser_sessions(data.path()).unwrap();
+    let tokens: Vec<_> = (0..16)
+        .map(|i| auth.issue(format!("user-{i}"), format!("User {i}")).unwrap())
+        .collect();
+    for token in &tokens {
+        let p = auth.authenticate(&headers(token)).unwrap();
+        auth.revoke(&p).unwrap();
+        result_is_unauthorized(auth.authenticate(&headers(token)));
+    }
+    let kept = auth.issue("kept".into(), "Kept".into()).unwrap();
+    let restarted = Auth::new(config).unwrap();
+    restarted.load_browser_sessions(data.path()).unwrap();
+    for token in &tokens {
+        result_is_unauthorized(restarted.authenticate(&headers(token)));
+    }
+    assert!(restarted.authenticate(&headers(&kept)).is_ok());
 }
 #[test]
 fn exact_origin_and_unambiguous_cookie_are_required() {

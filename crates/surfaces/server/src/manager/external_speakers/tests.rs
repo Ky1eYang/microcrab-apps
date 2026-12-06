@@ -272,7 +272,7 @@ async fn storage_contract(storage: &dyn microcrab_storage::configuration::Config
             .is_err()
     );
     let snapshot = config.operations["saved-operation"].result.clone();
-    for index in 0..4095 {
+    for index in 0..4096 {
         config.operations.insert(
             format!("operation-{index}"),
             Operation {
@@ -283,22 +283,75 @@ async fn storage_contract(storage: &dyn microcrab_storage::configuration::Config
             },
         );
     }
+    assert!(serde_json::to_vec(&config).unwrap().len() > 1024 * 1024);
     assert_eq!(
         store::save(storage, "owner", 1, &config, "capacity-operation")
             .await
-            .unwrap_err()
-            .code,
-        "capacity"
+            .unwrap(),
+        2
     );
     let (revision, retained) = store::load(storage, "owner").await.unwrap();
-    assert_eq!(revision, 1);
-    assert_eq!(retained.operations.len(), 1);
+    assert_eq!(revision, 2);
+    assert_eq!(retained.operations.len(), 4097);
     assert!(
         retained
             .authenticate(Some("project"), "one", &key('a'))
             .is_ok()
     );
     storage.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn external_speakers_cross_4096_operations_and_1mib() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
+        .await
+        .unwrap();
+    let mut config = configuration();
+    config
+        .validate_scope(Some("project"), None)
+        .unwrap();
+    let snapshot =
+        super::snapshot(&config, 1, Some("project"), None, Some("op-0".into())).unwrap();
+    for i in 0..4150 {
+        let op_id = format!("op-{i}");
+        let op = Operation {
+            project_id: Some("project".into()),
+            session_id: None,
+            request_fingerprint: format!("{i:064x}"),
+            result: snapshot.clone(),
+        };
+        config.last_operation = Some((op_id.clone(), op.clone()));
+        store::save_operation(&storage, "owner", &op_id, &op)
+            .await
+            .unwrap();
+    }
+    let resources_rev = store::save(&storage, "owner", 0, &config, "op-4149")
+        .await
+        .unwrap();
+    assert_eq!(resources_rev, 1);
+    drop(storage);
+
+    let reopened = microcrab_storage::configuration::FileConfiguration::open(root.path())
+        .await
+        .unwrap();
+    let (_, loaded) = store::load(&reopened, "owner").await.unwrap();
+    assert!(
+        super::find_receipt(&reopened, "owner", &loaded, "op-0", Some("project"), None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        super::find_receipt(&reopened, "owner", &loaded, "op-4149", Some("project"), None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    microcrab_storage::configuration::Configuration::close(&reopened)
+        .await
+        .unwrap();
 }
 #[cfg(feature = "storage-file")]
 #[tokio::test]
@@ -312,7 +365,7 @@ async fn file_persistence_cas_owner_and_restart() {
     let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
         .await
         .unwrap();
-    assert_eq!(store::load(&storage, "owner").await.unwrap().0, 1);
+    assert_eq!(store::load(&storage, "owner").await.unwrap().0, 2);
     assert_eq!(
         store::load(&storage, "owner").await.unwrap().1.operations["saved-operation"]
             .result
@@ -344,7 +397,7 @@ async fn sqlite_persistence_cas_owner_and_restart() {
     let storage = microcrab_storage::configuration::SqliteConfiguration::open(&path)
         .await
         .unwrap();
-    assert_eq!(store::load(&storage, "owner").await.unwrap().0, 1);
+    assert_eq!(store::load(&storage, "owner").await.unwrap().0, 2);
     assert_eq!(
         store::load(&storage, "owner").await.unwrap().1.operations["saved-operation"]
             .result

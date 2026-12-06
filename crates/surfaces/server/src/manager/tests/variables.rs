@@ -161,7 +161,7 @@ async fn variable_mutations_obey_suspension_and_quarantine_while_inspection_rema
         .await
         .unwrap();
     let owner = Principal::for_test("owner");
-    managed.suspended.store(true, Ordering::Release);
+    managed.flags.suspended.store(true, Ordering::Release);
     let patch = command(
         "session.variables.patch",
         Some(&id),
@@ -177,8 +177,8 @@ async fn variable_mutations_obey_suspension_and_quarantine_while_inspection_rema
             .await
             .is_ok()
     );
-    managed.suspended.store(false, Ordering::Release);
-    managed.faulted.store(true, Ordering::Release);
+    managed.flags.suspended.store(false, Ordering::Release);
+    managed.flags.faulted.store(true, Ordering::Release);
     assert_eq!(
         manager.command(&owner, &patch).await.unwrap_err().code,
         "settings_reconciliation_required"
@@ -190,7 +190,7 @@ async fn variable_mutations_obey_suspension_and_quarantine_while_inspection_rema
             .extract("must_not_write")
             .is_none()
     );
-    managed.faulted.store(false, Ordering::Release);
+    managed.flags.faulted.store(false, Ordering::Release);
     manager.close().await.unwrap();
 }
 

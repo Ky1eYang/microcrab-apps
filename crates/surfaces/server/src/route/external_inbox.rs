@@ -1,15 +1,14 @@
 //! External inbox has its own bearer capability. Browser cookies never authorize this route.
-use super::{error::Error, external_speakers};
+use super::{body_frames, error::Error, http::body_error};
 use crate::{Application, manager::external_inbox::ExternalInboxReceipt};
 use axum::{
     Json,
-    body::to_bytes,
     extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use microcrab_session::state::communication::inbox::{
-    DeliveryStatus, MAX_BODY_BYTES, QueuedReceipt,
+    DeliveryStatus, QueuedReceipt,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -77,6 +76,7 @@ fn bearer(headers: &HeaderMap) -> Result<String, Error> {
     let header = single(headers, "authorization")?;
     let (scheme, key) = header.split_once(' ').ok_or_else(unauthorized)?;
     if !scheme.eq_ignore_ascii_case("Bearer")
+        || key.starts_with("mc_sk_")
         || !(43..=128).contains(&key.len())
         || !key
             .bytes()
@@ -126,21 +126,12 @@ pub(super) async fn enqueue(
         // Explicit bearer authorization supports non-browser senders. If an Origin is supplied,
         // it still follows the application's existing exact browser-origin policy.
         origin::check(&state, request.headers())?;
-        let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES * 6 + 1024)
+        let max_frame_bytes = state.manager.config.max_frame_bytes;
+        let input: Input = body_frames::read_json(request.into_body(), max_frame_bytes)
             .await
-            .map_err(|_| {
-                Error::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request_too_large",
-                    "External body exceeds budget",
-                )
-            })?;
-        let value = external_speakers::parse(&bytes).map_err(Error::json)?;
-        let input: Input = serde_json::from_value(value).map_err(Error::json)?;
-        if input.body.trim().is_empty() || input.body.len() > MAX_BODY_BYTES {
-            return Err(Error::invalid(
-                "External body requires 1..8192 UTF-8 bytes and non-whitespace text",
-            ));
+            .map_err(body_error)?;
+        if input.body.trim().is_empty() {
+            return Err(Error::invalid("External body must contain non-whitespace text"));
         }
         let receipt = state
             .manager

@@ -3,6 +3,7 @@ mod diagnostics;
 mod execution;
 #[cfg(feature = "grpc")]
 mod grpc;
+mod handles;
 #[cfg(feature = "ws")]
 mod outbound;
 mod policy;
@@ -19,7 +20,7 @@ mod tests;
 mod transfers;
 mod web_io;
 use microcrab_host_api::{Host, HostAPI};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::LocalHost;
 use microcrab_host_protocol::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,7 +36,6 @@ pub struct Bridge {
     pub descriptor: HostDescriptor,
     pub(crate) host: LocalHost,
     pub(crate) policy: BridgePolicy,
-    legacy_host_id: String,
     pub(crate) state_dir: PathBuf,
     pub(crate) authority: Mutex<Authority>,
     /// Active receipt ownership. The value marks raw reads, which consume pipe
@@ -45,9 +45,11 @@ pub struct Bridge {
     pub(crate) admission: Mutex<()>,
     /// Orders result declarations/chunks only, never execution.
     pub(crate) egress: Mutex<()>,
-    /// One owner orders log/index publication; effect dispatch releases this lock.
-    pub(crate) receipts: Mutex<receipts::ReceiptStore>,
+    /// One owner orders O(1) log/WAL publication; effect dispatch releases this lock.
+    pub(crate) receipts: Arc<Mutex<receipts::ReceiptStore>>,
     pub(crate) processes: processes::Processes,
+    pub(crate) handles: handles::LeaseHandles,
+    file_read_slots: Arc<tokio::sync::Semaphore>,
     _workspace_lock: std::fs::File,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,8 +88,8 @@ pub(crate) struct Authority {
     bound_host_id: Option<String>,
     generation: u64,
     lease_deadline: Instant,
-    /// Replacing a native lease immediately fences its web transport owner.
-    web_transport_stop: tokio_util::sync::CancellationToken,
+    /// Replacing a native lease immediately fences its Control stream.
+    lease_stop: tokio_util::sync::CancellationToken,
     /// Replacing or retiring a native lease interrupts its private streams.
     #[cfg(feature = "grpc")]
     private_file_stop: tokio_util::sync::CancellationToken,
@@ -131,15 +133,16 @@ impl Bridge {
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let root = std::fs::canonicalize(root)?;
         let state_dir = root.join(".microcrab").join("host-bridge");
+        use microcrab_app_bootstrap::fs::is_symlink_or_reparse;
         // Refuse symlink/reparse private storage rather than redirect credentials/receipts.
         for path in [root.join(".microcrab"), state_dir.clone()] {
-            if path.exists() && linked(&std::fs::symlink_metadata(&path)?) {
+            if path.exists() && is_symlink_or_reparse(&std::fs::symlink_metadata(&path)?) {
                 return Err("bridge private storage must not be a link".into());
             }
             std::fs::create_dir_all(&path)?;
         }
         let lock_path = state_dir.join("instance.lock");
-        if lock_path.exists() && linked(&std::fs::symlink_metadata(&lock_path)?) {
+        if lock_path.exists() && is_symlink_or_reparse(&std::fs::symlink_metadata(&lock_path)?) {
             return Err("bridge lock must not be a link".into());
         }
         let workspace_lock = std::fs::OpenOptions::new()
@@ -152,7 +155,7 @@ impl Bridge {
             .try_lock()
             .map_err(|_| "another bridge already owns this workspace")?;
         let identity_path = state_dir.join("identity.json");
-        if identity_path.exists() && linked(&std::fs::symlink_metadata(&identity_path)?) {
+        if identity_path.exists() && is_symlink_or_reparse(&std::fs::symlink_metadata(&identity_path)?) {
             return Err("bridge identity must not be a link".into());
         }
         let identity: Identity = if identity_path.exists() {
@@ -170,23 +173,12 @@ impl Bridge {
             receipts::create_durable(&identity_path, &serde_json::to_vec(&identity)?)?;
             identity
         };
-        let host = LocalHost::new_with_filesystem_scope(
-            &root,
-            ShellLimits::default(),
-            policy.unrestricted_fs,
-        )
-        .or_else(|_| {
-            LocalHost::new_filesystem_with_scope(
-                &root,
-                ShellLimits::default(),
-                policy.unrestricted_fs,
-            )
-        })?;
-        host.protect_workspace_path(root.join(".microcrab"))?;
-        let retired_private = root.join(".micro-crab");
-        if retired_private.exists() {
-            host.protect_workspace_path(retired_private)?;
-        }
+        policy.resource_limits
+            .validate()
+            .map_err(|reason| format!("invalid resource limits: {reason}"))?;
+        let host = LocalHost::new(&root, policy.resource_limits.clone())
+            .or_else(|_| LocalHost::new_filesystem(&root, policy.resource_limits.clone()))?;
+        host.set_net_policy(policy.net_policy())?;
         let mut tool_capabilities: Vec<String> = host
             .tool_capabilities()
             .into_iter()
@@ -238,9 +230,29 @@ impl Bridge {
                         name.as_str(),
                         "file_mutation"
                             | "filesystem.stat"
+                            | "filesystem.list"
                             | "filesystem.open"
                             | "filesystem.read"
+                            | "filesystem.write"
+                            | "filesystem.fsync"
                             | "filesystem.close"
+                            | "filesystem.mkdir"
+                            | "filesystem.rename"
+                            | "filesystem.remove"
+                            | "filesystem.create-temp"
+                            | "filesystem.atomic-write"
+                            | "net.resolve"
+                            | "net.connect-tcp"
+                            | "net.listen-tcp"
+                            | "net.accept"
+                            | "net.read"
+                            | "net.write"
+                            | "net.close-socket"
+                            | "net.close-listener"
+                            | "net.bind-udp"
+                            | "net.send-to"
+                            | "net.recv-from"
+                            | "net.close-udp"
                             | "process.spawn"
                             | "process.status"
                             | "process.pid"
@@ -275,7 +287,6 @@ impl Bridge {
             descriptor,
             host,
             policy,
-            legacy_host_id: identity.host_id,
             state_dir,
             authority: Mutex::new(Authority {
                 token,
@@ -285,7 +296,7 @@ impl Bridge {
                 bound_host_id: None,
                 generation: 0,
                 lease_deadline: Instant::now(),
-                web_transport_stop: tokio_util::sync::CancellationToken::new(),
+                lease_stop: tokio_util::sync::CancellationToken::new(),
                 #[cfg(feature = "grpc")]
                 private_file_stop: tokio_util::sync::CancellationToken::new(),
                 credential_deadline: Instant::now() + Duration::from_secs(43200),
@@ -293,17 +304,19 @@ impl Bridge {
             executing: std::sync::Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             egress: Mutex::new(()),
-            receipts: Mutex::new(receipts),
+            receipts: Arc::new(Mutex::new(receipts)),
             processes: processes::Processes::default(),
+            handles: handles::LeaseHandles::default(),
+            file_read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REQUESTS)),
             _workspace_lock: workspace_lock,
         }))
     }
-    pub async fn authenticate(&self, frame: WireFrame) -> Result<WireFrame, WireError> {
+    pub async fn authenticate(&self, frame: HostFrame) -> Result<HostFrame, WireError> {
         self.authenticate_mode(frame, None).await
     }
-    fn authorize(auth: &Authority, frame: &WireFrame) -> Result<(), WireError> {
+    fn authorize(auth: &Authority, frame: &HostFrame) -> Result<(), WireError> {
         let scope = match frame {
-            WireFrame::Pair { scope, .. } | WireFrame::Resume { scope, .. } => scope,
+            HostFrame::Pair { scope, .. } | HostFrame::Resume { scope, .. } => scope,
             _ => return Err(WireError::new(ErrorCode::PairingDenied, "pairing required")),
         };
         if !scope.valid() || !scope.is_project() {
@@ -313,12 +326,12 @@ impl Bridge {
             ));
         }
         match frame {
-            WireFrame::Pair { token, .. }
+            HostFrame::Pair { token, .. }
                 if auth.pairing_mode.requires_token() && auth.token.as_ref() != Some(token) =>
             {
                 return Err(WireError::new(ErrorCode::PairingDenied, "pairing denied"));
             }
-            WireFrame::Resume {
+            HostFrame::Resume {
                 credential, scope, ..
             } if auth.pairing_mode.requires_token()
                 && (auth.credential.as_ref() != Some(credential)
@@ -331,27 +344,27 @@ impl Bridge {
         }
         Ok(())
     }
-    pub(crate) async fn check_authorization(&self, frame: &WireFrame) -> Result<(), WireError> {
+    pub(crate) async fn check_authorization(&self, frame: &HostFrame) -> Result<(), WireError> {
         Self::authorize(&*self.authority.lock().await, frame)
     }
     // The authority lock spans capability validation, effective identity selection,
     // conditional admission and mutation. Inspection never mutates authority.
     pub(crate) async fn authenticate_mode(
         &self,
-        frame: WireFrame,
+        frame: HostFrame,
         inspection: Option<String>,
-    ) -> Result<WireFrame, WireError> {
+    ) -> Result<HostFrame, WireError> {
         let mut auth = self.authority.lock().await;
         Self::authorize(&auth, &frame)?;
         let (expected_host, expected_workspace, expected_digest, expected_root) = match &frame {
-            WireFrame::Pair {
+            HostFrame::Pair {
                 expected_host_id,
                 expected_workspace_id,
                 expected_descriptor_digest,
                 expected_workspace_root,
                 ..
             }
-            | WireFrame::Resume {
+            | HostFrame::Resume {
                 expected_host_id,
                 expected_workspace_id,
                 expected_descriptor_digest,
@@ -366,14 +379,13 @@ impl Bridge {
             _ => return Err(WireError::new(ErrorCode::PairingDenied, "pairing required")),
         };
         let mut descriptor = self.descriptor.clone();
-        if let Some(host) = expected_host {
-            if host != descriptor.host_id && host != self.legacy_host_id {
-                return Err(WireError::new(
-                    ErrorCode::BindingMismatch,
-                    "Host identity mismatch",
-                ));
-            }
-            descriptor.host_id = host.to_owned();
+        if let Some(host) = expected_host
+            && host != descriptor.host_id
+        {
+            return Err(WireError::new(
+                ErrorCode::BindingMismatch,
+                "Host identity mismatch",
+            ));
         }
         if expected_workspace.is_some_and(|id| id != descriptor.workspace_id) {
             return Err(WireError::new(
@@ -381,7 +393,7 @@ impl Bridge {
                 "workspace identity mismatch",
             ));
         }
-        if matches!(&frame, WireFrame::Resume { .. })
+        if matches!(&frame, HostFrame::Resume { .. })
             && let Some(bound_host) = &auth.bound_host_id
         {
             if expected_host.is_some_and(|expected| expected != bound_host) {
@@ -402,7 +414,7 @@ impl Bridge {
             ));
         }
         if let Some(request_id) = inspection {
-            return Ok(WireFrame::Inspected {
+            return Ok(HostFrame::Inspected {
                 request_id,
                 result: Ok(descriptor),
             });
@@ -412,14 +424,14 @@ impl Bridge {
             .checked_add(1)
             .ok_or_else(|| WireError::new(ErrorCode::Limit, "lease generations exhausted"))?;
         match frame {
-            WireFrame::Pair { scope, .. } => {
+            HostFrame::Pair { scope, .. } => {
                 auth.pairing_mode.consume(&mut auth.token);
                 auth.credential = Some(Uuid::new_v4().to_string());
                 auth.credential_deadline = Instant::now() + Duration::from_secs(43200);
                 auth.scope = Some(scope);
                 auth.bound_host_id = Some(descriptor.host_id.clone());
             }
-            WireFrame::Resume {
+            HostFrame::Resume {
                 credential, scope, ..
             } => {
                 if !auth.pairing_mode.requires_token() {
@@ -436,16 +448,19 @@ impl Bridge {
             auth.private_file_stop.cancel();
             auth.private_file_stop = tokio_util::sync::CancellationToken::new();
         }
-        auth.web_transport_stop.cancel();
-        auth.web_transport_stop = tokio_util::sync::CancellationToken::new();
+        auth.lease_stop.cancel();
+        auth.lease_stop = tokio_util::sync::CancellationToken::new();
         auth.generation = generation;
         auth.lease_deadline = Instant::now() + Duration::from_secs(15);
-        Ok(WireFrame::Hello {
+        let credential = auth
+            .credential
+            .clone()
+            .ok_or_else(|| WireError::new(ErrorCode::Denied, "missing credential"))?;
+        drop(auth);
+        self.handles.release_all(&self.host).await;
+        Ok(HostFrame::Hello {
             descriptor,
-            credential: auth
-                .credential
-                .clone()
-                .ok_or_else(|| WireError::new(ErrorCode::Denied, "missing credential"))?,
+            credential,
             lease_generation: generation.to_string(),
         })
     }
@@ -480,28 +495,17 @@ impl Authority {
             .ok_or_else(|| WireError::new(ErrorCode::Denied, "no binding"))
     }
 }
-fn linked(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 fn read_identity(
     path: &Path,
     root: &Path,
 ) -> Result<Identity, Box<dyn std::error::Error + Send + Sync>> {
+    use microcrab_app_bootstrap::fs::is_symlink_or_reparse;
     for private in [root.join(".microcrab"), root.join(".microcrab/host-bridge")] {
-        if linked(&std::fs::symlink_metadata(private)?) {
+        if is_symlink_or_reparse(&std::fs::symlink_metadata(private)?) {
             return Err("bridge private storage must not be a link".into());
         }
     }
-    if linked(&std::fs::symlink_metadata(path)?) {
+    if is_symlink_or_reparse(&std::fs::symlink_metadata(path)?) {
         return Err("bridge identity must not be a link".into());
     }
     let identity: Identity = serde_json::from_slice(&std::fs::read(path)?)?;

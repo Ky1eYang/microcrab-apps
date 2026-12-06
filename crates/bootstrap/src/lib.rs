@@ -3,16 +3,23 @@
 //! The caller owns Host binding, permission policy, frozen history, and Session
 //! lifecycle. This crate neither publishes Sessions nor starts initialization.
 
+#[cfg(feature = "session")]
 pub mod agent;
-
-use microcrab_agent_types::{AgentInfo, AgentRole};
-use microcrab_session::runtime::BuiltinTool;
-
+pub mod fs;
+#[cfg(feature = "logging")]
+pub mod logging;
+#[cfg(feature = "session")]
 pub mod session;
+
+#[cfg(feature = "session")]
+use microcrab_agent_types::{AgentInfo, AgentRole};
+#[cfg(feature = "session")]
+use microcrab_session::runtime::BuiltinTool;
 
 /// Plan Agent-dependent native builtins in registration order. `root` is the
 /// already-selected root Agent; other catalog entries do not grant it modes.
 /// This is runtime wiring, not authority to change a frozen tool catalog.
+#[cfg(feature = "session")]
 pub fn agent_builtins(
     root: Option<&AgentInfo>,
     catalog: &[AgentInfo],
@@ -40,7 +47,7 @@ pub fn agent_builtins(
     .flatten()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "session"))]
 mod tests {
     use super::*;
     use microcrab_agent_types::AgentMode;
@@ -48,7 +55,6 @@ mod tests {
     fn agent(name: &str, modes: impl IntoIterator<Item = (&'static str, AgentRole)>) -> AgentInfo {
         AgentInfo {
             name: name.into(),
-            tool_media_output_bytes: Default::default(),
             modes: modes
                 .into_iter()
                 .map(|(name, role)| AgentMode {

@@ -7,12 +7,20 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 mod tests;
 
+pub(in crate::manager) struct CoherentMessages {
+    pub display: super::DisplayMessages,
+    pub journal: microcrab_storage::history::DisplayWitness,
+    pub epoch: u64,
+    pub request_head: Option<String>,
+    measurement: microcrab_session::context::ContextMeasurement,
+}
+
 /// IO may overlap a round. Revalidate both owners rather than attach a later
 /// cursor to earlier messages; callers can retry a stale read without mutation.
 pub(in crate::manager) async fn coherent_messages(
     managed: &Managed,
     id: &str,
-) -> Result<(super::DisplayMessages, String, u64), Error> {
+) -> Result<CoherentMessages, Error> {
     for _ in 0..3 {
         let journal = managed.journal.display_witness().await;
         let before = managed.session.context_measurement()?;
@@ -62,7 +70,7 @@ pub(in crate::manager) async fn coherent_messages(
             && before.epoch == after.epoch
             && managed.journal.display_witness().await == journal
         {
-            return Ok((display, journal.lineage, state.epoch_id));
+            return Ok(CoherentMessages { display, journal, epoch: state.epoch_id, request_head, measurement: before });
         }
     }
     Err(Error::Busy)
@@ -73,25 +81,13 @@ pub(in crate::manager) async fn live_message_page(
     id: &str,
     params: &crate::manager::commands::Messages,
 ) -> Result<Value, WireError> {
-    let witness = managed.journal.display_witness().await;
-    let measurement = managed
-        .session
-        .context_measurement()
-        .map_err(crate::manager::safe)?;
-    let head = managed
-        .journal
-        .history_anchor()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .request_head
-        .clone();
-    let (display, lineage, epoch) = coherent_messages(managed, id)
+    let CoherentMessages { display, journal, epoch, request_head: head, measurement } = coherent_messages(managed, id)
         .await
         .map_err(crate::manager::safe)?;
     let messages = display.messages;
     let mut page = message_page(
         messages.clone(),
-        &lineage,
+        &journal.lineage,
         epoch,
         params.before_cursor,
         params.limit.unwrap_or(64),
@@ -126,7 +122,7 @@ pub(in crate::manager) async fn live_message_page(
         .request_head
         .clone();
     if selected_head != head
-        || managed.journal.display_witness().await != witness
+        || managed.journal.display_witness().await != journal
         || measurement.fingerprint != after.fingerprint
         || measurement.epoch != after.epoch
     {
@@ -232,6 +228,7 @@ pub(in crate::manager) fn message_page(
             .ok_or_else(stale)?,
         None => before.unwrap_or(messages.len()).min(messages.len()),
     };
+    let limit = limit.clamp(1, 128);
     let mut result = if let Some(id) = after_id {
         let start = messages
             .iter()
@@ -241,32 +238,11 @@ pub(in crate::manager) fn message_page(
         if start > end {
             return Err(stale());
         }
-        let mut items = vec![];
-        let mut used = 0;
-        for message in messages[start..end].iter().take(limit.clamp(1, 128)) {
-            let single = super::page(vec![message.clone()], None, 1);
-            let Some(projected) = single["items"]
-                .as_array()
-                .and_then(|items| items.first())
-                .cloned()
-            else {
-                break;
-            };
-            let size = serde_json::to_vec(&projected).map_err(|_| stale())?.len();
-            if used + size > 96 * 1024 {
-                break;
-            }
-            used += size;
-            items.push(projected);
-        }
-        let loaded_end = start + items.len();
-        json!({"items":items,"truncated":loaded_end<end,"next_cursor":if loaded_end<end{Some(loaded_end)}else{None},"start_cursor":start,"end_cursor":loaded_end})
+        let loaded_end = end.min(start.saturating_add(limit));
+        json!({"items":messages[start..loaded_end],"truncated":loaded_end<end,"next_cursor":if loaded_end<end{Some(loaded_end)}else{None},"start_cursor":start,"end_cursor":loaded_end})
     } else {
-        let mut page = super::page(messages.clone(), Some(end), limit);
-        let count = page["items"].as_array().map_or(0, Vec::len);
-        page["start_cursor"] = json!(end - count);
-        page["end_cursor"] = json!(end);
-        page
+        let start = end.saturating_sub(limit);
+        json!({"items":messages[start..end],"truncated":start>0,"next_cursor":if start>0{Some(start)}else{None},"start_cursor":start,"end_cursor":end})
     };
     result["history_view"] = history_view(&messages, &result, lineage, epoch, None);
     Ok(result)

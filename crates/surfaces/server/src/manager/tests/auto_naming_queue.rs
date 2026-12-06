@@ -290,7 +290,7 @@ async fn successful_commands(storage: &str) {
         drop(managed.hub.subscribe());
         // Actual Host suspension cancels foreground work, never the naming lane.
         manager.suspend_project("project").await;
-        assert!(managed.suspended.load(Ordering::Acquire));
+        assert!(managed.flags.suspended.load(Ordering::Acquire));
         assert_eq!(model.renames.load(Ordering::SeqCst), 1);
         assert_eq!(claim(&manager, &id).await.unwrap().status, "running");
         model.rename_release.add_permits(1);
@@ -389,7 +389,7 @@ async fn optional_and_suppressed(storage: &str) {
                 )
                 .await
                 .unwrap();
-            assert!(managed.naming.lock().await.is_none());
+            assert!(managed.naming.task.lock().await.is_none());
             assert_eq!(claim(&manager, &id).await.unwrap().status, "interrupted");
         } else {
             model.rename_release.add_permits(1);
@@ -523,7 +523,7 @@ async fn rejected_and_failed(storage: &str) {
     let resumed_error = &resumed_receipt.result.as_ref().unwrap()["error"];
     assert_eq!(resumed_error["code"], "provider_status");
     assert_eq!(resumed_error["message"], "provider HTTP status 500");
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     // retry_ready also checks the Session's own faulted/closed flags. This
     // proves the fixture exercised recoverable failure rather than quarantine.
     assert!(managed.session.retry_ready());
@@ -537,7 +537,7 @@ async fn rejected_and_failed(storage: &str) {
         "completed",
         "naming settlement after ordinary provider failure: result={:?}; resume_error={resumed_error}; managed_faulted={} retry_ready={} primary_calls={} naming_calls={}",
         naming_receipt.result,
-        managed.faulted.load(Ordering::Acquire),
+        managed.flags.faulted.load(Ordering::Acquire),
         managed.session.retry_ready(),
         model.primary.load(Ordering::SeqCst),
         model.renames.load(Ordering::SeqCst),

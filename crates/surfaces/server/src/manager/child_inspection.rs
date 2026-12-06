@@ -10,12 +10,141 @@ use microcrab_storage::{SessionRecord, history::RestorePoint};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Read,
+    ops::Bound,
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
 };
 
-const MAX_CHILDREN: usize = 4096;
+pub(super) struct ChildIndex {
+    dir_mtime: Option<SystemTime>,
+    wal_len: u64,
+    children: BTreeSet<String>,
+}
+
+pub(super) fn record_child_index(
+    cache: &Mutex<HashMap<String, ChildIndex>>,
+    parent_id: &str,
+    directory: &Path,
+    child_id: &str,
+) -> Result<(), microcrab_session::Error> {
+    if !valid_child(child_id) {
+        return Ok(());
+    }
+    let Some(subsessions) = directory.parent() else {
+        return Ok(());
+    };
+    let wal_path = subsessions.join(".children.wal");
+    crate::wal::append_frame(&wal_path, &child_id.to_owned())?;
+    let dir_mtime = std::fs::metadata(subsessions)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let wal_len = std::fs::symlink_metadata(&wal_path)
+        .ok()
+        .map_or(0, |m| m.len());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get_mut(parent_id) {
+        entry.children.insert(child_id.to_owned());
+        entry.dir_mtime = dir_mtime;
+        entry.wal_len = wal_len;
+    }
+    Ok(())
+}
+
+fn load_child_page(
+    cache: &Mutex<HashMap<String, ChildIndex>>,
+    sessions: &Path,
+    parent_id: &str,
+    cursor: Option<&str>,
+    page_limit: usize,
+) -> Result<(PathBuf, Vec<(String, bool)>), WireError> {
+    let parent = parent_path(sessions, parent_id)?;
+    let Some(children_dir) = children_path(&parent)? else {
+        return Ok((parent, Vec::new()));
+    };
+    let dir_mtime = std::fs::metadata(&children_dir)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let wal_path = children_dir.join(".children.wal");
+    let (wal_len, wal_mtime) = match std::fs::symlink_metadata(&wal_path) {
+        Ok(meta) => {
+            if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(read_error());
+            }
+            (meta.len(), meta.modified().ok())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, None),
+        Err(_) => return Err(read_error()),
+    };
+    let slice_ids = |set: &BTreeSet<String>| -> Vec<String> {
+        let range = match cursor {
+            Some(cursor) => set.range((Bound::Excluded(cursor.to_owned()), Bound::Unbounded)),
+            None => set.range::<String, _>(..),
+        };
+        range.take(page_limit + 1).cloned().collect()
+    };
+    if let Some(ids) = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(parent_id)
+            .filter(|cached| cached.dir_mtime == dir_mtime && cached.wal_len == wal_len)
+            .map(|cached| slice_ids(&cached.children))
+    } {
+        let entries = ids
+            .into_iter()
+            .map(|name| {
+                let valid = child_path(&parent, &name).is_ok();
+                (name, valid)
+            })
+            .collect();
+        return Ok((parent, entries));
+    }
+    let wal_fresh = wal_len > 0
+        && match (wal_mtime, dir_mtime) {
+            (Some(w), Some(d)) => w >= d,
+            _ => true,
+        };
+    let mut set = BTreeSet::new();
+    if wal_fresh && let Ok(frames) = crate::wal::read_frames::<String>(&wal_path) {
+        for name in frames {
+            if valid_child(&name) {
+                set.insert(name);
+            }
+        }
+    }
+    if set.is_empty() || !wal_fresh {
+        set.clear();
+        for entry in std::fs::read_dir(&children_dir).map_err(|_| read_error())? {
+            let entry = entry.map_err(|_| read_error())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if valid_child(&name) {
+                set.insert(name);
+            }
+        }
+    }
+    let ids = slice_ids(&set);
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            parent_id.to_owned(),
+            ChildIndex {
+                dir_mtime,
+                wal_len,
+                children: set,
+            },
+        );
+    }
+    let entries = ids
+        .into_iter()
+        .map(|name| {
+            let valid = child_path(&parent, &name).is_ok();
+            (name, valid)
+        })
+        .collect();
+    Ok((parent, entries))
+}
 
 /// A runtime certificate never outlives its exact selected checkpoint. Keeping a
 /// journal clone retains authority through child finalization without acquiring a
@@ -129,7 +258,6 @@ impl Manager {
 }
 
 const MAX_PAGE_BYTES: usize = 32 * 1024;
-const MAX_USAGE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,8 +277,12 @@ pub(super) struct DetailRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub before_cursor: Option<usize>,
+    #[serde(default)]
+    pub lineage: Option<String>,
+    #[serde(default)]
+    pub before_message_id: Option<String>,
 }
-fn valid_child(id: &str) -> bool {
+pub(super) fn valid_child(id: &str) -> bool {
     id.len() == 16
         && id
             .bytes()
@@ -173,23 +305,16 @@ fn short_name(name: &str) -> &str {
     }
     &name[..end]
 }
-fn read_error() -> WireError {
+pub(super) fn read_error() -> WireError {
     WireError::new("child_unavailable", "Child snapshot is unavailable")
 }
 
 /// Resolve each parent/child ancestor independently, rejecting symlink/junction escapes.
 fn linked(path: &Path) -> Result<bool, WireError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| read_error())?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(metadata.file_type().is_symlink())
+    Ok(microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata))
 }
-fn parent_path(sessions: &Path, id: &str) -> Result<PathBuf, WireError> {
+pub(super) fn parent_path(sessions: &Path, id: &str) -> Result<PathBuf, WireError> {
     let root = sessions.canonicalize().map_err(|_| read_error())?;
     if linked(&sessions.join(id))? {
         return Err(read_error());
@@ -214,7 +339,7 @@ fn children_path(parent: &Path) -> Result<Option<PathBuf>, WireError> {
     }
     Ok(Some(actual))
 }
-fn child_path(parent: &Path, id: &str) -> Result<PathBuf, WireError> {
+pub(super) fn child_path(parent: &Path, id: &str) -> Result<PathBuf, WireError> {
     if !valid_child(id) {
         return Err(WireError::new(
             "invalid_params",
@@ -250,9 +375,9 @@ fn child_path(parent: &Path, id: &str) -> Result<PathBuf, WireError> {
     Ok(path)
 }
 
-struct ChildExecution {
-    target: String,
-    status: String,
+pub(super) struct ChildExecution {
+    pub(super) target: String,
+    pub(super) status: String,
 }
 fn child_executions(
     parent_id: &str,
@@ -323,7 +448,7 @@ fn child_usage(path: &Path) -> Result<Option<Value>, WireError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(read_error()),
     };
-    if !metadata.is_file() || metadata.len() > MAX_USAGE_BYTES || linked(&usage)? {
+    if !metadata.is_file() || linked(&usage)? {
         return Err(read_error());
     }
     let total = microcrab_creator::usage::UsageLedger::read_total_named(path, "usage.jsonl")
@@ -337,7 +462,7 @@ enum ChildScope {
 }
 
 impl Manager {
-    async fn parent_child_executions(
+    pub(super) async fn parent_child_executions(
         &self,
         parent_id: &str,
         point: Option<&RestorePoint>,
@@ -368,7 +493,7 @@ impl Manager {
         }
         child_executions(parent_id, recover, &recover.state.executions)
     }
-    async fn child_parent(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
+    pub(super) async fn child_parent(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
         if !crate::config::valid_id(id) {
             return Err(unavailable());
         }
@@ -444,33 +569,15 @@ impl Manager {
         let sessions = self.config.data_dir.join("sessions");
         let id = record.id.clone();
         let cursor = request.cursor.clone();
+        let child_indexes = self.child_indexes.clone();
         let (parent, entries) = tokio::task::spawn_blocking(move || {
-            let parent = parent_path(&sessions, &id)?;
-            let Some(children) = children_path(&parent)? else {
-                return Ok((parent, Vec::new()));
-            };
-            let mut entries = BTreeMap::new();
-            for (index, entry) in std::fs::read_dir(children)
-                .map_err(|_| read_error())?
-                .enumerate()
-            {
-                if index >= MAX_CHILDREN {
-                    return Err(WireError::new(
-                        "child_limit",
-                        "Child directory exceeds bounded inspection limit",
-                    ));
-                }
-                let entry = entry.map_err(|_| read_error())?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if valid_child(&name) && cursor.as_ref().is_none_or(|cursor| &name > cursor) {
-                    let valid = child_path(&parent, &name).is_ok();
-                    entries.insert(name, valid);
-                    if entries.len() > page_limit + 1 {
-                        entries.pop_last();
-                    }
-                }
-            }
-            Ok((parent, entries.into_iter().collect::<Vec<_>>()))
+            load_child_page(
+                &child_indexes,
+                &sessions,
+                &id,
+                cursor.as_deref(),
+                page_limit,
+            )
         })
         .await
         .map_err(|_| read_error())??;
@@ -510,9 +617,24 @@ impl Manager {
                 .or_else(|| binding.map(|binding| binding.target.as_str()))
                 .or_else(|| receipt.and_then(|r| r["subagent"].as_str()))
                 .unwrap_or(&id);
-            let mut summary = json!({"id":id,"name":short_name(name),"status":binding.map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability});
+            let mut summary = json!({"id":id,"name":short_name(name),"status":binding.map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability,"controlling_session_id":record.id,"history_path":format!("/api/v1/sessions/{}/children/{id}", record.id)});
             self.child_communication_metadata(&mut summary, &record.id, &id, name, point.as_ref())
                 .await?;
+            let child_status = summary["status"].as_str().unwrap_or("unknown");
+            let accepts = summary["accepts_user_input"].as_bool().unwrap_or(false);
+            let interaction = summary["interaction"]
+                .as_str()
+                .and_then(|v| match v {
+                    "persistent" => Some(microcrab_session::state::communication::SessionInteraction::Persistent),
+                    "return" => Some(microcrab_session::state::communication::SessionInteraction::Return),
+                    _ => None,
+                });
+            summary["editable"] = json!(super::child_permissions::is_child_editable(
+                child_status,
+                interaction,
+                accepts,
+                point.is_some()
+            ));
             let bytes = serde_json::to_vec(&summary)
                 .map_err(|_| read_error())?
                 .len();
@@ -678,51 +800,6 @@ impl Manager {
             }
             None => None,
         };
-        let mut full_messages = selected
-            .as_ref()
-            .map(|point| {
-                let mut items = point.checkpoint.recover.context.items.clone();
-                if let Some(selection) = &child_selection {
-                    items.truncate(selection.prefix_len);
-                }
-                view::messages(
-                    items,
-                    point.checkpoint.recover.state.epoch_id,
-                    &request.child_id,
-                )
-            })
-            .unwrap_or_default();
-        let mut legacy_completions = Default::default();
-        if !full_messages.is_empty() {
-            match super::display::anchors::annotate_messages(display_source, &mut full_messages)
-                .await
-            {
-                Ok(evidence) => legacy_completions = evidence,
-                Err(cause) => {
-                    tracing::debug!(error = %cause, "child canonical display identity unavailable")
-                }
-            }
-        }
-        let (mut messages, next, truncated) = if selected.is_some() {
-            message_page(full_messages.clone(), request.before_cursor, page_limit)?
-        } else {
-            (vec![], None, false)
-        };
-        super::display::anchors::project_legacy_completion(
-            &legacy_completions,
-            audit_source,
-            selected
-                .as_ref()
-                .and_then(|point| point.checkpoint.request_head.clone()),
-            &full_messages,
-            &mut messages,
-        )
-        .await;
-        let end = request
-            .before_cursor
-            .unwrap_or(full_messages.len())
-            .min(full_messages.len());
-        let child_page = json!({"items":messages,"start_cursor":end.saturating_sub(messages.len()),"end_cursor":end});
         let lineage = child_selection
             .as_ref()
             .map(|selection| selection.lineage.clone())
@@ -737,6 +814,73 @@ impl Manager {
                         .unwrap_or("empty")
                 )
             });
+        let stale_history = || {
+            WireError::new(
+                "stale_history",
+                "The selected history no longer contains this page boundary",
+            )
+        };
+        if request
+            .lineage
+            .as_deref()
+            .is_some_and(|expected| expected != lineage)
+        {
+            return Err(stale_history());
+        }
+        if request.before_message_id.is_some() && request.lineage.is_none() {
+            return Err(stale_history());
+        }
+        let full_messages = selected
+            .as_ref()
+            .map(|point| {
+                let mut items = point.checkpoint.recover.context.items.clone();
+                if let Some(selection) = &child_selection {
+                    items.truncate(selection.prefix_len);
+                }
+                view::messages(
+                    items,
+                    point.checkpoint.recover.state.epoch_id,
+                    &request.child_id,
+                )
+            })
+            .unwrap_or_default();
+        let effective_before = match request.before_message_id.as_deref() {
+            Some(id) => Some(
+                full_messages
+                    .iter()
+                    .position(|message| message["id"] == id)
+                    .ok_or_else(stale_history)?,
+            ),
+            None => request.before_cursor,
+        };
+        let (mut messages, next, truncated) = if selected.is_some() {
+            message_page_slice(&full_messages, effective_before, page_limit)?
+        } else {
+            (vec![], None, false)
+        };
+        let mut legacy_completions = Default::default();
+        if !messages.is_empty() {
+            match super::display::anchors::annotate_messages(display_source, &mut messages).await {
+                Ok(evidence) => legacy_completions = evidence,
+                Err(cause) => {
+                    tracing::debug!(error = %cause, "child canonical display identity unavailable")
+                }
+            }
+        }
+        super::display::anchors::project_legacy_completion(
+            &legacy_completions,
+            audit_source,
+            selected
+                .as_ref()
+                .and_then(|point| point.checkpoint.request_head.clone()),
+            &full_messages,
+            &mut messages,
+        )
+        .await;
+        let end = effective_before
+            .unwrap_or(full_messages.len())
+            .min(full_messages.len());
+        let child_page = json!({"items":messages,"start_cursor":end.saturating_sub(messages.len()),"end_cursor":end});
         let epoch = selected
             .as_ref()
             .map_or(0, |point| point.checkpoint.recover.state.epoch_id);
@@ -758,19 +902,34 @@ impl Manager {
             selected.as_ref(),
         )
         .await?;
-        let mut result = json!({"display":display,"history_view":history_view,"parent_session_id":record.id,"id":request.child_id,"name":short_name(&name),"status":binding.as_ref().map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability,"messages":messages,"next_cursor":next,"messages_truncated":truncated,"receipt":receipt,"usage":usage,"executions":tasks,"executions_truncated":tasks_truncated,"history":selected.map(|point|point.cursor)});
+        let mut result = json!({"display":display,"history_view":history_view,"parent_session_id":record.id,"controlling_session_id":record.id,"history_path":format!("/api/v1/sessions/{}/children/{}", record.id, request.child_id),"id":request.child_id,"name":short_name(&name),"status":binding.as_ref().map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability,"messages":messages,"next_cursor":next,"messages_truncated":truncated,"receipt":receipt,"usage":usage,"executions":tasks,"executions_truncated":tasks_truncated,"history":selected.map(|point|point.cursor)});
         if let (Some(result), Some(communication)) =
             (result.as_object_mut(), communication.as_object())
         {
             result.extend(communication.clone());
         }
+        let child_status = result["status"].as_str().unwrap_or("unknown").to_owned();
+        let accepts = result["accepts_user_input"].as_bool().unwrap_or(false);
+        let interaction = result["interaction"]
+            .as_str()
+            .and_then(|v| match v {
+                "persistent" => Some(microcrab_session::state::communication::SessionInteraction::Persistent),
+                "return" => Some(microcrab_session::state::communication::SessionInteraction::Return),
+                _ => None,
+            });
+        result["editable"] = json!(super::child_permissions::is_child_editable(
+            &child_status,
+            interaction,
+            accepts,
+            availability == "persisted"
+        ));
         Ok(result)
     }
 }
 
 /// Only actual delegate Tool results or succeeded canonical delegate tasks are
 /// receipts. User/assistant prose and JSON-looking arbitrary tool text are ignored.
-fn receipts(recover: &Recover) -> BTreeMap<String, Value> {
+pub(super) fn receipts(recover: &Recover) -> BTreeMap<String, Value> {
     let mut calls = HashSet::new();
     let mut found = BTreeMap::new();
     let mut task_receipts = BTreeMap::new();
@@ -856,8 +1015,16 @@ fn bounded_tasks(tasks: &mut Value) -> bool {
     rows.truncate(keep);
     truncated
 }
+#[cfg(test)]
 fn message_page(
     messages: Vec<Value>,
+    before: Option<usize>,
+    limit: usize,
+) -> Result<(Vec<Value>, Option<usize>, bool), WireError> {
+    message_page_slice(&messages, before, limit)
+}
+fn message_page_slice(
+    messages: &[Value],
     before: Option<usize>,
     limit: usize,
 ) -> Result<(Vec<Value>, Option<usize>, bool), WireError> {

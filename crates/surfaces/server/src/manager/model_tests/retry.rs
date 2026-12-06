@@ -59,7 +59,7 @@ async fn real_provider_six_backoff_attempts_then_manual_retry_preserve_one_input
         .await
         .expect("six real provider attempts settle")
         .unwrap();
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     assert!(managed.session.retry_ready());
     let snapshot = managed.hub.snapshot();
     assert_eq!(snapshot["session"]["retry_ready"], true);

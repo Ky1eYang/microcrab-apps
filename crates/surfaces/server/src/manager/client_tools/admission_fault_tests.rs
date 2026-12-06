@@ -16,6 +16,7 @@ async fn failed_store_ack_does_not_retain_private_dispatch_maps() {
         .register(
             vec![ClientToolDefinition {
                 definition: ToolDefinition {
+                    attachment_types: Vec::new(),
                     name: "browser_action".into(),
                     description: "fixture".into(),
                     parameters: serde_json::json!({"type":"object"}),
@@ -38,12 +39,11 @@ async fn failed_store_ack_does_not_retain_private_dispatch_maps() {
         )
         .await
         .unwrap();
-    std::fs::create_dir(
-        directory
-            .path()
-            .join("sessions/admission_session/client_tools.json.tmp"),
-    )
-    .unwrap();
+    let store_path = directory
+        .path()
+        .join("sessions/admission_session/client_tools.json");
+    std::fs::remove_file(&store_path).unwrap();
+    std::fs::create_dir(&store_path).unwrap();
     for ordinal in 0..3 {
         let registrations = bridge.registrations().await;
         let tool = match &registrations[0] {

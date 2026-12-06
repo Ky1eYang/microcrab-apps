@@ -884,7 +884,7 @@ pub(super) async fn resolve_fork_record(
 /// An owner-visible Directory record does not grant authority over a linked
 /// filesystem target. Check each parent component before reading either Journal
 /// metadata or an immutable fork source. This function never creates a path.
-fn check_scope(
+pub(super) fn check_scope(
     sessions: &Path,
     root_id: &str,
     child: Option<&str>,
@@ -935,14 +935,7 @@ fn check_scope(
 fn check_ordinary_directory(path: &Path) -> Result<(), WireError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| error("Display directory metadata unavailable"))?;
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let linked = metadata.file_type().is_symlink();
-    if linked || !metadata.is_dir() {
+    if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata) || !metadata.is_dir() {
         return Err(error("Linked display scope is not authorized"));
     }
     Ok(())

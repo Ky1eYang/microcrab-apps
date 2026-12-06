@@ -562,6 +562,8 @@ pub(super) struct Index {
     assistants: HashMap<String, AssistantCertificate>,
     execution_blocks: HashMap<String, ExecutionLink>,
     completion_index: CompletionIndex,
+    window_content: Option<HashMap<String, Vec<(u64, u64)>>>,
+    window_inherited: HashMap<String, Vec<u64>>,
 }
 struct AssistantCertificate {
     calls: Arc<[String]>,
@@ -584,6 +586,8 @@ impl Index {
             assistants: HashMap::new(),
             execution_blocks: HashMap::new(),
             completion_index: CompletionIndex::default(),
+            window_content: None,
+            window_inherited: HashMap::new(),
         }
     }
     fn refresh(&mut self, source: &DisplaySource) -> Result<(), String> {
@@ -606,6 +610,80 @@ impl Index {
     pub(super) fn refresh_at(&mut self, source: &DisplaySource, high: u64) -> Result<(), String> {
         self.refresh_through(source, high, false)
     }
+    pub(super) fn window_index(source: &DisplaySource) -> Self {
+        Self { window_content: Some(HashMap::new()), ..Self::new(source) }
+    }
+
+    pub(super) fn window_blocks(
+        &self,
+        messages: &[String],
+        preview: Option<&str>,
+        failed: Option<(&str, u64)>,
+    ) -> Result<(Vec<(microcrab_storage::display::DisplayBlock, Option<String>)>, Value), String> {
+        if !self.graph.selection_known || self.graph.pending_selection.is_some() {
+            return Err("The selected display branch is still being resolved".into());
+        }
+        let selected = self.selected()?;
+        let mut result = Vec::new();
+        let mut evidence = serde_json::Map::new();
+        for id in messages {
+            for placement in selected.placements.get(id).into_iter().flatten() {
+                let block = &self.graph.blocks[placement];
+                if block.block_type == "reasoning" {
+                    result.push((block.clone(), Some(id.clone())));
+                }
+            }
+            if let Some(source) = selected.canonical.get(id) {
+                let mut message = json!({"canonical_source_id": source});
+                if let Some(completion) = selected.completions.get(source)
+                    && &completion.native == id
+                {
+                    message["response_completed_at_ms"] = json!(completion.ms);
+                }
+                if let Some(operation) = selected.submissions.get(source) {
+                    message["submission_operation_id"] = json!(operation);
+                }
+                if let Some(execution) = selected.executions.get(source) {
+                    execution.annotate_result(&mut message);
+                }
+                if let Some(calls) = selected.executed_calls.get(source) {
+                    message["calls"] = json!(calls.iter().filter(|(_, call)| call.execution_id != 0).map(|(index, call)| {
+                        json!({"slot": index, "call_id":call.call_id,"execution_id":call.execution_id,"execution_status":call.terminal_status})
+                    }).collect::<Vec<_>>());
+                }
+                evidence.insert(id.clone(), message);
+            }
+        }
+        if let Some(preview) = preview
+            && !self.bindings.get(preview).is_some_and(|(native, _)| selected.canonical.contains_key(native))
+        {
+            for (id, _) in selected.producer_blocks.get(preview).into_iter().flatten() {
+                let block = &self.graph.blocks[id];
+                if matches!(block.block_type.as_str(), "text" | "reasoning" | "tool_call")
+                    && !result.iter().any(|(included, _)| included.block_id == *id)
+                {
+                    result.push((block.clone(), None));
+                }
+            }
+        }
+        if let Some((attempt, high)) = failed {
+            result.extend(self.graph.blocks.values().filter(|block| {
+                block.attempt_id == attempt && block.sequence <= high
+                    && matches!(block.block_type.as_str(), "text" | "reasoning")
+            }).map(|block| (block.clone(), None)));
+        }
+        result.sort_unstable_by_key(|(block, _)| block.sequence);
+        result.dedup_by(|a, b| a.0.block_id == b.0.block_id);
+        Ok((result, Value::Object(evidence)))
+    }
+
+    pub(super) fn window_content(&self, id: &str) -> &[(u64, u64)] {
+        self.window_content.as_ref().and_then(|index| index.get(id)).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn window_inherited(&self, id: &str) -> (u64, &[u64]) {
+        (self.graph.content_bytes(id).unwrap_or(0), self.window_inherited.get(id).map_or(&[], Vec::as_slice))
+    }
     fn refresh_through(
         &mut self,
         source: &DisplaySource,
@@ -625,6 +703,18 @@ impl Index {
             }
             for record in page.records {
                 self.graph.apply(&record).map_err(|e| e.to_string())?;
+                if self.window_content.is_some() && record.event["phase"] == "fork_record"
+                    && let Some(id) = record.event["display_source_block_id"].as_str()
+                {
+                    self.window_inherited.entry(id.to_owned()).or_default().push(record.sequence);
+                }
+                if let Some(index) = &mut self.window_content
+                    && matches!(record.event["phase"].as_str(), Some("reasoning_delta" | "text_delta" | "tool_call_delta"))
+                    && let Some(id) = record.event["display_block"]["block_id"].as_str()
+                    && let Some(end) = self.graph.content_bytes(id)
+                {
+                    index.entry(id.to_owned()).or_default().push((record.sequence, end));
+                }
                 if record.event["phase"] == "display_fork_remap"
                     && record.event["target_session_id"].as_str() != Some(self.session.as_str())
                 {

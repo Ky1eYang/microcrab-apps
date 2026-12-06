@@ -514,6 +514,8 @@ async fn structured_spawn_owns_raw_pipes_and_same_process_controls() {
         .await
         .unwrap();
     let mut bytes = Vec::new();
+    let mut cursor = 0_u64;
+    let receipts_before = bridge.receipts.lock().await.len();
     loop {
         let chunk: ProcessChunk = serde_json::from_value(
             rpc(
@@ -522,6 +524,7 @@ async fn structured_spawn_owns_raw_pipes_and_same_process_controls() {
                 HostRequest::ProcessStreamRead {
                     handle,
                     stderr: false,
+                    offset: Some(cursor),
                     max_bytes: 3,
                 },
             )
@@ -530,10 +533,34 @@ async fn structured_spawn_owns_raw_pipes_and_same_process_controls() {
         )
         .unwrap();
         assert!(chunk.data.len() <= 3);
+        cursor = chunk.next_offset;
         bytes.extend(chunk.data);
         if chunk.eof {
             break;
         }
+    }
+    assert_eq!(
+        bridge.receipts.lock().await.len(),
+        receipts_before,
+        "cursor-based raw pipe reads must not consume receipt slots"
+    );
+    if !bytes.is_empty() {
+        let replayed: ProcessChunk = serde_json::from_value(
+            rpc(
+                &bridge,
+                &lease,
+                HostRequest::ProcessStreamRead {
+                    handle,
+                    stderr: false,
+                    offset: Some(0),
+                    max_bytes: 3,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replayed.data, bytes[..replayed.data.len()]);
     }
     assert!(
         String::from_utf8(bytes)
@@ -595,6 +622,7 @@ async fn raw_stream_read_is_bounded_and_scope_checked_without_consuming_foreign_
                 handle,
                 &foreign,
                 false,
+                Some(0),
                 16,
                 &microcrab_host_api::OpContext::default()
             )
@@ -610,6 +638,7 @@ async fn raw_stream_read_is_bounded_and_scope_checked_without_consuming_foreign_
             HostRequest::ProcessStreamRead {
                 handle,
                 stderr: false,
+                offset: Some(0),
                 max_bytes: MAX_CHUNK_BYTES as u32 + 1
             }
         )
@@ -652,11 +681,20 @@ async fn pending_quiet_pipe_read_does_not_fence_file_effects() {
         HostRequest::ProcessStreamRead {
             handle,
             stderr: false,
+            offset: None,
             max_bytes: 16,
         },
     );
     tokio::pin!(reading);
-    assert!(futures_util::poll!(&mut reading).is_pending());
+    let started_at = std::time::Instant::now();
+    loop {
+        assert!(futures_util::poll!(&mut reading).is_pending());
+        if !bridge.executing.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(started_at.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     rpc(
         &bridge,
         &lease,
@@ -677,4 +715,158 @@ async fn pending_quiet_pipe_read_does_not_fence_file_effects() {
         .unwrap();
     let chunk: ProcessChunk = serde_json::from_value(reading.await.unwrap()).unwrap();
     assert!(chunk.eof);
+}
+
+#[tokio::test]
+async fn process_spawn_executes_real_shell_and_respects_no_process() {
+    let root = tempfile::tempdir().unwrap();
+    let (bridge, token) = Bridge::open(root.path()).unwrap();
+    let (_, lease) = pair(&bridge, token).await;
+    let info = bridge.host.info().unwrap();
+    let command = if cfg!(windows) {
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;\n$line = [Console]::ReadLine(); [Console]::Out.Write(\"OUT:$line\"); [Console]::Error.Write('ERR')"
+    } else {
+        "IFS= read -r line; printf 'OUT:%s' \"$line\"; printf 'ERR' >&2"
+    };
+    let args = if cfg!(windows) {
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            command.into(),
+        ]
+    } else {
+        vec!["-c".into(), command.into()]
+    };
+    let spec = microcrab_host_api::process::ProcessSpec {
+        program: info.shell.clone(),
+        args,
+        cwd: None,
+        env: Default::default(),
+        pty: None,
+    };
+    let started: ProcessStarted = serde_json::from_value(
+        rpc(&bridge, &lease, HostRequest::ProcessSpawn(spec.clone()))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let handle = started.handle;
+    rpc(
+        &bridge,
+        &lease,
+        HostRequest::ProcessStreamOpen {
+            handle,
+            stderr: false,
+        },
+    )
+    .await
+    .unwrap();
+    rpc(
+        &bridge,
+        &lease,
+        HostRequest::ProcessStreamOpen {
+            handle,
+            stderr: true,
+        },
+    )
+    .await
+    .unwrap();
+    rpc(
+        &bridge,
+        &lease,
+        HostRequest::ProcessWrite {
+            handle,
+            data: b"bridge_ok\n".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    rpc(&bridge, &lease, HostRequest::ProcessCloseStdin { handle })
+        .await
+        .unwrap();
+    let mut stdout = Vec::new();
+    let mut out_offset = 0_u64;
+    loop {
+        let chunk: ProcessChunk = serde_json::from_value(
+            rpc(
+                &bridge,
+                &lease,
+                HostRequest::ProcessStreamRead {
+                    handle,
+                    stderr: false,
+                    offset: Some(out_offset),
+                    max_bytes: 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        out_offset = chunk.next_offset;
+        stdout.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    let mut stderr = Vec::new();
+    let mut err_offset = 0_u64;
+    loop {
+        let chunk: ProcessChunk = serde_json::from_value(
+            rpc(
+                &bridge,
+                &lease,
+                HostRequest::ProcessStreamRead {
+                    handle,
+                    stderr: true,
+                    offset: Some(err_offset),
+                    max_bytes: 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        err_offset = chunk.next_offset;
+        stderr.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&stdout), "OUT:bridge_ok");
+    assert_eq!(String::from_utf8_lossy(&stderr), "ERR");
+    rpc(&bridge, &lease, HostRequest::ProcessKill { handle, force: true })
+        .await
+        .unwrap();
+    rpc(&bridge, &lease, HostRequest::ProcessRelease { handle })
+        .await
+        .unwrap();
+
+    let restricted_root = tempfile::tempdir().unwrap();
+    let policy = BridgePolicy {
+        no_process: true,
+        ..BridgePolicy::default()
+    };
+    let (restricted, token) =
+        Bridge::open_with_policy(restricted_root.path(), true, None, policy).unwrap();
+    let (_, restricted_lease) = pair(&restricted, token.expect("pair token")).await;
+    assert!(
+        !restricted
+            .descriptor
+            .supported_primitives
+            .iter()
+            .any(|p| p == "process.spawn")
+    );
+    assert!(
+        !restricted
+            .descriptor
+            .supported_primitives
+            .iter()
+            .any(|p| p == "shell.launch")
+    );
+    let err = rpc(&restricted, &restricted_lease, HostRequest::ProcessSpawn(spec))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
 }

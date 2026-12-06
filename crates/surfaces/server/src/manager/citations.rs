@@ -102,15 +102,17 @@ impl Manager {
             ));
         }
         let permit = self
-            .admission
+            .permits.control
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "Command capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let file_permit = self
-            .citation_admission
+            .permits.citation
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "File read capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let manager = self
             .self_ref
             .upgrade()
@@ -154,6 +156,7 @@ impl Manager {
                             child_id: child.clone(),
                             limit: Some(100),
                             before_cursor: before,
+                            ..Default::default()
                         },
                     )
                     .await?;

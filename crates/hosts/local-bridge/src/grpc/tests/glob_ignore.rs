@@ -11,7 +11,7 @@ async fn control(
     Response<Streaming<pb::HostFrame>>,
 ) {
     let (sender, rx) = mpsc::channel(8);
-    let pair = WireFrame::Pair {
+    let pair = HostFrame::Pair {
         token: token.into(),
         scope: BindingScope::project("backend".into(), "binding".into(), "project".into()),
         directory: None,
@@ -63,7 +63,7 @@ async fn authenticated_offer(
         .unwrap()
         .to_owned();
     let mut stream = response.into_inner();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         descriptor,
         lease_generation: generation,
         ..
@@ -157,7 +157,7 @@ async fn call(client: &mut Client, controller: &Controller, method: HostRequest)
         .await
         .unwrap()
         .into_inner();
-    let WireFrame::Response { result, .. } =
+    let HostFrame::Response { result, .. } =
         frame_from_proto(stream.message().await.unwrap().unwrap()).unwrap()
     else {
         panic!("typed reply required");
@@ -180,7 +180,7 @@ async fn glob_ignore_extension_is_authenticated_and_keeps_descriptor_pins() {
     assert!(!rejected.metadata().contains_key(GRPC_EXECUTE_TOKEN_HEADER));
     assert!(matches!(
         frame_from_proto(rejected.into_inner().message().await.unwrap().unwrap()).unwrap(),
-        WireFrame::HandshakeRejected { .. }
+        HostFrame::HandshakeRejected { .. }
     ));
     let (legacy, legacy_descriptor) = authenticated_control(&mut client, Some("2")).await;
     for method in [
@@ -220,8 +220,7 @@ async fn glob_ignore_extension_is_authenticated_and_keeps_descriptor_pins() {
 async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_search() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
-    std::fs::create_dir(path.join(".microcrab")).unwrap();
-    for file in ["disk.txt", "state.txt", ".microcrab/private.txt"] {
+    for file in ["disk.txt", "state.txt"] {
         std::fs::write(path.join(file), "needle\n").unwrap();
     }
     std::fs::write(path.join(".gitignore"), "disk.txt\n").unwrap();
@@ -285,12 +284,26 @@ async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_sear
     .unwrap();
     assert_eq!(grep.matches.len(), 1);
     assert_eq!(grep.matches[0].path, Path::new("disk.txt"));
+    let outside = tempfile::tempdir().unwrap();
+    let link_dir = path.join("link-dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link_dir).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(outside.path())
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_eq!(
         call(
             &mut client,
             &controller,
             HostRequest::GlobWithIgnoreRules {
-                request: glob(".microcrab", true),
+                request: glob("link-dir", true),
                 rules: vec![],
             },
         )

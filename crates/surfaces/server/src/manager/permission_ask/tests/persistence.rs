@@ -8,11 +8,7 @@ async fn failed_outcome_ack_never_approves_and_close_releases_waiter() {
     let pending = tokio::spawn(async move { worker.ask(&request("child", "storage-fault")).await });
     let row = event(&mut subscription, "permission.requested").await;
     let id = row["request"]["request_id"].as_str().unwrap();
-    std::fs::create_dir(
-        root.path()
-            .join("sessions/parent/interaction_outcomes.json.tmp"),
-    )
-    .unwrap();
+    std::fs::create_dir(root.path().join("sessions/parent/interaction_outcomes.json")).unwrap();
     let error = bridge
         .reply("socket_a", answer(id, &lease, ReplyDecision::Allow))
         .await

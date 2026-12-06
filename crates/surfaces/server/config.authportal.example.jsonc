@@ -24,7 +24,6 @@
     "allowed_origins": ["https://crab.example.com"],
     "jwt_secret": "env:MICROCRAB_SESSION_SECRET",
     "cookie_secure": true,
-    "session_ttl_seconds": 900,
     "allow_http_loopback": false,
   },
 }

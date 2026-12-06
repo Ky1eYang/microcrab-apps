@@ -80,31 +80,6 @@ fn gateway_config(
     let endpoint = explicit
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{}/v1/{suffix}", gateway.base));
-    let catalog = root.join("providers.toml");
-    std::fs::write(
-        &catalog,
-        format!(
-            r#"
-[provider.mixed]
-protocol='openai-compatible'
-[provider.mixed.options]
-baseURL='{base}/v1'
-model='wire'
-apiKey='{key}'
-timeoutMs=1000
-[provider.mixed.models.native]
-id='wire'
-protocol='{protocol}'
-endpoint='{endpoint}'
-auth='{auth}'
-[provider.mixed.models.chat]
-id='chat'
-variants=['high']
-"#,
-            base = gateway.base
-        ),
-    )
-    .unwrap();
     let mut value: Value =
         serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
     value["storage"] = "file".into();
@@ -113,7 +88,29 @@ variants=['high']
     value["auto_rename"] = false.into();
     value["model_metadata"]["enabled"] = false.into();
     value.as_object_mut().unwrap().remove("agent");
-    value["provider"] = json!({"config_file":catalog,"name":"mixed"});
+    value.as_object_mut().unwrap().remove("provider");
+    value["default_provider"] = json!("mixed");
+    value["providers"] = json!({
+        "mixed": {
+            "protocol": "openai-compatible",
+            "base_url": format!("{}/v1", gateway.base),
+            "model": "wire",
+            "api_key": key,
+            "timeout_ms": 1000,
+            "models": {
+                "native": {
+                    "id": "wire",
+                    "protocol": protocol,
+                    "endpoint": endpoint,
+                    "auth": auth
+                },
+                "chat": {
+                    "id": "chat",
+                    "variants": ["high"]
+                }
+            }
+        }
+    });
     let path = root.join("server.json");
     std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     let config = Config::read(path).unwrap();
@@ -281,6 +278,9 @@ async fn default_override_selection_helpers_and_restart_use_effective_model_rout
         for (_, credential, _) in requests.iter() {
             assert_eq!(credential, "Bearer synthetic-route-secret");
         }
+        assert_eq!(requests[0].2["max_tokens"], 32_768);
+        assert_eq!(requests[1].2["max_tokens"], 32_768);
+        assert_eq!(requests[3].2["max_tokens"], 32);
         assert_eq!(requests[1].2["model"], "chat");
         assert_eq!(requests[1].2["reasoning_effort"], "high");
     }
@@ -301,9 +301,47 @@ async fn default_override_selection_helpers_and_restart_use_effective_model_rout
         selection("mixed", "chat", Some("high"))
     );
     submit(&reopened, &restored, "chat after restart").await;
+    {
+        let requests = gateway.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.0, "/v1/chat/completions");
+        assert_eq!(last.2["max_tokens"], 32_768);
+    }
+
+    super::super::providers::command(
+        &reopened,
+        "owner",
+        "provider.set",
+        json!({"provider_id":"mixed","expected_revision":0,
+            "models":[{"id":"chat","max_output_tokens":16384}]}),
+    )
+    .await
+    .unwrap();
+    submit(&reopened, &restored, "chat with model override").await;
     assert_eq!(
-        gateway.requests.lock().unwrap().last().unwrap().0,
-        "/v1/chat/completions"
+        gateway.requests.lock().unwrap().last().unwrap().2["max_tokens"],
+        16_384
+    );
+
+    super::super::settings::command(
+        &reopened,
+        "owner",
+        &command(
+            "session.settings.set",
+            Some(&id),
+            json!({"expected_revision":0,"overrides":{"limits":{"max_output_tokens":4096},"model_selection":selection("mixed","chat",Some("high"))}}),
+        ),
+    )
+    .await
+    .unwrap();
+    submit(&reopened, &restored, "chat with explicit Session cap").await;
+    assert_eq!(
+        gateway.requests.lock().unwrap().last().unwrap().2["max_tokens"],
+        4096
+    );
+    assert_eq!(
+        restored.hub.snapshot()["session"]["output_token_budget"],
+        json!({"configured":16_384,"effective":4096,"cap_source":"session"})
     );
     reopened.close().await.unwrap();
 }
@@ -359,6 +397,150 @@ async fn witnessed_protocol_endpoint_and_auth_drift_reject_before_model_effects(
         assert_eq!(journal.cursor().await.as_ref(), Some(&cursor));
         journal.close().await.unwrap();
         assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        reopened.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_owner_route_restore_requires_exact_stored_revision_and_credential() {
+    use sha2::{Digest, Sha256};
+
+    for (revision_changed, credential_changed) in [(false, false), (true, false), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let gateway = gateway().await;
+        let config = gateway_config(
+            root.path(),
+            &gateway,
+            "openai-compatible",
+            "bearer",
+            "startup-key",
+            None,
+        );
+        let manager = manager(config.clone()).await;
+        let endpoint = format!("{}/v1/chat/completions", gateway.base);
+        let selected = selection("user:legacy", "owner-wire", None);
+        let key = "synthetic-owner-route-key";
+        let cap = 4096;
+        let headers = json!({"X-Legacy-Route":"bound"});
+        let old = json!({
+            "provider": {
+                "name":"Legacy gateway", "protocol":"openai-compatible", "auth":"bearer", "endpoint":endpoint,
+                "timeout_ms":1000, "max_response_bytes":cap, "headers":headers, "models":[{"id":"owner-wire"}],
+            },
+            "api_key":key,
+        });
+        manager
+            .configuration
+            .compare_exchange(
+                "owner",
+                "provider",
+                &selected.provider_id,
+                0,
+                Some(old.clone()),
+            )
+            .await
+            .unwrap();
+        let managed = create(&manager).await;
+        let id = managed.record.lock().await.id.clone();
+        let revision = managed.record.lock().await.revision;
+        select(&manager, &managed, revision, selected.clone())
+            .await
+            .unwrap();
+        submit(&manager, &managed, "owner route before migration").await;
+        let canonical_witness = managed.routing.witness();
+        manager.close().await.unwrap();
+        drop(managed);
+        drop(manager);
+
+        let path = config.data_dir.join("sessions").join(&id);
+        let (journal, recover) =
+            CreatorJournal::open(path.to_str().unwrap(), id.clone(), true, true)
+                .await
+                .unwrap();
+        let recover = recover.unwrap();
+        let epoch = recover.context.epoch;
+        let pinned_key = if credential_changed {
+            "synthetic-other-owner-key"
+        } else {
+            key
+        };
+        let witness = json!({
+            "version":1, "protocol":"openai-compatible", "endpoint":endpoint, "auth":"bearer",
+            "model":"owner-wire", "variant":null, "projection":"state-first-neutral-v1",
+            "owner":"owner", "provider_id":"user:legacy", "configuration_revision":1,
+            "timeout_ms":1000, "max_response_bytes":cap,
+            "credential_digest":format!("{:x}", Sha256::digest(pinned_key.as_bytes())),
+            "headers_digest":format!("{:x}", Sha256::digest(serde_json::to_vec(&headers).unwrap())),
+        });
+        let witness = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&witness).unwrap())
+        );
+        assert_ne!(witness, canonical_witness);
+        journal
+            .prepare_model_route(selected.clone(), Some(witness.clone()))
+            .await;
+        journal.commit(recover).await.unwrap();
+        let cursor = journal.cursor().await.unwrap();
+        journal.close().await.unwrap();
+
+        let reopened = self::manager(config).await;
+        if revision_changed {
+            reopened
+                .configuration
+                .compare_exchange("owner", "provider", &selected.provider_id, 1, Some(old))
+                .await
+                .unwrap();
+        }
+        let record = reopened.record("owner", &id).await.unwrap();
+        let activated = reopened.active(record.clone(), true).await;
+        if revision_changed || credential_changed {
+            let error = match activated {
+                Ok(_) => panic!("a different owner route proof was accepted"),
+                Err(error) => error,
+            };
+            assert!(
+                error
+                    .message
+                    .contains("historical model wire route differs"),
+                "{error:?}"
+            );
+            let (journal, _) = reopened.inspect_journal(&record).await.unwrap();
+            assert_eq!(journal.cursor().await.as_ref(), Some(&cursor));
+            journal.close().await.unwrap();
+            assert_eq!(gateway.requests.lock().unwrap().len(), 1);
+        } else {
+            let restored = activated.unwrap();
+            assert_eq!(restored.session.state().epoch_id, epoch);
+            assert_eq!(restored.journal.cursor().await.as_ref(), Some(&cursor));
+            assert_eq!(
+                restored
+                    .journal
+                    .restore_model_route()
+                    .await
+                    .unwrap()
+                    .2
+                    .as_deref(),
+                Some(witness.as_str())
+            );
+            assert_eq!(restored.routing.witness(), canonical_witness);
+            submit(&reopened, &restored, "owner route after migration").await;
+            assert_eq!(restored.session.state().epoch_id, epoch);
+            assert_eq!(
+                restored
+                    .journal
+                    .restore_model_route()
+                    .await
+                    .unwrap()
+                    .2
+                    .as_deref(),
+                Some(canonical_witness.as_str())
+            );
+            assert_eq!(
+                gateway.requests.lock().unwrap().last().unwrap().1,
+                format!("Bearer {key}")
+            );
+        }
         reopened.close().await.unwrap();
     }
 }

@@ -31,6 +31,7 @@ fn content() -> Content {
             },
         ],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "inspect".into(),
             description: "inspect".into(),
             parameters: json!({"type":"object"}),
@@ -98,7 +99,10 @@ async fn actual_server_target_enables_only_explicit_google_media_and_changes_onl
         if flag == Some(true) {
             assert_eq!(result.unwrap().content, "accepted");
         } else {
-            assert!(result.unwrap_err().to_string().contains("route/model"));
+            assert_eq!(
+                result.unwrap_err().public_protocol_reason(),
+                Some("Google route/model does not support multimodal function responses")
+            );
         }
     }
     assert_eq!(witnesses[0], witnesses[1]);

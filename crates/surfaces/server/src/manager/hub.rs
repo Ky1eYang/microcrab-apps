@@ -2,6 +2,10 @@
 //! Preview events have sequence/generation but never mutate canonical conversation.
 mod partial;
 pub(crate) mod publication;
+mod subscription;
+
+pub(crate) use subscription::Reception;
+pub use subscription::SubscriptionReceiver;
 
 use microcrab_creator::display::DisplayRecorder;
 use microcrab_storage::display::ArchiveRecord;
@@ -37,12 +41,8 @@ pub enum SessionRuntimeEvent {
     Tool(Value),
     #[serde(rename = "model_observation")]
     ModelObservation(Value),
-    #[serde(rename = "display.batch")]
-    DisplayBatch(Value),
-    #[serde(rename = "display.settled")]
-    DisplaySettled(Value),
-    #[serde(rename = "display.fragment")]
-    DisplayFragment(Value),
+    #[serde(rename = "display.dirty")]
+    DisplayDirty(Value),
     #[serde(rename = "display.unavailable")]
     DisplayUnavailable(Value),
     #[serde(rename = "executions.updated")]
@@ -83,6 +83,10 @@ pub enum SessionRuntimeEvent {
     ChildDisplayAvailable(Value),
     #[serde(rename = "child.display.unavailable")]
     ChildDisplayUnavailable(Value),
+    #[serde(rename = "child.status")]
+    ChildStatus(Value),
+    #[serde(rename = "child.permission.updated")]
+    ChildPermissionUpdated(Value),
     #[serde(rename = "host_detached")]
     HostDetached(Value),
     #[serde(rename = "host_connection")]
@@ -103,6 +107,14 @@ pub enum ResyncReason {
     InboxSnapshotFailed,
     NamingReceiptFailed,
 }
+pub(crate) fn preview_delta_field(value: &Value) -> Option<&'static str> {
+    match value["phase"].as_str()? {
+        "text_delta" | "reasoning_delta" => Some("text"),
+        "tool_call_delta" => Some("arguments"),
+        _ => None,
+    }
+}
+
 static NO_PAYLOAD: Value = Value::Null;
 impl SessionRuntimeEvent {
     pub fn name(&self) -> &'static str {
@@ -117,9 +129,7 @@ impl SessionRuntimeEvent {
             Self::Turn(..) => "turn",
             Self::Tool(..) => "tool",
             Self::ModelObservation(..) => "model_observation",
-            Self::DisplayBatch(..) => "display.batch",
-            Self::DisplaySettled(..) => "display.settled",
-            Self::DisplayFragment(..) => "display.fragment",
+            Self::DisplayDirty(..) => "display.dirty",
             Self::DisplayUnavailable(..) => "display.unavailable",
             Self::ExecutionsUpdated(..) => "executions.updated",
             Self::StatisticsUpdated(..) => "statistics.updated",
@@ -140,6 +150,8 @@ impl SessionRuntimeEvent {
             Self::AuditAvailable(..) => "audit.available",
             Self::ChildDisplayAvailable(..) => "child.display.available",
             Self::ChildDisplayUnavailable(..) => "child.display.unavailable",
+            Self::ChildStatus(..) => "child.status",
+            Self::ChildPermissionUpdated(..) => "child.permission.updated",
             Self::HostDetached(..) => "host_detached",
             Self::HostConnection(..) => "host_connection",
             Self::ResyncRequired(..) => "resync_required",
@@ -160,9 +172,7 @@ impl SessionRuntimeEvent {
             | Turn(v)
             | Tool(v)
             | ModelObservation(v)
-            | DisplayBatch(v)
-            | DisplaySettled(v)
-            | DisplayFragment(v)
+            | DisplayDirty(v)
             | DisplayUnavailable(v)
             | ExecutionsUpdated(v)
             | StatisticsUpdated(v)
@@ -183,6 +193,8 @@ impl SessionRuntimeEvent {
             | AuditAvailable(v)
             | ChildDisplayAvailable(v)
             | ChildDisplayUnavailable(v)
+            | ChildStatus(v)
+            | ChildPermissionUpdated(v)
             | HostDetached(v)
             | HostConnection(v) => v,
             ResyncRequired(_) => &NO_PAYLOAD,
@@ -200,13 +212,14 @@ pub struct Subscription {
     pub generation: String,
     pub sequence: u64,
     pub snapshot: Value,
-    pub receiver: broadcast::Receiver<Notification>,
+    pub receiver: SubscriptionReceiver,
     // Dormant subscriptions own their Hub; the Manager index stores only Weak.
     // Live runtime subscriptions already have their Managed owner.
     pub(super) _observation_owner: Option<Arc<Hub>>,
 }
 struct State {
     snapshot: Value,
+    history_travel: Option<(microcrab_storage::history::TravelCommit, bool)>,
     sequence: u64,
     operation: Option<String>,
     operation_cancel: Option<tokio_util::sync::CancellationToken>,
@@ -216,9 +229,11 @@ struct State {
     recorded_calls: std::collections::HashSet<String>,
     request_identities: std::collections::HashMap<String, String>,
 }
-pub(super) struct Hub {
+pub(crate) struct Hub {
     state: Mutex<State>,
-    sender: broadcast::Sender<Notification>,
+    reliable: broadcast::Sender<Notification>,
+    preview: broadcast::Sender<Notification>,
+    turn_changes: tokio::sync::watch::Sender<()>,
     generation: String,
     recording: Mutex<Option<Arc<DisplayRecorder>>>,
     /// Told when the published `session` view changes (owner list increments).
@@ -226,10 +241,12 @@ pub(super) struct Hub {
 }
 impl Hub {
     pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(256);
+        let (reliable, _) = broadcast::channel(256);
+        let (preview, _) = broadcast::channel(256);
         Self {
             state: Mutex::new(State {
                 snapshot: json!({}),
+                history_travel: None,
                 sequence: 0,
                 operation: None,
                 operation_cancel: None,
@@ -239,7 +256,9 @@ impl Hub {
                 recorded_calls: std::collections::HashSet::new(),
                 request_identities: std::collections::HashMap::new(),
             }),
-            sender,
+            reliable,
+            preview,
+            turn_changes: tokio::sync::watch::channel(()).0,
             generation: uuid::Uuid::new_v4().to_string(),
             recording: Mutex::new(None),
             on_session: std::sync::OnceLock::new(),
@@ -283,6 +302,13 @@ impl Hub {
             .unwrap_or_else(|e| e.into_inner())
             .display_high_water
     }
+    pub(super) fn display_read_scope(&self) -> (Option<String>, Option<String>) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (
+            publication::lineage(&state.snapshot).map(str::to_owned),
+            state.partial.active_attempt().map(str::to_owned),
+        )
+    }
     pub fn display_failed(&self, _message: String) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.display_failed = true;
@@ -318,9 +344,13 @@ impl Hub {
         }
         self.send(&mut state, SessionRuntimeEvent::ModelObservation(event));
     }
+    pub fn subscriber_count(&self) -> usize {
+        self.reliable.receiver_count()
+    }
     pub fn subscribe(&self) -> Subscription {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let receiver = self.sender.subscribe();
+        let receiver =
+            SubscriptionReceiver::new(self.reliable.subscribe(), self.preview.subscribe());
         Subscription {
             id: uuid::Uuid::new_v4().to_string(),
             generation: self.generation.clone(),
@@ -330,10 +360,26 @@ impl Hub {
             _observation_owner: None,
         }
     }
+    pub(super) fn turn_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.turn_changes.subscribe()
+    }
+
     fn send(&self, state: &mut State, event: SessionRuntimeEvent) {
         if let Some(sequence) = state.sequence.checked_add(1) {
             state.sequence = sequence;
-            let _ = self.sender.send(Notification { sequence, event });
+            let turn_changed = matches!(&event, SessionRuntimeEvent::Turn(_));
+            let sender = match &event {
+                SessionRuntimeEvent::ModelObservation(value)
+                    if preview_delta_field(value).is_some() =>
+                {
+                    &self.preview
+                }
+                _ => &self.reliable,
+            };
+            let _ = sender.send(Notification { sequence, event });
+            if turn_changed {
+                self.turn_changes.send_replace(());
+            }
         }
     }
     /// The only publication path. Callers name a variant; nothing here accepts a
@@ -403,6 +449,22 @@ impl Hub {
             SessionRuntimeEvent::StatisticsUpdated(statistics),
         );
     }
+    pub fn begin_history_travel(&self, witness: microcrab_storage::history::TravelCommit) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.history_travel = Some((witness, false));
+    }
+
+    pub fn finish_history_travel(&self, applied: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if applied {
+            if let Some((_, ready)) = &mut state.history_travel {
+                *ready = true;
+            }
+        } else {
+            state.history_travel = None;
+        }
+    }
+
     pub fn replace(&self, mut snapshot: Value) -> Value {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if snapshot["session"]["revision"]
@@ -422,6 +484,31 @@ impl Hub {
         {
             snapshot["display"] = Self::display_boundary(&state);
         }
+        if let Some((witness, ready)) = &state.history_travel
+            && publication::lineage(&state.snapshot) != publication::lineage(&snapshot)
+        {
+            if !ready {
+                return state.snapshot.clone();
+            }
+            if snapshot["history"]["checkpoint_id"].as_str()
+                == Some(witness.target.checkpoint_id.as_str())
+            {
+                snapshot["history_transition"] = json!({
+                    "operation_id": witness.operation_id,
+                    "expected_checkpoint_id": witness.expected.checkpoint_id,
+                    "committed_checkpoint_id": witness.target.checkpoint_id,
+                    "direction": if witness.travel == microcrab_storage::history::Travel::Redo { "redo" } else { "undo" },
+                    "previous_lineage": publication::lineage(&state.snapshot),
+                    "lineage": publication::lineage(&snapshot),
+                });
+            }
+            state.history_travel = None;
+        } else if publication::lineage(&state.snapshot) == publication::lineage(&snapshot)
+            && state.snapshot["history"] == snapshot["history"]
+            && !state.snapshot["history_transition"].is_null()
+        {
+            snapshot["history_transition"] = state.snapshot["history_transition"].clone();
+        }
         // Subscribers receive only the delta from the view they already hold;
         // the materialized value stays server-side as the attach barrier.
         let events = publication::diff(&state.snapshot, &snapshot);
@@ -436,11 +523,18 @@ impl Hub {
         }
         snapshot
     }
-    /// Merge top-level fields computed after attach (for example lazy
-    /// history availability) and publish them as one `session.meta` patch.
-    pub fn patch(&self, fields: serde_json::Map<String, Value>) {
+    /// Publish a probe only to the settled history view it was computed for.
+    pub fn patch_history(
+        &self,
+        expected: &Value,
+        lineage: Option<&str>,
+        fields: serde_json::Map<String, Value>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.snapshot.is_object() {
+        if !state.snapshot.is_object()
+            || state.snapshot["history"] != *expected
+            || publication::lineage(&state.snapshot) != lineage
+        {
             return;
         }
         let mut changed = serde_json::Map::new();
@@ -538,6 +632,43 @@ impl ModelObserver for Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn turn_projection_wakeup_survives_a_saturated_display_stream() {
+        let hub = Hub::new();
+        let mut turns = hub.turn_changes();
+        let mut slow_socket = hub.subscribe();
+        hub.publish(SessionRuntimeEvent::Turn(json!({"status": "completed"})));
+        for _ in 0..512 {
+            hub.publish(SessionRuntimeEvent::ModelObservation(json!({
+                "phase": "text_delta", "call_id": "call", "text": "preview"
+            })));
+        }
+        hub.publish(SessionRuntimeEvent::BlocksUpsert(json!({"messages": []})));
+        assert!(turns.has_changed().unwrap());
+        turns.changed().await.unwrap();
+        assert!(!turns.has_changed().unwrap());
+        assert!(matches!(
+            slow_socket.receiver.receive().await,
+            Ok(Reception::PreviewDropped)
+        ));
+        let turn = slow_socket.receiver.try_recv().unwrap();
+        assert_eq!((turn.sequence, turn.event.name()), (1, "turn"));
+        for sequence in 258..=513 {
+            let event = slow_socket.receiver.try_recv().unwrap();
+            assert_eq!(
+                (event.sequence, event.event.name()),
+                (sequence, "model_observation")
+            );
+        }
+        let upsert = slow_socket.receiver.try_recv().unwrap();
+        assert_eq!(
+            (upsert.sequence, upsert.event.name()),
+            (514, "blocks.upsert")
+        );
+        assert!(slow_socket.receiver.try_recv().is_err());
+    }
+
     #[test]
     fn retained_execution_updates_preserve_current_state_and_omission() {
         let hub = Hub::new();

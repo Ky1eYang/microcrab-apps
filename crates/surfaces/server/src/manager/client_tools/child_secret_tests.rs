@@ -57,6 +57,7 @@ async fn shared_parent_bridge_requires_exact_child_runtime_and_never_writes_pare
         .register(
             vec![ClientToolDefinition {
                 definition: ToolDefinition {
+                    attachment_types: Vec::new(),
                     name: "request_secret".into(),
                     description: "Exact target fixture".into(),
                     parameters: json!({"type":"object"}),

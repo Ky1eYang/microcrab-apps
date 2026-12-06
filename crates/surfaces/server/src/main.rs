@@ -1,8 +1,15 @@
-//! Binary-only logging and lifecycle composition.
-mod logging;
+use microcrab_app_bootstrap::logging::{ConsoleSink, FlushGuard, LogConfig, PersistentWriter};
 use microcrab_server::{
     application_at,
     config::{Config, DEFAULT_CONFIG_PATH},
+};
+
+const LOG_CONFIG: LogConfig = LogConfig {
+    file_stem: "server",
+    thread_name: "server-logging",
+    log_prefix: "server_log",
+    create_state_dir: true,
+    console: ConsoleSink::Stdout,
 };
 // Debug candidates correlate sanitized Guest checkpoints with the native
 // operation ID. Release keeps its existing narrow filter and verbosity.
@@ -76,14 +83,14 @@ fn startup_diagnostic(error: &(dyn std::error::Error + 'static)) -> String {
         sanitize(&message, 4096)
     )
 }
-async fn run(flush: &mut Option<logging::FlushGuard>) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let config = match (args.next().as_deref(), args.next(), args.next()) {
         (None, None, None) => Config::read_default()?,
         (Some("--config"), Some(path), None) => Config::read(path)?,
         (Some("--help"), None, None) => {
             println!(
-                "microcrab-server [--config <private configuration.jsonc>]\nDefault: {DEFAULT_CONFIG_PATH} relative to the startup directory\nFalls back to .microcrab/config.json only when the default JSONC file is absent.\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API."
+                "microcrab-server [--config <private configuration.jsonc>]\nDefault: {DEFAULT_CONFIG_PATH} relative to the startup directory\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API."
             );
             return Ok(());
         }
@@ -92,7 +99,7 @@ async fn run(flush: &mut Option<logging::FlushGuard>) -> Result<(), Box<dyn std:
             return Err("invalid startup arguments".into());
         }
     };
-    let writer = logging::PersistentWriter::open(&config.data_dir)?;
+    let writer = PersistentWriter::open(&config.data_dir, LOG_CONFIG)?;
     *flush = Some(writer.guard());
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -111,6 +118,7 @@ async fn run(flush: &mut Option<logging::FlushGuard>) -> Result<(), Box<dyn std:
     let relay = state.manager.clone();
     let service = axum::serve(listener, router).with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
+        relay.stop_relay();
         relay.stop_external_reply_reads();
     });
     let result = service.await;

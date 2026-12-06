@@ -1,7 +1,6 @@
 //! Source-level integration contracts for owned drivers, durable receipts and
 //! native restore. Parent owns execution with the coherent workspace gate.
 mod attach_latency;
-mod agent_wasm_fuel;
 mod auto_naming_queue;
 mod child_input;
 mod child_restart;
@@ -133,6 +132,115 @@ async fn manager(
 }
 #[cfg(feature = "storage-file")]
 #[tokio::test]
+async fn create_operation_lookup_observes_accepted_during_owned_activation() {
+    use microcrab_storage::OperationRecord;
+    use serde_json::json;
+
+    let model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _root) = manager(model.clone(), "file").await;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let id = microcrab_storage::history::content_hash(&json!(["owner", operation])).unwrap();
+    let activation_gate = manager.journal_open_gate(&id[..32]).lock_owned().await;
+    let create = command(
+        commands::SESSION_CREATE,
+        None,
+        json!({"project_id":"project","operation_id":operation}),
+    );
+    let lookup = command(
+        commands::SESSION_CREATE_OPERATION,
+        None,
+        json!({"operation_id":operation}),
+    );
+    let owner = Principal::for_test("owner");
+    let creating = {
+        let manager = manager.clone();
+        let owner = owner.clone();
+        tokio::spawn(async move { manager.command(&owner, &create).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match manager.command(&owner, &lookup).await {
+                Ok(receipt) => {
+                    assert_eq!(receipt["status"], "accepted");
+                    assert_eq!(receipt["id"], operation);
+                    break;
+                }
+                Err(error) => assert_eq!(error.code, "operation_not_found"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("creation must publish its receipt before activation");
+    drop(activation_gate);
+    creating.await.unwrap().unwrap();
+    let completed = manager.command(&owner, &lookup).await.unwrap();
+    assert_eq!(completed["status"], "completed");
+    let mut record: OperationRecord = serde_json::from_value(completed).unwrap();
+    record.revision = 0;
+    for (method, status, result, expected) in [
+        (
+            "session.create",
+            "failed",
+            json!({"error":{"code":"agent_init_failed"}}),
+            Some("failed"),
+        ),
+        (
+            "session.create",
+            "accepted",
+            json!({"server_instance":"previous-server"}),
+            Some("interrupted"),
+        ),
+        (
+            "turn.submit",
+            "accepted",
+            json!({"server_instance":"previous-server"}),
+            None,
+        ),
+    ] {
+        record.id = uuid::Uuid::new_v4().to_string();
+        record.method = method.into();
+        record.status = status.into();
+        record.result = Some(result.clone());
+        manager
+            .directory
+            .create_operation(record.clone())
+            .await
+            .unwrap();
+        let lookup = command(
+            commands::SESSION_CREATE_OPERATION,
+            None,
+            json!({"operation_id":record.id}),
+        );
+        let observed = manager.command(&owner, &lookup).await;
+        if let Some(expected) = expected {
+            let observed = observed.unwrap();
+            assert_eq!(observed["status"], expected);
+            if expected == "interrupted" {
+                assert_eq!(observed["result"]["error"]["code"], "process_restarted");
+            } else {
+                assert_eq!(observed["result"], result);
+            }
+        } else {
+            assert_eq!(observed.unwrap_err().code, "operation_not_found");
+        }
+        let stored = manager
+            .directory
+            .get_operation(&record.owner, &record.id)
+            .await
+            .unwrap();
+        assert_eq!(stored.as_ref(), Some(&record));
+    }
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    manager.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
 async fn owned_turn_outlives_subscriber_and_duplicate_operation_never_replays() {
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),
@@ -245,7 +353,7 @@ async fn archive_seal_preserves_turn_settlement_and_latest_user_metadata() {
     }
     let archived = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        commands::close_session(&manager, &managed, "owner", &id, Some(1)),
+        commands::archive_managed(&manager, &managed, "owner", &id, Some(1)),
     )
     .await
     .unwrap()
@@ -297,9 +405,9 @@ async fn naming_token_cancels_admitted_naming_and_keeps_the_claim_nonrepeatable(
         .await;
     });
     model.entered.notified().await;
-    managed.close_token.cancel();
-    assert!(!managed.naming_token.is_cancelled());
-    managed.naming_token.cancel();
+    managed.flags.close_token.cancel();
+    assert!(!managed.naming.token.is_cancelled());
+    managed.naming.token.cancel();
     tokio::time::timeout(std::time::Duration::from_secs(10), naming)
         .await
         .unwrap()
@@ -447,7 +555,7 @@ async fn manual_default_title_suppresses_late_naming_before_task_registration() 
         manager.instance.clone(),
     )
     .await;
-    assert!(managed.naming.lock().await.is_none());
+    assert!(managed.naming.task.lock().await.is_none());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     let config = manager.config.clone();
     manager.close().await.unwrap();

@@ -6,8 +6,7 @@ pub(super) fn configuration(root: &std::path::Path, mode: &str, effects: bool) -
     let mut configuration = config(root);
     configuration.storage = crate::config::Storage::File;
     let catalog = r#"[{"name":"init-shell","modes":[{"name":"execute","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"allow"}]},{"name":"restricted","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"deny"}]},{"name":"ask","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"ask"}]}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
-    let source = host_shell_fixture::shell_component_source(false, catalog, 0)
-        .replace("typed-fixture", "echo x>proof ");
+    let source = host_shell_fixture::shell_component_source(false, catalog, 0);
     let init = if effects {
         typed_agent_fixture::READY_INIT_BODY.replacen("(local $result i32)", "(local $result i32) (local $probe i32)\n i32.const 1 i32.const 1 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke local.set $probe\n local.get $probe i32.load8_u if unreachable end", 1)
     } else {
@@ -49,6 +48,16 @@ impl ProcessApi for ObservedHost {
     }
     fn watch(&self, handle: ProcessHandle) -> HostResult<tokio::sync::watch::Receiver<u64>> {
         self.local.watch(handle)
+    }
+    async fn spawn(
+        &self,
+        ctx: &OpContext,
+        spec: microcrab_host_api::process::ProcessSpec,
+    ) -> HostResult<ProcessHandle> {
+        let handle = self.local.spawn(ctx, spec).await?;
+        self.launches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(handle)
     }
     async fn status(&self, ctx: &OpContext, handle: ProcessHandle) -> HostResult<ProcessStatus> {
         ProcessApi::status(&self.local, ctx, handle).await

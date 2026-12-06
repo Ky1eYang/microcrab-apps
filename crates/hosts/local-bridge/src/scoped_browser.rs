@@ -9,22 +9,20 @@ use microcrab_host_api::web_transport::{
     WebTransportResult as Result, WsPull, WsReceive,
 };
 use microcrab_host_protocol::{
-    BindingScope, MAX_FRAME_BYTES, WebTransportRequest, WireError, WireFrame,
+    BindingScope, MAX_FRAME_BYTES, WebTransportRequest, WireError, HostFrame,
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::{sync::OwnedMutexGuard, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-// Never evict a fence and make an old identity executable again: once the
-// bounded lease-local history fills, refuse further admissions, except cleanup.
-const MAX_OWNERS: usize = 128;
-const MAX_IDENTITIES: usize = 4096;
-const MAX_OPERATIONS: usize = 65536;
+// Active simultaneous-owner bound (not a cumulative lifetime cap).
+const MAX_ACTIVE_OWNERS: usize = 128;
+const RECENT_OPERATIONS_RING: usize = 65536;
 // Reserve headroom for serialization and carrier egress, not a new hard deadline.
 const PULL_EGRESS_RESERVE: Duration = Duration::from_millis(250);
 
@@ -44,11 +42,10 @@ pub(crate) struct ScopedBrowser {
 struct State {
     owners: HashMap<ConnectionOwner, Owner>,
     identities: HashSet<ConnectionScope>,
-    operations: HashSet<String>,
+    active_operations: HashSet<String>,
+    recent_operations: VecDeque<String>,
+    recent_operation_set: HashSet<String>,
     closed: HashSet<ConnectionScope>,
-    // If an out-of-order Close/Release cannot leave a fence at capacity,
-    // this lease must never grant another reservation.
-    sealed: bool,
 }
 
 #[derive(Default)]
@@ -84,12 +81,12 @@ struct Slot {
 // operation can acquire the gate. Close/release do not need this mutex.
 pub(super) struct BrowserReply {
     pub(super) value: serde_json::Value,
-    pub(super) chunks: Vec<WireFrame>,
+    pub(super) chunks: Vec<HostFrame>,
     pub(super) pull: Option<PullCommit>,
 }
 
-impl From<(serde_json::Value, Vec<WireFrame>)> for BrowserReply {
-    fn from((value, chunks): (serde_json::Value, Vec<WireFrame>)) -> Self {
+impl From<(serde_json::Value, Vec<HostFrame>)> for BrowserReply {
+    fn from((value, chunks): (serde_json::Value, Vec<HostFrame>)) -> Self {
         Self {
             value,
             chunks,
@@ -199,6 +196,7 @@ impl ScopedBrowser {
             request,
             WebTransportRequest::WsClose { .. } | WebTransportRequest::ReleaseScope { .. }
         );
+        let _ = cleanup;
         // Both carriers provide the same admitted operation identity. Only a
         // parsed UUID is safe to log; never log arbitrary request strings.
         let bridge_operation_id = uuid::Uuid::parse_str(&operation_id)
@@ -209,17 +207,36 @@ impl ScopedBrowser {
             if operation_id.is_empty() || operation_id.len() > 256 {
                 return Err(Error::InvalidRequest.into());
             }
-            if state.operations.contains(&operation_id) {
+            if state.active_operations.contains(&operation_id)
+                || state.recent_operation_set.contains(&operation_id)
+            {
                 return Err(Error::OutcomeUnknown.into());
             }
-            if state.operations.len() >= MAX_OPERATIONS {
-                if !cleanup {
-                    return Err(Error::Limit.into());
+            state.active_operations.insert(operation_id.clone());
+        }
+        struct ActiveOpGuard<'a> {
+            browser: &'a ScopedBrowser,
+            operation_id: String,
+        }
+        impl Drop for ActiveOpGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.browser.lock();
+                if state.active_operations.remove(&self.operation_id)
+                    && state.recent_operation_set.insert(self.operation_id.clone())
+                {
+                    state.recent_operations.push_back(self.operation_id.clone());
+                    while state.recent_operations.len() > RECENT_OPERATIONS_RING {
+                        if let Some(evicted) = state.recent_operations.pop_front() {
+                            state.recent_operation_set.remove(&evicted);
+                        }
+                    }
                 }
-            } else {
-                state.operations.insert(operation_id);
             }
         }
+        let _active_op = ActiveOpGuard {
+            browser: self,
+            operation_id,
+        };
         match request {
             WebTransportRequest::HttpGet {
                 scope,
@@ -267,10 +284,12 @@ impl ScopedBrowser {
     fn reserve(&self, state: &mut State, scope: &ConnectionScope) -> Result<()> {
         self.check_lease()?;
         let owner = scope.owner();
-        if state.sealed
-            || state.identities.len() >= MAX_IDENTITIES
-            || (!state.owners.contains_key(&owner) && state.owners.len() >= MAX_OWNERS)
-        {
+        let active_owners = state
+            .owners
+            .values()
+            .filter(|entry| !entry.retired && (entry.slot.is_some() || entry.discovery.is_some()))
+            .count();
+        if !state.owners.contains_key(&owner) && active_owners >= MAX_ACTIVE_OWNERS {
             return Err(Error::Limit);
         }
         if state.owners.get(&owner).is_some_and(|owner| owner.retired)
@@ -552,7 +571,7 @@ impl ScopedBrowser {
         caller: &CancellationToken,
         max_reply: Option<usize>,
         bridge_operation_id: Option<uuid::Uuid>,
-    ) -> std::result::Result<(serde_json::Value, Vec<WireFrame>), WireError> {
+    ) -> std::result::Result<(serde_json::Value, Vec<HostFrame>), WireError> {
         let scope = match &request {
             WebTransportRequest::WsStatus { scope }
             | WebTransportRequest::WsSend { scope, .. }
@@ -610,13 +629,7 @@ impl ScopedBrowser {
     pub(super) fn close(&self, scope: &ConnectionScope) {
         let mut state = self.lock();
         state.closed.remove(scope);
-        if !state.identities.contains(scope) {
-            if state.identities.len() < MAX_IDENTITIES {
-                state.identities.insert(scope.clone());
-            } else {
-                state.sealed = true;
-            }
-        }
+        state.identities.insert(scope.clone());
         if let Some(owner) = state.owners.get_mut(&scope.owner()) {
             if owner
                 .discovery
@@ -638,10 +651,6 @@ impl ScopedBrowser {
 
     fn release(&self, owner: &ConnectionOwner) {
         let mut state = self.lock();
-        if !state.owners.contains_key(owner) && state.owners.len() >= MAX_OWNERS {
-            state.sealed = true;
-            return;
-        }
         let entry = state.owners.entry(owner.clone()).or_default();
         entry.retired = true;
         if let Some(discovery) = entry.discovery.take() {
@@ -670,7 +679,7 @@ fn io_error(error: web_io::Error) -> Error {
 fn outgoing(
     value: impl Serialize,
     max_reply: Option<usize>,
-) -> std::result::Result<(serde_json::Value, Vec<WireFrame>), WireError> {
+) -> std::result::Result<(serde_json::Value, Vec<HostFrame>), WireError> {
     let value = serde_json::to_value(value).map_err(|_| Error::Io)?;
     let bytes = serde_json::to_vec(&value).map_err(|_| Error::Io)?;
     if bytes.len() > max_reply.ok_or(Error::Io)? {

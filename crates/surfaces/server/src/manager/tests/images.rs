@@ -96,11 +96,10 @@ fn image_projection_preserves_identity_part_indices_and_large_message_references
     assert!(!serialized.contains("secret"));
     assert!(!serialized.contains("media_type"));
     let page = view::page(messages, None, 64);
-    assert_eq!(page["items"][0]["content_truncated"], true);
-    assert_eq!(page["items"][0]["parts"].as_array().unwrap().len(), 3);
-    assert_eq!(page["items"][0]["parts"][0]["source"]["url"], image_url);
-    assert_eq!(page["items"][0]["parts"][1]["source_omitted"], true);
-    assert!(serde_json::to_vec(&page).unwrap().len() < 32 * 1024);
+    assert_eq!(page["items"][0]["text"], "x".repeat(40 * 1024));
+    assert_eq!(page["items"][0]["parts"].as_array().unwrap().len(), 4);
+    assert_eq!(page["items"][0]["parts"][1]["source"]["url"], image_url);
+    assert_eq!(page["items"][0]["parts"][2]["source_omitted"], true);
     // Raster MIME admission also excludes browser-active SVG content.
     assert!(!images::available(&ImageSource::Data {
         media_type: "image/svg+xml".into(),
@@ -236,4 +235,93 @@ async fn owner_image_bytes_survive_shutdown_without_reopening_runtime_or_provide
         .unwrap();
     assert_eq!(history, messages);
     restored.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn live_admitted_user_image_is_immediately_readable_before_model_returns() {
+    let model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _root) = manager(model.clone(), "file").await;
+    let created = commands::create(
+        &manager,
+        "owner",
+        &command(
+            "session.create",
+            None,
+            json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap();
+    let session_id = created["id"].as_str().unwrap().to_owned();
+    let managed = manager
+        .active(manager.record("owner", &session_id).await.unwrap(), true)
+        .await
+        .unwrap();
+    let mut tab = managed.hub.subscribe();
+    let bytes = image_png(0);
+    let input = SessionInput {
+        parts: vec![
+            InputPart::Text {
+                text: "live attached".into(),
+            },
+            InputPart::Image {
+                source: ImageSource::Data {
+                    media_type: "image/png".into(),
+                    data: bytes.clone(),
+                },
+            },
+        ],
+        variables: Default::default(),
+    };
+    commands::submit(
+        &manager,
+        managed.clone(),
+        &command(
+            "turn.submit",
+            Some(&session_id),
+            json!({"operation_id":uuid::Uuid::new_v4().to_string(),"input":input}),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (message_id, image_url) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notification = tab.receiver.recv().await.unwrap();
+            if notification.event.name() != "blocks.upsert" {
+                continue;
+            }
+            if let Some(messages) = notification.event.payload()["messages"].as_array() {
+                for row in messages {
+                    if row["role"] == "user"
+                        && let Some(url) = row["parts"][1]["source"]["url"].as_str()
+                    {
+                        return (row["id"].as_str().unwrap().to_owned(), url.to_owned());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("blocks.upsert must publish live admitted user image before model finishes");
+
+    assert_eq!(
+        image_url,
+        format!("/api/v1/sessions/{session_id}/images/{message_id}/1")
+    );
+    let owner = Principal::for_test("owner");
+    let read = manager.image(&owner, &session_id, &message_id, 1).await.unwrap();
+    assert_eq!(read.media_type, "image/png");
+    assert_eq!(read.data, bytes);
+
+    model.release.add_permits(1);
+    if let Some(driver) = managed.worker.lock().await.take() {
+        driver.await.unwrap();
+    }
+    manager.close().await.unwrap();
 }

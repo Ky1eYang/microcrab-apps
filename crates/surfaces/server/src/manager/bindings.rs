@@ -90,6 +90,11 @@ pub(super) fn is_reply(frame: &HostFrame) -> bool {
             | HostFrame::Pong { .. }
     )
 }
+
+pub(super) fn is_native_reply(frame: &HostFrame) -> bool {
+    is_reply(frame) || matches!(frame, HostFrame::FileReadReply { .. })
+}
+
 /// Authenticated native carrier family, not a browser-relative ownership claim.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +121,7 @@ pub(super) struct NativeRouteOptions {
     pub(super) glob_ignore: bool,
     pub(super) glob_paths: bool,
     pub(super) web_transport: Option<WebTransportProof>,
+    pub(super) file_read: Option<(BindingScope, microcrab_host_remote::NativeFileReadRoute)>,
 }
 
 /// v1 was acknowledged for this authenticated route and exact Project scope.
@@ -147,8 +153,6 @@ pub(crate) struct Attach {
     pub project_id: String,
     pub descriptor: HostDescriptor,
     pub lease_generation: String,
-    #[serde(default)]
-    pub allow_legacy_binding: bool,
 }
 impl Manager {
     // Caller holds identity_gate; retained pins for deleted projects do not reserve
@@ -178,34 +182,17 @@ impl Manager {
     /// Inspection and publication use the same legacy-history admission policy.
     pub(super) async fn validate_unbound_project(
         &self,
-        owner: &str,
-        project: &str,
+        _owner: &str,
+        _project: &str,
         registered: Option<&crate::project::ProjectRecord>,
-        allow_legacy_binding: bool,
     ) -> Result<(), WireError> {
         if registered.is_some_and(|record| record.provisional) {
             return Ok(());
         }
-        if !allow_legacy_binding {
-            return Err(WireError::new(
-                "legacy_binding_required",
-                "Explicit compatibility binding is required for this unbound Project",
-            ));
-        }
-        if self
-            .directory
-            .list(owner)
-            .await
-            .map_err(super::safe)?
-            .iter()
-            .any(|record| record.project_id.as_deref() == Some(project))
-        {
-            return Err(WireError::new(
-                "binding_mismatch",
-                "Legacy sessions cannot adopt a new execution identity",
-            ));
-        }
-        Ok(())
+        Err(WireError::new(
+            "binding_mismatch",
+            "Unbound non-provisional Project cannot adopt a new execution identity",
+        ))
     }
     pub(super) fn project_allowed(&self, owner: &str, project: &str) -> bool {
         self.projects
@@ -237,7 +224,7 @@ impl Manager {
             .ok_or_else(unavailable)
     }
     pub(crate) fn allows_project(&self, principal: &Principal, project: &str) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        !self.shutdown.closed.load(Ordering::Acquire)
             && principal.expires_at > super::now() / 1000
             && self.project_allowed(&principal.owner, project)
     }
@@ -307,6 +294,7 @@ impl Manager {
                 glob_ignore: false,
                 glob_paths: false,
                 web_transport: None,
+                file_read: None,
             },
         )
         .await
@@ -327,6 +315,7 @@ impl Manager {
             glob_ignore,
             glob_paths,
             web_transport,
+            file_read,
         } = carrier;
         if private_files.is_some() && mode != ProjectCarrierMode::ServerDirectGrpc {
             return Err(WireError::new(
@@ -349,7 +338,7 @@ impl Manager {
         if principal.expires_at <= super::now() / 1000 {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }
-        if self.closed.load(Ordering::Acquire) {
+        if self.shutdown.closed.load(Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         if generation == 0
@@ -452,7 +441,6 @@ impl Manager {
                     &principal.owner,
                     &params.project_id,
                     registered.as_ref(),
-                    params.allow_legacy_binding,
                 )
                 .await?;
                 pin
@@ -521,8 +509,11 @@ impl Manager {
             let web_transport = web_transport.filter(|proof| proof.scope == scope);
             let web_transport_v1 = web_transport.is_some();
             let ws_pull_negotiated = web_transport.is_some_and(|proof| proof.ws_pull);
+            let file_read = file_read.and_then(|(proven_scope, capability)| {
+                (proven_scope == scope).then_some(capability)
+            });
             remote
-                .attach_route_with_web_transport_capabilities(
+                .attach_route_with_native_capabilities(
                     outbound,
                     generation,
                     params.lease_generation,
@@ -530,6 +521,7 @@ impl Manager {
                     private_files,
                     (glob_ignore, glob_paths),
                     (web_transport_v1, ws_pull_negotiated),
+                    file_read,
                 )
                 .map_err(|_| WireError::new("host_detached", "Host route attachment failed"))?;
             routes.insert(

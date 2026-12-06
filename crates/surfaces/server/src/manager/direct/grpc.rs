@@ -6,9 +6,9 @@ use crate::manager::bindings;
 use microcrab_host_protocol::{
     GRPC_EXECUTE_TOKEN_HEADER, GRPC_GLOB_IGNORE_HEADER, GRPC_GLOB_IGNORE_V1,
     GRPC_GLOB_PATHS_HEADER, GRPC_GLOB_PATHS_V1, HostBridgeClient, HostFrame, MAX_FRAME_BYTES,
-    MAX_PENDING_REQUESTS, TransferRef, WebTransportFeatures, frame_from_proto,
-    frame_from_proto_with_web_transport_features, frame_to_proto,
-    frame_to_proto_with_web_transport_features,
+    NativeControlFeatures, TransferRef, frame_from_proto,
+    frame_from_proto_with_native_control_features, frame_to_proto,
+    frame_to_proto_with_native_control_features,
 };
 use microcrab_protocol::application::WireError;
 use std::{collections::HashMap, time::Duration};
@@ -26,7 +26,7 @@ mod private_file;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const HTTP2_WINDOW: u32 = 1024 * 1024;
-const MAX_EXECUTES: usize = MAX_PENDING_REQUESTS + 8;
+const MAX_EXECUTES: usize = usize::MAX;
 
 pub(super) struct Link {
     client: HostBridgeClient<tonic::transport::Channel>,
@@ -107,8 +107,8 @@ pub(super) async fn dial(
     channel: Channel,
     origin: &str,
     handshake: &HostFrame,
-    offer: WebTransportFeatures,
-) -> Result<(Link, (HostFrame, WebTransportFeatures)), WireError> {
+    offer: NativeControlFeatures,
+) -> Result<(Link, (HostFrame, NativeControlFeatures)), WireError> {
     let mut client = host_client(channel.clone());
     let (control, control_rx) = mpsc::channel(32);
     let mut request = tonic::Request::new(ReceiverStream::new(control_rx));
@@ -126,7 +126,7 @@ pub(super) async fn dial(
         MetadataValue::try_from(origin)
             .map_err(|_| failure("Server origin is not valid gRPC metadata"))?,
     );
-    let handshake_frame = frame_to_proto_with_web_transport_features(handshake, offer)
+    let handshake_frame = frame_to_proto_with_native_control_features(handshake, offer)
         .map_err(|error| failure(format!("Cannot encode Host handshake: {}", error.message)))?;
     control
         .send(handshake_frame)
@@ -159,7 +159,7 @@ pub(super) async fn dial(
         .map_err(|status| status_error("gRPC host handshake failed", status))?
         .ok_or_else(|| failure("gRPC host closed before authenticated Hello"))?;
     let (hello, acknowledgment) =
-        frame_from_proto_with_web_transport_features(hello).map_err(|error| {
+        frame_from_proto_with_native_control_features(hello).map_err(|error| {
             failure(format!(
                 "gRPC host returned an invalid handshake frame: {}",
                 error.message
@@ -317,7 +317,9 @@ pub(super) fn spawn_worker(
     diagnostics: Correlation,
 ) -> tokio::task::JoinHandle<()> {
     let parent = tracing::Span::current();
+    let stop_guard = stop.clone().drop_guard();
     tokio::spawn(async move {
+        let _stop_guard = stop_guard;
         let route = RouteWitness {
             manager: weak.clone(),
             owner,
@@ -387,6 +389,7 @@ pub(super) fn spawn_worker(
                                     if request == request_id { child.abort(); }
                                 }
                             }
+                            // FileReadRequest shares this ordered Control stream for Open, Pull and Retire.
                             let proto = frame_to_proto(&frame).map_err(|_| "Cannot encode outgoing gRPC Host control frame")?;
                             control.send(proto).await.map_err(|_| "gRPC host control send failed")?;
                         }
@@ -406,7 +409,7 @@ pub(super) fn spawn_worker(
                 };
                 let frame = frame_from_proto(proto)
                     .map_err(|_| "gRPC host control frame does not match the protocol schema")?;
-                if !bindings::is_reply(&frame) {
+                if !bindings::is_native_reply(&frame) {
                     return super::carrier_stop(
                         "gRPC host sent a controller request on the control stream",
                     );
@@ -439,7 +442,7 @@ pub(super) fn spawn_worker(
         };
         let (stop_reason, reason) = tokio::select! {
             biased;
-            _ = stop.cancelled() => (StopReason::StopCancelled, Some("Native Host connection was explicitly disconnected or replaced")),
+            _ = stop.cancelled() => (StopReason::StopCancelled, Some("Native Host carrier was stopped")),
             result = writer => (StopReason::WriterErr, result.err()),
             result = reader => {
                 let reason = result.err();
@@ -452,6 +455,8 @@ pub(super) fn spawn_worker(
             },
             _ = health => (StopReason::HealthUnhealthy, None),
         };
+        stop.cancel();
+        drop(inbound);
         diagnostics.stopped(stop_reason, reason.unwrap_or("Host route is no longer healthy"));
         if let Some(manager) = weak.upgrade() {
             if let Some(reason) = reason {

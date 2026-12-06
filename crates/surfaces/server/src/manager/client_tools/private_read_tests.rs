@@ -10,6 +10,7 @@ async fn private_argument_read_checks_member_lease_and_live_cancellation() {
         .register(
             vec![ClientToolDefinition {
                 definition: ToolDefinition {
+                    attachment_types: Vec::new(),
                     name: "browser_action".into(),
                     description: "fixture".into(),
                     parameters: serde_json::json!({"type":"object"}),

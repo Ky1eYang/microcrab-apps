@@ -9,6 +9,28 @@ fn messages() -> Vec<Value> {
 }
 
 #[test]
+fn large_history_row_advances_both_directions_without_truncating_the_body() {
+    let body = "安\"".repeat(64 * 1024);
+    let rows = vec![
+        json!({"id":"earlier","role":"user","text":"before"}),
+        json!({"id":"large","role":"assistant","text":body,
+               "tool_calls":[{"id":"call","name":"reference"}]}),
+    ];
+    let bootstrap = super::super::page(rows.clone(), None, 64);
+    assert_eq!(bootstrap["items"], json!(rows));
+    assert!(bootstrap["next_cursor"].is_null());
+    let latest = message_page(rows.clone(), "lineage", 0, None, 64, None, None, None).unwrap();
+    assert_eq!(latest["items"], json!(rows));
+    assert_eq!(latest["history_view"]["start_cursor"], 0);
+    assert!(latest["next_cursor"].is_null());
+    let forward = message_page(rows.clone(), "lineage", 0, None, 64,
+        Some("lineage"), None, Some("earlier")).unwrap();
+    assert_eq!(forward["items"], json!([rows[1]]));
+    assert_eq!(forward["end_cursor"], 2);
+    assert!(forward["next_cursor"].is_null());
+}
+
+#[test]
 fn page_reports_exact_turn_counts_separately_from_loaded_rows() {
     let all = messages();
     let result = message_page(all, "lineage", 0, None, 32, None, None, None).unwrap();

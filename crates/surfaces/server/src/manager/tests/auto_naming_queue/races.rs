@@ -147,8 +147,8 @@ async fn delete_joins_submitted_title_compare_before_directory_removal() {
     })
     .await
     .expect("foreground cancellation waited for the naming Directory CAS");
-    assert!(managed.closing.load(Ordering::Acquire));
-    assert!(managed.close_token.is_cancelled());
+    assert!(managed.flags.closing.load(Ordering::Acquire));
+    assert!(managed.flags.close_token.is_cancelled());
     assert!(primary_token.is_cancelled());
     assert!(!directory.removed.load(Ordering::Acquire));
     assert!(directory.get("owner", &id).await.unwrap().is_some());
@@ -157,8 +157,8 @@ async fn delete_joins_submitted_title_compare_before_directory_removal() {
         .await
         .unwrap()
         .unwrap();
-    assert!(managed.naming.lock().await.is_none());
-    assert!(managed.naming_token.is_cancelled());
+    assert!(managed.naming.task.lock().await.is_none());
+    assert!(managed.naming.token.is_cancelled());
     assert!(directory.get("owner", &id).await.unwrap().is_none());
     assert_eq!(directory.late_writes.load(Ordering::SeqCst), 0);
     assert!(super::super::super::deletion::cleanup_settled(&manager, &id).await);
@@ -198,7 +198,7 @@ async fn terminal_cancels_model(storage: &str) {
             assert!(manager.directory.get("owner", &id).await.unwrap().is_none());
             assert!(super::super::super::deletion::cleanup_settled(&manager, &id).await);
         }
-        assert!(managed.naming.lock().await.is_none());
+        assert!(managed.naming.task.lock().await.is_none());
         assert_eq!(model.renames.load(Ordering::SeqCst), 1);
         manager.close().await.unwrap();
     }

@@ -110,14 +110,22 @@ pub(super) async fn settle_failure(manager: &Manager, managed: &Managed) -> Resu
             reason,
             failure,
             empty_completion,
-        } => Error::Provider(match (empty_completion, protocol_reason, failure) {
-            (Some(facts), _, _) => microcrab_transport::ProviderError::empty_completion(facts),
-            (None, Some(reason), _) => microcrab_transport::ProviderError::protocol(
-                microcrab_transport::ProtocolError::from(reason),
-            ),
-            (None, None, Some(failure)) => microcrab_transport::ProviderError::failure(failure),
-            (None, None, None) => reason.into(),
-        }),
+            output_limit,
+        } => Error::Provider(
+            match (output_limit, empty_completion, protocol_reason, failure) {
+                (Some(facts), _, _, _) => microcrab_transport::ProviderError::output_limit(facts),
+                (None, Some(facts), _, _) => {
+                    microcrab_transport::ProviderError::empty_completion(facts)
+                }
+                (None, None, Some(reason), _) => microcrab_transport::ProviderError::protocol(
+                    microcrab_transport::ProtocolError::from(reason),
+                ),
+                (None, None, None, Some(failure)) => {
+                    microcrab_transport::ProviderError::failure(failure)
+                }
+                (None, None, None, None) => reason.into(),
+            },
+        ),
         InboxFailureKind::Protocol(reason) => match reason {
             Some(reason) => Error::Protocol(reason.into()),
             None => Error::Protocol(String::new().into()),
@@ -132,7 +140,7 @@ pub(super) async fn settle_failure(manager: &Manager, managed: &Managed) -> Resu
         InboxFailureKind::Wasm(value) => Error::Wasm(reason(value)),
         InboxFailureKind::Reference(value) => Error::Reference(reason(value)),
         InboxFailureKind::Diagnostic(diagnostic) | InboxFailureKind::Json(diagnostic) => {
-            Error::Diagnostic(diagnostic)
+            Error::diagnostic(diagnostic)
         }
         InboxFailureKind::Io { kind, .. } => Error::Io(std::io::Error::new(kind, "")),
         InboxFailureKind::ToolFailure {

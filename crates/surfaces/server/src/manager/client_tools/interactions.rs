@@ -1,5 +1,5 @@
 //! Private interaction writes. Plaintext never enters durable records or events.
-use super::*;
+use super::{*, super::store::ClientToolWalEntry};
 use std::collections::BTreeSet;
 
 impl ClientTools {
@@ -87,130 +87,133 @@ impl ClientTools {
         if operation.to_string() != request.operation_id {
             return Err(invalid("canonical secret operation UUID required"));
         }
-        let mut state = self.state.lock().await;
-        if !state.participants.contains_key(socket) {
-            return Err(invalid("bound owner participant required"));
-        }
-        if let Some(previous) = state
-            .durable
-            .secret_operations
-            .iter()
-            .find(|row| row.operation_id == request.operation_id)
-        {
-            if previous.invocation_id != request.invocation_id {
-                return Err(invalid("secret operation identity conflicts"));
-            }
-            return state
-                .durable
-                .calls
-                .iter()
-                .find(|call| {
-                    call.invocation_id == request.invocation_id && !call.status.unsettled()
+        let receiver = {
+            let _io = self.io_gate.lock().await;
+            let (updated_call, op, context, client_state, keys) = {
+                let state = self.state.lock().await;
+                if !state.participants.contains_key(socket) {
+                    return Err(invalid("bound owner participant required"));
+                }
+                if let Some(&prev_idx) = state.secret_ops_by_id.get(&request.operation_id) {
+                    let previous = &state.durable.secret_operations[prev_idx];
+                    if previous.invocation_id != request.invocation_id {
+                        return Err(invalid("secret operation identity conflicts"));
+                    }
+                    return state
+                        .calls_by_id
+                        .get(&request.invocation_id)
+                        .map(|&idx| &state.durable.calls[idx])
+                        .filter(|call| !call.status.unsettled())
+                        .cloned()
+                        .ok_or_else(|| {
+                            invalid(
+                                "secret operation is committing; observe its operation identity",
+                            )
+                        });
+                }
+                let &index = state
+                    .calls_by_id
+                    .get(&request.invocation_id)
+                    .ok_or_else(|| invalid("secret interaction not found"))?;
+                let call = &state.durable.calls[index];
+                if !call.status.unsettled() {
+                    return Ok(call.clone());
+                }
+                if state
+                    .durable
+                    .secret_operations
+                    .iter()
+                    .any(|row| row.invocation_id == request.invocation_id)
+                {
+                    return Err(invalid(
+                        "secret interaction already claimed; observe its operation",
+                    ));
+                }
+                let capability = state
+                    .durable
+                    .catalogs
+                    .iter()
+                    .filter(|catalog| catalog.digest == call.catalog_digest)
+                    .flat_map(|catalog| &catalog.definitions)
+                    .find(|entry| entry.definition.name == call.tool)
+                    .and_then(|entry| entry.interaction.as_ref())
+                    .and_then(|interaction| interaction.secret_writes.as_ref())
+                    .ok_or_else(|| invalid("interaction has no private write capability"))?;
+                let requested = call
+                    .arguments
+                    .pointer(&capability.keys_pointer)
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| invalid("secret interaction requires an exact key list"))?;
+                if requested.is_empty() || requested.len() > capability.max_keys.min(8) {
+                    return Err(invalid("secret key list exceeds its bound"));
+                }
+                let mut keys = BTreeSet::new();
+                for field in requested {
+                    let key = field
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("secret key required"))?;
+                    if !valid_secret_key(key) || !keys.insert(key.to_owned()) {
+                        return Err(invalid("secret keys must be valid and unique"));
+                    }
+                }
+                if request.values.len() != keys.len()
+                    || request.values.keys().any(|key| !keys.contains(key))
+                    || request
+                        .values
+                        .values()
+                        .any(|value| value.is_empty() || value.len() > 8192)
+                {
+                    return Err(invalid(
+                        "provide every requested secret once within the value limit",
+                    ));
+                }
+                let context = state
+                    .contexts
+                    .get(&request.invocation_id)
+                    .cloned()
+                    .ok_or_else(|| invalid("secret interaction no longer live"))?;
+                if context.cancellation.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let runtime_id = context.state.inspection()?.witness.runtime_instance_id;
+                let (registered_id, client_state) = state
+                    .secret_states
+                    .get(&call.session_id)
+                    .ok_or_else(|| invalid("exact Client private write state is not installed"))?;
+                if *registered_id != runtime_id {
+                    return Err(invalid("private interaction runtime identity changed"));
+                }
+                let mut updated_call = call.clone();
+                updated_call.responder_socket = Some(socket.into());
+                let op = SecretOperation {
+                    operation_id: request.operation_id.clone(),
+                    invocation_id: request.invocation_id.clone(),
+                    status: "committing".into(),
+                };
+                (updated_call, op, context, client_state.clone(), keys)
+            };
+            self.store
+                .commit_entry_async(ClientToolWalEntry::Batch {
+                    calls: vec![updated_call.clone()],
+                    secret_ops: vec![op.clone()],
                 })
-                .cloned()
-                .ok_or_else(|| {
-                    invalid("secret operation is committing; observe its operation identity")
-                });
-        }
-        if state.durable.secret_operations.len() >= MAX_CALLS {
-            return Err(invalid("secret operation retention limit reached"));
-        }
-        let index = state
-            .durable
-            .calls
-            .iter()
-            .position(|call| call.invocation_id == request.invocation_id)
-            .ok_or_else(|| invalid("secret interaction not found"))?;
-        let call = &state.durable.calls[index];
-        if !call.status.unsettled() {
-            return Ok(call.clone());
-        }
-        if state
-            .durable
-            .secret_operations
-            .iter()
-            .any(|row| row.invocation_id == request.invocation_id)
-        {
-            return Err(invalid(
-                "secret interaction already claimed; observe its operation",
-            ));
-        }
-        let capability = state
-            .durable
-            .catalogs
-            .iter()
-            .filter(|catalog| catalog.digest == call.catalog_digest)
-            .flat_map(|catalog| &catalog.definitions)
-            .find(|entry| entry.definition.name == call.tool)
-            .and_then(|entry| entry.interaction.as_ref())
-            .and_then(|interaction| interaction.secret_writes.as_ref())
-            .ok_or_else(|| invalid("interaction has no private write capability"))?;
-        let requested = call
-            .arguments
-            .pointer(&capability.keys_pointer)
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid("secret interaction requires an exact key list"))?;
-        if requested.is_empty() || requested.len() > capability.max_keys.min(8) {
-            return Err(invalid("secret key list exceeds its bound"));
-        }
-        let mut keys = BTreeSet::new();
-        for field in requested {
-            let key = field
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("secret key required"))?;
-            if !valid_secret_key(key) || !keys.insert(key.to_owned()) {
-                return Err(invalid("secret keys must be valid and unique"));
-            }
-        }
-        if request.values.len() != keys.len()
-            || request.values.keys().any(|key| !keys.contains(key))
-            || request
-                .values
-                .values()
-                .any(|value| value.is_empty() || value.len() > 8192)
-        {
-            return Err(invalid(
-                "provide every requested secret once within the value limit",
-            ));
-        }
-        let context = state
-            .contexts
-            .get(&request.invocation_id)
-            .cloned()
-            .ok_or_else(|| invalid("secret interaction no longer live"))?;
-        if context.cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let runtime_id = context.state.inspection()?.witness.runtime_instance_id;
-        let (registered_id, client_state) = state
-            .secret_states
-            .get(&call.session_id)
-            .ok_or_else(|| invalid("exact Client private write state is not installed"))?;
-        if *registered_id != runtime_id {
-            return Err(invalid("private interaction runtime identity changed"));
-        }
-        let client_state = client_state.clone();
-        let mut durable = state.durable.clone();
-        durable.calls[index].responder_socket = Some(socket.into());
-        durable.secret_operations.push(SecretOperation {
-            operation_id: request.operation_id.clone(),
-            invocation_id: request.invocation_id.clone(),
-            status: "committing".into(),
-        });
-        self.store.commit(&durable)?;
-        state.durable = durable;
-        let bridge = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        let invocation = request.invocation_id.clone();
-        let worker = tokio::spawn(async move {
-            let result = bridge
-                .finish_secret(request, context, client_state, keys)
-                .await;
-            let _ = sender.send(result);
-        });
-        state.interaction_workers.insert(invocation, worker);
-        drop(state);
+                .await?;
+            let mut state = self.state.lock().await;
+            state.upsert_call(updated_call);
+            state.upsert_secret_op(op);
+            let bridge = self.clone();
+            let (sender, receiver) = oneshot::channel();
+            let invocation = request.invocation_id.clone();
+            let worker = tokio::spawn(async move {
+                let result = bridge
+                    .finish_secret(request, context, client_state, keys)
+                    .await;
+                let _ = sender.send(result);
+            });
+            state.interaction_workers.insert(invocation, worker);
+            receiver
+        };
         receiver
             .await
             .map_err(|_| invalid("secret write acknowledgement unknown; observe operation"))?
@@ -223,26 +226,34 @@ impl ClientTools {
         keys: BTreeSet<String>,
     ) -> Result<CallRecord, Error> {
         let prepared = client_state.prepare_secret_write(request.values).await;
-        let mut state = self.state.lock().await;
-        let index = state
-            .durable
-            .calls
-            .iter()
-            .position(|call| call.invocation_id == request.invocation_id)
-            .ok_or_else(|| invalid("claimed secret interaction missing"))?;
-        if !state.durable.calls[index].status.unsettled() {
+        let _io = self.io_gate.lock().await;
+        let (index, settled_record) = {
+            let state = self.state.lock().await;
+            let &index = state
+                .calls_by_id
+                .get(&request.invocation_id)
+                .ok_or_else(|| invalid("claimed secret interaction missing"))?;
+            let call = &state.durable.calls[index];
+            let settled = if call.status.unsettled() {
+                None
+            } else {
+                Some(call.clone())
+            };
+            (index, settled)
+        };
+        if let Some(call) = settled_record {
             drop(prepared);
-            let mut durable = state.durable.clone();
-            if let Some(row) = durable
-                .secret_operations
-                .iter_mut()
-                .find(|row| row.operation_id == request.operation_id)
-            {
-                row.status = "failed".into();
-            }
-            self.store.commit(&durable)?;
-            state.durable = durable;
-            return Ok(state.durable.calls[index].clone());
+            let failed_op = SecretOperation {
+                operation_id: request.operation_id.clone(),
+                invocation_id: request.invocation_id.clone(),
+                status: "failed".into(),
+            };
+            self.store
+                .commit_entry_async(ClientToolWalEntry::SecretOp(failed_op.clone()))
+                .await?;
+            let mut state = self.state.lock().await;
+            state.upsert_secret_op(failed_op);
+            return Ok(call);
         }
         let outcome = if context.cancellation.is_cancelled() {
             drop(prepared);
@@ -270,27 +281,18 @@ impl ClientTools {
         };
         // If this durable ACK fails the old committing receipt remains authoritative;
         // an observer never retries the already-owned private write.
-        let previous = state.durable.clone();
-        if let Some(row) = state
-            .durable
-            .secret_operations
-            .iter_mut()
-            .find(|row| row.operation_id == request.operation_id)
-        {
-            row.status = if status == CallStatus::Completed {
+        let op = SecretOperation {
+            operation_id: request.operation_id,
+            invocation_id: request.invocation_id,
+            status: if status == CallStatus::Completed {
                 "completed"
             } else {
                 "failed"
             }
-            .into();
-        }
-        match self.commit_finish(&mut state, index, status, result, error, false) {
-            Ok(record) => Ok(record),
-            Err(error) => {
-                state.durable = previous;
-                Err(error)
-            }
-        }
+            .into(),
+        };
+        self.commit_finish_with_secret_ops(index, None, status, result, error, false, vec![op])
+            .await
     }
 }
 fn valid_secret_key(key: &str) -> bool {

@@ -1,11 +1,15 @@
-use crate::{Bridge, receipts, transfers};
-use microcrab_host_api::{FsApi, Host, OpContext, ProcessApi, ShellApi, ToolError};
+use crate::{Bridge, handles::lease_context, receipts, transfers};
+use microcrab_host_api::{
+    FsApi, Host, NetApi, OpContext, ProcessApi, ShellApi, ToolError,
+    filesystem::ListStreamBatch,
+    stream::StreamExt,
+};
 use microcrab_host_protocol::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
 fn encoded(value: impl Serialize) -> Result<Value, WireError> {
@@ -92,6 +96,15 @@ impl Drop for ActiveEffect<'_> {
     }
 }
 impl Bridge {
+    async fn with_receipts<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut receipts::ReceiptStore) -> R + Send + 'static,
+    ) -> R {
+        let mut guard = self.receipts.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&mut guard))
+            .await
+            .expect("receipt store blocking worker")
+    }
     pub(crate) async fn execute(
         &self,
         operation_id: String,
@@ -99,7 +112,7 @@ impl Bridge {
         budget: u32,
         method: HostRequest,
         cancel: CancellationToken,
-    ) -> (HostReply, Vec<WireFrame>) {
+    ) -> (HostReply, Vec<HostFrame>) {
         // Ephemeral transport requires a live negotiated controller, not the
         // generic operation path (which defaults to durable receipt admission).
         if method.is_ephemeral() {
@@ -111,7 +124,7 @@ impl Bridge {
         let deadline = Instant::now() + Duration::from_millis(u64::from(budget.min(30000)));
         let mutation = method.is_mutation();
         let consumption_key = method.consumption_key();
-        let stream_read = matches!(&method, HostRequest::ProcessStreamRead { .. });
+        let stream_read = method.is_blocking_read();
         // Only effects need serial receipt admission. Reads and selected cache
         // points must remain usable while a long shell effect is running.
         let independent_process = method.is_process_operation();
@@ -176,88 +189,96 @@ impl Bridge {
                     vec![],
                 );
             }
-            let mut records = self.receipts.lock().await;
-            if let Err(error) = records.ready() {
-                return (Err(error), vec![]);
+            enum Admission {
+                Admitted,
+                Cached(Result<Value, WireError>),
+                Reply(WireError),
             }
-            if let Some(fence) = records.fence(&operation_id) {
-                if fence.scope != scope || fence.payload_digest != digest {
-                    return (
-                        Err(WireError::new(
-                            ErrorCode::OperationConflict,
-                            "operation id reused with another payload or scope",
-                        )),
-                        vec![],
-                    );
-                }
-                let receipt = match records.get(&operation_id) {
-                    Ok(Some(receipt)) => receipt,
-                    Ok(None) => {
-                        return (
-                            Err(WireError::new(
-                                ErrorCode::Io,
-                                "original receipt unavailable",
-                            )),
-                            vec![],
-                        );
-                    }
-                    Err(error) => return (Err(error), vec![]),
-                };
-                return match receipt.state {
-                    ReceiptState::Completed(result) => (result, vec![]),
-                    ReceiptState::FailedUnknown { reason, .. } => (Err(reason), vec![]),
-                    _ => (
-                        Err(WireError::new(
-                            ErrorCode::OutcomeUnknown,
-                            "operation needs reconciliation; replay prohibited",
-                        )),
-                        vec![],
-                    ),
-                };
-            }
-            if records.fences().any(|receipt| {
-                receipt.phase.unresolved()
-                    && match &receipt.consumption_key {
-                        Some(key) => consumption_key.as_ref() == Some(key),
-                        None => !self
-                            .executing
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&receipt.operation_id)
-                            .is_some_and(|raw_read| known_process_effect || *raw_read),
-                    }
-            }) {
-                return (
-                    Err(WireError::new(
-                        ErrorCode::OutcomeUnknown,
-                        "unresolved durable mutation fences new effects",
-                    )
-                    .with_cause(Some(HostCause::UnreconciledMutation))),
-                    vec![],
-                );
-            }
-            if records.len() >= receipts::MAX_RECEIPTS {
-                return (
-                    Err(
-                        WireError::new(ErrorCode::Limit, "durable receipt capacity reached")
-                            .with_cause(Some(HostCause::ReceiptCapacity)),
-                    ),
-                    vec![],
-                );
-            }
-            let receipt = OperationReceipt {
-                operation_id: operation_id.clone(),
-                payload_digest: digest.clone(),
-                scope: scope.clone(),
-                state: ReceiptState::Intent,
-            };
-            if let Err(error) = records.intent_scoped(&receipt, consumption_key.clone()) {
-                return (Err(error), vec![]);
-            }
-            self.executing
+            let op_id = operation_id.clone();
+            let op_scope = scope.clone();
+            let op_digest = digest.clone();
+            let op_consumption_key = consumption_key.clone();
+            let mut guard = self.receipts.clone().lock_owned().await;
+            let executing_snapshot = self
+                .executing
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(operation_id.clone(), stream_read);
+                .clone();
+            let (admission, _guard) = tokio::task::spawn_blocking(move || {
+                let outcome = (|| {
+                    if let Err(error) = guard.ready() {
+                        return Admission::Reply(error);
+                    }
+                    if let Some(fence) = guard.fence(&op_id) {
+                        if fence.scope != op_scope || fence.payload_digest != op_digest {
+                            return Admission::Reply(WireError::new(
+                                ErrorCode::OperationConflict,
+                                "operation id reused with another payload or scope",
+                            ));
+                        }
+                        let receipt = match guard.get(&op_id) {
+                            Ok(Some(receipt)) => receipt,
+                            Ok(None) => {
+                                return Admission::Reply(WireError::new(
+                                    ErrorCode::Io,
+                                    "original receipt unavailable",
+                                ));
+                            }
+                            Err(error) => return Admission::Reply(error),
+                        };
+                        return match receipt.state {
+                            ReceiptState::Completed(result) => Admission::Cached(result),
+                            ReceiptState::FailedUnknown { reason, .. } => {
+                                Admission::Cached(Err(reason))
+                            }
+                            _ => Admission::Reply(WireError::new(
+                                ErrorCode::OutcomeUnknown,
+                                "operation needs reconciliation; replay prohibited",
+                            )),
+                        };
+                    }
+                    if guard.unresolved_fences().any(|receipt| {
+                        receipt.phase.unresolved()
+                            && match &receipt.consumption_key {
+                                Some(key) => op_consumption_key.as_ref() == Some(key),
+                                None => !executing_snapshot
+                                    .get(&receipt.operation_id)
+                                    .is_some_and(|raw_read| known_process_effect || *raw_read),
+                            }
+                    }) {
+                        return Admission::Reply(
+                            WireError::new(
+                                ErrorCode::OutcomeUnknown,
+                                "unresolved durable mutation fences new effects",
+                            )
+                            .with_cause(Some(HostCause::UnreconciledMutation)),
+                        );
+                    }
+                    let receipt = OperationReceipt {
+                        operation_id: op_id,
+                        payload_digest: op_digest,
+                        scope: op_scope,
+                        state: ReceiptState::Intent,
+                    };
+                    if let Err(error) = guard.intent_scoped(&receipt, op_consumption_key) {
+                        return Admission::Reply(error);
+                    }
+                    Admission::Admitted
+                })();
+                (outcome, guard)
+            })
+            .await
+            .expect("receipt store blocking worker");
+            match admission {
+                Admission::Admitted => {
+                    self.executing
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(operation_id.clone(), stream_read);
+                }
+                Admission::Cached(result) => return (result, vec![]),
+                Admission::Reply(error) => return (Err(error), vec![]),
+            }
         }
         let _effect = ActiveEffect {
             bridge: self,
@@ -279,59 +300,67 @@ impl Bridge {
                 timer_cancel.cancel();
             })
         });
-        let result = self.dispatch(method, &ctx, &scope).await;
+        let result = self.dispatch(method, &ctx, &scope, &generation).await;
         if let Some(timer) = timer {
             timer.abort();
         }
         if mutation {
-            let mut records = self.receipts.lock().await;
-            let mut receipt = OperationReceipt {
-                operation_id: operation_id.clone(),
-                payload_digest: digest,
-                scope,
-                state: ReceiptState::Intent,
-            };
             let unknown = result.as_ref().is_err_and(|error| {
                 error.code == ErrorCode::Io
                     || error.code == ErrorCode::OutcomeUnknown
                     || (shell && matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout))
             });
-            if unknown {
-                let reason = result.as_ref().err().cloned().unwrap_or_else(|| {
+            let outcome_state = if unknown {
+                Err(result.as_ref().err().cloned().unwrap_or_else(|| {
                     WireError::new(
                         ErrorCode::OutcomeUnknown,
                         "indeterminate: owner did not publish an outcome",
                     )
-                });
-                let feedback = unknown_outcome(&reason);
-                if records.save_unknown(&receipt, reason).is_err() {
-                    return (
-                        Err(WireError::new(
-                            ErrorCode::OutcomeUnknown,
-                            format!(
-                                "cannot persist original unknown reason; {}",
-                                feedback.message
-                            ),
-                        )),
-                        vec![],
-                    );
-                }
-                return (Err(feedback), vec![]);
-            }
-            receipt.state = ReceiptState::Completed(
-                result
+                }))
+            } else {
+                Ok(result
                     .as_ref()
                     .map(|(value, _)| value.clone())
-                    .map_err(Clone::clone),
-            );
-            if records.complete(&receipt).is_err() {
-                return (
-                    Err(WireError::new(
-                        ErrorCode::OutcomeUnknown,
-                        "effect finished but durable completion failed",
-                    )),
-                    vec![],
-                );
+                    .map_err(Clone::clone))
+            };
+            let op_id = operation_id.clone();
+            let settle_res = self
+                .with_receipts(move |records| {
+                    let mut receipt = OperationReceipt {
+                        operation_id: op_id,
+                        payload_digest: digest,
+                        scope,
+                        state: ReceiptState::Intent,
+                    };
+                    match outcome_state {
+                        Err(reason) => {
+                            let feedback = unknown_outcome(&reason);
+                            if records.save_unknown(&receipt, reason).is_err() {
+                                return Err(WireError::new(
+                                    ErrorCode::OutcomeUnknown,
+                                    format!(
+                                        "cannot persist original unknown reason; {}",
+                                        feedback.message
+                                    ),
+                                ));
+                            }
+                            Err(feedback)
+                        }
+                        Ok(completed) => {
+                            receipt.state = ReceiptState::Completed(completed);
+                            if records.complete(&receipt).is_err() {
+                                return Err(WireError::new(
+                                    ErrorCode::OutcomeUnknown,
+                                    "effect finished but durable completion failed",
+                                ));
+                            }
+                            Ok(())
+                        }
+                    }
+                })
+                .await;
+            if let Err(error) = settle_res {
+                return (Err(error), vec![]);
             }
         }
         match result {
@@ -344,7 +373,8 @@ impl Bridge {
         method: HostRequest,
         ctx: &OpContext,
         scope: &BindingScope,
-    ) -> Result<(Value, Vec<WireFrame>), WireError> {
+        generation: &str,
+    ) -> Result<(Value, Vec<HostFrame>), WireError> {
         let token = ctx.cancel.clone();
         let value = match method {
             HostRequest::CachePoint(request) => encoded(
@@ -412,7 +442,7 @@ impl Bridge {
                     Host::read_file(
                         &self.host,
                         path.into(),
-                        (max_bytes as usize).min(MAX_TRANSFER_BYTES),
+                        max_bytes as usize,
                         token,
                     )
                     .await
@@ -503,9 +533,10 @@ impl Bridge {
             HostRequest::ProcessStreamRead {
                 handle,
                 stderr,
+                offset,
                 max_bytes,
             } => encoded(
-                self.read_process_stream(handle, scope, stderr, max_bytes, ctx)
+                self.read_process_stream(handle, scope, stderr, offset, max_bytes, ctx)
                     .await?,
             )?,
             HostRequest::ShellCaptureStatus { handle } => {
@@ -526,12 +557,6 @@ impl Bridge {
                 )?
             }
             HostRequest::ShellDrain { handle, max_bytes } => {
-                if max_bytes as usize > MAX_TRANSFER_BYTES {
-                    return Err(WireError::new(
-                        ErrorCode::Limit,
-                        "shell drain byte budget exceeds relay limit",
-                    ));
-                }
                 let owned = self.owned_process(handle, scope).await?;
                 encoded(
                     self.host
@@ -557,7 +582,349 @@ impl Bridge {
                 let meta = FsApi::stat(&self.host, ctx, Path::new(&path))
                     .await
                     .map_err(host_error)?;
-                json!({"kind":match meta.kind { microcrab_host_api::filesystem::FileKind::File=>"file",microcrab_host_api::filesystem::FileKind::Directory=>"directory",microcrab_host_api::filesystem::FileKind::Symlink=>"symlink",_=>"other"},"size":meta.size.to_string()})
+                let modified_ms = meta
+                    .modified
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+                json!({
+                    "kind": match meta.kind {
+                        microcrab_host_api::filesystem::FileKind::File => "file",
+                        microcrab_host_api::filesystem::FileKind::Directory => "directory",
+                        microcrab_host_api::filesystem::FileKind::Symlink => "symlink",
+                        _ => "other"
+                    },
+                    "size": meta.size.to_string(),
+                    "modified_ms": modified_ms,
+                })
+            }
+            HostRequest::FsList { path, options } => encoded(
+                FsApi::list(&self.host, ctx, Path::new(&path), options)
+                    .await
+                    .map_err(host_error)?,
+            )?,
+            HostRequest::FsListStreamOpen {
+                paths,
+                options,
+                batch_size,
+            } => {
+                let effective_batch = (batch_size as usize).clamp(1, 512);
+                let stream_cancel = CancellationToken::new();
+                let stream_ctx = OpContext {
+                    cancel: stream_cancel.clone(),
+                    ..lease_context(scope, ctx)
+                };
+                let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => {
+                        stream_cancel.cancel();
+                        return Err(WireError::new(ErrorCode::Cancelled, "Host operation cancelled"));
+                    }
+                    res = FsApi::list_stream(&self.host, &stream_ctx, path_bufs, options, effective_batch) => {
+                        res.map_err(|err| {
+                            stream_cancel.cancel();
+                            host_error(err)
+                        })?
+                    }
+                };
+                let first = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => {
+                        stream_cancel.cancel();
+                        return Err(WireError::new(ErrorCode::Cancelled, "Host operation cancelled"));
+                    }
+                    item = stream.next() => item,
+                };
+                let batch = match first {
+                    None => ListStreamBatch {
+                        handle: None,
+                        entries: Vec::new(),
+                        eof: true,
+                    },
+                    Some(Err(err)) => {
+                        stream_cancel.cancel();
+                        return Err(host_error(err));
+                    }
+                    Some(Ok(mut entries)) => {
+                        let eof = if entries.len() < effective_batch {
+                            match stream.next().await {
+                                None => true,
+                                Some(Ok(more)) if more.is_empty() => true,
+                                Some(Ok(mut more)) => {
+                                    entries.append(&mut more);
+                                    false
+                                }
+                                Some(Err(err)) => {
+                                    stream_cancel.cancel();
+                                    return Err(host_error(err));
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if eof {
+                            ListStreamBatch {
+                                handle: None,
+                                entries,
+                                eof: true,
+                            }
+                        } else {
+                            let handle = self.handles.insert_list_stream(
+                                stream,
+                                stream_cancel,
+                                scope,
+                                generation,
+                            )?;
+                            ListStreamBatch {
+                                handle: Some(handle),
+                                entries,
+                                eof: false,
+                            }
+                        }
+                    }
+                };
+                encoded(batch)?
+            }
+            HostRequest::FsListStreamRead {
+                handle,
+                max_entries: _,
+            } => {
+                let active = self.handles.get_list_stream(handle, scope, generation)?;
+                let mut stream = active.stream.lock().await;
+                let item = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => {
+                        active.cancel.cancel();
+                        drop(stream);
+                        let _ = self.handles.remove_list_stream(handle, scope, generation);
+                        return Err(WireError::new(ErrorCode::Cancelled, "Host operation cancelled"));
+                    }
+                    next = stream.next() => next,
+                };
+                let batch = match item {
+                    None => {
+                        drop(stream);
+                        let _ = self.handles.remove_list_stream(handle, scope, generation);
+                        ListStreamBatch {
+                            handle: None,
+                            entries: Vec::new(),
+                            eof: true,
+                        }
+                    }
+                    Some(Err(err)) => {
+                        active.cancel.cancel();
+                        drop(stream);
+                        let _ = self.handles.remove_list_stream(handle, scope, generation);
+                        return Err(host_error(err));
+                    }
+                    Some(Ok(entries)) => ListStreamBatch {
+                        handle: Some(handle),
+                        entries,
+                        eof: false,
+                    },
+                };
+                encoded(batch)?
+            }
+            HostRequest::FsListStreamClose { handle } => {
+                if let Ok(active) = self.handles.remove_list_stream(handle, scope, generation) {
+                    active.cancel.cancel();
+                }
+                Value::Null
+            }
+            HostRequest::FsOpen { path, options } => {
+                let lease_ctx = lease_context(scope, ctx);
+                let handle = FsApi::open(&self.host, &lease_ctx, Path::new(&path), options)
+                    .await
+                    .map_err(host_error)?;
+                self.handles.insert_file(handle, scope, generation);
+                encoded(handle)?
+            }
+            HostRequest::FsRead {
+                handle,
+                offset,
+                len,
+            } => {
+                self.handles.check_file(handle, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let bytes = FsApi::read(&self.host, &lease_ctx, handle, offset, len as usize)
+                    .await
+                    .map_err(host_error)?;
+                encoded(FsBytesReply {
+                    data: bytes.to_vec(),
+                })?
+            }
+            HostRequest::FsWrite {
+                handle,
+                offset,
+                data,
+            } => {
+                self.handles.check_file(handle, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let written = FsApi::write(&self.host, &lease_ctx, handle, offset, data.into())
+                    .await
+                    .map_err(host_error)?;
+                let written = u32::try_from(written)
+                    .map_err(|_| WireError::new(ErrorCode::Limit, "write byte count exceeds u32"))?;
+                encoded(written)?
+            }
+            HostRequest::FsFsync { handle } => {
+                self.handles.check_file(handle, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                FsApi::fsync(&self.host, &lease_ctx, handle)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::FsClose { handle } => {
+                self.handles.remove_file(handle, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                FsApi::close(&self.host, &lease_ctx, handle)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::FsMkdir { path, recursive } => {
+                FsApi::mkdir(&self.host, ctx, Path::new(&path), recursive)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::FsRename { from, to } => {
+                FsApi::rename(&self.host, ctx, Path::new(&from), Path::new(&to))
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::FsRemove { path, recursive } => {
+                FsApi::remove(&self.host, ctx, Path::new(&path), recursive)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::FsCreateTemp { dir } => {
+                let lease_ctx = lease_context(scope, ctx);
+                let (path, handle) = FsApi::create_temp(&self.host, &lease_ctx, Path::new(&dir))
+                    .await
+                    .map_err(host_error)?;
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| WireError::new(ErrorCode::Io, "temp path is not UTF-8"))?
+                    .to_owned();
+                self.handles.insert_file(handle, scope, generation);
+                encoded(FsTempReply { path, handle })?
+            }
+            HostRequest::FsAtomicWrite { path, data } => {
+                FsApi::atomic_write(&self.host, ctx, Path::new(&path), data.into())
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::NetResolve { host } => encoded(
+                NetApi::resolve(&self.host, ctx, &host)
+                    .await
+                    .map_err(host_error)?,
+            )?,
+            HostRequest::NetConnectTcp { address } => {
+                let lease_ctx = lease_context(scope, ctx);
+                let handle = NetApi::connect_tcp(&self.host, &lease_ctx, address)
+                    .await
+                    .map_err(host_error)?;
+                self.handles.insert_socket(handle, scope, generation);
+                encoded(handle)?
+            }
+            HostRequest::NetListenTcp { address } => {
+                let lease_ctx = lease_context(scope, ctx);
+                let handle = NetApi::listen_tcp(&self.host, &lease_ctx, address)
+                    .await
+                    .map_err(host_error)?;
+                self.handles.insert_listener(handle, scope, generation);
+                encoded(handle)?
+            }
+            HostRequest::NetAccept { listener } => {
+                self.handles.check_listener(listener, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let (handle, peer) = NetApi::accept(&self.host, &lease_ctx, listener)
+                    .await
+                    .map_err(host_error)?;
+                self.handles.insert_socket(handle, scope, generation);
+                encoded(NetAcceptReply { handle, peer })?
+            }
+            HostRequest::NetRead { socket, max_bytes } => {
+                self.handles.check_socket(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let bytes = NetApi::read(&self.host, &lease_ctx, socket, max_bytes as usize)
+                    .await
+                    .map_err(host_error)?;
+                encoded(NetBytesReply {
+                    data: bytes.to_vec(),
+                })?
+            }
+            HostRequest::NetWrite { socket, data } => {
+                self.handles.check_socket(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let written = NetApi::write(&self.host, &lease_ctx, socket, data.into())
+                    .await
+                    .map_err(host_error)?;
+                let written = u32::try_from(written)
+                    .map_err(|_| WireError::new(ErrorCode::Limit, "write byte count exceeds u32"))?;
+                encoded(written)?
+            }
+            HostRequest::NetCloseSocket { socket } => {
+                self.handles.remove_socket(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                NetApi::close_socket(&self.host, &lease_ctx, socket)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::NetCloseListener { listener } => {
+                self.handles.remove_listener(listener, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                NetApi::close_listener(&self.host, &lease_ctx, listener)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
+            }
+            HostRequest::NetBindUdp { address } => {
+                let lease_ctx = lease_context(scope, ctx);
+                let handle = NetApi::bind_udp(&self.host, &lease_ctx, address)
+                    .await
+                    .map_err(host_error)?;
+                self.handles.insert_udp(handle, scope, generation);
+                encoded(handle)?
+            }
+            HostRequest::NetSendTo {
+                socket,
+                address,
+                data,
+            } => {
+                self.handles.check_udp(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let written = NetApi::send_to(&self.host, &lease_ctx, socket, address, data.into())
+                    .await
+                    .map_err(host_error)?;
+                let written = u32::try_from(written)
+                    .map_err(|_| WireError::new(ErrorCode::Limit, "write byte count exceeds u32"))?;
+                encoded(written)?
+            }
+            HostRequest::NetRecvFrom { socket, max_bytes } => {
+                self.handles.check_udp(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                let dgram = NetApi::recv_from(&self.host, &lease_ctx, socket, max_bytes as usize)
+                    .await
+                    .map_err(host_error)?;
+                encoded(NetDatagramReply {
+                    addr: dgram.addr,
+                    data: dgram.data.to_vec(),
+                })?
+            }
+            HostRequest::NetCloseUdp { socket } => {
+                self.handles.remove_udp(socket, scope, generation)?;
+                let lease_ctx = lease_context(scope, ctx);
+                NetApi::close_udp(&self.host, &lease_ctx, socket)
+                    .await
+                    .map_err(host_error)?;
+                Value::Null
             }
             HostRequest::SettleUnknown {
                 operation_id,
@@ -584,7 +951,6 @@ impl Bridge {
                         "original job operation is still owned",
                     ));
                 }
-                let mut records = self.receipts.lock().await;
                 if payload_digest.len() != 64
                     || !payload_digest.bytes().all(|b| b.is_ascii_hexdigit())
                 {
@@ -593,63 +959,77 @@ impl Bridge {
                         "invalid original payload digest",
                     ));
                 }
-                records.ready()?;
-                let missing = records.fence(&operation_id).is_none();
-                if missing {
-                    let intent = OperationReceipt {
-                        operation_id: operation_id.clone(),
-                        payload_digest: payload_digest.clone(),
-                        scope: original_scope.clone(),
-                        state: ReceiptState::Intent,
-                    };
-                    // Authenticated server owns the immutable original payload. A missing
-                    // local intent is recorded only as failed, never executed or successful.
-                    records.intent(&intent)?;
-                }
-                let mut receipt = records
-                    .get(&operation_id)?
-                    .ok_or_else(|| WireError::new(ErrorCode::Io, "original receipt unavailable"))?;
-                if receipt.scope != original_scope || receipt.payload_digest != payload_digest {
-                    return Err(WireError::new(
-                        ErrorCode::OperationConflict,
-                        "settlement payload or scope mismatch",
-                    ));
-                }
-                if matches!(
-                    receipt.state,
-                    ReceiptState::Intent | ReceiptState::Indeterminate
-                ) {
-                    let fallback = if missing {
-                        "receipt_missing: original durable receipt unavailable; effects may have occurred"
-                    } else {
-                        "indeterminate: original operation has no durable outcome; effects may have occurred"
-                    };
-                    let reason = records
-                        .unknown_reason(&receipt)?
-                        .unwrap_or_else(|| WireError::new(ErrorCode::OutcomeUnknown, fallback));
-                    records.save_unknown(&receipt, reason.clone())?;
-                    receipt.state = ReceiptState::FailedUnknown {
-                        reason,
-                        effects_may_have_occurred: true,
-                    };
-                    records.settle(&receipt)?;
-                }
+                let receipt = self
+                    .with_receipts(move |records| {
+                        records.ready()?;
+                        let missing = records.fence(&operation_id).is_none();
+                        if missing {
+                            let intent = OperationReceipt {
+                                operation_id: operation_id.clone(),
+                                payload_digest: payload_digest.clone(),
+                                scope: original_scope.clone(),
+                                state: ReceiptState::Intent,
+                            };
+                            // Authenticated server owns the immutable original payload. A missing
+                            // local intent is recorded only as failed, never executed or successful.
+                            records.intent(&intent)?;
+                        }
+                        let mut receipt = records.get(&operation_id)?.ok_or_else(|| {
+                            WireError::new(ErrorCode::Io, "original receipt unavailable")
+                        })?;
+                        if receipt.scope != original_scope
+                            || receipt.payload_digest != payload_digest
+                        {
+                            return Err(WireError::new(
+                                ErrorCode::OperationConflict,
+                                "settlement payload or scope mismatch",
+                            ));
+                        }
+                        if matches!(
+                            receipt.state,
+                            ReceiptState::Intent | ReceiptState::Indeterminate
+                        ) {
+                            let fallback = if missing {
+                                "receipt_missing: original durable receipt unavailable; effects may have occurred"
+                            } else {
+                                "indeterminate: original operation has no durable outcome; effects may have occurred"
+                            };
+                            let reason = records
+                                .unknown_reason(&receipt)?
+                                .unwrap_or_else(|| WireError::new(ErrorCode::OutcomeUnknown, fallback));
+                            records.save_unknown(&receipt, reason.clone())?;
+                            receipt.state = ReceiptState::FailedUnknown {
+                                reason,
+                                effects_may_have_occurred: true,
+                            };
+                            records.settle(&receipt)?;
+                        }
+                        Ok::<_, WireError>(receipt)
+                    })
+                    .await?;
                 encoded(receipt)?
             }
             HostRequest::Recovery => {
-                let mut records = self.receipts.lock().await;
-                records.ready()?;
-                let ids = records
-                    .fences()
-                    .filter(|fence| &fence.scope == scope && fence.phase != receipts::Phase::Done)
-                    .map(|fence| fence.operation_id.clone())
-                    .collect::<Vec<_>>();
-                let mut recovered = Vec::with_capacity(ids.len());
-                for id in ids {
-                    recovered.push(records.get(&id)?.ok_or_else(|| {
-                        WireError::new(ErrorCode::Io, "recovery receipt unavailable")
-                    })?);
-                }
+                let target_scope = scope.clone();
+                let recovered = self
+                    .with_receipts(move |records| {
+                        records.ready()?;
+                        let ids = records
+                            .non_done_fences()
+                            .filter(|fence| {
+                                &fence.scope == &target_scope && fence.phase != receipts::Phase::Done
+                            })
+                            .map(|fence| fence.operation_id.clone())
+                            .collect::<Vec<_>>();
+                        let mut recovered = Vec::with_capacity(ids.len());
+                        for id in ids {
+                            recovered.push(records.get(&id)?.ok_or_else(|| {
+                                WireError::new(ErrorCode::Io, "recovery receipt unavailable")
+                            })?);
+                        }
+                        Ok::<_, WireError>(recovered)
+                    })
+                    .await?;
                 encoded(recovered)?
             }
             HostRequest::WebTransport(_) | HostRequest::Unsupported { .. } => {

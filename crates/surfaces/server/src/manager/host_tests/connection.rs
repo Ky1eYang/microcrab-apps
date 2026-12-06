@@ -88,7 +88,6 @@ async fn attach(
                 project_id: project.into(),
                 descriptor,
                 lease_generation: generation.to_string(),
-                allow_legacy_binding: true,
             },
             sender,
             generation,
@@ -246,7 +245,6 @@ async fn disconnect_during_recovery_reports_current_cause_without_identity_misma
                         project_id: "a".into(),
                         descriptor: descriptor("host"),
                         lease_generation: generation.to_string(),
-                        allow_legacy_binding: true,
                     },
                     sender,
                     generation,
@@ -543,6 +541,7 @@ async fn same_host_distinct_directories_and_other_owner_are_not_duplicates() {
 async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit_compatibility() {
     let root = tempfile::tempdir().unwrap();
     let configuration = config(root.path());
+    crate::project::seed_test_projects(&configuration.data_dir, serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]));
     let embedding = Manager::with_host(configuration.clone(), Arc::new(TestHost))
         .await
         .unwrap();
@@ -562,7 +561,6 @@ async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit
                 project_id: "a".into(),
                 descriptor: descriptor("host"),
                 lease_generation: "legacy-lease".into(),
-                allow_legacy_binding: true,
             },
             sender,
             manager.next_connection_generation(),
@@ -571,7 +569,7 @@ async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit
         .await
         .unwrap_err();
     assert_eq!(error.code, "binding_mismatch");
-    assert!(error.message.contains("Legacy sessions cannot adopt"));
+    assert!(error.message.contains("cannot adopt a new execution identity"));
     assert!(manager.pins.project("a").await.unwrap().is_none());
     assert!(manager.pins.session(&record.id).await.unwrap().is_none());
     assert!(!manager.routes.lock().await.contains_key("a"));
@@ -582,7 +580,9 @@ async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit
 #[tokio::test]
 async fn provisional_cleanup_preserves_grants_and_refuses_pins_routes_sessions_or_old_metadata() {
     let root = tempfile::tempdir().unwrap();
-    let manager = Manager::new(config(root.path())).await.unwrap();
+    let configuration = config(root.path());
+    crate::project::seed_test_projects(&configuration.data_dir, serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]));
+    let manager = Manager::new(configuration).await.unwrap();
     let owner = Principal::for_test("owner");
     provisional(&manager, &owner, "discard").await;
     let microcrab_host_protocol::BindingScope::Project(grant) =
@@ -758,7 +758,6 @@ async fn retained_session_host_waits_for_the_active_manager_reconciliation() {
                 project_id: "a".into(),
                 descriptor: descriptor("host"),
                 lease_generation: "lease".into(),
-                allow_legacy_binding: true,
             },
             sender,
             generation,
@@ -831,7 +830,7 @@ async fn shutdown_keeps_host_transport_until_accepted_owners_finish() {
         _ = std::future::ready(()) => {}
     }
     tokio::task::yield_now().await;
-    assert!(manager.closed.load(Ordering::Acquire));
+    assert!(manager.shutdown.closed.load(Ordering::Acquire));
     assert!(remote.is_connected());
     release.send(()).unwrap();
     accepted.await.unwrap();

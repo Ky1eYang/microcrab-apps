@@ -2,6 +2,7 @@ use super::*;
 use microcrab_host_api::web_transport::ConnectionScope;
 use microcrab_host_protocol::{
     ErrorCode, WEB_TRANSPORT_V1, WebTransportFeatures, WebTransportRequest,
+    frame_from_proto_with_web_transport_features, frame_to_proto_with_web_transport_features,
 };
 
 #[tokio::test]
@@ -33,7 +34,7 @@ async fn ack_follows_authenticated_pair_only_and_execute_drop_cancels_connect() 
         let mut client = HostBridgeClient::new(channel);
         let (control, rx) = mpsc::channel(8);
         let scope = BindingScope::project("backend".into(), "binding".into(), "project".into());
-        let pair = WireFrame::Pair {
+        let pair = HostFrame::Pair {
             token: token.into(),
             scope: scope.clone(),
             directory: None,
@@ -62,11 +63,11 @@ async fn ack_follows_authenticated_pair_only_and_execute_drop_cancels_connect() 
         assert_eq!(ack, expected_ack);
         if token == "wrong" {
             assert!(capability.is_none());
-            assert!(matches!(frame, WireFrame::HandshakeRejected { .. }));
+            assert!(matches!(frame, HostFrame::HandshakeRejected { .. }));
             task.abort();
             continue;
         }
-        let WireFrame::Hello {
+        let HostFrame::Hello {
             lease_generation,
             descriptor,
             ..
@@ -102,7 +103,7 @@ async fn ack_follows_authenticated_pair_only_and_execute_drop_cancels_connect() 
             .await
             .unwrap()
             .into_inner();
-        let WireFrame::Response {
+        let HostFrame::Response {
             result: Err(error), ..
         } = frame_from_proto(pull_result.message().await.unwrap().unwrap()).unwrap()
         else {
@@ -150,7 +151,7 @@ async fn ack_follows_authenticated_pair_only_and_execute_drop_cancels_connect() 
                 .await
                 .unwrap()
                 .into_inner();
-            let WireFrame::Response {
+            let HostFrame::Response {
                 result: Err(error), ..
             } = frame_from_proto(status.message().await.unwrap().unwrap()).unwrap()
             else {
@@ -158,7 +159,7 @@ async fn ack_follows_authenticated_pair_only_and_execute_drop_cancels_connect() 
             };
             assert_eq!(error.code, ErrorCode::NotFound);
         } else {
-            let WireFrame::Response {
+            let HostFrame::Response {
                 result: Err(error), ..
             } = frame_from_proto(result.message().await.unwrap().unwrap()).unwrap()
             else {

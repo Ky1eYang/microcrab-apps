@@ -4,6 +4,7 @@ use microcrab_protocol::application::WireError;
 use microcrab_storage::configuration::Configuration as Storage;
 
 const KIND: &str = "external_speakers";
+const OP_KIND: &str = "external_speakers_op";
 const TARGET: &str = "resources";
 pub(super) fn conflict() -> WireError {
     WireError::new(
@@ -55,8 +56,52 @@ pub(super) async fn load(
             )
         })?
         .unwrap_or_default();
-    config.validate()?;
     Ok((revision, config))
+}
+pub(super) async fn load_operation(
+    storage: &dyn Storage,
+    owner: &str,
+    operation_id: &str,
+) -> Result<Option<super::model::Operation>, WireError> {
+    let record = storage.get(owner, OP_KIND, operation_id).await.map_err(error)?;
+    record
+        .and_then(|record| record.value)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            WireError::new(
+                "configuration_unavailable",
+                "Stored external speaker operation receipt cannot be decoded",
+            )
+        })
+}
+pub(super) async fn save_operation(
+    storage: &dyn Storage,
+    owner: &str,
+    operation_id: &str,
+    operation: &super::model::Operation,
+) -> Result<(), WireError> {
+    let value = serde_json::to_value(operation).map_err(|_| {
+        WireError::new(
+            "serialization_error",
+            "Cannot encode external speaker operation receipt",
+        )
+    })?;
+    match storage
+        .compare_exchange(owner, OP_KIND, operation_id, 0, Some(value))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(source) => {
+            let mapped = error(source);
+            if mapped.code == "revision_conflict"
+                && let Ok(Some(_existing)) = load_operation(storage, owner, operation_id).await
+            {
+                return Ok(());
+            }
+            Err(mapped)
+        }
+    }
 }
 pub(super) async fn save(
     storage: &dyn Storage,
@@ -103,23 +148,12 @@ pub(super) async fn retire_project(
 }
 
 fn configuration_value(config: &Configuration) -> Result<serde_json::Value, WireError> {
-    let value = serde_json::to_value(config).map_err(|_| {
+    serde_json::to_value(config).map_err(|_| {
         WireError::new(
             "serialization_error",
             "Cannot encode external speaker resource",
         )
-    })?;
-    if serde_json::to_vec(&value)
-        .map_err(|_| super::invalid("Cannot measure external speaker resource"))?
-        .len()
-        > microcrab_storage::configuration::MAX_CONFIGURATION_BYTES
-    {
-        return Err(WireError::new(
-            "capacity",
-            "External speaker configuration and retained receipts exceed the 1 MiB durable resource budget",
-        ));
-    }
-    Ok(value)
+    })
 }
 
 /// Caller holds the owner speaker gate and has resolved the exact Session/project.
@@ -141,7 +175,7 @@ pub(super) async fn authenticate_witnessed(
         return Ok(None);
     };
     if migrated {
-        config.validate()?;
+        config.validate_scope(project, Some(session))?;
         let value = configuration_value(&config)?;
         storage
             .compare_exchange(owner, KIND, TARGET, revision, Some(value))

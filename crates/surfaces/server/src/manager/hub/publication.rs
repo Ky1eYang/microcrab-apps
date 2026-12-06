@@ -81,7 +81,10 @@ pub(crate) fn diff(previous: &Value, next: &Value) -> Vec<SessionRuntimeEvent> {
         (Some(old), Some(new)) => old != new,
         _ => false,
     } || removed(before, after);
-    if reset {
+    let transition = reset
+        .then(|| proven_history_transition(previous, next, before, after))
+        .flatten();
+    if reset && transition.is_none() {
         events.push(SessionRuntimeEvent::HistoryReset(json!({
             "lineage": lineage(next),
             "epoch": next["history_view"]["epoch"],
@@ -111,14 +114,18 @@ pub(crate) fn diff(previous: &Value, next: &Value) -> Vec<SessionRuntimeEvent> {
         let window_changed = CANONICAL[1..]
             .iter()
             .any(|key| previous.get(*key) != next.get(*key));
-        if !changed.is_empty() || order_changed || window_changed {
-            events.push(SessionRuntimeEvent::BlocksUpsert(json!({
+        if !changed.is_empty() || order_changed || window_changed || transition.is_some() {
+            let mut data = json!({
                 "ids": ids,
                 "messages": changed,
                 "messages_truncated": next["messages_truncated"],
                 "next_cursor": next["next_cursor"],
                 "history_view": next["history_view"],
-            })));
+            });
+            if let Some(transition) = transition {
+                data["transition"] = transition;
+            }
+            events.push(SessionRuntimeEvent::BlocksUpsert(data));
         }
     }
     let statistics = &next["statistics"];
@@ -126,6 +133,59 @@ pub(crate) fn diff(previous: &Value, next: &Value) -> Vec<SessionRuntimeEvent> {
         events.push(SessionRuntimeEvent::StatisticsUpdated(statistics.clone()));
     }
     events
+}
+
+fn proven_history_transition(
+    previous: &Value,
+    next: &Value,
+    before: &[Value],
+    after: &[Value],
+) -> Option<Value> {
+    let transition = next.get("history_transition")?;
+    if transition["previous_lineage"].as_str() != lineage(previous)
+        || transition["lineage"].as_str() != lineage(next)
+        || transition["expected_checkpoint_id"] != previous["history"]["checkpoint_id"]
+        || transition["committed_checkpoint_id"] != next["history"]["checkpoint_id"]
+        || previous["history_view"]["epoch"] != next["history_view"]["epoch"]
+    {
+        return None;
+    }
+    let start_before = usize::try_from(previous["history_view"]["start_cursor"].as_u64()?).ok()?;
+    let end_before = usize::try_from(previous["history_view"]["message_count"].as_u64()?).ok()?;
+    let start_after = usize::try_from(next["history_view"]["start_cursor"].as_u64()?).ok()?;
+    let end_after = usize::try_from(next["history_view"]["message_count"].as_u64()?).ok()?;
+    if start_before.checked_add(before.len())? != end_before
+        || start_after.checked_add(after.len())? != end_after
+    {
+        return None;
+    }
+    match transition["direction"].as_str()? {
+        "undo" if end_after < end_before => {}
+        "redo" if end_after > end_before => {}
+        _ => return None,
+    }
+    let retained = end_before.min(end_after);
+    let start = start_before.max(start_after);
+    let anchor = if retained == 0 {
+        Value::Null
+    } else {
+        if retained <= start {
+            return None;
+        }
+        let from = before.get(start - start_before..retained - start_before)?;
+        let into = after.get(start - start_after..retained - start_after)?;
+        if !from
+            .iter()
+            .zip(into)
+            .all(|(old, new)| old["id"].is_string() && old["id"] == new["id"])
+        {
+            return None;
+        }
+        from.last()?["id"].clone()
+    };
+    let mut transition = transition.clone();
+    transition["retained_message_id"] = anchor;
+    Some(transition)
 }
 
 /// Reconnect hints never authorize last-id suffix recovery: earlier rows can
@@ -166,6 +226,114 @@ pub(crate) fn attach(view: &Value, resume: &Resume) -> (&'static str, Vec<Sessio
         ));
     }
     (if reset { "reset" } else { "fresh" }, events)
+}
+
+const BOOTSTRAP_BATCH_BYTES: usize = 96 * 1024;
+const BOOTSTRAP_BATCH_ITEMS: usize = 64;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BootstrapSection {
+    Snapshot,
+    Pending,
+}
+
+/// Descriptors borrow the published barrier and retain no copied bodies.
+#[derive(serde::Serialize)]
+pub(crate) struct BootstrapPiece<'a> {
+    section: &'a BootstrapSection,
+    path: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
+    value: BootstrapValue<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum BootstrapValue<'a> {
+    Field(&'a Value),
+    Items(&'a [Value]),
+}
+
+pub(crate) fn bootstrap_pieces<'a>(
+    section: &'a BootstrapSection,
+    root: &'a Value,
+) -> Vec<BootstrapPiece<'a>> {
+    let mut pieces = Vec::new();
+    if let Some(fields) = root.as_object() {
+        for (key, value) in fields {
+            bootstrap_field(&mut pieces, section, vec![key], value);
+        }
+    }
+    pieces
+}
+
+fn bootstrap_field<'a>(
+    pieces: &mut Vec<BootstrapPiece<'a>>,
+    section: &'a BootstrapSection,
+    path: Vec<&'a str>,
+    value: &'a Value,
+) {
+    if path.len() == 1
+        && (matches!(section, BootstrapSection::Pending)
+            || matches!(path[0], "state" | "inbox" | "history_view"))
+        && let Some(fields) = value.as_object().filter(|fields| !fields.is_empty())
+    {
+        for (key, value) in fields {
+            let mut field = path.clone();
+            field.push(key);
+            bootstrap_field(pieces, section, field, value);
+        }
+        return;
+    }
+    if let Some(items) = value.as_array().filter(|items| !items.is_empty()) {
+        let mut start = 0;
+        let mut bytes = 0_usize;
+        for (index, item) in items.iter().enumerate() {
+            let mut count = JsonBytes(0);
+            let size = serde_json::to_writer(&mut count, item).map_or(usize::MAX, |()| count.0 + 1);
+            if index > start
+                && (index - start == BOOTSTRAP_BATCH_ITEMS
+                    || bytes.saturating_add(size) > BOOTSTRAP_BATCH_BYTES)
+            {
+                pieces.push(BootstrapPiece {
+                    section,
+                    path: path.clone(),
+                    offset: Some(start),
+                    value: BootstrapValue::Items(&items[start..index]),
+                });
+                start = index;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(size);
+        }
+        pieces.push(BootstrapPiece {
+            section,
+            path,
+            offset: Some(start),
+            value: BootstrapValue::Items(&items[start..]),
+        });
+    } else {
+        pieces.push(BootstrapPiece {
+            section,
+            path,
+            offset: None,
+            value: BootstrapValue::Field(value),
+        });
+    }
+}
+
+struct JsonBytes(usize);
+
+impl std::io::Write for JsonBytes {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(input.len());
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Reference reducer for the incremental protocol: applies one event to a

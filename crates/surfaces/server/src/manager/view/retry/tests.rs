@@ -215,9 +215,8 @@ fn superseded_set_survives_the_link_receipt_falling_outside_the_operation_page()
     assert!(truncated);
     assert_eq!(page.len(), 32);
     assert!(page.iter().all(|operation| operation.id != SECOND));
-    let snapshot = super::super::bound_snapshot(json!({
+    let snapshot = super::super::complete_snapshot(json!({
         "operations":page,"superseded_failure_operation_ids":superseded,
-    }))
-    .unwrap();
+    }));
     assert_eq!(snapshot["superseded_failure_operation_ids"], json!([FIRST]));
 }

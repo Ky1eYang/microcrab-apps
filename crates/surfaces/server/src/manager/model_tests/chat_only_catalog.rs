@@ -22,10 +22,10 @@ impl Host for ChatHost {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires root-built maintained Coding and Universal component paths in MICROCRAB_TEST_CODING_COMPONENT and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
+#[ignore = "requires root-built maintained Coding and Universal component paths in MICROCRAB_TEST_ZIG_CODING_COMPONENT and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
 async fn chat_only_maintained_components_preserve_client_tools_in_provider_payload() {
-    let coding =
-        std::env::var("MICROCRAB_TEST_CODING_COMPONENT").expect("root-built Coding component path");
+    let coding = std::env::var("MICROCRAB_TEST_ZIG_CODING_COMPONENT")
+        .expect("root-built Zig Coding component path");
     let universal = std::env::var("MICROCRAB_TEST_UNIVERSAL_COMPONENT")
         .expect("root-built Universal component path");
     let coding_bytes = std::fs::read(&coding).expect("read maintained Coding component");

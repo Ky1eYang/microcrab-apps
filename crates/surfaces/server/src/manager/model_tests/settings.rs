@@ -210,7 +210,7 @@ async fn settings_reset_while_busy_defers_without_changing_admitted_route() {
         Some(explicit.clone())
     );
     assert_eq!(managed.routing.selection(), explicit);
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     b.wire.release.add_permits(1);
     if let Some(worker) = managed.worker.lock().await.take() {
         tokio::time::timeout(std::time::Duration::from_secs(10), worker)
@@ -442,7 +442,7 @@ async fn settings_mode_reset_busy_defers_until_fresh_revisioned_apply() {
     assert_eq!(deferred["effective"]["mode"], "b");
     assert_eq!(deferred["desired_effective"]["mode"], "a");
     assert_eq!(managed.session.state().selected_mode.as_deref(), Some("b"));
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     a.wire.release.add_permits(1);
     if let Some(worker) = managed.worker.lock().await.take() {
         tokio::time::timeout(std::time::Duration::from_secs(10), worker)
@@ -484,7 +484,7 @@ async fn settings_invalid_pinned_mode_default_fails_before_cas_and_explicit_mode
             .unwrap()
             .is_none()
     );
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     let explicit = save(&manager, &id, 0, json!({"mode":"a"})).await.unwrap();
     assert_eq!(explicit["application"], "applied");
     assert_eq!(explicit["effective"]["mode"], "a");

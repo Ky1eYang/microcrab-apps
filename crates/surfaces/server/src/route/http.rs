@@ -1,28 +1,23 @@
 //! Fixed HTTP operations delegate to the same canonical Manager commands as the
 //! runtime protocol. The endpoint table also excludes these commands from WS.
 use super::{
+    body_frames::{self, ReadJsonError},
     endpoint::{Endpoint, Verb, parse_query},
     error::Error,
+    guard::{self, EmptyQuery, check_completion_auth},
     project, session, system,
 };
 use crate::Application;
 use axum::{
     Json, Router,
-    body::to_bytes,
     extract::{MatchedPath, Path, Request, State},
-    http::{Method, StatusCode, header},
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, on},
 };
 use microcrab_protocol::application::{Command, CommandKind, VERSION};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-
-/// One command body bound per request. The WebSocket frame is the transport's real
-/// bound, so this mirrors it instead of introducing a smaller arbitrary ceiling
-/// that rejected ordinary long input with `413 request_too_large`.
-const MAX_BODY_BYTES: usize = microcrab_protocol::application::MAX_FRAME_BYTES;
 
 /// Complete iterator over all declared HTTP endpoints across resource modules.
 pub(crate) fn all_endpoints() -> impl Iterator<Item = &'static Endpoint> {
@@ -55,13 +50,10 @@ pub(super) fn router(state: Arc<Application>) -> Router<Arc<Application>> {
         .route_layer(axum::middleware::from_fn_with_state(state, inbox::cors));
     let mut router = bearer_routes
         .route(
-            "/api/v1/sessions/{session_id}/variables/bytes/{name}",
-            axum::routing::put(super::bytes::upload).delete(super::bytes::remove),
-        )
-        .route(
             "/api/v1/sessions/{session_id}/attachments",
             axum::routing::post(super::attachment::upload),
         )
+        .merge(super::library::router())
         .route(
             "/api/v1/sessions/{session_id}/attachments/{attachment_id}",
             get(super::attachment::read),
@@ -96,10 +88,6 @@ pub(super) async fn health() -> Json<Value> {
     Json(json!({"status":"ok","protocol":VERSION,"host_transports":host_transports}))
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyQuery {}
-
 async fn execute(
     State(state): State<Arc<Application>>,
     matched: MatchedPath,
@@ -113,12 +101,29 @@ async fn execute(
         .get::<super::provenance::RequestId>()
         .map(|id| id.0.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let max_frame_bytes = state.manager.config.max_frame_bytes;
     match dispatch(state, matched, path, request, request_id).await {
         Ok(value) if value["method"] == "child.turn.submit" && value["status"] == "accepted" => {
-            (StatusCode::ACCEPTED, Json(value)).into_response()
+            let mut response = body_frames::json_response(value, max_frame_bytes);
+            *response.status_mut() = StatusCode::ACCEPTED;
+            response
         }
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => body_frames::json_response(value, max_frame_bytes),
         Err(response) => response,
+    }
+}
+
+pub(super) fn body_error(error: ReadJsonError) -> Error {
+    match error {
+        ReadJsonError::Json(error) => Error::json(error),
+        ReadJsonError::Body(error) => {
+            tracing::debug!(error = %error, "HTTP body reader failed");
+            Error::invalid("HTTP request body could not be read")
+        }
+        ReadJsonError::Worker(error) => {
+            tracing::error!(error = %error, "HTTP JSON reader stopped");
+            Error::new(StatusCode::INTERNAL_SERVER_ERROR, "body_reader_failed", "Request body reader stopped")
+        }
     }
 }
 
@@ -129,14 +134,7 @@ async fn dispatch(
     request: Request,
     request_id: String,
 ) -> Result<Value, Response> {
-    let principal = state
-        .auth
-        .authenticate(request.headers())
-        .map_err(super::provenance::auth_error)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(super::provenance::auth_error)?;
+    let principal = guard::authenticate_active_request(&state, &request)?;
     let endpoint = all_endpoints()
         .find(|endpoint| {
             endpoint.path == matched.as_str() && endpoint.verb.name() == request.method().as_str()
@@ -168,41 +166,18 @@ async fn dispatch(
             .map_err(super::provenance::auth_error)?;
         // Even same-site browser forms cannot invoke an effect with a simple MIME
         // type. Origin is mandatory: there is no implicit native-client bypass.
-        let mut content_types = request.headers().get_all(header::CONTENT_TYPE).iter();
-        let json_type = content_types
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-            });
-        if !json_type || content_types.next().is_some() {
-            return Err(Error::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_media_type",
-                "Expected application/json",
-            )
-            .into_response());
-        }
+        guard::ensure_json_content_type(request.headers(), "Expected application/json")?;
         parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
-        let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES)
-            .await
-            .map_err(|_| {
-                Error::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request_too_large",
-                    "Request body exceeds budget",
-                )
-                .into_response()
-            })?;
+        let max_frame_bytes = state.manager.config.max_frame_bytes;
+        let body = request.into_body();
         let params: Value = if endpoint.command.contains(".external_speakers.") {
-            super::external_speakers::parse(&bytes)
+            body_frames::read_json::<super::external_speakers::Unique>(body, max_frame_bytes)
+                .await
+                .map(|value| value.0)
         } else {
-            serde_json::from_slice(&bytes)
+            body_frames::read_json(body, max_frame_bytes).await
         }
-        .map_err(|error| Error::json(error).into_response())?;
+        .map_err(|error| body_error(error).into_response())?;
         if !params.is_object() {
             return Err(
                 Error::parameters("json", "JSON request body must be an object").into_response(),
@@ -224,31 +199,7 @@ async fn dispatch(
     };
     // Manager tracks the effect owner before awaiting it. A dropped HTTP future
     // drops only its waiter; neither disconnect nor timeout replays the mutation.
-    let result = state.manager.command(&principal, &command).await;
+    let result = Box::pin(state.manager.command(&principal, &command)).await;
     check_completion_auth(&state.auth, &principal, !matches!(endpoint.verb, Verb::Get))?;
     result.map_err(|error| Error::from(error).into_response())
-}
-
-/// Authentication loss after Manager accepted a mutation cannot prove that its
-/// effects were rejected. Withhold the result while requiring reconciliation.
-#[expect(
-    clippy::result_large_err,
-    reason = "Routes propagate Axum responses directly; boxing this completed authentication response adds allocation and changes the shared route result contract"
-)]
-pub(super) fn check_completion_auth(
-    auth: &crate::auth::Auth,
-    principal: &crate::auth::Principal,
-    mutation: bool,
-) -> Result<(), Response> {
-    auth.check_active(principal).map_err(|error| {
-        if mutation {
-            Error::new(
-                StatusCode::UNAUTHORIZED,
-                "outcome_unknown",
-                "Authentication changed after operation admission; sign in and reconcile before retrying",
-            ).into_response()
-        } else {
-            super::provenance::auth_error(error)
-        }
-    })
 }

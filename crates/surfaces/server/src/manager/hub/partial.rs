@@ -20,6 +20,12 @@ pub(super) struct PartialOutput {
     observed_body: bool,
 }
 impl PartialOutput {
+    pub(super) fn active_attempt(&self) -> Option<&str> {
+        (!self.call_id.is_empty() && !self.validated && !self.invalidated)
+            .then_some(&self.call_id)
+            .map(String::as_str)
+    }
+
     pub(super) fn observe(&mut self, observation: &ModelObservation) {
         if matches!(observation.state, ObservationState::Started) {
             *self = Self {

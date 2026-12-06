@@ -90,12 +90,25 @@ async fn dormant_attach_answers_before_history_probe_and_patches_it() {
     drop(attached);
     // The probe resolved availability into the manifest-keyed projection, so
     // the next attach of the unchanged journal answers it inline.
-    let cached = manager.subscribe(&owner, &id).await.unwrap();
+    let mut cached = manager.subscribe(&owner, &id).await.unwrap();
     assert_eq!(
         cached.snapshot["history_available"],
         patch["history_available"]
     );
     assert_eq!(cached.snapshot["messages"].as_array().unwrap().len(), 4);
+    if cached.snapshot["statistics"].is_null() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let message = cached.receiver.recv().await.unwrap();
+                let payload = message.event.payload();
+                if payload["statistics"].is_object() || payload["statistics_error"].is_object() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("optional statistics projection settles before simulating a cold attach");
+    }
     drop(cached);
     // Without a resident projection (as after a restart) it is deferred again.
     manager.forget_dormant(&id);

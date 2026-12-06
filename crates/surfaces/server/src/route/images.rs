@@ -1,5 +1,9 @@
 //! Read-only image delivery; Manager owns authorization and durable selection.
-use super::{error::Error, http::check_completion_auth};
+use super::{
+    attachment::image_body,
+    error::Error,
+    guard::{authenticate_active_request, check_completion_auth},
+};
 use crate::Application;
 use axum::{
     extract::{Path, Request, State},
@@ -13,14 +17,7 @@ pub(super) async fn read(
     path: Result<Path<(String, String, usize)>, axum::extract::rejection::PathRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let principal = state
-        .auth
-        .authenticate(request.headers())
-        .map_err(IntoResponse::into_response)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(IntoResponse::into_response)?;
+    let principal = authenticate_active_request(&state, &request)?;
     let Path((session_id, message_id, part_index)) =
         path.map_err(|_| Error::path("Image path requires valid UTF-8 session_id and message_id and an unsigned integer part_index").into_response())?;
     if request.uri().query().is_some_and(|query| !query.is_empty()) {
@@ -46,7 +43,7 @@ pub(super) async fn read(
                 "default-src 'none'; sandbox",
             ),
         ],
-        image.data,
+        image_body(&state, principal, image.data),
     )
         .into_response())
 }

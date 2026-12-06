@@ -68,6 +68,7 @@ fn definitions() -> Vec<ClientToolDefinition> {
     vec![
         ClientToolDefinition {
             definition: ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "request_secret".into(),
                 description: "Private fixture".into(),
                 parameters: json!({"type":"object"}),
@@ -85,6 +86,7 @@ fn definitions() -> Vec<ClientToolDefinition> {
         },
         ClientToolDefinition {
             definition: ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "plugin".into(),
                 description: "Private browser echo fixture".into(),
                 parameters: json!({"type":"object"}),

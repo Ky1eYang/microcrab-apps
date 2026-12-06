@@ -29,6 +29,9 @@ impl Fixture {
         Self::with_mode("http://127.0.0.1:1/v1/chat/completions", false).await
     }
     async fn with_mode(endpoint: &str, embedded: bool) -> Self {
+        Self::with_frame_cap(endpoint, embedded, None).await
+    }
+    async fn with_frame_cap(endpoint: &str, embedded: bool, cap: Option<usize>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut value: Value =
             serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
@@ -43,6 +46,9 @@ impl Fixture {
         value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
         value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
         value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
+        if let Some(cap) = cap {
+            value["max_frame_bytes"] = json!(cap);
+        }
         let mut config: crate::config::Config = serde_json::from_value(value).unwrap();
         config.resolve(root.path()).unwrap();
         let (router, state) = if embedded {
@@ -104,8 +110,12 @@ impl Fixture {
             .to_owned()
     }
     async fn socket(&self, path: &str, token: &str) -> Socket {
-        let url = format!("{}{path}", self.base.replacen("http:", "ws:", 1));
-        let mut request = url.into_client_request().unwrap();
+        let mut url =
+            url::Url::parse(&format!("{}{path}", self.base.replacen("http:", "ws:", 1))).unwrap();
+        if url.path().starts_with("/api/v1/sessions/") {
+            url.query_pairs_mut().append_pair("protocol", "2");
+        }
+        let mut request = url.as_str().into_client_request().unwrap();
         request.headers_mut().insert(
             "cookie",
             format!("microcrab_session={token}").parse().unwrap(),
@@ -234,6 +244,287 @@ fn track_event(frame: &Value, barrier: &Value, sequence: &mut u64) {
     assert_eq!(frame["sequence"], *sequence, "{frame}");
 }
 
+async fn framed_message(socket: &mut Socket, cap: usize) -> (Value, usize) {
+    let mut decoder = super::fragment::FragmentDecoder::default();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut frames = 0;
+        loop {
+            let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected application text frame");
+            };
+            assert!(text.len() <= cap);
+            frames += 1;
+            if let Some(value) = decoder.push(&text, cap).unwrap() {
+                return (value, frames);
+            }
+        }
+    })
+    .await
+    .expect("application frame deadline")
+}
+
+#[tokio::test]
+async fn global_and_selected_sockets_round_trip_fragments_at_the_advertised_cap() {
+    let cap = crate::config::MIN_FRAME_BYTES;
+    let fixture = Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
+    let capabilities: Value = reqwest::Client::new()
+        .get(format!("{}/api/v1/capabilities", fixture.base))
+        .header("cookie", format!("microcrab_session={}", fixture.token))
+        .header("origin", "http://127.0.0.1:4096")
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(capabilities["limits"]["max_frame_bytes"], cap);
+    let session = fixture.create_session().await;
+    for (path, method, selected) in [
+        ("/api/v1/ws".to_owned(), "sessions.watch", false),
+        (format!("/api/v1/sessions/{session}/ws"), "session.blocks", true),
+    ] {
+        let mut socket = fixture.socket(&path, &fixture.token).await;
+        if selected {
+            let (bootstrap, _) = framed_message(&mut socket, cap).await;
+            assert_eq!(bootstrap["type"], "subscribed");
+            assert_eq!(bootstrap["sequence"], 0);
+        }
+
+        // The logical envelope is rejected by command validation, which echoes
+        // its request ID verbatim. This crosses the configured cap both ways.
+        let request_id = "🦀\\\"界".repeat(1024);
+        let large = command(&request_id, method).to_string();
+        let mut outgoing = 0;
+        for text in super::fragment::FrameEncoder::new(large, cap).unwrap() {
+            assert!(text.len() <= cap);
+            outgoing += 1;
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        assert!(outgoing > 1);
+        loop {
+            let (reply, frames) = framed_message(&mut socket, cap).await;
+            if reply["type"] == "result" {
+                assert!(frames > 1);
+                assert_eq!(reply["request_id"], request_id);
+                assert_eq!(reply["error"]["code"], "invalid_command");
+                break;
+            }
+            assert_eq!(reply["type"], "event");
+        }
+
+        socket.send(Message::Text(command("next", method).to_string().into())).await.unwrap();
+        loop {
+            let (reply, _) = framed_message(&mut socket, cap).await;
+            if reply["type"] == "result" {
+                assert_eq!(reply["request_id"], "next");
+                assert_eq!(reply["ok"], true, "{reply}");
+                break;
+            }
+            assert_eq!(reply["type"], "event");
+        }
+        drop(socket);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn negotiated_bootstrap_finishes_the_authorized_window_before_command_delivery() {
+    let cap = crate::config::MIN_FRAME_BYTES;
+    let fixture = Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
+    let session = fixture.create_session().await;
+    let path = format!("/api/v1/sessions/{session}/ws?bootstrap_batches=true");
+    let mut socket = fixture.socket(&path, &fixture.token).await;
+    let (start, size) = framed_message(&mut socket, cap).await;
+    assert_eq!(size, 1);
+    assert_eq!(start["type"], "subscription_bootstrap");
+    assert_eq!(start["stage"], "start");
+    assert_eq!(start["session_id"], session);
+    assert_eq!(start["sequence"], 0);
+    assert_eq!(start["next_batch"], 0);
+    assert!(start.get("meta").is_none());
+    assert!(start.get("pending").is_none());
+    let mut index = 0;
+    let mut witness = None;
+    let mut saw_history = false;
+    loop {
+        let (batch, _) = framed_message(&mut socket, cap).await;
+        assert_eq!(batch["type"], "subscription_bootstrap");
+        assert_eq!(batch["barrier"], start["barrier"]);
+        assert_eq!(batch["subscription_id"], start["subscription_id"]);
+        assert_eq!(batch["generation"], start["generation"]);
+        assert_eq!(batch["sequence"], index + 1);
+        if batch["stage"] == "ready" {
+            assert_eq!(batch["next_batch"], index);
+            break;
+        }
+        assert_eq!(batch["stage"], "batch");
+        assert_eq!(batch["index"], index);
+        saw_history |= batch["piece"]["path"] == json!(["messages"]);
+        witness.get_or_insert_with(|| batch["cursor"].as_str().unwrap().to_owned());
+        index += 1;
+    }
+    assert!(saw_history);
+    let request_id = "read-after-bootstrap";
+    socket.send(Message::Text(command(request_id, "session.blocks").to_string().into())).await.unwrap();
+    loop {
+        let (frame, _) = framed_message(&mut socket, cap).await;
+        if frame["type"] == "result" {
+            assert_eq!(frame["request_id"], request_id);
+            assert_eq!(frame["ok"], true);
+            assert!(frame["sequence"].as_u64().unwrap() > index + 1);
+            break;
+        }
+        assert_eq!(frame["type"], "event");
+    }
+    let intruder = fixture.state.auth.login_for_test("unrelated-owner");
+    let mut foreign = fixture.socket(&format!("{path}&bootstrap_cursor={}", witness.unwrap()), &intruder).await;
+    let (refusal, _) = framed_message(&mut foreign, cap).await;
+    assert_eq!(refusal["type"], "error");
+    assert!(refusal.get("barrier").is_none());
+    drop(socket);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn preview_pressure_during_bootstrap_preserves_ready_and_reliable_delivery() {
+    use super::{
+        ServerFrame, SessionQuery,
+        bootstrap::{self, Stage},
+        display::{self, Forward, PreviewCredit},
+        writer::Delivery,
+    };
+    use crate::manager::{Hub, SessionRuntimeEvent};
+    use microcrab_storage::display::ArchiveRecord;
+    use microcrab_transport::{ModelObservation, ObservationState};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = Fixture::new().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("microcrab_session={}", fixture.token)
+            .parse()
+            .unwrap(),
+    );
+    let principal = fixture.state.auth.authenticate(&headers).unwrap();
+    tokio::time::pause();
+    let hub = Hub::new();
+    hub.replace(json!({"session": {"id": "sess-1"}, "messages": []}));
+    let subscription = hub.subscribe();
+    let (sender, mut outgoing) = mpsc::channel(16);
+    let cancellation = CancellationToken::new();
+    let task_cancellation = cancellation.clone();
+    let task = tokio::spawn(async move {
+        bootstrap::deliver(
+            &sender,
+            &task_cancellation,
+            &principal,
+            "sess-1",
+            &subscription,
+            json!({"permissions": {"server_now_ms": 19}}),
+            &SessionQuery::default(),
+        )
+        .await
+        .unwrap();
+        display::forward(Forward {
+            subscription,
+            session_id: "sess-1".into(),
+            sender,
+            cancellation: task_cancellation,
+            evidence: Default::default(),
+            credit: Arc::new(PreviewCredit::default()),
+        })
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let Some(Delivery::Confirmed(
+            ServerFrame::SubscriptionBootstrap { stage: Stage::Start { barrier, .. }, .. },
+            start_written,
+        )) = outgoing.recv().await else {
+            panic!("expected the writer to wait at the bootstrap start frame");
+        };
+        let record = |sequence, state| {
+            hub.recorded(ArchiveRecord {
+                sequence,
+                attempt_id: "attempt".into(),
+                event: serde_json::to_value(ModelObservation {
+                    call_id: "call".into(),
+                    epoch: 1,
+                    turn: Some(1),
+                    round: Some(1),
+                    subagent: None,
+                    state,
+                }).unwrap(),
+            });
+        };
+        hub.publish(SessionRuntimeEvent::PermissionSettled(json!({"decision": "allow"})));
+        for sequence in 1..=330 {
+            let state = match sequence % 3 {
+                0 => ObservationState::TextDelta { text: "preview".into() },
+                1 => ObservationState::ReasoningDelta { text: "reasoning".into() },
+                _ => ObservationState::ToolCallDelta {
+                    index: 0, id: None, name: None, arguments: "{}".into(),
+                },
+            };
+            record(sequence, state);
+            if sequence == 110 {
+                hub.publish(SessionRuntimeEvent::ModelObservation(json!({"phase": "display_head_selected"})));
+            }
+            if sequence == 220 {
+                hub.replace(json!({"session": {"id": "sess-1"}, "messages": [{"id": "m1", "text": "canonical"}]}));
+            }
+        }
+        record(331, ObservationState::Validated { text: "canonical".into() });
+        record(332, ObservationState::Invalidated { reason: "cancelled".into() });
+        hub.publish(SessionRuntimeEvent::Turn(json!({"status": "completed"})));
+        start_written.send(()).unwrap();
+        loop {
+            match outgoing.recv().await {
+                Some(Delivery::Confirmed(ServerFrame::SubscriptionBootstrap {
+                    stage: Stage::Batch { barrier: batch_barrier, .. }, ..
+                }, written)) => {
+                    assert_eq!(batch_barrier, barrier);
+                    written.send(()).unwrap();
+                }
+                Some(Delivery::Frame(ServerFrame::SubscriptionBootstrap {
+                    stage: Stage::Ready { barrier: ready_barrier, permission_server_now_ms, .. }, ..
+                })) => {
+                    assert_eq!(ready_barrier, barrier);
+                    assert_eq!(permission_server_now_ms, Some(19));
+                    break;
+                }
+                _ => panic!("expected all bootstrap batches and ready before live events"),
+            }
+        }
+        let mut reliable = Vec::new();
+        let mut dirty = 0;
+        while reliable.len() < 6 || dirty == 0 {
+            let Some(Delivery::Frame(ServerFrame::Event { event, .. })) = outgoing.recv().await else {
+                panic!("preview overflow must leave the Session socket open");
+            };
+            match &event {
+                SessionRuntimeEvent::ModelObservation(value) => {
+                    if let Some(phase) = value["phase"].as_str().filter(|phase| !phase.ends_with("_delta")) {
+                        reliable.push(phase.to_owned());
+                    }
+                }
+                SessionRuntimeEvent::DisplayDirty(value) => {
+                    assert_eq!(value, &json!({"attempt_id": null}));
+                    dirty += 1;
+                }
+                _ => reliable.push(event.name().into()),
+            }
+        }
+        assert_eq!(reliable, ["permission.settled", "display_head_selected", "blocks.upsert", "validated", "invalidated", "turn"]);
+        assert_eq!(dirty, 1);
+        hub.publish(SessionRuntimeEvent::SessionMeta(json!({"status": "ready"})));
+        assert!(matches!(outgoing.recv().await, Some(Delivery::Frame(ServerFrame::Event {
+            event: SessionRuntimeEvent::SessionMeta(_), ..
+        }))));
+    }).await.expect("bootstrap and live forwarding must make progress under preview pressure");
+    cancellation.cancel();
+    task.await.unwrap();
+    tokio::time::resume();
+    fixture.close().await;
+}
+
 #[tokio::test]
 async fn malformed_commands_deliver_one_error_before_close_on_both_sockets() {
     let fixture = Fixture::new().await;
@@ -316,19 +607,52 @@ async fn socket_scope_rejections_are_correlated_and_keep_the_connection_open() {
 }
 
 #[tokio::test]
-async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_sequence() {
+async fn reconnect_pulls_assembled_display_blocks_and_frames_stay_contiguous() {
     let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
         provider_listener.local_addr().unwrap()
     );
-    let provider = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|| async {
-        ([("content-type", "text/event-stream")], concat!(
+    let provider_paused = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider_resume = Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let provider = axum::Router::new().route("/v1/chat/completions", axum::routing::post({
+        let provider_paused = provider_paused.clone();
+        let provider_resume = provider_resume.clone();
+        move || {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let provider_paused = provider_paused.clone();
+            let provider_resume = provider_resume.clone();
+            async move {
+                let headers = [("content-type", "text/event-stream")];
+                if call > 0 {
+                    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+                    tokio::spawn(async move {
+                        for _ in 0..20 {
+                            let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"fragment \"}}]}\n\n";
+                            if sender.send(Ok::<_, std::convert::Infallible>(chunk)).await.is_err() { return; }
+                        }
+                        provider_paused.add_permits(1);
+                        provider_resume.acquire().await.unwrap().forget();
+                        let _ = sender.send(Ok(concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"resumed answer\"}}]}\n\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ))).await;
+                    });
+                    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+                        receiver.recv().await.map(|value| (value, receiver))
+                    });
+                    return (headers, axum::body::Body::from_stream(stream));
+                }
+                (headers, axum::body::Body::from(concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"recorded thought\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recorded answer\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n",
             "data: [DONE]\n\n"
-        ))
+                )))
+            }
+        }
     }));
     let provider_task = tokio::spawn(async move {
         axum::serve(provider_listener, provider).await.unwrap();
@@ -359,6 +683,8 @@ async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_seq
         loop {
             let next = frame(&mut original).await;
             if next["type"] == "result" {
+                sequence += 1;
+                assert_eq!(next["sequence"], sequence);
                 assert_eq!(next["request_id"], "submit-recorded");
                 assert_eq!(next["ok"], true, "{next}");
                 accepted = true;
@@ -366,7 +692,7 @@ async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_seq
                 track_event(&next, &barrier, &mut sequence);
                 assert_ne!(next["event"], "snapshot");
                 if next["event"] == "model_observation"
-                    && let Some(recorded) = next["data"]["archive_sequence"].as_u64()
+                    && let Some(recorded) = next["data"]["live_revision"].as_u64()
                 {
                     assert!(
                         recorded > archived,
@@ -379,15 +705,14 @@ async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_seq
                     next["event"].as_str().unwrap(),
                     &next["data"],
                 );
-                if next["event"] == "model_observation"
-                    && let Some(recorded) = next["data"]["archive_sequence"].as_u64()
-                {
-                    assert!(recorded <= view["display"]["high_water"].as_u64().unwrap());
-                }
                 if view["session"]["status"] == "idle"
-                    && view["messages"]
-                        .as_array()
-                        .is_some_and(|rows| rows.iter().any(|row| row["text"] == "recorded answer"))
+                    && view["messages"].as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row["text"] == "recorded answer"
+                                && row["canonical_source_id"].is_string()
+                                && row["response_completed_at_ms"].is_u64()
+                        })
+                    })
                 {
                     completed = Some(view.clone());
                 }
@@ -406,11 +731,9 @@ async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_seq
     let lineage = completed["history_view"]["lineage"].as_str().unwrap();
     close_client(&mut original).await;
 
-    let watermark = 1u64;
     let mut reconnect = url::Url::parse(&format!("{}{path}", fixture.base)).unwrap();
     reconnect
         .query_pairs_mut()
-        .append_pair("display_watermark", &watermark.to_string())
         .append_pair("history_lineage", lineage);
     let mut resumed = fixture
         .socket(
@@ -421,65 +744,136 @@ async fn watermark_reconnect_catches_up_and_live_events_keep_contiguous_wire_seq
     let replacement = frame(&mut resumed).await;
     assert_eq!(replacement["type"], "subscribed");
     assert_ne!(replacement["subscription_id"], barrier["subscription_id"]);
-    assert_eq!(replacement["meta"]["display"]["high_water"], high);
+    assert!(
+        replacement["meta"]["display"]["high_water"]
+            .as_u64()
+            .unwrap()
+            >= high
+    );
     assert_eq!(replacement["resume"], json!({"mode":"fresh"}));
     let canonical = materialize(&mut resumed, &replacement).await;
     assert_eq!(canonical["messages"], completed["messages"]);
     let mut sequence =
         replacement["sequence"].as_u64().unwrap() + replacement["initial_events"].as_u64().unwrap();
 
-    // Queue a genuine Hub event while archive catch-up is being delivered.
-    // Both sources must share one wire sequence after the subscription barrier.
-    let renamed = reqwest::Client::new().patch(format!("{}/api/v1/sessions/{session}", fixture.base))
-        .header("cookie", format!("microcrab_session={}", fixture.token))
-        .header("origin", "http://127.0.0.1:4096")
-        .json(&json!({"title":"Live rename during catch-up", "expected_revision":replacement["meta"]["session"]["revision"]}))
-        .send().await.unwrap();
-    assert!(renamed.status().is_success(), "{}", renamed.status());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut settled = false;
-        let mut live = false;
-        let mut records = Vec::new();
-        let mut after = watermark;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), resumed.next())
+            .await
+            .is_err()
+    );
+    let answer = canonical["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "recorded answer")
+        .unwrap();
+    let mut read = command("one-window", "display.blocks");
+    read["params"] = json!({"history_lineage": lineage, "message_ids": [answer["id"]]});
+    resumed
+        .send(Message::Text(read.to_string().into()))
+        .await
+        .unwrap();
+    let reply = result(&mut resumed).await;
+    sequence += 1;
+    assert_eq!(reply["sequence"], sequence);
+    assert_eq!(reply["data"]["coverage"], "available", "{reply}");
+    let blocks = reply["data"]["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["text"], "recorded thought");
+    assert_eq!(blocks[0]["message_id"], answer["id"]);
+    assert!(blocks[0].get("phase").is_none());
+
+    let mut live = command("submit-paused", "turn.submit");
+    let operation = uuid::Uuid::new_v4().to_string();
+    live["params"] = json!({"operation_id":operation,
+        "input":microcrab_session::SessionInput::text("Pause the second response")});
+    resumed
+        .send(Message::Text(live.to_string().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), provider_paused.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let expected = "fragment ".repeat(20);
+    let (attempt_id, delta_frames) = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut accumulated = String::new();
+        let mut attempt_id = None;
+        let mut delta_frames = 0usize;
         loop {
             let next = frame(&mut resumed).await;
-            track_event(&next, &replacement, &mut sequence);
-            if next["event"] == "display.batch" || next["event"] == "display.settled" {
-                let page = &next["data"];
-                assert_eq!(page["history_lineage"], lineage);
-                assert_eq!(page["high_water"], high);
-                assert_eq!(page["after"], after);
-                assert_eq!(page["coverage"], "available", "{page}");
-                let scanned = page["scanned_through"].as_u64().unwrap();
-                assert!(scanned >= after && scanned <= high);
-                for record in page["records"].as_array().unwrap() {
-                    let archived = record["sequence"].as_u64().unwrap();
-                    assert!(archived > after && archived <= scanned);
-                    records.push(archived);
-                }
-                after = scanned;
-                if next["event"] == "display.settled" {
-                    assert_eq!(after, high);
-                    settled = true;
-                }
-            }
-            if next["event"] == "session.meta"
-                && next["data"]["session"]["title"] == "Live rename during catch-up"
+            sequence += 1;
+            assert_eq!(next["sequence"], sequence, "{next}");
+            if next["type"] == "event"
+                && next["event"] == "model_observation"
+                && next["data"]["phase"] == "reasoning_delta"
             {
-                live = true;
+                delta_frames += 1;
+                if let Some(id) = next["data"]["attempt_id"].as_str() {
+                    attempt_id = Some(id.to_owned());
+                }
+                if let Some(text) = next["data"]["text"].as_str() {
+                    accumulated.push_str(text);
+                }
+                if accumulated == expected {
+                    return (
+                        attempt_id.expect("reasoning_delta must carry attempt_id"),
+                        delta_frames,
+                    );
+                }
             }
-            if settled && live {
-                assert!(
-                    !records.is_empty(),
-                    "reconnect must replay the uncovered archived records"
-                );
-                assert!(records.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    })
+    .await
+    .expect("250ms coalesced model_observation stream must deliver all twenty fragments");
+    assert!(
+        delta_frames < 20,
+        "250ms coalescing must batch rapid delta fragments (got {delta_frames} frames)"
+    );
+    let previous = rpc(
+        &mut resumed,
+        "session.blocks",
+        json!({"lineage":lineage,
+        "before_message_id":answer["id"], "limit":1}),
+    )
+    .await;
+    assert_eq!(previous["items"].as_array().unwrap().len(), 1, "{previous}");
+    let digest = &replacement["meta"]["client_tools"]["catalog_digest"];
+    assert!(digest.is_string(), "{canonical}");
+    assert!(bind(&mut resumed, digest).await["role"].is_string());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let repair = rpc(
+                &mut resumed,
+                "display.blocks",
+                json!({"history_lineage":lineage,
+                "active_preview":true,"attempt_id":attempt_id}),
+            )
+            .await;
+            assert_eq!(repair["coverage"], "available", "{repair}");
+            if repair["blocks"][0]["text"] == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the bounded repair must restore all twenty fragments while upstream waits");
+    assert_eq!(provider_resume.available_permits(), 0);
+    provider_resume.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = frame(&mut resumed).await;
+            if event["event"] == "blocks.upsert"
+                && event["data"].to_string().contains("resumed answer")
+            {
                 break;
             }
         }
     })
     .await
-    .expect("catch-up and live event deadlines");
+    .expect("resumed provider must publish its canonical answer");
     close_client(&mut resumed).await;
     fixture.close().await;
     provider_task.abort();
@@ -850,22 +1244,42 @@ async fn project_host_watch_is_owner_scoped_and_revocation_keeps_global_socket_o
     let mut foreign = fixture.socket("/api/v1/ws", &other).await;
     let mut watch = command("other-watch", "project.host_watch");
     watch["params"] = params;
-    foreign.send(Message::Text(watch.to_string().into())).await.unwrap();
+    foreign
+        .send(Message::Text(watch.to_string().into()))
+        .await
+        .unwrap();
     let denied = result(&mut foreign).await;
     assert_eq!(denied["ok"], false);
     assert!(denied.get("data").is_none());
 
-    let deleted = reqwest::Client::new().delete(format!("{}/api/v1/projects/workspace", fixture.base))
+    let deleted = reqwest::Client::new()
+        .delete(format!("{}/api/v1/projects/workspace", fixture.base))
         .header("cookie", format!("microcrab_session={}", fixture.token))
-        .header("origin", "http://127.0.0.1:4096").json(&json!({})).send().await.unwrap();
+        .header("origin", "http://127.0.0.1:4096")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
     let status = deleted.status();
-    assert!(status.is_success(), "{status}: {}", deleted.text().await.unwrap());
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        deleted.text().await.unwrap()
+    );
     let event = frame(&mut socket).await;
     assert_eq!(event["type"], "project_host_event");
     assert_eq!(event["subscription_id"], id);
     assert_eq!(event["sequence"], 1);
     assert!(event.get("summary").is_none());
-    assert_eq!(rpc(&mut socket, "project.host_unwatch", json!({"subscription_id":id})).await["unwatched"], true);
+    assert_eq!(
+        rpc(
+            &mut socket,
+            "project.host_unwatch",
+            json!({"subscription_id":id})
+        )
+        .await["unwatched"],
+        true
+    );
     close_client(&mut foreign).await;
     close_client(&mut socket).await;
     fixture.close().await;
@@ -881,7 +1295,8 @@ async fn native_relay_uses_binary_global_frames_and_keeps_socket_intakes_isolate
     let session = selected_fixture.create_session().await;
     let mut global = fixture.socket("/api/v1/ws", &fixture.token).await;
     let mut attach = command("relay-attach", "host.relay_attach");
-    attach["params"] = json!({"project_id":"workspace", "url":"ws://127.0.0.1:9/host", "token":"test-pair", "allow_legacy_binding":true});
+    attach["params"] =
+        json!({"project_id":"workspace", "url":"ws://127.0.0.1:9/host", "token":"test-pair"});
     global
         .send(Message::Text(attach.to_string().into()))
         .await
@@ -981,7 +1396,7 @@ async fn native_session_fastpaths_log_the_actual_completion_result() {
         .await;
     assert_eq!(frame(&mut socket).await["type"], "subscribed");
     for method in [
-        "display.subscribe",
+        "display.blocks",
         "round_limit.reply",
         "permission.reply",
         "client_tools.bind",
@@ -989,7 +1404,6 @@ async fn native_session_fastpaths_log_the_actual_completion_result() {
         "client_tools.unbind",
         "client_tools.prepare",
         "client_tools.output",
-        "client_tools.takeover",
         "client_tools.arguments",
         "client_tools.secret",
         "client_tools.secret_operation",
@@ -1022,22 +1436,7 @@ async fn native_session_fastpaths_log_the_actual_completion_result() {
         assert!(line.contains("socket_id="), "{line}");
         assert!(line.contains("elapsed_ms="), "{line}");
     }
-    // A successful subscription acknowledgement must also report success.
-    let id = uuid::Uuid::new_v4().to_string();
-    socket
-        .send(Message::Text(
-            command(&id, "display.subscribe").to_string().into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(result(&mut socket).await["ok"], true);
     let text = capture.text();
-    let line = text
-        .lines()
-        .find(|line| line.contains(&id) && line.contains("WS command completed"))
-        .unwrap();
-    assert!(line.contains("success=true"), "{line}");
-    assert!(line.contains("error_code=\"none\""), "{line}");
     assert!(!text.contains("private-field-never-logged"));
     assert!(!text.contains("private-content-never-logged"));
     close_client(&mut socket).await;

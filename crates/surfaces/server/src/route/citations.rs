@@ -1,5 +1,8 @@
 //! Bounded on-click delivery. No browser-provided registration grants authority.
-use super::{error::Error, http::check_completion_auth};
+use super::{
+    error::Error,
+    guard::{authenticate_active_request, check_completion_auth},
+};
 use crate::{Application, manager::citations::Request as CitationRequest};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -15,14 +18,7 @@ pub(super) async fn read(
     query: Result<Query<CitationRequest>, axum::extract::rejection::QueryRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let principal = state
-        .auth
-        .authenticate(request.headers())
-        .map_err(IntoResponse::into_response)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(IntoResponse::into_response)?;
+    let principal = authenticate_active_request(&state, &request)?;
     let Path((session, message)) = path.map_err(|_| {
         Error::path("Citation requires valid session and message identities").into_response()
     })?;

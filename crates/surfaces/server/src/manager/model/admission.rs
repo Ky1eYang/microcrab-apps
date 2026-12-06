@@ -73,6 +73,42 @@ impl TurnRouting for Admission {
     fn client(&self, epoch: u64) -> Arc<dyn Client> {
         self.routing.epoch_client(epoch)
     }
+    async fn output_tokens(&self) -> Result<Option<std::num::NonZeroU32>, Error> {
+        let manager = self.manager.upgrade().ok_or(Error::Closed)?;
+        let record = manager
+            .directory
+            .get(&self.owner, &self.id)
+            .await?
+            .ok_or_else(|| Error::config("configured Session no longer exists"))?;
+        let target = self
+            .routing
+            .target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut model_output = target.model_output;
+        // The selected provider transport can remain pinned across a prepared
+        // retry. Re-read the authored budget for that model without repinning
+        // the route or treating newly discovered capabilities as its evidence.
+        match super::super::providers::resolve(&manager, &self.owner, &target.selection).await {
+            Ok(current) => model_output.configured = current.metadata.max_output_tokens,
+            Err(error) if error.code == "model_unavailable" => {}
+            Err(error) => return Err(Error::Config(error.message.into())),
+        }
+        let cap = manager
+            .output_token_cap(&record)
+            .await
+            .map_err(|error| Error::Config(error.message.into()))?;
+        let budget = model_output.effective(cap);
+        let limit = std::num::NonZeroU32::new(budget.effective)
+            .ok_or_else(|| Error::config("effective model output limit must be positive"))?;
+        *self
+            .routing
+            .output_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(budget);
+        Ok(Some(limit))
+    }
     async fn before_checkpoint(&self, recover: &Recover) -> Result<(), Error> {
         let (selection, witness) = {
             let pending = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,7 +174,7 @@ impl TurnRouting for Admission {
         let prepared = target(&manager, &self.owner, &selected, self.hub.clone()).await?;
         if witness
             .as_ref()
-            .is_some_and(|witness| witness != &prepared.witness)
+            .is_some_and(|witness| !prepared.matches_restore_witness(witness))
         {
             return Err(Error::config(
                 "historical model wire route differs from current protocol, endpoint or auth policy; select a new context boundary instead of retrying the witnessed route",

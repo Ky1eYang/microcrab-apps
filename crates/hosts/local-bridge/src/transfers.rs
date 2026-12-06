@@ -5,23 +5,17 @@ use sha2::{Digest, Sha256};
 pub(crate) fn outgoing(
     bytes: Vec<u8>,
     kind: &str,
-) -> Result<(serde_json::Value, Vec<WireFrame>), WireError> {
-    if bytes.len() > MAX_TRANSFER_BYTES {
-        return Err(WireError::new(
-            ErrorCode::Limit,
-            "result transfer limit exceeded",
-        ));
-    }
+) -> Result<(serde_json::Value, Vec<HostFrame>), WireError> {
     let reference = TransferRef {
         transfer_id: uuid::Uuid::new_v4().to_string(),
         byte_length: bytes.len() as u64,
         sha256: format!("{:x}", Sha256::digest(&bytes)),
         kind: kind.into(),
     };
-    let mut chunks: Vec<WireFrame> = bytes
+    let mut chunks: Vec<HostFrame> = bytes
         .chunks(MAX_CHUNK_BYTES)
         .enumerate()
-        .map(|(sequence, data)| WireFrame::TransferChunk {
+        .map(|(sequence, data)| HostFrame::TransferChunk {
             transfer_id: reference.transfer_id.clone(),
             sequence: sequence as u32,
             data: data.to_vec(),
@@ -29,7 +23,7 @@ pub(crate) fn outgoing(
         })
         .collect();
     if bytes.is_empty() {
-        chunks.push(WireFrame::TransferChunk {
+        chunks.push(HostFrame::TransferChunk {
             transfer_id: reference.transfer_id.clone(),
             sequence: 0,
             data: vec![],

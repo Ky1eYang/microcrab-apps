@@ -1,4 +1,4 @@
-//! OIDC browser login and short-lived, revocable application cookies.
+//! OIDC browser login and revocable application cookies.
 //! Auth owns identity only; SessionManager still authorizes every session access.
 mod config;
 #[cfg(feature = "dev")]
@@ -31,7 +31,6 @@ use tokio::sync::Mutex as AsyncMutex;
 const SESSION_COOKIE: &str = "microcrab_session";
 const LOGIN_COOKIE: &str = "microcrab_login";
 const MAX_PENDING: usize = 256;
-const MAX_REVOKED: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
@@ -39,7 +38,6 @@ pub struct Auth {
     inner: Arc<Inner>,
 }
 struct Inner {
-    generation: String,
     config: AuthConfig,
     endpoints: discovery::Endpoints,
     http: reqwest::Client,
@@ -47,7 +45,7 @@ struct Inner {
     /// through the browser as the standard RP-Initiated Logout `id_token_hint`.
     id_tokens: Mutex<HashMap<String, (String, u64)>>,
     pending: Mutex<HashMap<String, PendingLogin>>,
-    revoked: Mutex<HashMap<String, u64>>,
+    browser_sessions: Mutex<session::BrowserSessions>,
     jwks: AsyncMutex<JwksCache>,
     #[cfg(feature = "dev")]
     provider: Option<dev::Provider>,
@@ -173,13 +171,12 @@ impl Auth {
     ) -> Result<Self, AuthError> {
         Ok(Self {
             inner: Arc::new(Inner {
-                generation: uuid::Uuid::new_v4().to_string(),
                 config,
                 endpoints,
                 http,
                 id_tokens: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
-                revoked: Mutex::new(HashMap::new()),
+                browser_sessions: Mutex::new(session::BrowserSessions::default()),
                 jwks: AsyncMutex::new(JwksCache::default()),
                 #[cfg(feature = "dev")]
                 provider: None,
@@ -231,6 +228,10 @@ fn same_secret(left: &str, right: &str) -> bool {
         .fold(0u8, |difference, (left, right)| difference | (left ^ right))
         == 0
 }
+pub(crate) fn has_session_cookie(headers: &HeaderMap) -> Result<bool, AuthError> {
+    cookie(headers, SESSION_COOKIE).map(|value| value.is_some())
+}
+
 fn cookie(headers: &HeaderMap, name: &str) -> Result<Option<String>, AuthError> {
     let mut found = None;
     let mut total = 0usize;

@@ -157,27 +157,30 @@ impl PrivateFiles for Lane {
             return Err(Status::invalid_argument("unsupported private file path"));
         }
         let path = PathBuf::from(request.path);
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| component == std::path::Component::ParentDir)
-        {
+        if path.components().any(|component| {
+            component == std::path::Component::ParentDir
+                || (!path.is_absolute()
+                    && matches!(
+                        component,
+                        std::path::Component::Prefix(_) | std::path::Component::RootDir
+                    ))
+        }) {
             return Err(Status::invalid_argument(
-                "private file path must be absolute without traversal",
+                "private file path must not contain traversal or unrooted prefixes",
             ));
         }
-        let read_permit = self
-            .reads
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("too many pending private file reads"))?;
-        let byte_permit = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(request.max_bytes)
-            .map_err(|_| Status::resource_exhausted("private file transfer capacity exhausted"))?;
+        let budget = Duration::from_millis(request.remaining_budget_ms.into());
+        let read_permit = tokio::time::timeout(budget, self.reads.clone().acquire_owned())
+            .await
+            .map_err(|_| Status::deadline_exceeded("private file admission timed out"))?
+            .map_err(|_| Status::resource_exhausted("private file reads closed"))?;
+        let byte_permit =
+            tokio::time::timeout(budget, self.bytes.clone().acquire_many_owned(request.max_bytes))
+                .await
+                .map_err(|_| Status::deadline_exceeded("private file byte admission timed out"))?
+                .map_err(|_| Status::resource_exhausted("private file transfer closed"))?;
         let buffer = PrivateFileBuffer::new(max_bytes, (read_permit, byte_permit));
-        let deadline = Instant::now() + Duration::from_millis(request.remaining_budget_ms.into());
+        let deadline = Instant::now() + budget;
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let (bridge, generation) = controller.live.private_file_binding();

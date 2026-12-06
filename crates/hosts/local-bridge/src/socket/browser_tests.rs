@@ -8,6 +8,7 @@ use tokio_tungstenite::{
 #[tokio::test]
 async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket() {
     let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("source.bin"), b"native").unwrap();
     let (bridge, token) = BridgeService::open(root.path(), &[], true, None).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -25,7 +26,7 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
     };
     let mut relay = connect().await;
     let binding = BindingScope::project("backend".into(), "binding".into(), "project".into());
-    let pair = WireFrame::Pair {
+    let pair = HostFrame::Pair {
         token: token.unwrap(),
         scope: binding.clone(),
         directory: None,
@@ -34,7 +35,7 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
         expected_descriptor_digest: None,
         expected_workspace_root: None,
     };
-    let inspect = WireFrame::Inspect {
+    let inspect = HostFrame::Inspect {
         request: InspectRequest::new("inspect".into(), &pair).unwrap(),
     };
     relay
@@ -46,9 +47,9 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
     let ClientMessage::Binary(bytes) = relay.next().await.unwrap().unwrap() else {
         panic!("inspection required")
     };
-    let (reply, ack) = decode_frame_with_web_transport_version(&bytes).unwrap();
-    assert!(ack.is_none());
-    let WireFrame::Inspected {
+    let (reply, ack) = decode_frame_with_native_control_features(&bytes).unwrap();
+    assert_eq!(ack, NativeControlFeatures::default());
+    let HostFrame::Inspected {
         result: Ok(inspected),
         ..
     } = reply
@@ -74,7 +75,7 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
             ws_pull: false
         }
     );
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         credential,
         lease_generation,
         descriptor,
@@ -96,7 +97,7 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
     let url = format!("ws://{}/echo", peer.local_addr().unwrap());
     let upstream =
         tokio::spawn(async move { accept_async(peer.accept().await.unwrap().0).await.unwrap() });
-    let call = WireFrame::Request {
+    let call = HostFrame::Request {
         request_id: "web".into(),
         operation_id: "web-op".into(),
         lease_generation,
@@ -116,11 +117,11 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
         panic!("result required")
     };
     assert!(
-        matches!(decode_frame(&bytes).unwrap(), WireFrame::Response { result: Ok(value), .. } if value.is_null())
+        matches!(decode_frame(&bytes).unwrap(), HostFrame::Response { result: Ok(value), .. } if value.is_null())
     );
     let mut upstream = upstream.await.unwrap();
     let mut replacement = connect().await;
-    let resume = WireFrame::Resume {
+    let resume = HostFrame::Resume {
         credential,
         scope: binding,
         directory: None,
@@ -129,9 +130,13 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
         expected_descriptor_digest: Some(descriptor.descriptor_digest),
         expected_workspace_root: None,
     };
+    let offer = NativeControlFeatures {
+        web_transport: WebTransportFeatures::V1,
+        file_read_version: Some(FILE_READ_V1),
+    };
     replacement
         .send(ClientMessage::Binary(
-            encode_frame_with_web_transport_features(&resume, WebTransportFeatures::V1)
+            encode_frame_with_native_control_features(&resume, offer)
                 .unwrap()
                 .into(),
         ))
@@ -140,9 +145,63 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
     let ClientMessage::Binary(bytes) = replacement.next().await.unwrap().unwrap() else {
         panic!("resume Hello required")
     };
-    let (reply, ack) = decode_frame_with_web_transport_features(&bytes).unwrap();
-    assert!(matches!(reply, WireFrame::Hello { .. }));
-    assert_eq!(ack, WebTransportFeatures::V1);
+    let (reply, ack) = decode_frame_with_native_control_features(&bytes).unwrap();
+    let HostFrame::Hello {
+        lease_generation, ..
+    } = reply
+    else {
+        panic!("resume Hello required")
+    };
+    assert_eq!(ack, offer);
+    let read_id = *uuid::Uuid::new_v4().as_bytes();
+    for request in [
+        FileReadRequest::Open {
+            path: "source.bin".into(),
+        },
+        FileReadRequest::Pull { offset: 0 },
+        FileReadRequest::Retire,
+    ] {
+        let frame = HostFrame::FileReadRequest {
+            read_id,
+            lease_generation: lease_generation.clone(),
+            request: request.clone(),
+        };
+        replacement
+            .send(ClientMessage::Binary(encode_frame(&frame).unwrap().into()))
+            .await
+            .unwrap();
+        let ClientMessage::Binary(bytes) =
+            tokio::time::timeout(Duration::from_secs(5), replacement.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("file read reply required")
+        };
+        let HostFrame::FileReadReply {
+            read_id: actual,
+            lease_generation: generation,
+            reply,
+        } = decode_frame(&bytes).unwrap()
+        else {
+            panic!("file read reply required")
+        };
+        assert_eq!(actual, read_id);
+        assert_eq!(generation, lease_generation);
+        match (request, reply) {
+            (FileReadRequest::Open { .. }, FileReadReply::Opened(Ok(())))
+            | (FileReadRequest::Retire, FileReadReply::Retired) => (),
+            (
+                FileReadRequest::Pull { offset: 0 },
+                FileReadReply::Pulled {
+                    offset: 0,
+                    result: Ok(FileReadPart::Data(data)),
+                },
+            ) => assert_eq!(data.as_slice(), b"native"),
+            (_, reply) => panic!("unexpected file read reply: {reply:?}"),
+        }
+    }
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), upstream.next())
             .await

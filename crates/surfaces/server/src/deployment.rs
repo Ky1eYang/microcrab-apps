@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{Error, ErrorKind, Write},
+    io::{Error, ErrorKind},
     path::{Path, PathBuf},
 };
 pub(crate) struct DeploymentGuard {
@@ -76,22 +76,8 @@ fn pin_namespace(directory: &Path, startup: &Path) -> Result<(), Error> {
     }
     // The deployment lock excludes another writer. Publish only a synced complete
     // marker; an interrupted pre-publication write leaves no admitted history.
-    let temporary = directory.join(format!(".host-namespace-{}.tmp", uuid::Uuid::new_v4()));
-    let published = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        let bytes = serde_json::to_vec(&expected).map_err(Error::other)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &marker)
-    })();
-    if published.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    published
+    let bytes = serde_json::to_vec(&expected).map_err(Error::other)?;
+    microcrab_app_bootstrap::fs::write_atomic(&marker, &bytes)
 }
 #[cfg(test)]
 mod tests {

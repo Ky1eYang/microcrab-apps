@@ -10,7 +10,6 @@ fn binary_exposes_explicit_configuration_and_safe_failure() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("--config"));
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(text.contains("Default: .microcrab/config.jsonc"));
-    assert!(text.contains("Falls back to .microcrab/config.json only"));
     assert!(text.contains("Projects are managed through the project API"));
     let startup = tempfile::tempdir().unwrap();
     let missing = std::process::Command::new(binary)

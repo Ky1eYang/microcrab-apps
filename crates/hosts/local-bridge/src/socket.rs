@@ -129,18 +129,18 @@ async fn upgrade(
             connection(endpoint.bridge, socket).await
         })
 }
-async fn send<S: Sink<Message> + Unpin>(socket: &mut S, frame: WireFrame) -> Result<(), ()> {
-    send_with_features(socket, frame, WebTransportFeatures::default()).await
+async fn send<S: Sink<Message> + Unpin>(socket: &mut S, frame: HostFrame) -> Result<(), ()> {
+    send_with_features(socket, frame, NativeControlFeatures::default()).await
 }
 // Socket I/O runs without the tracing subscriber: tungstenite trace can
 // include binary payloads. Lease/route diagnostics stay in this module.
 async fn send_with_features<S: Sink<Message> + Unpin>(
     socket: &mut S,
-    frame: WireFrame,
-    features: WebTransportFeatures,
+    frame: HostFrame,
+    features: NativeControlFeatures,
 ) -> Result<(), ()> {
     // One binary message is one protobuf HostFrame, the same bytes gRPC carries.
-    let bytes = encode_frame_with_web_transport_features(&frame, features).map_err(|_| ())?;
+    let bytes = encode_frame_with_native_control_features(&frame, features).map_err(|_| ())?;
     tokio::time::timeout(
         Duration::from_secs(10),
         socket
@@ -155,9 +155,9 @@ async fn send_with_features<S: Sink<Message> + Unpin>(
 /// awaits socket writes, so a slow peer cannot fence cancellation or lease pings.
 async fn write_frames<S: Sink<Message> + Unpin>(
     mut socket: S,
-    mut control: mpsc::Receiver<WireFrame>,
-    mut chunks: mpsc::Receiver<WireFrame>,
-    mut diagnostics: mpsc::Receiver<WireFrame>,
+    mut control: mpsc::Receiver<HostFrame>,
+    mut chunks: mpsc::Receiver<HostFrame>,
+    mut diagnostics: mpsc::Receiver<HostFrame>,
 ) -> Result<(), ()> {
     loop {
         let frame = tokio::select! {
@@ -192,7 +192,7 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
     .await;
     let frame = match first {
         Ok(Some(Ok(Message::Binary(bytes)))) => {
-            decode_frame_with_web_transport_features(&bytes).ok()
+            decode_frame_with_native_control_features(&bytes).ok()
         }
         Err(_) => {
             close_handshake(&mut socket, 4408, "handshake_timeout").await;
@@ -204,9 +204,9 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         close_handshake(&mut socket, 4400, "invalid_handshake").await;
         return;
     };
-    if let WireFrame::Inspect { request } = frame {
+    if let HostFrame::Inspect { request } = frame {
         let reply = bridge.inspect(request).await;
-        let accepted = matches!(&reply, WireFrame::Inspected { result: Ok(_), .. });
+        let accepted = matches!(&reply, HostFrame::Inspected { result: Ok(_), .. });
         if send(&mut socket, reply).await.is_err() || !accepted {
             return;
         }
@@ -217,7 +217,7 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         .await
         {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                match decode_frame_with_web_transport_features(&bytes) {
+                match decode_frame_with_native_control_features(&bytes) {
                     Ok(frame) => frame,
                     Err(_) => return,
                 }
@@ -226,8 +226,8 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         };
     }
     let handshake = match &frame {
-        WireFrame::Pair { .. } => "pair",
-        WireFrame::Resume { .. } => "resume",
+        HostFrame::Pair { .. } => "pair",
+        HostFrame::Resume { .. } => "resume",
         _ => "invalid",
     };
     let (bridge, hello) = match bridge.authenticate(frame).await {
@@ -235,7 +235,7 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         Err(error) => {
             let _ = send(
                 &mut socket,
-                WireFrame::HandshakeRejected {
+                HostFrame::HandshakeRejected {
                     error: error.clone(),
                 },
             )
@@ -256,19 +256,22 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         }
     };
     let generation = match &hello {
-        WireFrame::Hello {
+        HostFrame::Hello {
             lease_generation, ..
         } => lease_generation.clone(),
         _ => return,
     };
     tracing::info!(handshake, lease_generation=%generation, "Host controller authenticated");
-    let (ack, browser) = crate::session::negotiate_browser(&bridge, &generation, offer).await;
+    let Ok((ack, features)) = crate::session::negotiate_control(&bridge, &generation, offer).await
+    else {
+        return;
+    };
     if send_with_features(&mut socket, hello, ack).await.is_err() {
         return;
     }
-    let (outgoing, incoming) = mpsc::channel::<WireFrame>(MAX_PENDING_REQUESTS);
-    let (chunk_outgoing, chunk_incoming) = mpsc::channel::<WireFrame>(8);
-    let (diagnostic_outgoing, diagnostic_incoming) = mpsc::channel::<WireFrame>(8);
+    let (outgoing, incoming) = mpsc::channel::<HostFrame>(MAX_PENDING_REQUESTS);
+    let (chunk_outgoing, chunk_incoming) = mpsc::channel::<HostFrame>(8);
+    let (diagnostic_outgoing, diagnostic_incoming) = mpsc::channel::<HostFrame>(8);
     let (writer, mut reader) = socket.split();
     let mut writer = tokio::spawn(write_frames(
         writer,
@@ -283,7 +286,7 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
         chunk_outgoing,
         diagnostic_outgoing,
         true,
-        (false, false, browser),
+        (false, false, features),
     );
     let notifications = live.watch_processes();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
@@ -291,7 +294,7 @@ async fn connection(bridge: Arc<BridgeService>, mut socket: WebSocket) {
     loop {
         tokio::select! {
             biased;
-            _ = live.browser_lease_replaced() => {
+            _ = live.route_stopped() => {
                 close_reason = "lease_expired_or_replaced";
                 break;
             }

@@ -1,9 +1,7 @@
 //! Owner-authenticated dedicated speaker resources; never reuse prompt settings DTOs.
 mod json;
+pub(super) use json::Unique;
 use super::endpoint::Endpoint;
-pub(super) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
-    json::parse(bytes)
-}
 use serde_json::{Value, json};
 use std::collections::HashMap;
 fn project(path: &HashMap<String, String>, params: &mut Value) {

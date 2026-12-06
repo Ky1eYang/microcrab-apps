@@ -206,10 +206,11 @@ impl Manager {
             ));
         }
         let permit = self
-            .admission
+            .permits.control
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "Command capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let manager = self
             .self_ref
             .upgrade()
@@ -284,7 +285,7 @@ impl Manager {
             {
                 return Err(stale());
             }
-            let context = match point {
+            match point {
                 Some(point)
                     if point.cursor.session_id == id
                         && point.checkpoint.session_id == id
@@ -294,8 +295,7 @@ impl Manager {
                 }
                 Some(_) => return Err(read_failed()),
                 None => None,
-            };
-            context
+            }
         };
         if !self.project_visible(&record).await {
             return Err(unavailable());

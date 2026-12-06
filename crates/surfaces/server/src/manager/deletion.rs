@@ -144,12 +144,12 @@ pub(super) async fn delete_session(
     // an already submitted naming CAS may own that gate while Directory stalls.
     if let Some(managed) = active.as_ref() {
         managed
-            .closing
+            .flags.closing
             .store(true, std::sync::atomic::Ordering::Release);
         managed
             .session
             .interrupt_with_reason(microcrab_session::InterruptReason::SessionClosed);
-        managed.close_token.cancel();
+        managed.flags.close_token.cancel();
         managed.hub.interrupt_operation();
     }
     let _commands = match active.as_ref() {
@@ -252,12 +252,12 @@ async fn reconcile_record(manager: &Manager, owner: &str, id: &str) -> Result<()
             && let Some(managed) = slot.active.lock().await.as_ref()
         {
             managed
-                .closing
+                .flags.closing
                 .store(true, std::sync::atomic::Ordering::Release);
             managed
                 .session
                 .interrupt_with_reason(microcrab_session::InterruptReason::SessionClosed);
-            managed.close_token.cancel();
+            managed.flags.close_token.cancel();
             managed.hub.interrupt_operation();
             let _commands = managed.commands.lock().await;
             super::naming::stop(managed).await.map_err(|error| {
@@ -545,13 +545,7 @@ async fn remove_session_directory(manager: &Manager, id: &str) -> Result<(), Wir
         let root = root.canonicalize().map_err(|error| removal_io("resolve sessions root", error))?;
         match std::fs::symlink_metadata(&target) {
             Ok(metadata) => {
-                #[cfg(windows)]
-                let linked = {
-                    use std::os::windows::fs::MetadataExt;
-                    metadata.file_attributes() & 0x400 != 0
-                };
-                #[cfg(not(windows))]
-                let linked = metadata.file_type().is_symlink();
+                let linked = microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata);
                 if linked || !metadata.is_dir() {
                     return Err(WireError::new("operation_failed", "Session removal target must be an ordinary directory, not a link or reparse point"));
                 }

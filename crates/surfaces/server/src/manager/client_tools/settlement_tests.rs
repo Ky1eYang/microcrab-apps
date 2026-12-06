@@ -72,6 +72,7 @@ impl Fixture {
             .register(
                 vec![ClientToolDefinition {
                     definition: ToolDefinition {
+                        attachment_types: Vec::new(),
                         name: "ask_user_question".into(),
                         description: "Frontend-defined deferred question".into(),
                         parameters: json!({"type":"object"}),
@@ -372,17 +373,14 @@ async fn actual_writer_finish_failure_is_propagated_without_settlement_or_lost_r
 #[tokio::test]
 async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wake() {
     let mut fixture = Fixture::new().await;
-    // Use the existing store byte budget to fail before any filesystem write.
-    // This deliberately avoids permission changes or environmental fault repair.
-    let original_description = {
-        let mut state = fixture.bridge.state.lock().await;
-        std::mem::replace(
-            &mut state.durable.catalogs[0].definitions[0]
-                .definition
-                .description,
-            "x".repeat(MAX_STORE_BYTES),
-        )
-    };
+    // Mark client_tools.wal read-only to fail WAL append while Store::open reads remain intact.
+    let wal_path = fixture
+        .directory
+        .path()
+        .join("sessions/deferred_session/client_tools.wal");
+    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&wal_path, perms).unwrap();
     assert!(
         fixture
             .bridge
@@ -403,9 +401,9 @@ async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wa
     fixture.assert_one_framework_turn("succeeded").await;
     let output = fixture.output();
     assert_eq!(output, fixture.answer.result.as_ref().unwrap().to_string());
-    fixture.bridge.state.lock().await.durable.catalogs[0].definitions[0]
-        .definition
-        .description = original_description;
+    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    perms.set_readonly(false);
+    std::fs::set_permissions(&wal_path, perms).unwrap();
     let mut conflict = fixture.answer.clone();
     conflict.result = Some(json!("different answer"));
     assert!(fixture.bridge.result("socket", &conflict).await.is_err());

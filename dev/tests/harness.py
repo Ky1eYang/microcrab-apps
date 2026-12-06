@@ -666,7 +666,7 @@ class Server(AbstractContextManager):
                     "jwt_audience": "native-integration-browser", "cookie_secure": False,
                     "allow_http_loopback": True, "session_ttl_seconds": self.ttl},
                 "provider": {"endpoint": self.provider.endpoint, "model": "synthetic-integration-model",
-                    "timeout_ms": 30000, "max_response_bytes": 256 * 1024},
+                    "timeout_ms": 30000},
                 "agent": {"name": "coding", "mode": "plan"},
             }
             self.config_path.write_text(json.dumps(self.configuration), encoding="utf-8")

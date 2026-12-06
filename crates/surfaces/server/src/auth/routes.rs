@@ -1,4 +1,5 @@
 //! HTTP exceptions for the browser OAuth redirect flow; business APIs remain WS.
+use super::session::COOKIE_RETENTION_SECONDS;
 use super::{
     Auth, AuthError, LOGIN_COOKIE, MAX_PENDING, PendingLogin, SESSION_COOKIE, cookie, now,
     same_secret,
@@ -197,7 +198,7 @@ async fn callback(
         SESSION_COOKIE,
         &token,
         "/",
-        auth.inner.config.session_ttl_seconds,
+        COOKIE_RETENTION_SECONDS,
     )?;
     add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
     secure_response(&mut response);
@@ -229,6 +230,15 @@ async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response
 async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response, AuthError> {
     let principal = auth.authenticate(&headers)?;
     let mut response = Json(json!({"authenticated":true,"principal":principal})).into_response();
+    let token = cookie(&headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
+    add_cookie(
+        &mut response,
+        &auth,
+        SESSION_COOKIE,
+        &token,
+        "/",
+        COOKIE_RETENTION_SECONDS,
+    )?;
     secure_response(&mut response);
     Ok(response)
 }

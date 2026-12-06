@@ -13,6 +13,7 @@ const PLAN: &str = "design.md";
 const EXISTING: &str = "existing.md";
 const NON_MARKDOWN: &str = "ordinary.txt";
 const EXISTING_BODY: &str = "# Pre-existing file\n\nDo not overwrite.\n";
+const AUTHOR_FIELDS: &str = "title: \"Review steps\"\ndescription: \"Inspect the fixture.\"\nversion: v1\n";
 const BODY: &str = "# Review steps\n\nInspect the fixture.\n\n- First draft\n";
 const EDITED: &str = "# Review steps\n\nInspect the fixture.\n\n- Revised draft\n";
 
@@ -24,17 +25,19 @@ enum Step {
     NonMarkdown,
     Edit,
     StaleEdit,
+    ForeignRead,
     ForeignEdit,
     Patch,
 }
 
-const STEPS: [Step; 8] = [
+const STEPS: [Step; 9] = [
     Step::Create,
     Step::Existing,
     Step::VersionedWrite,
     Step::NonMarkdown,
     Step::Edit,
     Step::StaleEdit,
+    Step::ForeignRead,
     Step::ForeignEdit,
     Step::Patch,
 ];
@@ -48,15 +51,19 @@ impl Step {
             Self::NonMarkdown => ("non-markdown-write", "write"),
             Self::Edit => ("edit-plan-body", "edit"),
             Self::StaleEdit => ("stale-plan-edit", "edit"),
+            Self::ForeignRead => ("foreign-plan-read", "read"),
             Self::ForeignEdit => ("foreign-plan-edit", "edit"),
             Self::Patch => ("patch-plan", "patch"),
         }
     }
 
     fn arguments(self, workspace: &Path, created_version: &str) -> Value {
-        let current_version = || digest(&fs::read(workspace.join(PLAN)).expect("saved PLAN bytes"));
+        let current_version =
+            || short_hash(&fs::read(workspace.join(PLAN)).expect("saved PLAN bytes"));
         match self {
-            Self::Create => json!({"path": PLAN, "content": BODY}),
+            Self::Create => {
+                json!({"path": PLAN, "content": format!("---\n{AUTHOR_FIELDS}---\n{BODY}")})
+            }
             Self::Existing => json!({"path": EXISTING, "content": BODY}),
             Self::VersionedWrite => json!({
                 "path": EXISTING, "content": BODY,
@@ -64,12 +71,13 @@ impl Step {
             }),
             Self::NonMarkdown => json!({"path": NON_MARKDOWN, "content": BODY}),
             Self::Edit => json!({
-                "path": PLAN, "expected_version": current_version(),
+                "path": PLAN, "expected_hash": current_version(),
                 "old_string": "- First draft", "new_string": "- Revised draft"
             }),
+            Self::ForeignRead => json!({"path": PLAN}),
             Self::StaleEdit | Self::ForeignEdit => json!({
                 "path": PLAN,
-                "expected_version": if matches!(self, Self::StaleEdit) {
+                "expected_hash": if matches!(self, Self::StaleEdit) {
                     created_version.to_owned()
                 } else {
                     current_version()
@@ -77,7 +85,7 @@ impl Step {
                 "old_string": "- Revised draft", "new_string": "- Must not change"
             }),
             Self::Patch => json!({
-                "path": PLAN, "expected_version": current_version(),
+                "path": PLAN, "expected_hash": current_version(),
                 "replacements": [{"old_string": "- Revised draft", "new_string": "- Patched"}]
             }),
         }
@@ -96,14 +104,15 @@ fn utc_ms() -> u64 {
 
 fn assert_plan(text: &str, session_id: &str, body: &str, earliest: u64, latest: u64) -> u64 {
     let prefix = format!(
-        "---\ntitle: \"Review steps\"\ndescription: \"Inspect the fixture.\"\nsession_id: {}\nedited_at_unix_ms: \"",
+        "---\nsession_id: {}\nedited_at_unix_ms: \"",
         json!(session_id)
     );
+    let suffix = format!("\"\n{AUTHOR_FIELDS}---\n");
     let (timestamp, actual_body) = text
         .strip_prefix(&prefix)
         .expect("exact Coding header, including the full Session ID")
-        .split_once("\"\n---\n")
-        .expect("quoted timestamp and exact header terminator");
+        .split_once(&suffix)
+        .expect("quoted timestamp and preserved author fields");
     let milliseconds = timestamp.parse::<u64>().expect("Unix milliseconds");
     assert_eq!(timestamp, milliseconds.to_string(), "canonical decimal");
     assert!(
@@ -134,7 +143,8 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
             }
             let mut created_version = mut_version.lock().unwrap();
             if matches!(step, Step::Edit) {
-                *created_version = digest(&fs::read(workspace.join(PLAN)).expect("created plan"));
+                *created_version =
+                    short_hash(&fs::read(workspace.join(PLAN)).expect("created plan"));
             }
             let (call, tool) = step.names();
             Some(tool_reply(
@@ -169,7 +179,7 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
     let mut created_at = 0;
     for (index, step) in STEPS.into_iter().enumerate() {
         let (call, tool) = step.names();
-        let (id, managed) = if matches!(step, Step::ForeignEdit) {
+        let (id, managed) = if matches!(step, Step::ForeignRead | Step::ForeignEdit) {
             (&other_id, &other)
         } else {
             (&first_id, &first)
@@ -206,8 +216,8 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
                     utc_ms(),
                 );
                 assert_eq!(
-                    result["version"],
-                    digest(after.as_bytes()),
+                    result["file_hash"],
+                    short_hash(after.as_bytes()),
                     "{call}: {result}"
                 );
                 assert_eq!(result["bytes"], after.len(), "{call}: {result}");
@@ -220,15 +230,30 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
                 }
                 committed = after;
             }
-            Step::Existing | Step::StaleEdit => {
+            Step::Existing => {
+                assert_eq!(result["failure"]["code"], "denied", "{call}: {result}");
+                assert_eq!(
+                    result["failure"]["message"],
+                    "existing Markdown has no valid PLAN ownership metadata",
+                    "{call}: {result}"
+                );
+            }
+            Step::StaleEdit => {
                 assert!(result.get("diagnostic").is_none(), "{call}: {result}");
                 assert_eq!(result["failure"]["code"], "conflict", "{call}: {result}");
             }
-            Step::VersionedWrite | Step::NonMarkdown | Step::Patch => {
+            Step::VersionedWrite => {
+                assert!(result.to_string().contains("additionalProperties"), "{call}: {result}");
+            }
+            Step::NonMarkdown | Step::Patch => {
                 // Runtime policy (including a denied Ask) is not a guest failure.
                 assert_denied(&result);
                 assert!(result.get("failure").is_none(), "{call}: {result}");
             }
+            Step::ForeignRead => assert_eq!(
+                short_file_version(&result),
+                short_hash(committed.as_bytes())
+            ),
             Step::ForeignEdit => {
                 // A valid CAS and the same owner/workspace reach the guest. Only
                 // the guest's exact Session binding should prevent the edit.

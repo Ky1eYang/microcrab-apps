@@ -1,17 +1,24 @@
 //! Bounded bootstrap. The native socket owns route lifetime, never the browser.
 use super::*;
-use axum::{
-    extract::ws::{Message, WebSocket},
-    http::HeaderMap,
-};
-use futures_util::{SinkExt, StreamExt};
 use microcrab_host_protocol::{
-    decode_frame_with_web_transport_features, encode_frame_with_web_transport_features,
+    decode_frame_with_native_control_features, encode_frame_with_native_control_features,
 };
 use std::time::Instant;
 use tokio::sync::watch;
 #[cfg(test)]
 mod tests;
+
+pub(crate) struct OutboundClaim<'a> {
+    pub(crate) origin: Option<&'a str>,
+    pub(crate) attempt_id: Option<&'a str>,
+    pub(crate) authorization: Option<&'a str>,
+}
+
+pub(crate) struct OutboundByteTransport {
+    pub(crate) outbound_tx: mpsc::Sender<Vec<u8>>,
+    pub(crate) inbound_rx: mpsc::Receiver<Vec<u8>>,
+    pub(crate) closed: CancellationToken,
+}
 
 const TTL: Duration = Duration::from_secs(30);
 #[derive(Default)]
@@ -285,18 +292,15 @@ impl Manager {
     }
     pub(crate) fn claim_outbound_host(
         &self,
-        headers: &HeaderMap,
+        claim: OutboundClaim<'_>,
     ) -> Result<Arc<Attempt>, WireError> {
-        if headers.get("origin").and_then(|v| v.to_str().ok())
-            != Some(server_origin(&self.config.auth.redirect_uri)?.as_str())
-        {
+        if claim.origin != Some(server_origin(&self.config.auth.redirect_uri)?.as_str()) {
             return Err(unavailable(
                 "Outbound Host Origin differs from configured Server origin",
             ));
         }
-        let id = headers
-            .get("x-host-attempt-id")
-            .and_then(|v| v.to_str().ok())
+        let id = claim
+            .attempt_id
             .and_then(|v| uuid::Uuid::parse_str(v).ok())
             .ok_or_else(|| unavailable("Outbound attempt identity is missing or malformed"))?;
         let attempts = self
@@ -309,9 +313,8 @@ impl Manager {
             .get(&id)
             .filter(|a| Instant::now() < a.deadline && !a.stop.is_cancelled())
             .ok_or_else(|| unavailable("Outbound attempt expired or is absent"))?;
-        let supplied = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
+        let supplied = claim
+            .authorization
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| unavailable("Outbound capability is missing"))?;
         let mut capability = attempt.capability.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,15 +326,20 @@ impl Manager {
         *capability = None;
         Ok(attempt.clone())
     }
-    pub(crate) async fn accept_outbound_host(&self, attempt: Arc<Attempt>, socket: WebSocket) {
-        let result = self.authenticate_outbound(&attempt, socket).await;
+    pub(crate) async fn accept_outbound_host(
+        &self,
+        attempt: Arc<Attempt>,
+        transport: OutboundByteTransport,
+    ) {
+        let result = self.authenticate_outbound(&attempt, transport).await;
         attempt.complete(result);
     }
     async fn authenticate_outbound(
         &self,
         attempt: &Attempt,
-        mut socket: WebSocket,
+        mut transport: OutboundByteTransport,
     ) -> Result<Value, WireError> {
+        let close_guard = transport.closed.clone().drop_guard();
         let entry = self.direct_hosts.entry(&attempt.params.project_id);
         let mut connection = entry.lock().await;
         if attempt.stop.is_cancelled()
@@ -363,14 +371,15 @@ impl Manager {
         let bytes =
             encode_frame(&inspect).map_err(|_| unavailable("Cannot encode Host inspection"))?;
         let probe = async {
-            socket
-                .send(Message::Binary(bytes.into()))
+            transport
+                .outbound_tx
+                .send(bytes)
                 .await
                 .map_err(|_| unavailable("Outbound inspection send failed"))?;
-            match socket.recv().await {
-                Some(Ok(Message::Binary(bytes))) => decode_frame(&bytes)
+            match transport.inbound_rx.recv().await {
+                Some(bytes) => decode_frame(&bytes)
                     .map_err(|_| unavailable("Outbound inspection reply is invalid")),
-                _ => Err(unavailable(
+                None => Err(unavailable(
                     "Outbound Host closed before inspection; pairing was not sent",
                 )),
             }
@@ -391,23 +400,24 @@ impl Manager {
             return Ok(existing);
         }
         preflight::guard(&mut handshake, &descriptor)?;
-        let offer = preflight::web_transport_offer(&handshake);
+        let offer = preflight::native_control_offer(&handshake);
         let bytes =
-            encode_frame_with_web_transport_features(&handshake, offer).map_err(|error| {
+            encode_frame_with_native_control_features(&handshake, offer).map_err(|error| {
                 unavailable(format!("Cannot encode Host handshake: {}", error.message))
             })?;
         // Mark before write: a partial write can have delivered a complete Pair.
         attempt.begin_auth()?;
         let exchange = async {
-            socket
-                .send(Message::Binary(bytes.into()))
+            transport
+                .outbound_tx
+                .send(bytes)
                 .await
                 .map_err(|_| unknown())?;
-            match socket.recv().await {
-                Some(Ok(Message::Binary(bytes))) => {
-                    decode_frame_with_web_transport_features(&bytes).map_err(|_| unknown())
+            match transport.inbound_rx.recv().await {
+                Some(bytes) => {
+                    decode_frame_with_native_control_features(&bytes).map_err(|_| unknown())
                 }
-                _ => Err(unknown()),
+                None => Err(unknown()),
             }
         };
         let hello = tokio::select! { _ = attempt.stop.cancelled() => return Err(unknown()), result = tokio::time::timeout(Duration::from_secs(10), exchange) => result.map_err(|_| unknown())?? };
@@ -439,14 +449,13 @@ impl Manager {
             false,
         );
         connection.diagnostics = Some(diagnostics.clone());
-        let stop = CancellationToken::new();
+        close_guard.disarm();
+        let stop = transport.closed;
         let (outbound, outgoing) = mpsc::channel(64);
-        let (outbound_bytes, mut bytes_rx) = mpsc::channel::<Vec<u8>>(8);
-        let (bytes_tx, inbound_bytes) = mpsc::channel::<Vec<u8>>(8);
         let relay = Arc::new(Mutex::new(None));
         let worker = spawn_relay_worker(
-            outbound_bytes,
-            inbound_bytes,
+            transport.outbound_tx,
+            transport.inbound_rx,
             outgoing,
             stop.clone(),
             self.self_ref.clone(),
@@ -458,48 +467,11 @@ impl Manager {
             uuid::Uuid::new_v4(),
             diagnostics,
         );
-        let wire_stop = stop.clone();
-        tokio::spawn(async move {
-            let (mut sink, mut stream) = socket.split();
-            let writer = async {
-                while let Some(bytes) = bytes_rx.recv().await {
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
-                        sink.send(Message::Binary(bytes.into())),
-                    )
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?;
-                }
-                Ok::<(), ()>(())
-            };
-            let reader = async {
-                while let Some(message) = stream.next().await {
-                    match message {
-                        Ok(Message::Binary(bytes)) if bytes.len() <= MAX_FRAME_BYTES => {
-                            tokio::time::timeout(
-                                Duration::from_secs(10),
-                                bytes_tx.send(bytes.to_vec()),
-                            )
-                            .await
-                            .map_err(|_| ())?
-                            .map_err(|_| ())?;
-                        }
-                        Ok(Message::Ping(_) | Message::Pong(_)) => (),
-                        _ => break,
-                    }
-                }
-                Ok::<(), ()>(())
-            };
-            tokio::select! { _ = wire_stop.cancelled() => (), _ = writer => (), _ = reader => () }
-            wire_stop.cancel();
-        });
         let params = Connect {
             project_id: attempt.params.project_id.clone(),
             url: attempt.params.url.clone(),
             token: None,
             directory: attempt.params.directory.clone(),
-            allow_legacy_binding: attempt.params.allow_legacy_binding,
             only_if_unattached: attempt.params.only_if_unattached,
         };
         let result = self

@@ -299,6 +299,7 @@ async fn completed_receipt_requires_canonical_delegate_tool_link_not_user_json()
         .context
         .tools
         .push(microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "delegate".into(),
             description: "delegate".into(),
             parameters: json!({"type":"object"}),
@@ -422,6 +423,7 @@ async fn child_history_preserves_recorded_positions_for_shared_chat_and_trajecto
     let mut context = Context::new(
         "private-system-marker".into(),
         vec![microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "pwsh".into(),
             description: "fixture".into(),
             parameters: json!({"type":"object"}),
@@ -471,4 +473,120 @@ async fn child_history_preserves_recorded_positions_for_shared_chat_and_trajecto
     assert_eq!(result["messages"][2]["tool_name"], "pwsh");
     writer_remains_exclusive(&path).await;
     drop(child_writer);
+}
+
+#[tokio::test]
+async fn child_inspection_lists_and_pages_beyond_4096_children() {
+    use sha2::Digest;
+    let root = tempfile::tempdir().unwrap();
+    let manager = fixture(root.path()).await;
+    let directory = parent(&manager, "parent").await;
+    let subsessions = directory.join("subsessions");
+    std::fs::create_dir(&subsessions).unwrap();
+
+    // Seed 4,150 valid child IDs in .children.wal and materialize directories for the
+    // first/last slice so cursor paging crosses the retired 4,096 ceiling in O(log N + K).
+    let mut wal_bytes = Vec::new();
+    for i in 0..4150usize {
+        let id = format!("{i:016x}");
+        let child_dir = subsessions.join(&id);
+        std::fs::create_dir(&child_dir).unwrap();
+        if i < 5 || i >= 4140 {
+            let meta = json!({"version": 1, "session_id": id, "parent_session_id": "parent", "root_session_id": "parent"});
+            std::fs::write(child_dir.join("creator.json"), serde_json::to_vec(&meta).unwrap())
+                .unwrap();
+        }
+        let payload = serde_json::to_vec(&id).unwrap();
+        let len = (payload.len() as u64).to_le_bytes();
+        let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
+        wal_bytes.extend_from_slice(&len);
+        wal_bytes.extend_from_slice(&digest);
+        wal_bytes.extend_from_slice(&payload);
+    }
+    std::fs::write(subsessions.join(".children.wal"), &wal_bytes).unwrap();
+
+    let first = manager
+        .inspect_children(
+            "owner",
+            ListRequest {
+                session_id: "parent".into(),
+                limit: Some(5),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["children"].as_array().unwrap().len(), 5);
+    assert_eq!(first["next_cursor"], format!("{:016x}", 4));
+
+    let tail = manager
+        .inspect_children(
+            "owner",
+            ListRequest {
+                session_id: "parent".into(),
+                limit: Some(10),
+                cursor: Some(format!("{:016x}", 4139)),
+            },
+        )
+        .await
+        .unwrap();
+    let tail_rows = tail["children"].as_array().unwrap();
+    assert_eq!(tail_rows.len(), 10);
+    assert_eq!(tail_rows[9]["id"], format!("{:016x}", 4149));
+    assert_eq!(tail["next_cursor"], Value::Null);
+
+    // Verify DetailQuery deserializes lineage and before_message_id cleanly and enforces lineage.
+    let child_id = format!("{:016x}", 0);
+    let child_path = subsessions.join(&child_id);
+    let mut snapshot = recover("child");
+    let mut ctx = Context::new("sys".into(), vec![], Limits::default().max_context_bytes).unwrap();
+    ctx.admit_user("m1", &json!({})).unwrap();
+    ctx.admit_user("m2", &json!({})).unwrap();
+    snapshot.context = ctx.snapshot().unwrap();
+    let _child_journal = journal(&child_path, &child_id, snapshot).await;
+
+    let initial = manager
+        .inspect_child("owner", detail("parent", &child_id))
+        .await
+        .unwrap();
+    let lineage = initial["history_view"]["lineage"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_id = initial["messages"][1]["id"].as_str().unwrap().to_owned();
+    let paged = manager
+        .inspect_child(
+            "owner",
+            DetailRequest {
+                session_id: "parent".into(),
+                child_id: child_id.clone(),
+                limit: Some(1),
+                before_cursor: None,
+                lineage: Some(lineage),
+                before_message_id: Some(second_id),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(paged["messages"][0]["text"], "m1");
+    assert_eq!(
+        manager
+            .inspect_child(
+                "owner",
+                DetailRequest {
+                    session_id: "parent".into(),
+                    child_id: child_id.clone(),
+                    limit: Some(1),
+                    before_cursor: None,
+                    lineage: Some("wrong-lineage".into()),
+                    before_message_id: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "stale_history"
+    );
+    manager.close().await.unwrap();
 }

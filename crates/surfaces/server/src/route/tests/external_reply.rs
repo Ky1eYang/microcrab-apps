@@ -13,6 +13,7 @@ struct ReplyClient {
     alias: tokio::sync::watch::Receiver<Option<String>>,
     first: std::sync::atomic::AtomicBool,
     provider_release: Semaphore,
+    message: String,
 }
 
 #[async_trait::async_trait]
@@ -40,7 +41,7 @@ impl microcrab_session::Client for ReplyClient {
                 provider_metadata: None,
                 id: "reply-fixture".into(),
                 name: "reply_external_dialogue".into(),
-                arguments: json!({"dialogue_id":alias,"message":REPLY,"is_final":true}),
+                arguments: json!({"dialogue_id":alias,"message":self.message,"is_final":true}),
             }]
         } else {
             // Pause the following provider round, proving `is_final` itself
@@ -73,14 +74,6 @@ fn observe(uri: &str, key: &str) -> axum::http::request::Builder {
     Request::builder()
         .uri(uri)
         .header("authorization", format!("Bearer {key}"))
-}
-
-async fn collect(stream: Body) -> String {
-    let data = tokio::time::timeout(Duration::from_secs(10), to_bytes(stream, 1048576))
-        .await
-        .unwrap()
-        .unwrap();
-    String::from_utf8(data.to_vec()).unwrap()
 }
 
 #[tokio::test]
@@ -155,22 +148,72 @@ async fn external_reply_scoped_cors_does_not_authorize_other_origins_or_owner_ap
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn external_reply_sqlite_stream_replay_revocation_and_cleanup() {
-    stream_contract(crate::config::Storage::Sqlite).await;
+    stream_contract(crate::config::Storage::Sqlite, None).await;
 }
 
 #[tokio::test]
 async fn external_reply_file_stream_replay_revocation_and_cleanup() {
-    stream_contract(crate::config::Storage::File).await;
+    stream_contract(crate::config::Storage::File, None).await;
 }
 
-async fn stream_contract(storage: crate::config::Storage) {
+#[tokio::test]
+async fn external_reply_fragments_reassemble_resume_and_revoke_at_each_event() {
+    stream_contract(crate::config::Storage::File, Some(1024)).await;
+}
+
+async fn sse_frame(
+    stream: &mut (impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    String::from_utf8(frame.to_vec()).unwrap()
+}
+
+fn fragment(frame: &str, alias: &str, offset: usize, limit: usize) -> (String, Value) {
+    assert!(frame.len() <= limit);
+    assert!(frame.ends_with("\n\n"), "{frame}");
+    let mut lines = frame.lines();
+    let cursor = lines
+        .next()
+        .unwrap()
+        .strip_prefix("id: ")
+        .unwrap()
+        .to_owned();
+    assert_eq!(lines.next().unwrap(), "event: chunk_fragment");
+    let data: Value =
+        serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(lines.next(), Some(""));
+    assert_eq!(lines.next(), None);
+    assert_eq!(data["dialogue_id"], alias);
+    assert_eq!(data["index"], 0);
+    assert_eq!(data["event_index"], 2);
+    assert_eq!(data["offset"], offset);
+    assert_eq!(data["is_final"], true);
+    assert_eq!(
+        cursor,
+        format!("2:{}", offset + data["message"].as_str().unwrap().len())
+    );
+    (cursor, data)
+}
+
+async fn stream_contract(storage: crate::config::Storage, frame_limit: Option<usize>) {
+    let message = if frame_limit.is_some() {
+        "🦀\u{1}\n\\\"event: fake\n".repeat(460)
+    } else {
+        REPLY.into()
+    };
     let (alias_send, alias_receive) = tokio::sync::watch::channel(None);
     let client = Arc::new(ReplyClient {
         alias: alias_receive,
         first: std::sync::atomic::AtomicBool::new(true),
         provider_release: Semaphore::new(0),
+        message: message.clone(),
     });
-    let fixture = Fixture::with_storage(true, Some(client.clone()), storage).await;
+    let fixture =
+        Fixture::with_storage_and_frame(true, Some(client.clone()), storage, frame_limit).await;
     let key = "a".repeat(43);
     let other = "b".repeat(43);
     let set = async |revision| {
@@ -280,16 +323,60 @@ async fn stream_contract(storage: crate::config::Storage) {
     .await;
     assert_eq!(resumed.status(), StatusCode::OK);
     let mut resumed_stream = resumed.into_body().into_data_stream();
-    let mut resumed = String::new();
-    for marker in ["event: consumed", "event: chunk"] {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), resumed_stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event = std::str::from_utf8(&bytes).unwrap();
-        assert!(event.contains(marker), "{event}");
-        resumed.push_str(event);
+    let mut resumed = sse_frame(&mut resumed_stream).await;
+    assert!(resumed.contains("event: consumed"));
+    if let Some(limit) = frame_limit {
+        let first = sse_frame(&mut resumed_stream).await;
+        let (cursor, first) = fragment(&first, alias, 0, limit);
+        assert_eq!(first["end"], false);
+        let mut reconstructed = first["message"].as_str().unwrap().to_owned();
+        drop(resumed_stream);
+        for invalid in [
+            "1:4".to_owned(),
+            "2:0".into(),
+            "2:01".into(),
+            "2:1".into(),
+            format!("2:{}", message.len() + 1),
+        ] {
+            let invalid = send(
+                &fixture,
+                observe(&path, &key)
+                    .header("accept", "text/event-stream")
+                    .header("last-event-id", invalid),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+        let resume = async |cursor: String| {
+            let response = send(
+                &fixture,
+                observe(&path, &key)
+                    .header("accept", "text/event-stream")
+                    .header("last-event-id", cursor),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body().into_data_stream()
+        };
+        resumed_stream = resume(cursor).await;
+        let last = loop {
+            let frame = sse_frame(&mut resumed_stream).await;
+            let (cursor, data) = fragment(&frame, alias, reconstructed.len(), limit);
+            assert_eq!(data["at_ms"], first["at_ms"]);
+            reconstructed.push_str(data["message"].as_str().unwrap());
+            if data["end"] == true {
+                break cursor;
+            }
+        };
+        assert_eq!(reconstructed, message);
+        drop(resumed_stream);
+        resumed_stream = resume(last).await;
+    } else {
+        let event = sse_frame(&mut resumed_stream).await;
+        assert!(event.contains("event: chunk"), "{event}");
+        resumed.push_str(&event);
     }
     let in_progress = body(send(&fixture, observe(&path, &key), Body::empty()).await).await;
     assert_eq!(in_progress["status"], "consumed");
@@ -327,10 +414,12 @@ async fn stream_contract(storage: crate::config::Storage) {
     resumed.push_str(done);
     assert!(resumed_stream.next().await.is_none());
     assert!(resumed.contains("id: 1",), "{resumed}");
-    assert!(resumed.contains("id: 2"), "{resumed}");
+    if frame_limit.is_none() {
+        assert!(resumed.contains("id: 2"), "{resumed}");
+        assert!(resumed.contains("authorized reply\\n\\nevent: fake"));
+    }
     assert!(!resumed.contains("event: queued"));
     assert!(!resumed.contains(PRIVATE));
-    assert!(resumed.contains("authorized reply\\n\\nevent: fake"));
     assert_eq!(resumed.matches("\nevent: fake").count(), 0);
 
     fixture
@@ -341,26 +430,39 @@ async fn stream_contract(storage: crate::config::Storage) {
         .unwrap();
     let replay = body(send(&fixture, observe(&path, &key), Body::empty()).await).await;
     assert_eq!(replay["status"], "completed");
-    assert_eq!(replay["chunks"][0]["message"], REPLY);
+    assert_eq!(replay["chunks"][0]["message"], message);
     assert_eq!(replay["chunks"][0]["index"], 0);
     assert_eq!(replay["chunks"][0]["is_final"], true);
     assert_eq!(replay["reason"], "turn_settled");
-    assert_eq!(replay["aggregated_reply"], REPLY);
+    assert_eq!(replay["aggregated_reply"], message);
     assert!(!replay.to_string().contains(PRIVATE));
     let late = send(
         &fixture,
         observe(&path, &key)
             .header("accept", "text/event-stream")
-            .header("last-event-id", "2"),
+            .header(
+                "last-event-id",
+                if frame_limit.is_some() { "1" } else { "2" },
+            ),
         Body::empty(),
     )
     .await;
+    let mut late = late.into_body().into_data_stream();
+    if let Some(limit) = frame_limit {
+        let first = sse_frame(&mut late).await;
+        assert_eq!(fragment(&first, alias, 0, limit).1["end"], false);
+    }
     let disabled = toggle(1, false).await;
     assert_eq!(disabled.status(), StatusCode::OK);
     let disabled = body(disabled).await;
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["disabled_reason"], "project_disabled");
-    assert!(collect(late.into_body()).await.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), late.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         send(&fixture, observe(&path, &key), Body::empty())
             .await
@@ -370,7 +472,7 @@ async fn stream_contract(storage: crate::config::Storage) {
     assert_eq!(toggle(2, true).await.status(), StatusCode::OK);
     assert_eq!(
         body(send(&fixture, observe(&path, &key), Body::empty()).await).await["aggregated_reply"],
-        REPLY
+        message
     );
     set(3).await; // same bytes, newly effective credential incarnation
     assert_eq!(

@@ -34,8 +34,9 @@ cargo test --workspace --all-features --locked --offline -- --test-threads=1
 
 Runtime acceptance also requires prepared Agent components and, for browser flows,
 the separately built [web frontend](https://github.com/Ky1eYang/microcrab-frontend).
-Build components in the core repository and supply their paths explicitly. Deploy
-frontend build output into `public/` or set `frontend_dir` in the server config.
+Prepare Zig Coding and Rust Universal through the superproject build and supply
+their paths explicitly. Deploy frontend build output into `public/` or set
+`frontend_dir` in the server config.
 
 ## Run
 
@@ -103,6 +104,16 @@ A gRPC connect or WebSocket outbound start that reuses the already-connected
 Server-direct route returns `observed_existing: true` with its current generation.
 This is an observation, not a new attachment or a relay release witness.
 
+`GET /api/v1/sessions/operations/{operation_id}` looks up the authenticated
+owner's `session.create` receipt by UUID. A known receipt returns HTTP 200 with
+`status` and `result`. An `accepted` receipt is in progress, a `completed`
+receipt contains the original create response in `result`, and a `failed`
+receipt contains the failure in `result.error`. An unfinished receipt from a
+previous Server instance is observed as `interrupted`. HTTP 404
+`operation_not_found` means no matching receipt is visible, including while
+validation and discovery run before receipt publication. Use the original
+operation ID to observe an uncertain create outcome without submitting it again.
+
 `GET /api/v1/sessions/{session_id}/executions` reads retained execution metadata
 without opening a Session. The response includes `items`, `next_cursor`, and a
 `witness` with `session_id`, `history_lineage`, `history_epoch`, `rows_revision`,
@@ -155,24 +166,27 @@ never starts a Session or resends input. For browser requests, only exact
 `auth.allowed_origins` are accepted and granted route-local CORS; no wildcard
 origin or ambient browser credentials are allowed. Native clients may omit Origin.
 
-`Accept: text/event-stream` selects SSE. Each event has `dialogue_id` and uses
-these decimal SSE IDs:
+`Accept: text/event-stream` selects SSE. Each event includes `dialogue_id`.
 
 | Event | SSE ID | Other payload fields |
 | --- | --- | --- |
 | `queued` | `0` | `status: "queued"` |
 | `consumed` | `1` | `status: "consumed"` |
 | `chunk` | `index + 2` | zero-based `index`, `message`, `is_final`, `at_ms` (Unix milliseconds) |
+| `chunk_fragment` | `<index + 2>:<next UTF-8 byte offset>` | `index`, `message`, `is_final`, `at_ms`, `event_index`, `offset`, `end` |
 | `done` | `total_chunks + 2` | `status`, `reason`, `total_chunks`, `settled_turn` |
 
-`done` reflects the durable Turn terminal, not the `is_final` chunk flag. Only
-explicit reply-tool messages appear; normal assistant output and reasoning never
-enter this feed. Resume by explicitly supplying the last received SSE ID in
-`Last-Event-ID`; the Server returns only later events. A GET without a cursor
-starts reading at ID 0 (including retained events), without replaying mutations.
-A stream stops on terminal settlement, authorization loss, deletion, shutdown,
-or the five-minute observation deadline. EOF without `done` does not establish a
-Turn outcome. Disconnecting cancels only the read.
+When a chunk exceeds `max_frame_bytes` after SSE encoding, the Server emits
+`chunk_fragment` events for that chunk. Concatenate each fragment's `message` in
+UTF-8 byte order starting at `offset`. The fragment with `end: true` completes
+the chunk. `done` reflects the durable Turn terminal independently of the
+`is_final` chunk flag. The feed carries only explicit reply-tool messages.
+
+To resume, pass the exact last received SSE ID in `Last-Event-ID`. The Server
+returns the remaining fragments or events. A GET without a cursor starts at ID
+0 and reads retained events without replaying mutations. The stream ends on
+terminal settlement, authorization loss, deletion or shutdown. EOF without
+`done` leaves the Turn outcome unknown. Disconnecting cancels only the read.
 
 Without `Accept: text/event-stream`, GET returns an immediate JSON snapshot with
 `dialogue_id`, `speaker_identity`, `status`, `settled_turn`, `chunks`,

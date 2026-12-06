@@ -165,6 +165,7 @@ pub(super) async fn enter(
                 child_id: params.child_id.clone(),
                 limit: Some(1),
                 before_cursor: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -189,6 +190,7 @@ pub(super) async fn enter(
                 child_id: params.child_id,
                 limit: None,
                 before_cursor: None,
+                ..Default::default()
             },
         )
         .await
@@ -253,6 +255,7 @@ pub(super) async fn command(
                 child_id: child.clone(),
                 limit: Some(1),
                 before_cursor: None,
+                ..Default::default()
             },
         )
         .await?;
@@ -284,8 +287,8 @@ pub(super) async fn command(
     let record = manager.record(owner, parent_id).await?;
     let parent = manager.active(record, true).await?;
     let _commands = parent.commands.lock().await;
-    if parent.closing.load(std::sync::atomic::Ordering::Acquire)
-        || parent.faulted.load(std::sync::atomic::Ordering::Acquire)
+    if parent.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+        || parent.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(WireError::new(
             "closed",
@@ -379,7 +382,7 @@ pub(super) async fn command(
             &child,
             input,
             Some(operation_id.clone()),
-            parent.close_token.child_token(),
+            parent.flags.close_token.child_token(),
         )
         .await;
     let (stream, settlement) = match started {
@@ -398,6 +401,16 @@ pub(super) async fn command(
         }
     };
     let response = serde_json::to_value(&receipt).map_err(|error| safe(error.into()))?;
+    parent.hub.publish(super::SessionRuntimeEvent::ChildStatus(json!({
+        "parent_session_id": parent_id,
+        "controlling_session_id": parent_id,
+        "child_id": child,
+        "status": "running",
+        "interaction": "persistent",
+        "accepts_user_input": false,
+        "editable": true,
+        "history_path": format!("/api/v1/sessions/{parent_id}/children/{child}"),
+    })));
     let directory = manager.directory.clone();
     let mut drivers = parent.child_drivers.lock().await;
     drivers.spawn(drive_child(
@@ -471,12 +484,38 @@ pub(super) async fn drive_child(
         .map_err(|error| publication(error, &receipt.id));
     if saved.is_err() {
         parent
-            .faulted
+            .flags.faulted
             .store(true, std::sync::atomic::Ordering::Release);
     }
     parent.hub.publish(super::SessionRuntimeEvent::Turn(
         json!({"child_id":child,"operation":saved.as_ref().ok()}),
     ));
+    let parent_id = parent
+        .record
+        .try_lock()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    if !parent_id.is_empty() {
+        let accepts = parent
+            .session
+            .child_accepts_user_input(&child)
+            .unwrap_or(false);
+        let terminal_status = match saved.as_ref().map(|r| r.status.as_str()) {
+            Ok("completed") => "completed",
+            Ok("cancelled") => "cancelled",
+            _ => "failed",
+        };
+        parent.hub.publish(super::SessionRuntimeEvent::ChildStatus(json!({
+            "parent_session_id": parent_id,
+            "controlling_session_id": parent_id,
+            "child_id": child,
+            "status": terminal_status,
+            "interaction": "persistent",
+            "accepts_user_input": accepts,
+            "editable": super::child_permissions::is_child_editable(terminal_status, Some(microcrab_session::state::communication::SessionInteraction::Persistent), accepts, true),
+            "history_path": format!("/api/v1/sessions/{parent_id}/children/{child}"),
+        })));
+    }
     drop(settlement);
     saved.map(|_| ())
 }

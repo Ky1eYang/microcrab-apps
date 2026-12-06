@@ -12,9 +12,7 @@ impl PermissionAsk {
         self.tools
             .with_interaction_audience(|_connected| {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.closed
-                    || state.proposals.len() + state.proposal_committing.len() >= MAX_PENDING
-                {
+                if state.closed {
                     return Err(PermissionError::Unavailable);
                 }
                 let created = now();
@@ -127,10 +125,10 @@ impl PermissionAsk {
                 ("declined", String::from("User declined future grant"), None)
             };
             let result = json!({"proposal_id":reply.proposal_id,"session_id":pending.proposal.grant.session_id,"status":status,"reason":reason,"responder_socket":socket,"remembered":status=="accepted","revision":revision,"duplicate":false});
-            if let Err(error) =
-                bridge
-                    .tools
-                    .record_decision("permission_proposal", &reply.proposal_id, &result)
+            if let Err(error) = bridge
+                .tools
+                .record_decision_async("permission_proposal", &reply.proposal_id, &result)
+                .await
             {
                 let unknown = json!({"proposal_id":reply.proposal_id,"status":"outcome_unknown","remembered":false,"reason":"Adoption outcome receipt was not acknowledged; observe the original proposal","cause":error.diagnostic_reason()});
                 if let Some(receipt) = bridge

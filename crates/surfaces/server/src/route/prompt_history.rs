@@ -1,5 +1,8 @@
 //! Pull-only projection of the owner-selected frozen prompt. Never a socket payload.
-use super::{error::Error, http::check_completion_auth};
+use super::{
+    error::Error,
+    guard::{authenticate_active_request, check_completion_auth},
+};
 use crate::{Application, manager::prompt_history::Selection};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -14,14 +17,7 @@ pub(super) async fn read(
     query: Result<Query<Selection>, axum::extract::rejection::QueryRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let principal = state
-        .auth
-        .authenticate(request.headers())
-        .map_err(super::provenance::auth_error)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(super::provenance::auth_error)?;
+    let principal = authenticate_active_request(&state, &request)?;
     let Path(session_id) =
         path.map_err(|_| Error::path("Session ID must be valid UTF-8").into_response())?;
     let Query(query) = query.map_err(|error| Error::query(error).into_response())?;

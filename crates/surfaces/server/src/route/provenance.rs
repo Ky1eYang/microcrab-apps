@@ -16,6 +16,8 @@ use tracing::Instrument;
 #[derive(Clone)]
 pub(super) struct RequestId(pub(super) String);
 #[derive(Clone)]
+pub(super) struct CachedAuth(pub(super) Result<crate::auth::Principal, crate::auth::AuthError>);
+#[derive(Clone)]
 pub(super) struct ErrorCode(pub(super) String);
 
 pub(super) fn identity(value: &str) -> &str {
@@ -89,7 +91,6 @@ pub(super) fn actions(method: &str, params: &serde_json::Value) {
                         .as_ref()
                         .is_some_and(|value| !value.is_empty()),
                 );
-                span.record("allow_legacy_binding", connect.allow_legacy_binding);
                 let carrier = url::Url::parse(&connect.url)
                     .ok()
                     .map(|url| match url.scheme() {
@@ -148,16 +149,16 @@ pub(super) async fn request(
             .find(|pair| pair[0] == resource)
             .map_or("", |pair| identity(pair[1]))
     };
-    let owner = state
-        .auth
-        .authenticate(request.headers())
+    let auth_result = state.auth.authenticate(request.headers());
+    let owner = auth_result
+        .as_ref()
         .ok()
         .map(|principal| owner_prefix(&principal.owner))
         .unwrap_or_default();
-    let span = tracing::info_span!("http_api", request_id = %request_id, method, http_method = %request.method(), route = %route, owner_prefix = %owner, project_id = scoped("projects"), session_id = scoped("sessions"), tab_id = %tab_id(request.headers()), trigger = trigger(request.headers()), carrier = tracing::field::Empty, has_token = tracing::field::Empty, revoke = tracing::field::Empty, allow_legacy_binding = tracing::field::Empty);
-    request
-        .extensions_mut()
-        .insert(RequestId(request_id.clone()));
+    let span = tracing::info_span!("http_api", request_id = %request_id, method, http_method = %request.method(), route = %route, owner_prefix = %owner, project_id = scoped("projects"), session_id = scoped("sessions"), tab_id = %tab_id(request.headers()), trigger = trigger(request.headers()), carrier = tracing::field::Empty, has_token = tracing::field::Empty, revoke = tracing::field::Empty);
+    let extensions = request.extensions_mut();
+    extensions.insert(RequestId(request_id.clone()));
+    extensions.insert(CachedAuth(auth_result));
     let started = Instant::now();
     let mut response = async {
         tracing::info!(event = "request.start", "HTTP API request started");

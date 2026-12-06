@@ -115,7 +115,7 @@ async fn child_input_parent_close_joins_actual_stream_cleanup_and_terminal_recei
         .stream_submission_with_settlement(
             microcrab_session::SessionInput::text("child work"),
             operation.clone(),
-            parent.close_token.child_token(),
+            parent.flags.close_token.child_token(),
         )
         .await
         .unwrap();
@@ -177,7 +177,7 @@ async fn child_input_caller_abort_after_directory_ack_does_not_abandon_admission
                     .stream_submission_with_settlement(
                         microcrab_session::SessionInput::text("owned child"),
                         receipt.id.clone(),
-                        owned_parent.close_token.child_token(),
+                        owned_parent.flags.close_token.child_token(),
                     )
                     .await
                     .unwrap();
@@ -329,7 +329,7 @@ async fn child_input_terminal_receipt_fault_keeps_accepted_unknown_without_repla
         .stream_submission_with_settlement(
             microcrab_session::SessionInput::text("child work"),
             operation.clone(),
-            parent.close_token.child_token(),
+            parent.flags.close_token.child_token(),
         )
         .await
         .unwrap();
@@ -349,7 +349,7 @@ async fn child_input_terminal_receipt_fault_keeps_accepted_unknown_without_repla
     let error = driver.await.unwrap().unwrap_err();
     assert_eq!(error.code, "outcome_unknown");
     assert_eq!(error.details.unwrap()["operation_id"], operation);
-    assert!(parent.faulted.load(Ordering::Acquire));
+    assert!(parent.flags.faulted.load(Ordering::Acquire));
     assert_eq!(
         manager
             .directory

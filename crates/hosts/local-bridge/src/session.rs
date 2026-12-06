@@ -4,14 +4,16 @@
 //! a multi-chunk transfer is paced. gRPC gives each admitted Execute its own stream;
 //! HTTP/2 flow control replaces that pace. Admission, cancellation, receipt lookup and
 //! lease ownership stay here. Neither carrier replays a request or refunds process capacity.
+mod file_read;
 #[path = "scoped_browser.rs"]
 mod scoped_browser;
 
 use crate::diagnostics;
 use microcrab_host_api::web_transport::WebTransportError;
 use microcrab_host_protocol::{
-    BridgeDiagnosticPhase, ErrorCode, HostRequest, MAX_PENDING_REQUESTS, WEB_TRANSPORT_V1,
-    WebTransportFeatures, WebTransportRequest, WireError, WireFrame, web_transport_v1_negotiated,
+    BridgeDiagnosticPhase, ErrorCode, FILE_READ_V1, HostFrame, HostRequest, MAX_PENDING_REQUESTS,
+    NativeControlFeatures, WEB_TRANSPORT_V1, WebTransportFeatures, WebTransportRequest, WireError,
+    file_read_v1_negotiated, web_transport_v1_negotiated,
 };
 pub(crate) use scoped_browser::ScopedBrowser;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -38,7 +40,7 @@ enum ReplySink {
     /// Control replies and chunked transfers share the carrier writer.
     Shared,
     /// One gRPC Execute stream owns this call's response and chunks.
-    Direct(mpsc::Sender<WireFrame>),
+    Direct(mpsc::Sender<HostFrame>),
 }
 
 pub(crate) struct Live {
@@ -47,9 +49,9 @@ pub(crate) struct Live {
     pending: Arc<Mutex<HashMap<String, PendingOperation>>>,
     permits: Arc<Semaphore>,
     control_permits: Arc<Semaphore>,
-    control: mpsc::Sender<WireFrame>,
-    chunks: mpsc::Sender<WireFrame>,
-    diagnostics: mpsc::Sender<WireFrame>,
+    control: mpsc::Sender<HostFrame>,
+    chunks: mpsc::Sender<HostFrame>,
+    diagnostics: mpsc::Sender<HostFrame>,
     /// WebSocket-only. gRPC streams do not share a chunk writer.
     pace_chunks: bool,
     /// Versioned route extension acknowledged on authenticated gRPC Control only.
@@ -57,49 +59,61 @@ pub(crate) struct Live {
     glob_paths: bool,
     stopping: CancellationToken,
     browser: Option<ScopedBrowser>,
+    lease: CancellationToken,
+    file_reads: Option<file_read::Reads>,
 }
 
-/// Use only after Pair/Resume succeeds on this exact carrier. A version is
-/// never acknowledged for tokenless configurations, Inspect or failed auth.
-pub(crate) async fn negotiate_browser(
+pub(crate) struct ControlFeatures {
+    lease: CancellationToken,
+    browser: Option<ScopedBrowser>,
+    file_read: bool,
+}
+
+/// Use only after Pair/Resume succeeds on this exact carrier. Feature
+/// acknowledgments require a token-authenticated Project lease.
+pub(crate) async fn negotiate_control(
     bridge: &crate::Bridge,
     generation: &str,
-    offer: WebTransportFeatures,
-) -> (WebTransportFeatures, Option<ScopedBrowser>) {
-    if !web_transport_v1_negotiated(offer.version, Some(WEB_TRANSPORT_V1)) {
-        return (WebTransportFeatures::default(), None);
-    }
+    offer: NativeControlFeatures,
+) -> Result<(NativeControlFeatures, ControlFeatures), WireError> {
     let auth = bridge.authority.lock().await;
-    let Ok(binding) = auth.check_lease(generation) else {
-        return (WebTransportFeatures::default(), None);
+    let binding = auth.check_lease(generation)?;
+    let lease = auth.lease_stop.clone();
+    let project = auth.pairing_mode.requires_token() && binding.is_project() && binding.valid();
+    let browser = (project
+        && web_transport_v1_negotiated(offer.web_transport.version, Some(WEB_TRANSPORT_V1)))
+    .then(|| ScopedBrowser::new(binding.clone(), lease.clone(), offer.web_transport.ws_pull));
+    let file_read = project && file_read_v1_negotiated(offer.file_read_version, Some(FILE_READ_V1));
+    let ack = NativeControlFeatures {
+        web_transport: browser
+            .as_ref()
+            .map_or_else(WebTransportFeatures::default, |_| WebTransportFeatures {
+                version: Some(WEB_TRANSPORT_V1),
+                ws_pull: offer.web_transport.ws_pull,
+            }),
+        file_read_version: file_read.then_some(FILE_READ_V1),
     };
-    if !auth.pairing_mode.requires_token() || !binding.is_project() || !binding.valid() {
-        return (WebTransportFeatures::default(), None);
-    }
-    (
-        WebTransportFeatures {
-            version: Some(WEB_TRANSPORT_V1),
-            ws_pull: offer.ws_pull,
+    Ok((
+        ack,
+        ControlFeatures {
+            lease,
+            browser,
+            file_read,
         },
-        Some(ScopedBrowser::new(
-            binding.clone(),
-            auth.web_transport_stop.clone(),
-            offer.ws_pull,
-        )),
-    )
+    ))
 }
 
 impl Live {
     pub(crate) fn new(
         bridge: Arc<crate::Bridge>,
         generation: String,
-        control: mpsc::Sender<WireFrame>,
-        chunks: mpsc::Sender<WireFrame>,
-        diagnostics: mpsc::Sender<WireFrame>,
+        control: mpsc::Sender<HostFrame>,
+        chunks: mpsc::Sender<HostFrame>,
+        diagnostics: mpsc::Sender<HostFrame>,
         pace_chunks: bool,
-        (glob_ignore, glob_paths, browser): (bool, bool, Option<ScopedBrowser>),
+        (glob_ignore, glob_paths, features): (bool, bool, ControlFeatures),
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let live = Arc::new(Self {
             bridge,
             generation,
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -112,8 +126,14 @@ impl Live {
             glob_ignore,
             glob_paths,
             stopping: CancellationToken::new(),
-            browser,
-        })
+            browser: features.browser,
+            lease: features.lease,
+            file_reads: features.file_read.then(file_read::Reads::default),
+        });
+        if features.file_read {
+            live.watch_file_read_lease();
+        }
+        live
     }
 
     pub(crate) fn watch_processes(self: &Arc<Self>) -> JoinHandle<()> {
@@ -128,7 +148,7 @@ impl Live {
                 for (handle, revision) in live.bridge.process_revisions(&scope).await {
                     if live
                         .control
-                        .send(WireFrame::ProcessChanged {
+                        .send(HostFrame::ProcessChanged {
                             lease_generation: live.generation.clone(),
                             handle,
                             revision,
@@ -147,10 +167,10 @@ impl Live {
         !self.stopping.is_cancelled() && self.bridge.check_lease(&self.generation).await.is_ok()
     }
 
-    pub(crate) async fn browser_lease_replaced(&self) {
-        match &self.browser {
-            Some(browser) => browser.token().cancelled().await,
-            None => std::future::pending().await,
+    pub(crate) async fn route_stopped(&self) {
+        tokio::select! {
+            _ = self.lease.cancelled() => (),
+            _ = self.stopping.cancelled() => (),
         }
     }
 
@@ -173,23 +193,23 @@ impl Live {
     }
 
     /// WebSocket carries both control and request frames on its one socket.
-    pub(crate) async fn on_control(self: &Arc<Self>, frame: WireFrame) -> ControlDecision {
+    pub(crate) async fn on_control(self: &Arc<Self>, frame: HostFrame) -> ControlDecision {
         self.dispatch(frame, true).await
     }
 
     /// gRPC operations belong to Execute, leaving Control available for ownership,
     /// cancellation and receipt queries even while an operation is blocked.
     #[cfg(feature = "grpc")]
-    pub(crate) async fn on_grpc_control(self: &Arc<Self>, frame: WireFrame) -> ControlDecision {
+    pub(crate) async fn on_grpc_control(self: &Arc<Self>, frame: HostFrame) -> ControlDecision {
         self.dispatch(frame, false).await
     }
 
     pub(crate) async fn on_execute(
         self: &Arc<Self>,
-        frame: WireFrame,
-        replies: mpsc::Sender<WireFrame>,
+        frame: HostFrame,
+        replies: mpsc::Sender<HostFrame>,
     ) -> ControlDecision {
-        let WireFrame::Request { .. } = &frame else {
+        let HostFrame::Request { .. } = &frame else {
             return ControlDecision::Stop("execute_requires_request");
         };
         self.dispatch_request(frame, ReplySink::Direct(replies))
@@ -198,7 +218,7 @@ impl Live {
 
     async fn dispatch(
         self: &Arc<Self>,
-        frame: WireFrame,
+        frame: HostFrame,
         inline_requests: bool,
     ) -> ControlDecision {
         if !self.lease_ok().await {
@@ -206,17 +226,17 @@ impl Live {
         }
         let generation = self.generation.clone();
         match frame {
-            WireFrame::Ping { lease_generation } if lease_generation == generation => {
+            HostFrame::Ping { lease_generation } if lease_generation == generation => {
                 // The authenticated controller owns the exact scoped lease.
                 let mut auth = self.bridge.authority.lock().await;
-                if auth.generation.to_string() != generation {
+                if auth.check_lease(&generation).is_err() {
                     return ControlDecision::Stop("control_route_stopped");
                 }
                 auth.lease_deadline = std::time::Instant::now() + Duration::from_secs(15);
                 drop(auth);
                 if self
                     .control
-                    .try_send(WireFrame::Pong {
+                    .try_send(HostFrame::Pong {
                         lease_generation: generation.clone(),
                     })
                     .is_err()
@@ -225,10 +245,15 @@ impl Live {
                 }
                 ControlDecision::Continue
             }
-            WireFrame::Request { .. } if !inline_requests => {
+            HostFrame::FileReadRequest {
+                read_id,
+                lease_generation,
+                request,
+            } if lease_generation == generation => self.on_file_read(read_id, request).await,
+            HostFrame::Request { .. } if !inline_requests => {
                 ControlDecision::Stop("request_on_control_stream")
             }
-            WireFrame::Request {
+            HostFrame::Request {
                 request_id,
                 operation_id,
                 lease_generation,
@@ -245,7 +270,7 @@ impl Live {
                 )
                 .await
             }
-            WireFrame::Cancel {
+            HostFrame::Cancel {
                 request_id,
                 lease_generation,
             } if lease_generation == generation => {
@@ -267,7 +292,7 @@ impl Live {
                 }
                 ControlDecision::Continue
             }
-            WireFrame::Status {
+            HostFrame::Status {
                 request_id,
                 operation_id,
                 lease_generation,
@@ -276,21 +301,29 @@ impl Live {
                     Ok(scope) => scope,
                     Err(_) => return ControlDecision::Stop("lease_expired_or_replaced"),
                 };
-                let mut records = self.bridge.receipts.lock().await;
-                let receipt = if records
-                    .fence(&operation_id)
-                    .is_some_and(|fence| fence.scope == scope)
-                {
-                    match records.get(&operation_id) {
-                        Ok(receipt) => receipt,
-                        Err(_) => return ControlDecision::Stop("control_route_stopped"),
-                    }
-                } else {
-                    None
+                let receipts = self.bridge.receipts.clone();
+                let receipt = {
+                    let mut guard = receipts.lock_owned().await;
+                    tokio::task::spawn_blocking(move || {
+                        if guard
+                            .fence(&operation_id)
+                            .is_some_and(|fence| fence.scope == scope)
+                        {
+                            guard.get(&operation_id).map_err(|_| ())
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|res| res)
+                };
+                let Ok(receipt) = receipt else {
+                    return ControlDecision::Stop("control_route_stopped");
                 };
                 if self
                     .control
-                    .try_send(WireFrame::Receipt {
+                    .try_send(HostFrame::Receipt {
                         request_id,
                         receipt,
                     })
@@ -300,17 +333,19 @@ impl Live {
                 }
                 ControlDecision::Continue
             }
-            WireFrame::Detach { lease_generation } if lease_generation == generation => {
+            HostFrame::Detach { lease_generation } if lease_generation == generation => {
                 let mut auth = self.bridge.authority.lock().await;
                 if auth.generation.to_string() == generation {
                     if auth.pairing_mode.requires_token() {
                         auth.credential = None;
                     }
                     auth.lease_deadline = std::time::Instant::now();
-                    auth.web_transport_stop.cancel();
+                    auth.lease_stop.cancel();
                     #[cfg(feature = "grpc")]
                     auth.private_file_stop.cancel();
                 }
+                drop(auth);
+                self.bridge.handles.release_all(&self.bridge.host).await;
                 ControlDecision::Stop("detach")
             }
             _ => ControlDecision::Stop("control_route_stopped"),
@@ -319,13 +354,13 @@ impl Live {
 
     async fn dispatch_request(
         self: &Arc<Self>,
-        frame: WireFrame,
+        frame: HostFrame,
         sink: ReplySink,
     ) -> ControlDecision {
         if !self.lease_ok().await {
             return ControlDecision::Stop("lease_expired_or_replaced");
         }
-        let WireFrame::Request {
+        let HostFrame::Request {
             request_id,
             operation_id,
             lease_generation,
@@ -376,7 +411,7 @@ impl Live {
             _ => true,
         };
         if !glob_negotiated {
-            let reply = WireFrame::Response {
+            let reply = HostFrame::Response {
                 request_id,
                 operation_id,
                 result: Err(WireError::new(
@@ -398,25 +433,6 @@ impl Live {
             self.control_permits.clone()
         } else {
             self.permits.clone()
-        };
-        let Ok(permit) = admission.try_acquire_owned() else {
-            let limited = WireFrame::Response {
-                request_id,
-                operation_id,
-                result: Err(WireError::new(
-                    ErrorCode::Limit,
-                    "too many pending Host requests",
-                )),
-            };
-            let queued = match &sink {
-                ReplySink::Shared => self.control.try_send(limited).is_ok(),
-                ReplySink::Direct(replies) => replies.try_send(limited).is_ok(),
-            };
-            return if queued {
-                ControlDecision::Continue
-            } else {
-                ControlDecision::Stop("control_route_stopped")
-            };
         };
         let cancel = CancellationToken::new();
         {
@@ -446,7 +462,30 @@ impl Live {
             "Host operation admitted"
         );
         tokio::spawn(async move {
-            let _permit = permit;
+            let permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                res = admission.acquire_owned() => res.ok(),
+            };
+            let Some(_permit) = permit else {
+                let code = if cancel.is_cancelled() {
+                    ErrorCode::Cancelled
+                } else {
+                    ErrorCode::Disconnected
+                };
+                let _ = live
+                    .send_control(
+                        &sink,
+                        HostFrame::Response {
+                            request_id: request_id.clone(),
+                            operation_id,
+                            result: Err(WireError::new(code, "Host operation cancelled before execution")),
+                        },
+                    )
+                    .await;
+                live.pending.lock().await.remove(&request_id);
+                return;
+            };
             let started = std::time::Instant::now();
             let budget = remaining_budget_ms
                 .saturating_sub(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
@@ -530,7 +569,7 @@ impl Live {
                     let _sent = live
                         .send_control(
                             &sink,
-                            WireFrame::Response {
+                            HostFrame::Response {
                                 request_id: request_id.clone(),
                                 operation_id,
                                 result: Err(WireError::new(code, "Host result admission stopped")),
@@ -540,7 +579,7 @@ impl Live {
                     live.pending.lock().await.remove(&request_id);
                     return;
                 };
-                let response = WireFrame::Response {
+                let response = HostFrame::Response {
                     request_id: request_id.clone(),
                     operation_id,
                     result,
@@ -562,7 +601,7 @@ impl Live {
                     }
                 }
             } else {
-                let response = WireFrame::Response {
+                let response = HostFrame::Response {
                     request_id: request_id.clone(),
                     operation_id,
                     result,
@@ -598,7 +637,7 @@ impl Live {
         request: WebTransportRequest,
         sink: ReplySink,
     ) -> ControlDecision {
-        let terminal = |code: WebTransportError| WireFrame::Response {
+        let terminal = |code: WebTransportError| HostFrame::Response {
             request_id: request_id.clone(),
             operation_id: operation_id.clone(),
             result: Err(code.into()),
@@ -618,16 +657,9 @@ impl Live {
         }
         let admission = match request {
             WebTransportRequest::WsClose { .. } | WebTransportRequest::ReleaseScope { .. } => {
-                &self.control_permits
+                self.control_permits.clone()
             }
-            _ => &self.permits,
-        };
-        let Ok(permit) = admission.clone().try_acquire_owned() else {
-            return if reply(terminal(WebTransportError::Limit)) {
-                ControlDecision::Continue
-            } else {
-                ControlDecision::Stop("control_route_stopped")
-            };
+            _ => self.permits.clone(),
         };
         let cancel = self.stopping.child_token();
         {
@@ -654,7 +686,36 @@ impl Live {
                 budget_ms.min(microcrab_host_api::web_transport::WEB_MAX_BUDGET_MS),
             ));
         tokio::spawn(async move {
-            let _permit = permit;
+            let permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                _ = live.reply_closed(&sink) => {
+                    cancel.cancel();
+                    None
+                }
+                res = tokio::time::timeout_at(deadline, admission.acquire_owned()) => {
+                    res.ok().and_then(Result::ok)
+                }
+            };
+            let Some(_permit) = permit else {
+                let err = if cancel.is_cancelled() {
+                    WebTransportError::Cancelled
+                } else {
+                    WebTransportError::Timeout
+                };
+                let _ = live
+                    .send_control(
+                        &sink,
+                        HostFrame::Response {
+                            request_id: request_id.clone(),
+                            operation_id,
+                            result: Err(err.into()),
+                        },
+                    )
+                    .await;
+                live.pending.lock().await.remove(&request_id);
+                return;
+            };
             let browser = live.browser.as_ref().expect("negotiated web transport");
             let cleanup = match &request {
                 WebTransportRequest::HttpGet { scope, .. }
@@ -693,7 +754,7 @@ impl Live {
                 Err(error) => (Err(error), vec![], None),
             };
             let succeeded = result.is_ok();
-            let frame = WireFrame::Response {
+            let frame = HostFrame::Response {
                 request_id: request_id.clone(),
                 operation_id,
                 result,
@@ -748,11 +809,11 @@ impl Live {
                     result = tokio::time::timeout(Duration::from_secs(1), egress) => result.unwrap_or(false),
                 }
             };
-            if let Some(pull) = pull {
-                if sent {
-                    pull.delivered();
-                }
-                // Otherwise the armed commit guard fences the socket before
+            if let Some(pull) = pull
+                && sent
+            {
+                pull.delivered();
+                // When !sent, the armed commit guard fences the socket before
                 // releasing its gate, including on early task drop.
             }
             if succeeded
@@ -773,14 +834,14 @@ impl Live {
         }
     }
 
-    async fn send_control(&self, sink: &ReplySink, frame: WireFrame) -> bool {
+    async fn send_control(&self, sink: &ReplySink, frame: HostFrame) -> bool {
         match sink {
             ReplySink::Shared => self.control.send(frame).await.is_ok(),
             ReplySink::Direct(replies) => replies.send(frame).await.is_ok(),
         }
     }
 
-    async fn send_chunks(&self, sink: &ReplySink, frame: WireFrame) -> bool {
+    async fn send_chunks(&self, sink: &ReplySink, frame: HostFrame) -> bool {
         match sink {
             ReplySink::Shared => self.chunks.send(frame).await.is_ok(),
             ReplySink::Direct(replies) => replies.send(frame).await.is_ok(),
@@ -820,9 +881,13 @@ impl Live {
         let mut auth = self.bridge.authority.lock().await;
         if auth.generation.to_string() == self.generation {
             auth.lease_deadline = std::time::Instant::now();
-            auth.web_transport_stop.cancel();
+            auth.lease_stop.cancel();
             #[cfg(feature = "grpc")]
             auth.private_file_stop.cancel();
+        }
+        drop(auth);
+        if let Some(reads) = &self.file_reads {
+            reads.shutdown().await;
         }
     }
 }

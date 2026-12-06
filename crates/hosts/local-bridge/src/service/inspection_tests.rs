@@ -24,8 +24,8 @@ async fn authority(bridge: &Bridge) -> AuthoritySnapshot {
         auth.credential_deadline,
     )
 }
-fn pair(token: &str, project: &str) -> WireFrame {
-    WireFrame::Pair {
+fn pair(token: &str, project: &str) -> HostFrame {
+    HostFrame::Pair {
         token: token.into(),
         scope: BindingScope::project(
             "backend".into(),
@@ -39,16 +39,16 @@ fn pair(token: &str, project: &str) -> WireFrame {
         expected_workspace_root: None,
     }
 }
-fn guarded(mut frame: WireFrame, descriptor: &HostDescriptor) -> WireFrame {
+fn guarded(mut frame: HostFrame, descriptor: &HostDescriptor) -> HostFrame {
     match &mut frame {
-        WireFrame::Pair {
+        HostFrame::Pair {
             expected_host_id,
             expected_workspace_id,
             expected_descriptor_digest,
             expected_workspace_root,
             ..
         }
-        | WireFrame::Resume {
+        | HostFrame::Resume {
             expected_host_id,
             expected_workspace_id,
             expected_descriptor_digest,
@@ -67,12 +67,12 @@ fn guarded(mut frame: WireFrame, descriptor: &HostDescriptor) -> WireFrame {
 async fn inspect(
     service: &BridgeService,
     id: &str,
-    frame: &WireFrame,
+    frame: &HostFrame,
 ) -> Result<HostDescriptor, WireError> {
     let reply = service
         .inspect(InspectRequest::new(id.into(), frame).unwrap())
         .await;
-    let WireFrame::Inspected { request_id, result } = reply else {
+    let HostFrame::Inspected { request_id, result } = reply else {
         panic!("inspection reply required")
     };
     assert_eq!(request_id, id);
@@ -142,7 +142,7 @@ async fn unauthorized_inspection_returns_no_descriptor_and_cannot_initialize_a_w
     let (service, _) = BridgeService::open(root.path(), &[], true, Some("secret".into())).unwrap();
     let before = authority(&service.default).await;
     let mut wrong = pair("wrong", "a");
-    if let WireFrame::Pair {
+    if let HostFrame::Pair {
         directory,
         expected_host_id,
         ..
@@ -169,7 +169,7 @@ async fn unauthorized_inspection_returns_no_descriptor_and_cannot_initialize_a_w
         ErrorCode::PairingDenied
     );
     assert_eq!(authority(&service.default).await, before);
-    let invalid_scope = WireFrame::Resume {
+    let invalid_scope = HostFrame::Resume {
         credential: "wrong".into(),
         scope: BindingScope::project("backend".into(), "binding".into(), "a".into()),
         directory: Some("missing-directory".into()),
@@ -192,7 +192,7 @@ async fn rejected_candidate_preserves_current_credential_scope_lease_and_real_rp
     std::fs::write(root.path().join("sentinel.txt"), "still-live").unwrap();
     let (service, _) = BridgeService::open(root.path(), &[], true, Some("secret".into())).unwrap();
     let (_, hello) = service.authenticate(pair("secret", "b")).await.unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         credential,
         lease_generation,
         ..
@@ -232,7 +232,7 @@ async fn rejected_candidate_preserves_current_credential_scope_lease_and_real_rp
         .unwrap();
     let reference: TransferRef = serde_json::from_value(read).unwrap();
     assert_eq!(reference.byte_length, 10);
-    let resume = WireFrame::Resume {
+    let resume = HostFrame::Resume {
         credential,
         scope: BindingScope::project("backend".into(), "binding-b".into(), "b".into()),
         directory: None,
@@ -252,10 +252,10 @@ async fn descriptor_changes_between_inspection_and_resume_fail_before_authority_
     let (mut bridge, _) =
         Bridge::open_with_options(root.path(), true, Some("secret".into())).unwrap();
     let hello = bridge.authenticate(pair("secret", "a")).await.unwrap();
-    let WireFrame::Hello { credential, .. } = hello else {
+    let HostFrame::Hello { credential, .. } = hello else {
         panic!("Hello required")
     };
-    let resume = WireFrame::Resume {
+    let resume = HostFrame::Resume {
         credential,
         scope: BindingScope::project("backend".into(), "binding-a".into(), "a".into()),
         directory: None,
@@ -264,7 +264,7 @@ async fn descriptor_changes_between_inspection_and_resume_fail_before_authority_
         expected_descriptor_digest: None,
         expected_workspace_root: None,
     };
-    let WireFrame::Inspected {
+    let HostFrame::Inspected {
         result: Ok(descriptor),
         ..
     } = bridge

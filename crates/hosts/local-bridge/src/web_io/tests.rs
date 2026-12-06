@@ -272,6 +272,7 @@ async fn ws_exact_persistent_text_with_nonconsuming_status_and_ping() {
             let authority = input.local_addr().unwrap().to_string();
             let mut socket = tokio_tungstenite::accept_hdr_async(
                 stream,
+                #[allow(clippy::result_large_err)]
                 move |request: &tungstenite::handshake::server::Request, response| {
                     assert_eq!(
                         request.uri().path_and_query().unwrap().as_str(),

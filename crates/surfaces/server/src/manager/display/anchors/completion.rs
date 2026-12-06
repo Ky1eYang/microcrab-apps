@@ -72,17 +72,16 @@ impl ReplayCompletion {
                 for mapping in mappings {
                     let certified =
                         text(mapping, "canonical_source_id").and_then(|id| self.durable.get(id));
-                    if !local
+                    if (!local
                         || !certified.is_some_and(|fact| {
                             fact.producer.is_none()
                                 && text(mapping, "canonical_message_id")
                                     == Some(fact.native.as_str())
                                 && completion_millis(&mapping["message"][FIELD]) == Some(fact.ms)
-                        })
+                        }))
+                        && let Some(message) = mapping.get_mut("message")
                     {
-                        if let Some(message) = mapping.get_mut("message") {
-                            strip(message);
-                        }
+                        strip(message);
                     }
                 }
             }

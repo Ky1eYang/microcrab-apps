@@ -1,10 +1,12 @@
 //! Raw upload route admission and the complete upload/reference/turn/history path.
 use super::*;
 use crate::manager::SessionRuntimeEvent;
+use futures_util::StreamExt;
 use microcrab_protocol::{ImageSource, InputPart};
 use microcrab_transport::ContentItem;
+use sha2::{Digest, Sha256};
 
-struct AttachmentClient;
+struct AttachmentClient(Vec<u8>);
 #[async_trait::async_trait]
 impl microcrab_session::Client for AttachmentClient {
     async fn complete(
@@ -14,7 +16,6 @@ impl microcrab_session::Client for AttachmentClient {
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
     ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
-        let expected = png();
         assert!(
             content.items.iter().any(|item| {
                 let ContentItem::User { parts, .. } = item else {
@@ -23,7 +24,7 @@ impl microcrab_session::Client for AttachmentClient {
                 parts.iter().any(|part| {
                     matches!(part, InputPart::Image {
                         source: ImageSource::Data { media_type, data },
-                    } if media_type == "image/png" && data.as_slice() == expected.as_slice())
+                    } if media_type == "image/png" && data.as_slice() == self.0.as_slice())
                 })
             }),
             "the model should receive the exact uploaded PNG bytes"
@@ -38,18 +39,56 @@ impl microcrab_session::Client for AttachmentClient {
 }
 pub(super) fn png() -> Vec<u8> {
     use base64::Engine as _;
-    // Keep the successful fixture small; upload size limits are exercised separately.
     base64::engine::general_purpose::STANDARD
-        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7S8AAAAASUVORK5CYII=")
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=")
         .unwrap()
 }
+
+fn png_with_text(length: u32, text_chunk_crc: u32) -> Vec<u8> {
+    let mut image = png();
+    let end = image.split_off(image.len() - 12); // IEND
+    let keyword = b"Description\0";
+    image.extend_from_slice(&(length + keyword.len() as u32).to_be_bytes());
+    image.extend_from_slice(b"tEXt");
+    image.extend_from_slice(keyword);
+    image.resize(image.len() + length as usize, b'a');
+    image.extend_from_slice(&text_chunk_crc.to_be_bytes());
+    image.extend_from_slice(&end);
+    image
+}
+
+async fn fixture_with_frame(
+    frame_bytes: usize,
+    client: Option<Arc<dyn microcrab_session::Client>>,
+) -> Fixture {
+    #[cfg(feature = "storage-sqlite")]
+    let storage = crate::config::Storage::Sqlite;
+    #[cfg(not(feature = "storage-sqlite"))]
+    let storage = crate::config::Storage::File;
+    Fixture::with_storage_and_frame(true, client, storage, Some(frame_bytes)).await
+}
+
+async fn assert_image_frames(response: Response, max_frame_bytes: usize, expected: &[u8]) {
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut frames = response.into_body().into_data_stream();
+    let mut received = 0;
+    while let Some(frame) = frames.next().await {
+        let frame = frame.unwrap();
+        assert!(!frame.is_empty() && frame.len() <= max_frame_bytes);
+        let end = received + frame.len();
+        assert_eq!(frame.as_ref(), &expected[received..end]);
+        received = end;
+    }
+    assert_eq!(received, expected.len());
+}
+
 async fn raw(
     fixture: &Fixture,
     id: &str,
     token: Option<&str>,
     origin: bool,
     mime: &str,
-    data: Vec<u8>,
+    data: impl Into<Body>,
     declared: Option<usize>,
 ) -> Response {
     let mut request = Request::builder()
@@ -68,13 +107,16 @@ async fn raw(
     fixture
         .router
         .clone()
-        .oneshot(request.body(Body::from(data)).unwrap())
+        .oneshot(request.body(data.into()).unwrap())
         .await
         .unwrap()
 }
 #[tokio::test]
-async fn raw_upload_auth_byte_limits_scope_and_turn_resolution() {
-    let fixture = Fixture::with_client(true, Some(Arc::new(AttachmentClient))).await;
+async fn raw_upload_auth_scope_framing_and_turn_resolution() {
+    const FRAME_BYTES: usize = 1024;
+    let image = png_with_text(4096, 0xe2be7c40);
+    let fixture =
+        fixture_with_frame(FRAME_BYTES, Some(Arc::new(AttachmentClient(image.clone())))).await;
     let create =
         || json!({"project_id":"workspace","operation_id":uuid::Uuid::new_v4().to_string()});
     let session = body(
@@ -133,36 +175,6 @@ async fn raw_upload_auth_byte_limits_scope_and_turn_resolution() {
         .status(),
         StatusCode::NOT_FOUND
     );
-    let cap = microcrab_session::admission::image::MAX_IMAGE_BYTES;
-    assert_eq!(
-        raw(
-            &fixture,
-            id,
-            Some(&fixture.token),
-            true,
-            "image/png",
-            vec![],
-            Some(cap + 1)
-        )
-        .await
-        .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        raw(
-            &fixture,
-            id,
-            Some(&fixture.token),
-            true,
-            "image/png",
-            vec![0; cap + 1],
-            None
-        )
-        .await
-        .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    let image = png();
     let response = raw(
         &fixture,
         id,
@@ -183,13 +195,7 @@ async fn raw_upload_auth_byte_limits_scope_and_turn_resolution() {
     assert_eq!(preview.status(), StatusCode::OK);
     assert_eq!(preview.headers()["content-type"], "image/png");
     assert_eq!(preview.headers()["x-content-type-options"], "nosniff");
-    assert_eq!(
-        to_bytes(preview.into_body(), 256 * 1024)
-            .await
-            .unwrap()
-            .as_ref(),
-        image.as_slice()
-    );
+    assert_image_frames(preview, FRAME_BYTES, &image).await;
     let other = body(
         fixture
             .request("POST", "/api/v1/sessions", Some(create()))
@@ -284,13 +290,193 @@ async fn raw_upload_auth_byte_limits_scope_and_turn_resolution() {
         .unwrap();
     let history_url = user["parts"][0]["source"]["url"].as_str().unwrap();
     let historical = fixture.request("GET", history_url, None).await;
-    assert_eq!(historical.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(historical.into_body(), 256 * 1024)
-            .await
-            .unwrap()
-            .as_ref(),
-        image.as_slice()
+    assert_image_frames(historical, FRAME_BYTES, &image).await;
+    fixture.state.manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_upload_rejects_bad_transfers_and_reuses_the_committed_reference() {
+    use axum::body::Bytes;
+    use futures_util::stream;
+    use std::io;
+
+    const FRAME_BYTES: usize = 1024;
+    for storage in [
+        #[cfg(feature = "storage-file")]
+        crate::config::Storage::File,
+        #[cfg(feature = "storage-sqlite")]
+        crate::config::Storage::Sqlite,
+    ] {
+        let fixture = Fixture::with_storage_and_frame(true, None, storage, Some(FRAME_BYTES)).await;
+        let session = body(fixture.request(
+            "POST", "/api/v1/sessions",
+            Some(json!({"project_id":"workspace","operation_id":uuid::Uuid::new_v4().to_string()})),
+        ).await).await;
+        let id = session["id"].as_str().unwrap();
+        let token = Some(fixture.token.as_str());
+        let image = png_with_text(4096, 0xe2be7c40);
+        let attachment_id = format!("sha256:{:x}.png", Sha256::digest(&image));
+        let url = format!("/api/v1/sessions/{id}/attachments/{attachment_id}");
+        let owner = fixture.owner_of(&fixture.token);
+        let objects_url = format!("/api/v1/users/{owner}/library/objects");
+        let broken = Body::from_stream(stream::iter([
+            Ok(Bytes::copy_from_slice(&image)),
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+        ]));
+        for (request, length, mime) in [
+            (broken, None, "image/png"),
+            (
+                Body::from(image.clone()),
+                Some(image.len() + 1),
+                "image/png",
+            ),
+            (
+                Body::from(image.clone()),
+                Some(image.len() - 1),
+                "image/png",
+            ),
+            (Body::from(image.clone()), None, "image/jpeg"),
+        ] {
+            let response = raw(&fixture, id, token, true, mime, request, length).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            fixture.request("GET", &url, None).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            body(fixture.request("GET", &objects_url, None).await).await["items"],
+            json!([])
+        );
+
+        let upload = || {
+            raw(
+                &fixture,
+                id,
+                token,
+                true,
+                "image/png",
+                image.clone(),
+                Some(image.len()),
+            )
+        };
+        let (first, retry) = tokio::join!(upload(), upload());
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(retry.status(), StatusCode::OK);
+        let first = body(first).await;
+        assert_eq!(first, body(retry).await);
+        assert_eq!(first["attachment_id"], attachment_id);
+        let objects = body(fixture.request("GET", &objects_url, None).await).await;
+        let items = objects["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], first["reference_id"]);
+        let reference_url = format!(
+            "{objects_url}/{}/content",
+            first["reference_id"].as_str().unwrap()
+        );
+        let reference = fixture.request("GET", &reference_url, None).await;
+        assert_eq!(reference.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(reference.into_body(), image.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            image
+        );
+        assert_image_frames(
+            fixture.request("GET", &url, None).await,
+            FRAME_BYTES,
+            &image,
+        )
+        .await;
+        let staging = fixture
+            .state
+            .manager
+            .config
+            .data_dir
+            .join("attachment-staging");
+        assert!(std::fs::read_dir(staging).unwrap().next().is_none());
+        fixture.state.manager.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn raw_upload_exceeds_the_retired_runtime_cap_and_preserves_library_quota() {
+    const FRAME_BYTES: usize = 64 * 1024;
+    let fixture = fixture_with_frame(FRAME_BYTES, None).await;
+    let session = body(
+        fixture
+            .request(
+                "POST",
+                "/api/v1/sessions",
+                Some(json!({"project_id":"workspace","operation_id":uuid::Uuid::new_v4().to_string()})),
+            )
+            .await,
+    )
+    .await;
+    let id = session["id"].as_str().unwrap();
+    let image = png_with_text(20 * 1024 * 1024, 0x30d21c2d);
+    let uploaded = raw(
+        &fixture,
+        id,
+        Some(&fixture.token),
+        true,
+        "image/png",
+        image.clone(),
+        Some(image.len()),
+    )
+    .await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let uploaded = body(uploaded).await;
+    let hash = format!("{:x}", Sha256::digest(&image));
+    let attachment_id = format!("sha256:{hash}.png");
+    assert_eq!(uploaded["attachment_id"], attachment_id);
+    assert_eq!(uploaded["bytes"], image.len());
+    let preview_url = format!("/api/v1/sessions/{id}/attachments/{attachment_id}");
+    assert_image_frames(
+        fixture.request("GET", &preview_url, None).await,
+        FRAME_BYTES,
+        &image,
+    )
+    .await;
+
+    let over_quota = png_with_text(32 * 1024 * 1024, 0xd0632d6d);
+    let over_quota = Body::from_stream(
+        futures_util::stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from(over_quota))])
+            .chain(futures_util::stream::poll_fn(|_| {
+                panic!("quota must stop the body before EOF")
+            })),
     );
+    let rejected = raw(
+        &fixture,
+        id,
+        Some(&fixture.token),
+        true,
+        "image/png",
+        over_quota,
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body(rejected).await["error"]["code"],
+        "user_storage_quota_exceeded"
+    );
+    let owner = fixture.owner_of(&fixture.token);
+    let objects = body(
+        fixture
+            .request(
+                "GET",
+                &format!("/api/v1/users/{owner}/library/objects"),
+                None,
+            )
+            .await,
+    )
+    .await;
+    let objects = objects["items"].as_array().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0]["id"], uploaded["reference_id"]);
+    assert_eq!(objects[0]["sha256"], hash);
+    assert_eq!(objects[0]["mounted_sessions"], json!([id]));
     fixture.state.manager.close().await.unwrap();
 }

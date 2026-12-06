@@ -17,8 +17,10 @@ use super::{
 };
 use crate::auth::Principal;
 use microcrab_host_protocol::{
-    HostDescriptor, HostFrame, MAX_FRAME_BYTES, WebTransportFeatures, decode_frame, encode_frame,
+    BindingScope, FILE_READ_V1, HostDescriptor, HostFrame, MAX_FRAME_BYTES, NativeControlFeatures,
+    WebTransportFeatures, decode_frame, encode_frame,
 };
+use microcrab_host_remote::NativeFileReadRoute;
 use microcrab_protocol::application::WireError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,8 +87,6 @@ pub(crate) struct Connect {
     pub token: Option<String>,
     #[serde(default)]
     pub directory: Option<String>,
-    #[serde(default)]
-    pub allow_legacy_binding: bool,
     /// An automatic resume observes a vacant route, never replaces a live one.
     #[serde(default)]
     pub only_if_unattached: bool,
@@ -238,13 +238,14 @@ struct AcceptedHello {
     glob_ignore: bool,
     glob_paths: bool,
     web_transport: Option<bindings::WebTransportProof>,
+    file_read_scope: Option<BindingScope>,
 }
 fn accept_hello(
-    (hello, acknowledgment): (HostFrame, WebTransportFeatures),
+    (hello, acknowledgment): (HostFrame, NativeControlFeatures),
     pin: Option<&microcrab_storage::execution::ProjectBinding>,
     inspected: &HostDescriptor,
     handshake: &HostFrame,
-    offer: WebTransportFeatures,
+    offer: NativeControlFeatures,
 ) -> Result<AcceptedHello, WireError> {
     if let HostFrame::HandshakeRejected { error } = hello {
         return Err(preflight::rejection(
@@ -263,8 +264,16 @@ fn accept_hello(
     preflight::validate_hello(&descriptor, pin, inspected)?;
     let web_transport = preflight::web_transport_proof(
         handshake,
-        offer,
-        acknowledgment,
+        offer.web_transport,
+        acknowledgment.web_transport,
+        inspected,
+        &descriptor,
+        &credential,
+    );
+    let file_read_scope = preflight::file_read_scope(
+        handshake,
+        offer.file_read_version,
+        acknowledgment.file_read_version,
         inspected,
         &descriptor,
         &credential,
@@ -277,6 +286,7 @@ fn accept_hello(
         glob_ignore: false,
         glob_paths: false,
         web_transport,
+        file_read_scope,
     })
 }
 async fn retire_connection(connection: &mut Connection) {
@@ -345,7 +355,9 @@ fn spawn_relay_worker(
     diagnostics: Correlation,
 ) -> tokio::task::JoinHandle<()> {
     let parent = tracing::Span::current();
+    let stop_guard = stop.clone().drop_guard();
     tokio::spawn(async move {
+        let _stop_guard = stop_guard;
         let writer = async {
             while let Some(frame) = outgoing.recv().await {
                 let bytes = match encode_frame(&frame) {
@@ -371,7 +383,7 @@ fn spawn_relay_worker(
             while let Some(bytes) = inbound_bytes.recv().await {
                 let frame = decode_frame(&bytes)
                     .map_err(|_| "Host relay frame does not match the protocol schema")?;
-                if !bindings::is_reply(&frame) {
+                if !bindings::is_native_reply(&frame) {
                     return carrier_stop(
                         "Host relay sent a controller request instead of a response",
                     );
@@ -413,7 +425,7 @@ fn spawn_relay_worker(
         };
         let (stop_reason, reason) = tokio::select! {
             biased;
-            _ = stop.cancelled() => (StopReason::StopCancelled, Some("Native Host connection was explicitly disconnected or replaced")),
+            _ = stop.cancelled() => (StopReason::StopCancelled, Some("Native Host carrier was stopped")),
             result = writer => (StopReason::WriterErr, result.err()),
             result = reader => {
                 let reason = result.err();
@@ -426,6 +438,7 @@ fn spawn_relay_worker(
             },
             _ = health => (StopReason::HealthUnhealthy, None),
         };
+        stop.cancel();
         diagnostics.stopped(stop_reason, reason.unwrap_or("Host route is no longer healthy"));
         clear_relay(&relay, relay_id);
         if let Some(manager) = weak.upgrade() {
@@ -467,12 +480,10 @@ impl Manager {
         if !params.only_if_unattached {
             return Ok(());
         }
-        if params.token.as_ref().is_some_and(|token| !token.is_empty())
-            || params.allow_legacy_binding
-        {
+        if params.token.as_ref().is_some_and(|token| !token.is_empty()) {
             return Err(WireError::new(
                 "invalid_request",
-                "Automatic Host resume cannot pair or authorize compatibility binding",
+                "Automatic Host resume cannot pair",
             ));
         }
         if self.embedded
@@ -569,7 +580,7 @@ impl Manager {
             return Ok(existing);
         }
         preflight::guard(&mut handshake, &descriptor)?;
-        let offer = preflight::web_transport_offer(&handshake);
+        let offer = preflight::native_control_offer(&handshake);
         let (link, hello) = grpc::dial(channel, &origin, &handshake, offer).await?;
         let mut accepted = accept_hello(hello, pin.as_ref(), &descriptor, &handshake, offer)?;
         accepted.private_files = link.private_files();
@@ -667,7 +678,7 @@ impl Manager {
             &outbound_bytes,
             &mut inbound_bytes,
             &inspect,
-            WebTransportFeatures::default(),
+            NativeControlFeatures::default(),
         )
         .await?;
         let descriptor = preflight::accept(reply, &request_id, pin.as_ref(), &handshake)?;
@@ -682,7 +693,7 @@ impl Manager {
             return Ok(existing);
         }
         preflight::guard(&mut handshake, &descriptor)?;
-        let offer = preflight::web_transport_offer(&handshake);
+        let offer = preflight::native_control_offer(&handshake);
         let hello =
             preflight::relay_exchange(&outbound_bytes, &mut inbound_bytes, &handshake, offer)
                 .await?;
@@ -891,6 +902,15 @@ impl Manager {
         socket_id: String,
         mode: ProjectCarrierMode,
     ) -> Result<Value, WireError> {
+        let file_read = accepted.file_read_scope.map(|scope| {
+            (
+                scope,
+                NativeFileReadRoute {
+                    version: FILE_READ_V1,
+                    carrier_stop: stop.clone(),
+                },
+            )
+        });
         connection.stop = Some(stop);
         connection.worker = Some(worker);
         connection.detach = Some((outbound.clone(), accepted.lease_generation.clone()));
@@ -902,7 +922,6 @@ impl Manager {
                     project_id: params.project_id,
                     descriptor: accepted.descriptor.clone(),
                     lease_generation: accepted.lease_generation,
-                    allow_legacy_binding: params.allow_legacy_binding,
                 },
                 outbound,
                 generation,
@@ -912,6 +931,7 @@ impl Manager {
                     glob_ignore: accepted.glob_ignore,
                     glob_paths: accepted.glob_paths,
                     web_transport: accepted.web_transport,
+                    file_read,
                 },
             )
             .await;
@@ -1051,7 +1071,6 @@ impl Manager {
                         url,
                         token: None,
                         directory,
-                        allow_legacy_binding: false,
                         only_if_unattached: false,
                     },
                     &mut connection,

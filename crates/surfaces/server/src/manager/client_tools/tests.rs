@@ -85,6 +85,7 @@ impl TextTool {
 fn definition(reclaimable: bool) -> ClientToolDefinition {
     ClientToolDefinition {
         definition: ToolDefinition {
+            attachment_types: Vec::new(),
             name: "browser_action".into(),
             description: "Client supplied".into(),
             parameters: json!({"type":"object"}),
@@ -1144,4 +1145,210 @@ async fn typed_final_preserves_failure_and_content_without_semantic_json_parsing
         }
         _ => panic!("expected typed final"),
     }
+}
+
+async fn setup_detached_definition(
+    entry: ClientToolDefinition,
+) -> (tempfile::TempDir, Arc<ClientTools>, Arc<TextTool>, String) {
+    let directory = tempfile::tempdir().expect("test temporary directory");
+    let bridge = ClientTools::open(directory.path(), "parent_session")
+        .await
+        .expect("open bridge");
+    bridge
+        .register(vec![entry], 0)
+        .await
+        .expect("register catalog");
+    let digest = bridge.snapshot().await.catalog_digest;
+    let tool = match bridge.registrations().await.remove(0) {
+        ToolRegistration::External(tool) => tool,
+        _ => panic!("expected external registration"),
+    };
+    (directory, bridge, Arc::new(TextTool(tool)), digest)
+}
+
+#[tokio::test]
+async fn detached_blocking_interaction_admits_and_settles_on_bind() {
+    let (_directory, bridge, tool, digest) =
+        setup_detached_definition(interaction_definition(60_000)).await;
+    let task = tokio::spawn(async move {
+        tool.execute(json!({}), context("detached_blocking"))
+            .await
+    });
+    let call = pending(&bridge).await;
+    assert_eq!(call.status, CallStatus::Pending);
+    let rebound = bridge
+        .bind(
+            "socket_b",
+            &BindRequest {
+                client_id: "client_b".into(),
+                catalog_digest: digest,
+            },
+        )
+        .await
+        .expect("bind later");
+    assert_eq!(rebound.pending.len(), 1);
+    assert_eq!(rebound.pending[0].invocation_id, call.invocation_id);
+    bridge
+        .result(
+            "socket_b",
+            &ResultRequest {
+                lease_id: rebound.lease_id.expect("lease"),
+                invocation_id: call.invocation_id,
+                result: Some(json!("detached answer")),
+                error: None,
+            },
+        )
+        .await
+        .expect("settle on reattach");
+    assert_eq!(task.await.unwrap().unwrap(), "detached answer");
+}
+
+#[tokio::test]
+async fn detached_deferred_interaction_admits_as_buffered_and_settles_on_bind() {
+    let (_directory, bridge, tool, digest) =
+        setup_detached_definition(interaction_definition(60_000)).await;
+    let output = tool
+        .execute_output(
+            json!({"presentation": {"mode": "deferred"}}),
+            context("detached_deferred"),
+        )
+        .await
+        .expect("admit deferred while detached");
+    let buffered = match output {
+        microcrab_session::runtime::tool::ToolOutput::Buffered(output) => output,
+        _ => panic!("expected buffered output for deferred interaction"),
+    };
+    let mut rev = buffered.snapshot(65_536).expect("initial buffered snapshot").revision;
+    let call = pending(&bridge).await;
+    assert_eq!(call.status, CallStatus::Pending);
+    assert!(!bridge.with_execution_idle(|idle| idle).await);
+    let rebound = bridge
+        .bind(
+            "socket_b",
+            &BindRequest {
+                client_id: "client_b".into(),
+                catalog_digest: digest,
+            },
+        )
+        .await
+        .expect("bind later");
+    assert_eq!(rebound.pending.len(), 1);
+    assert_eq!(rebound.pending[0].invocation_id, call.invocation_id);
+    bridge
+        .result(
+            "socket_b",
+            &ResultRequest {
+                lease_id: rebound.lease_id.expect("lease"),
+                invocation_id: call.invocation_id,
+                result: Some(json!({"answer": "deferred ok"})),
+                error: None,
+            },
+        )
+        .await
+        .expect("settle deferred on reattach");
+    let cancel = CancellationToken::new();
+    rev = buffered
+        .wait_for_change(rev, cancel)
+        .await
+        .expect("buffered change");
+    let page = buffered.snapshot(65_536).expect("settled snapshot");
+    assert!(page.revision >= rev);
+    assert!(page.closed);
+    let content: String = page.chunks.into_iter().map(|chunk| chunk.content).collect();
+    assert_eq!(content, "{\"answer\":\"deferred ok\"}");
+    drop(buffered);
+    assert!(bridge.with_execution_idle(|idle| idle).await);
+}
+
+#[tokio::test]
+async fn detached_blocking_interaction_pauses_after_deadline_then_recovers_on_bind() {
+    // Case 1: prepare(None) preserves Paused and accepts late answer
+    let (_directory, bridge, tool, digest) =
+        setup_detached_definition(interaction_definition(10)).await;
+    let task = tokio::spawn(async move {
+        tool.execute(json!({}), context("detached_paused_none"))
+            .await
+    });
+    let call = paused(&bridge).await;
+    assert!(!task.is_finished());
+    let rebound = bridge
+        .bind(
+            "socket_b",
+            &BindRequest {
+                client_id: "client_b".into(),
+                catalog_digest: digest,
+            },
+        )
+        .await
+        .expect("bind paused");
+    assert_eq!(rebound.pending.len(), 1);
+    assert_eq!(rebound.pending[0].status, CallStatus::Paused);
+    let prepared = bridge
+        .prepare("socket_b", &prepare_request(&rebound, &call, None))
+        .await
+        .expect("prepare(None)");
+    assert_eq!(prepared.status, CallStatus::Paused);
+    bridge
+        .result(
+            "socket_b",
+            &ResultRequest {
+                lease_id: rebound.lease_id.expect("lease"),
+                invocation_id: call.invocation_id,
+                result: Some(json!("late recovered")),
+                error: None,
+            },
+        )
+        .await
+        .expect("late result");
+    assert_eq!(task.await.unwrap().unwrap(), "late recovered");
+
+    // Case 2: prepare(Some(fallback)) completes immediately after deadline
+    let (_directory, bridge, tool, digest) =
+        setup_detached_definition(interaction_definition(10)).await;
+    let task = tokio::spawn(async move {
+        tool.execute(json!({}), context("detached_paused_fallback"))
+            .await
+    });
+    let call = paused(&bridge).await;
+    let rebound = bridge
+        .bind(
+            "socket_b",
+            &BindRequest {
+                client_id: "client_b".into(),
+                catalog_digest: digest,
+            },
+        )
+        .await
+        .expect("bind paused fallback");
+    let prepared = bridge
+        .prepare(
+            "socket_b",
+            &prepare_request(&rebound, &call, Some(json!({"fallback": true}))),
+        )
+        .await
+        .expect("prepare(Some(fallback))");
+    assert_eq!(prepared.status, CallStatus::Completed);
+    assert_eq!(task.await.unwrap().unwrap(), "{\"fallback\":true}");
+}
+
+#[tokio::test]
+async fn detached_non_interaction_and_non_reclaimable_still_fail() {
+    let (_directory, bridge, non_interaction, _) = setup_detached_definition(definition(true)).await;
+    let error = non_interaction
+        .execute(json!({}), context("non_interaction"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("client tool executor unavailable"));
+    assert!(bridge.snapshot().await.pending.is_empty());
+
+    let mut non_reclaimable_def = interaction_definition(60_000);
+    non_reclaimable_def.reclaimable = false;
+    let (_directory, bridge, non_reclaimable, _) =
+        setup_detached_definition(non_reclaimable_def).await;
+    let error = non_reclaimable
+        .execute(json!({}), context("non_reclaimable"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("client tool executor unavailable"));
+    assert!(bridge.snapshot().await.pending.is_empty());
 }

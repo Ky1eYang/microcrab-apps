@@ -21,6 +21,7 @@ fn frozen_prompt_never_uses_pending_or_other_epoch_catalogs_as_current_evidence(
         .unwrap();
     let selected = selection(context.epoch);
     let declared = ToolDefinition {
+        attachment_types: Vec::new(),
         name: "declared".into(),
         description: "no executable policy implied".into(),
         parameters: json!({"type":"object","required":["example"]}),

@@ -71,7 +71,7 @@ impl microcrab_session::Client for Admission {
             .upgrade();
         if let (Some(input), Some(managed), Some(manager)) =
             (input, managed, self.manager.upgrade())
-            && managed.auto_naming.load(Ordering::Acquire)
+            && managed.naming.auto.load(Ordering::Acquire)
         {
             start_admitted(
                 managed,
@@ -167,7 +167,7 @@ impl microcrab_session::Client for Admission {
             // Observe the live mode before sending the next provider request.
             // Serialize with manual replies and asynchronous snapshot publication.
             let _record = managed.record.lock().await;
-            if !managed.closing.load(Ordering::Acquire) {
+            if !managed.flags.closing.load(Ordering::Acquire) {
                 let state = managed.session.state();
                 managed.hub.applied_mode(state.selected_mode.as_deref());
             }
@@ -188,8 +188,8 @@ pub(super) struct Task {
 }
 
 pub(super) async fn stop(managed: &Managed) -> Result<(), tokio::task::JoinError> {
-    managed.naming_token.cancel();
-    let mut slot = managed.naming.lock().await;
+    managed.naming.token.cancel();
+    let mut slot = managed.naming.task.lock().await;
     if let Some(task) = slot.take() {
         task.cancellation.cancel();
         task.worker.await?;
@@ -285,14 +285,14 @@ pub(super) async fn start_admitted(
     if !input.parts.iter().any(|part| matches!(part, microcrab_protocol::InputPart::Text { text } if !text.trim().is_empty())) {
         return;
     }
-    let mut slot = managed.naming.lock().await;
+    let mut slot = managed.naming.task.lock().await;
     if slot.is_some()
-        || managed.naming_token.is_cancelled()
-        || managed.closing.load(std::sync::atomic::Ordering::Acquire)
+        || managed.naming.token.is_cancelled()
+        || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
     {
         return;
     }
-    let cancellation = managed.naming_token.child_token();
+    let cancellation = managed.naming.token.child_token();
     let token = cancellation.clone();
     let owner = managed.clone();
     #[cfg(test)]
@@ -322,7 +322,7 @@ pub(super) async fn start_admitted(
 
 #[cfg(test)]
 pub(super) async fn finish(managed: &Managed) {
-    let task = managed.naming.lock().await.take().unwrap();
+    let task = managed.naming.task.lock().await.take().unwrap();
     task.worker.await.unwrap();
 }
 
@@ -330,6 +330,7 @@ pub(super) async fn finish(managed: &Managed) {
 pub(super) async fn wait_for_title(managed: &Managed) {
     let waiting = managed
         .naming
+        .task
         .lock()
         .await
         .as_ref()
@@ -361,7 +362,7 @@ impl AutoNamingStore for Store {
         };
         if self
             .managed
-            .closing
+            .flags.closing
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(false);
@@ -429,7 +430,7 @@ impl AutoNamingStore for Store {
                     _ = cancellation.cancelled() => return Err(Error::Cancelled),
                     gate = managed.commands.lock() => gate,
                 };
-                if managed.closing.load(std::sync::atomic::Ordering::Acquire) {
+                if managed.flags.closing.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::Closed);
                 }
                 let mut record = managed.record.lock().await;
@@ -476,7 +477,7 @@ pub(super) async fn run(
     input: SessionInput,
     instance: String,
 ) {
-    let cancellation = managed.naming_token.child_token();
+    let cancellation = managed.naming.token.child_token();
     run_cancellable(
         managed,
         directory,

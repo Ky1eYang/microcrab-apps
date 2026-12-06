@@ -2,8 +2,9 @@
 //! descriptor witness, and a probe never authorizes execution.
 use super::*;
 use microcrab_host_protocol::{
-    BindingScope, ErrorCode, InspectRequest, decode_frame_with_web_transport_features,
-    encode_frame_with_web_transport_features,
+    BindingScope, ErrorCode, FILE_READ_V1, InspectRequest,
+    decode_frame_with_native_control_features, encode_frame_with_native_control_features,
+    file_read_v1_negotiated,
 };
 use microcrab_storage::execution::ProjectBinding;
 
@@ -182,10 +183,59 @@ fn authenticated_project_scope(handshake: &HostFrame) -> Option<&BindingScope> {
     (!authentication.is_empty() && scope.is_project() && scope.valid()).then_some(scope)
 }
 
-pub(super) fn web_transport_offer(handshake: &HostFrame) -> WebTransportFeatures {
-    authenticated_project_scope(handshake)
-        .map(|_| WebTransportFeatures::V1)
-        .unwrap_or_default()
+pub(super) fn native_control_offer(handshake: &HostFrame) -> NativeControlFeatures {
+    if authenticated_project_scope(handshake).is_none() {
+        return NativeControlFeatures::default();
+    }
+    NativeControlFeatures {
+        web_transport: WebTransportFeatures::V1,
+        file_read_version: Some(FILE_READ_V1),
+    }
+}
+
+/// Call only after validating Hello against the immutable pin and inspected descriptor.
+pub(super) fn file_read_scope(
+    handshake: &HostFrame,
+    offer: Option<u32>,
+    acknowledgment: Option<u32>,
+    inspected: &HostDescriptor,
+    descriptor: &HostDescriptor,
+    credential: &str,
+) -> Option<BindingScope> {
+    let scope = authenticated_project_scope(handshake)?;
+    if !file_read_v1_negotiated(offer, acknowledgment)
+        || descriptor.bridge_instance_id != inspected.bridge_instance_id
+        || credential.is_empty()
+    {
+        return None;
+    }
+    let (host, workspace, digest, root) = match handshake {
+        HostFrame::Pair {
+            expected_host_id,
+            expected_workspace_id,
+            expected_descriptor_digest,
+            expected_workspace_root,
+            ..
+        }
+        | HostFrame::Resume {
+            expected_host_id,
+            expected_workspace_id,
+            expected_descriptor_digest,
+            expected_workspace_root,
+            ..
+        } => (
+            expected_host_id,
+            expected_workspace_id,
+            expected_descriptor_digest,
+            expected_workspace_root,
+        ),
+        _ => return None,
+    };
+    (host.as_ref() == Some(&descriptor.host_id)
+        && workspace.as_ref() == Some(&descriptor.workspace_id)
+        && digest.as_ref() == Some(&descriptor.descriptor_digest)
+        && root.as_ref() == Some(&descriptor.workspace_root))
+    .then(|| scope.clone())
 }
 
 /// Call only after the original authenticated Hello and preflight checks pass.
@@ -215,9 +265,9 @@ pub(super) async fn relay_exchange(
     outbound: &mpsc::Sender<Vec<u8>>,
     inbound: &mut mpsc::Receiver<Vec<u8>>,
     frame: &HostFrame,
-    offer: WebTransportFeatures,
-) -> Result<(HostFrame, WebTransportFeatures), WireError> {
-    let bytes = encode_frame_with_web_transport_features(frame, offer)
+    offer: NativeControlFeatures,
+) -> Result<(HostFrame, NativeControlFeatures), WireError> {
+    let bytes = encode_frame_with_native_control_features(frame, offer)
         .map_err(|_| failure("Cannot encode Host handshake"))?;
     let exchange = async {
         outbound
@@ -228,7 +278,7 @@ pub(super) async fn relay_exchange(
             .recv()
             .await
             .ok_or_else(|| failure("Host relay closed during handshake"))?;
-        decode_frame_with_web_transport_features(&bytes)
+        decode_frame_with_native_control_features(&bytes)
             .map_err(|_| failure("Host relay returned an invalid handshake frame"))
     };
     tokio::time::timeout(Duration::from_secs(10), exchange)
@@ -250,7 +300,7 @@ impl Manager {
                 "Authentication expired before Host admission",
             ));
         }
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.shutdown.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         let registered = self.editable_project(&principal.owner, project).await?;
@@ -290,7 +340,6 @@ impl Manager {
                 &principal.owner,
                 project,
                 Some(&registered),
-                params.allow_legacy_binding,
             )
             .await
             .map_err(|mut error| {

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 /// the Session runtime; neither a reader nor Manager retains the writer on close.
 pub(super) struct Store {
     storage: Storage,
+    max_frame_bytes: usize,
     path: PathBuf,
     scope: DialogueReplyScope,
     writer: OnceCell<Box<dyn DialogueReplyStore>>,
@@ -31,6 +32,7 @@ impl Store {
     fn root(config: &Config, owner: &str, id: &str, agent: AgentId) -> Result<Self, Error> {
         Ok(Self {
             storage: config.storage,
+            max_frame_bytes: config.max_frame_bytes,
             path: Self::root_path(config, id),
             scope: DialogueReplyScope::new(owner, id, id, agent)?,
             writer: OnceCell::new(),
@@ -48,17 +50,19 @@ impl Store {
         match self.storage {
             #[cfg(feature = "storage-file")]
             Storage::File => Ok(Box::new(
-                microcrab_storage::dialogue_reply::FileDialogueReplies::open(
+                microcrab_storage::dialogue_reply::FileDialogueReplies::open_with_max_frame_bytes(
                     &self.path,
                     self.scope.clone(),
+                    self.max_frame_bytes,
                 )
                 .await?,
             )),
             #[cfg(feature = "storage-sqlite")]
             Storage::Sqlite => Ok(Box::new(
-                microcrab_storage::dialogue_reply::SqliteDialogueReplies::open(
+                microcrab_storage::dialogue_reply::SqliteDialogueReplies::open_with_max_frame_bytes(
                     &self.path,
                     self.scope.clone(),
+                    self.max_frame_bytes,
                 )
                 .await?,
             )),
@@ -135,10 +139,12 @@ pub(in crate::manager) fn store_factory(
 ) -> impl FnOnce(&AgentId) -> Result<Arc<dyn DialogueReplyStore>, Error> + use<> {
     let (owner, id) = (record.owner.clone(), record.id.clone());
     let storage = config.storage;
+    let max_frame_bytes = config.max_frame_bytes;
     let path = Store::root_path(config, &id);
     move |agent| {
         Ok(Arc::new(Store {
             storage,
+            max_frame_bytes,
             path,
             scope: DialogueReplyScope::new(&owner, &id, &id, agent.clone())?,
             writer: OnceCell::new(),
@@ -179,7 +185,7 @@ fn backend(_: Error) -> WireError {
 impl Manager {
     /// End HTTP reply observers before the server waits on graceful connection drain.
     pub fn stop_external_reply_reads(&self) {
-        self.external_reply_stop.cancel();
+        self.permits.external_reply_stop.cancel();
     }
 
     pub(crate) fn external_reply_reader(
@@ -188,11 +194,11 @@ impl Manager {
         bearer: String,
         dialogue_id: String,
     ) -> Result<ReplyReader, WireError> {
-        if self.external_reply_stop.is_cancelled() {
+        if self.permits.external_reply_stop.is_cancelled() {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         let permit = self
-            .external_reply_admission
+            .permits.external_reply
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireError::new("capacity", "External dialogue read capacity reached"))?;
@@ -208,7 +214,7 @@ impl Manager {
 
 impl ReplyReader {
     pub(crate) fn stop(&self) -> CancellationToken {
-        self.manager.external_reply_stop.clone()
+        self.manager.permits.external_reply_stop.clone()
     }
 
     /// Emits a single observation under the same owner credential fence as revoke,
@@ -222,7 +228,7 @@ impl ReplyReader {
         let id = &self.session_id;
         tokio::select! {
             biased;
-            _ = manager.external_reply_stop.cancelled() => Err(WireError::new("closed", "Server is shutting down")),
+            _ = manager.permits.external_reply_stop.cancelled() => Err(WireError::new("closed", "Server is shutting down")),
             result = async {
                 if !crate::config::valid_id(id) {
                     return Err(denied());

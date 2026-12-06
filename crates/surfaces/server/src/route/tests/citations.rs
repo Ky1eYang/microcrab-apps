@@ -157,7 +157,7 @@ async fn citations_route_authenticates_delivers_safe_headers_and_rejects_revoked
             .status(),
         StatusCode::NO_CONTENT
     );
-    let rejected = http::check_completion_auth(&fixture.state.auth, &principal, false).unwrap_err();
+    let rejected = super::super::guard::check_completion_auth(&fixture.state.auth, &principal, false).unwrap_err();
     assert_eq!(body(rejected).await["error"]["code"], "unauthenticated");
     assert_eq!(
         fixture

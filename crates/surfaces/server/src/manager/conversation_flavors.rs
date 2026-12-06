@@ -193,27 +193,16 @@ impl Flavors {
         Ok(())
     }
 }
-fn redirected(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
 fn directory(path: &Path) -> Result<(), Error> {
     let meta = std::fs::symlink_metadata(path)?;
-    if redirected(&meta) || !meta.is_dir() {
+    if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Err(Error::config("invalid conversation identity directory"));
     }
     Ok(())
 }
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     let meta = std::fs::symlink_metadata(path)?;
-    if redirected(&meta) || !meta.is_file() {
+    if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(Error::config("invalid conversation identity file"));
     }
     let mut bytes = vec![];

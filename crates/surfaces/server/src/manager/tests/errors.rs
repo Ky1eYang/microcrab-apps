@@ -43,12 +43,9 @@ fn io_publication_retains_typed_causes_without_private_error_text() {
 
 #[test]
 fn authored_protocol_cause_survives_transport_session_and_wire() {
-    let transport = microcrab_transport::validate_request_rewrite(
-        "private malformed authored body",
-        "{}",
-        4096,
-    )
-    .unwrap_err();
+    let transport =
+        microcrab_transport::validate_request_rewrite("private malformed authored body", "{}")
+            .unwrap_err();
     assert!(matches!(
         &transport,
         microcrab_transport::Error::Protocol(_)

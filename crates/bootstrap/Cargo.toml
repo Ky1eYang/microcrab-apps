@@ -5,11 +5,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["session"]
+session = ["dep:microcrab-agent-types", "dep:microcrab-host-api", "dep:microcrab-session", "dep:sha2"]
+logging = ["dep:tracing-subscriber"]
+
 [dependencies]
-microcrab-agent-types.workspace = true
-microcrab-host-api.workspace = true
-microcrab-session.workspace = true
-sha2 = "0.10.9"
+microcrab-agent-types = { workspace = true, optional = true }
+microcrab-host-api = { workspace = true, optional = true }
+microcrab-session = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

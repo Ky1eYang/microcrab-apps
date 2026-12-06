@@ -310,6 +310,8 @@ async fn queued_attachment_revalidates_after_delete_or_archive() {
         let (manager, id, managed) = attachment_fixture().await;
         let principal = Principal::for_test("owner");
         let permit = manager.authorize_attachment(&principal, &id).await.unwrap();
+        let mut stage = manager.stage_attachment().await.unwrap();
+        stage.write_frame(&attachment_png()).await.unwrap();
         let revision = managed.record.lock().await.revision;
         let gate = manager.journal_open_gate(&id);
         let fence = gate.clone().lock_owned().await;
@@ -329,8 +331,14 @@ async fn queued_attachment_revalidates_after_delete_or_archive() {
             _ = std::future::ready(()) => {}
         }
         let waiting_owners = Arc::strong_count(&gate);
-        let upload =
-            manager.upload_attachment(&principal, &id, "image/png", attachment_png(), permit);
+        let upload = manager.upload_attachment(
+            &principal,
+            &id,
+            "image/png",
+            stage,
+            permit,
+            || true,
+        );
         tokio::pin!(upload);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -379,18 +387,27 @@ async fn disconnected_attachment_waiter_keeps_storage_lifecycle_fence() {
     let (manager, id, managed) = attachment_fixture().await;
     let principal = Principal::for_test("owner");
     let permit = manager.authorize_attachment(&principal, &id).await.unwrap();
+    let mut stage = manager.stage_attachment().await.unwrap();
+    stage.write_frame(&attachment_png()).await.unwrap();
     // Manager::active leaves its completed tracked activation in the JoinSet.
     // Retire it before observing this upload's admission; a nonempty set alone
     // otherwise mistakes the fixture's old owner for the new storage effect.
     {
-        let mut tasks = manager.tasks.lock().unwrap();
+        let mut tasks = manager.shutdown.tasks.lock().unwrap();
         while let Some(result) = tasks.try_join_next() {
             result.unwrap();
         }
         assert!(tasks.is_empty(), "fixture activation must be settled");
     }
     let gate = manager.journal_open_gate(&id);
-    let upload = manager.upload_attachment(&principal, &id, "image/png", attachment_png(), permit);
+    let upload = manager.upload_attachment(
+        &principal,
+        &id,
+        "image/png",
+        stage,
+        permit,
+        || true,
+    );
     let mut upload = Box::pin(upload);
     // On this current-thread runtime, observe tracked ownership in the same poll
     // that installs it, before the spawned filesystem effect can run.
@@ -400,7 +417,7 @@ async fn disconnected_attachment_waiter_keeps_storage_lifecycle_fence() {
             if let Poll::Ready(result) = upload.as_mut().poll(cx) {
                 panic!("upload finished before tracked storage admission: {result:?}");
             }
-            if !manager.tasks.lock().unwrap().is_empty() {
+            if !manager.shutdown.tasks.lock().unwrap().is_empty() {
                 Poll::Ready(())
             } else {
                 cx.waker().wake_by_ref();
@@ -658,7 +675,12 @@ async fn cleanup_failure_snapshot_survives_later_successful_reconciliation() {
     assert!(tree.exists());
 
     host.unresolved.store(false, Ordering::Release);
-    assert!(manager.close_managed_owned(&managed, true).await.is_ok());
+    let principal = crate::auth::Principal::for_test("owner");
+    let close = |revision| command("session.close", Some(id), serde_json::json!({"expected_revision":revision}));
+    let stale = commands::execute(&manager, &principal, &close(record.revision + 1)).await.unwrap_err();
+    assert_eq!(stale.code, "revision_conflict");
+    let closed = commands::execute(&manager, &principal, &close(record.revision)).await.unwrap();
+    assert_eq!(closed["closed"], true);
     assert!(
         managed
             .cleanup
@@ -827,7 +849,7 @@ async fn delete_with_failed_final_snapshot(retry_cleanup: bool) {
     let managed = manager.active(record.clone(), true).await.unwrap();
     // Replace only the test runtime's persistence port. Drain its observation
     // owners first, so no background strong reference or old writer is abandoned.
-    managed.close_token.cancel();
+    managed.flags.close_token.cancel();
     if let Some(task) = managed.tool_task_events.lock().await.take() {
         task.await.unwrap();
     }
@@ -837,7 +859,7 @@ async fn delete_with_failed_final_snapshot(retry_cleanup: bool) {
     managed.session.close().await.unwrap();
     let slot = manager.registry.lock().unwrap().get(id).unwrap().clone();
     drop(slot.active.lock().await.take());
-    while let Some(result) = manager.tasks.lock().unwrap().try_join_next() {
+    while let Some(result) = manager.shutdown.tasks.lock().unwrap().try_join_next() {
         result.unwrap();
     }
     let mut managed = Arc::try_unwrap(managed).unwrap_or_else(|_| panic!("fixture owners drained"));

@@ -261,6 +261,7 @@ struct RemovedEnvironmentTool;
 impl microcrab_session::runtime::tool::Tool for RemovedEnvironmentTool {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "environment_fixture".into(),
             description: "environment fixture".into(),
             parameters: json!({"type":"object"}),

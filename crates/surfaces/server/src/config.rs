@@ -4,6 +4,7 @@
 use crate::auth::AuthConfig;
 mod jsonc;
 mod provider;
+pub(crate) mod relay;
 pub(crate) mod settings;
 
 /// Static startup diagnostics: never retain parser text, paths or secret values.
@@ -58,25 +59,70 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests;
-use microcrab_transport::{AuthMode, OpenAiCompatibleConfig, Protocol, TransportConfig};
+use microcrab_transport::{AuthMode, Protocol, TransportConfig};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG_PATH: &str = ".microcrab/config.jsonc";
-pub const LEGACY_CONFIG_PATH: &str = ".microcrab/config.json";
 pub const DEFAULT_AGENT_PATH: &str = ".microcrab/agents/coding.wasm";
-pub const DEFAULT_AGENT_WASM_FUEL: u64 = 10_000_000;
-pub const MAX_SAFE_AGENT_WASM_FUEL: u64 = (1u64 << 53) - 1;
+pub(crate) const MIN_FRAME_BYTES: usize = 1024;
+
+fn default_max_frame_bytes() -> usize {
+    microcrab_protocol::application::MAX_FRAME_BYTES
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonalLibraryConfig {
+    pub max_user_bytes: u64,
+    pub max_user_entries: u64,
+    pub max_object_bytes: usize,
+}
+impl Default for PersonalLibraryConfig {
+    fn default() -> Self {
+        Self {
+            max_user_bytes: microcrab_storage::library::DEFAULT_MAX_USER_BYTES,
+            max_user_entries: microcrab_storage::library::DEFAULT_MAX_USER_ENTRIES,
+            max_object_bytes: microcrab_storage::library::DEFAULT_MAX_OBJECT_BYTES,
+        }
+    }
+}
+impl PersonalLibraryConfig {
+    pub(crate) fn limits(self) -> microcrab_storage::library::LibraryLimits {
+        microcrab_storage::library::LibraryLimits {
+            max_user_bytes: self.max_user_bytes,
+            max_user_entries: self.max_user_entries,
+            max_object_bytes: self.max_object_bytes,
+        }
+    }
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_user_bytes == 0
+            || self.max_user_entries == 0
+            || self.max_object_bytes == 0
+            || (self.max_object_bytes as u64) > self.max_user_bytes
+        {
+            return Err(ConfigError::new("personal_library", "invalid_quota"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "listen")]
     pub listen: String,
+    /// Maximum encoded bytes in one application WebSocket frame.
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: usize,
     #[serde(default = "data_dir")]
     pub data_dir: PathBuf,
     #[serde(default)]
     pub storage: Storage,
+    #[serde(default)]
+    pub personal_library: PersonalLibraryConfig,
+    #[serde(default)]
+    pub relay: relay::RelayConfig,
     #[serde(default = "frontend_dir")]
     pub frontend_dir: PathBuf,
     pub auth: AuthConfig,
@@ -97,16 +143,12 @@ pub struct Config {
     pub model_metadata: ModelMetadataSettings,
     #[serde(default)]
     pub session_defaults: settings::SettingsOverrides,
-    /// Administrator maximums for Session limits. Omitted fields keep hard limits.
-    #[serde(default = "settings::hard_limits")]
+    /// Administrator maximums for exposed Session limits. An omitted object uses the hard ceilings.
+    #[serde(
+        default = "settings::hard_limits",
+        deserialize_with = "settings::deserialize_limit_ceilings"
+    )]
     pub limit_ceilings: microcrab_session::Limits,
-    /// Server default fuel budget applied to Agent WASM component loads.
-    #[serde(default = "default_agent_wasm_fuel")]
-    pub agent_wasm_fuel: u64,
-    /// Optional Server ceiling for Project Agent WASM fuel overrides.
-    /// When omitted, Projects cannot exceed `agent_wasm_fuel`.
-    #[serde(default)]
-    pub agent_wasm_fuel_max: Option<u64>,
     #[serde(default = "max_sessions")]
     pub max_active_sessions: usize,
     #[serde(skip)]
@@ -163,9 +205,6 @@ fn max_sessions() -> usize {
 fn agent_path() -> PathBuf {
     DEFAULT_AGENT_PATH.into()
 }
-fn default_agent_wasm_fuel() -> u64 {
-    DEFAULT_AGENT_WASM_FUEL
-}
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
@@ -191,6 +230,10 @@ pub struct ModelChoice {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_output_token_limit: Option<std::num::NonZeroU32>,
 }
 
 fn deserialize_context_window_tokens<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -215,9 +258,12 @@ pub struct Provider {
     /// Resettable network inactivity window; preparation and user waits are excluded.
     #[serde(default = "timeout")]
     pub timeout_ms: u64,
-    /// Safety ceiling for one provider response; reception warns before it.
-    #[serde(default = "response_budget")]
-    pub max_response_bytes: usize,
+    /// Optional ceiling for one final serialized outbound inference request.
+    #[serde(default)]
+    pub max_request_bytes: Option<u64>,
+    /// Optional validated custom HTTP request headers applied before protocol/auth headers.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     /// Exact configured Google route/model API capability; never inferred by discovery.
     #[serde(default)]
     pub google_function_response_media: bool,
@@ -227,10 +273,6 @@ fn provider_protocol() -> Protocol {
 }
 fn timeout() -> u64 {
     60_000
-}
-fn response_budget() -> usize {
-    // Safety ceiling, not a reception budget: ordinary large responses are accepted.
-    1024 * 1024 * 1024
 }
 impl Provider {
     pub(crate) fn validate_media_capability(&self) -> Result<(), ConfigError> {
@@ -251,17 +293,8 @@ impl Provider {
             model: self.model.clone(),
             api_key: self.api_key.clone(),
             timeout_ms: self.timeout_ms,
-            max_response_bytes: self.max_response_bytes,
-        }
-    }
-
-    pub fn client_config(&self) -> OpenAiCompatibleConfig {
-        OpenAiCompatibleConfig {
-            endpoint: self.endpoint.clone(),
-            model: self.model.clone(),
-            api_key: self.api_key.clone(),
-            timeout_ms: self.timeout_ms,
-            max_response_bytes: self.max_response_bytes,
+            max_request_bytes: self.max_request_bytes,
+            headers: self.headers.clone(),
         }
     }
 }
@@ -279,42 +312,13 @@ pub struct Agent {
     pub restore_only: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct ResolvedProviderSelection {
     pub provider: Provider,
     pub options: microcrab_transport::OpenAiCompatibleRequestOptions,
 }
 
 impl Config {
-    pub(crate) fn validate_agent_wasm_fuel(&self) -> Result<(), ConfigError> {
-        if self.agent_wasm_fuel == 0 || self.agent_wasm_fuel > MAX_SAFE_AGENT_WASM_FUEL {
-            return Err(ConfigError::new("configuration", "invalid_agent_wasm_fuel"));
-        }
-        let max = self.effective_agent_wasm_fuel_max();
-        if max == 0 || max > MAX_SAFE_AGENT_WASM_FUEL {
-            return Err(ConfigError::new(
-                "configuration",
-                "invalid_agent_wasm_fuel_max",
-            ));
-        }
-        if self.agent_wasm_fuel > max {
-            return Err(ConfigError::new(
-                "configuration",
-                "agent_wasm_fuel_exceeds_max",
-            ));
-        }
-        if self.session_defaults.agent_wasm_fuel.is_some() {
-            return Err(ConfigError::new(
-                "configuration",
-                "session_defaults_agent_wasm_fuel_unsupported",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn effective_agent_wasm_fuel_max(&self) -> u64 {
-        self.agent_wasm_fuel_max.unwrap_or(self.agent_wasm_fuel)
-    }
-
     pub(crate) fn configured_agents(&self) -> impl Iterator<Item = &Agent> {
         self.agent.iter().chain(&self.agents)
     }
@@ -344,6 +348,16 @@ impl Config {
             })
             .unwrap_or_else(|| vec![("configured".into(), self.provider.clone())])
     }
+    pub(crate) fn shared_provider_route(&self, provider_id: &str, model: &str) -> Option<Provider> {
+        if let Some(catalog) = &self.provider_catalog {
+            return catalog
+                .routes
+                .get(&(provider_id.to_owned(), model.to_owned()))
+                .cloned()
+                .or_else(|| catalog.providers.get(provider_id).cloned());
+        }
+        (provider_id == "configured").then(|| self.provider.clone())
+    }
     pub(crate) fn discover_provider(
         provider: Provider,
         id: &str,
@@ -362,19 +376,18 @@ impl Config {
             .as_ref()
             .map(|catalog| catalog.models.clone())
             .unwrap_or_else(|| {
+                let metadata = self.available_models.iter().find(|choice| {
+                    choice.provider_id == "configured" && choice.id == self.provider.model
+                });
                 vec![ModelChoice {
                     id: self.provider.model.clone(),
                     name: self.provider.model.clone(),
                     provider_id: "configured".into(),
                     protocol: self.provider.protocol,
                     variants: vec!["default".into()],
-                    context_window_tokens: self
-                        .available_models
-                        .iter()
-                        .find(|choice| {
-                            choice.provider_id == "configured" && choice.id == self.provider.model
-                        })
-                        .and_then(|choice| choice.context_window_tokens),
+                    context_window_tokens: metadata.and_then(|choice| choice.context_window_tokens),
+                    max_output_tokens: metadata.and_then(|choice| choice.max_output_tokens),
+                    provider_output_token_limit: None,
                 }]
             })
     }
@@ -422,22 +435,15 @@ impl Config {
         Ok(ResolvedProviderSelection { provider, options })
     }
 
-    /// Prefer JSONC; only an absent default permits legacy JSON discovery.
-    /// Explicit --config paths never fall back, and malformed files fail closed.
+    /// Read `.microcrab/config.jsonc` relative to the startup directory.
+    /// Malformed files fail closed.
     pub fn read_default() -> Result<Self, Box<dyn std::error::Error>> {
         let startup = std::env::current_dir()
             .map_err(|error| ConfigError::io_source("configuration", &error))?;
         Self::read_default_at(&startup)
     }
     fn read_default_at(startup: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let preferred = startup.join(DEFAULT_CONFIG_PATH);
-        let path = match std::fs::symlink_metadata(&preferred) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                startup.join(LEGACY_CONFIG_PATH)
-            }
-            _ => preferred,
-        };
-        Self::read_at(&path, startup)
+        Self::read_at(&startup.join(DEFAULT_CONFIG_PATH), startup)
     }
     pub fn read(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let startup = std::env::current_dir()
@@ -450,7 +456,22 @@ impl Config {
             .map_err(|error| ConfigError::io_source("configuration", &error))?;
         let text = provider::read_private(&path, "configuration")?;
         let mut value = jsonc::parse(&text)?;
-        let catalog = provider::resolve(&mut value, startup)?;
+        if let Some(single) = value.get_mut("provider") {
+            provider::discard_retired_options(single);
+        }
+        if let Some(relay) = value.get_mut("relay") {
+            relay::discard_retired_options(relay);
+        }
+        if let Some(limits) = value.get_mut("limit_ceilings") {
+            settings::discard_retired_limits(limits);
+        }
+        if let Some(limits) = value
+            .get_mut("session_defaults")
+            .and_then(|defaults| defaults.get_mut("limits"))
+        {
+            settings::discard_retired_limits(limits);
+        }
+        let catalog = provider::resolve(&mut value)?;
         let mut config: Self = serde_json::from_value(value).map_err(|error| {
             ConfigError::with_cause(
                 "configuration",
@@ -459,8 +480,7 @@ impl Config {
             )
         })?;
         config.private_paths.push(path);
-        if let Some((path, catalog)) = catalog {
-            config.private_paths.push(path);
+        if let Some(catalog) = catalog {
             config.provider_catalog = Some(std::sync::Arc::new(catalog));
         }
         config.auth.jwt_secret = resolve_secret(&config.auth.jwt_secret)?;
@@ -561,8 +581,21 @@ impl Config {
         }
         Ok(())
     }
+    pub(crate) fn validate_frame_bytes(&self) -> Result<(), ConfigError> {
+        if self.max_frame_bytes < MIN_FRAME_BYTES {
+            return Err(ConfigError::with_cause(
+                "configuration",
+                "invalid_max_frame_bytes",
+                "max_frame_bytes must be at least 1024",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn resolve(&mut self, startup: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        self.validate_agent_wasm_fuel()?;
+        self.validate_frame_bytes()?;
+        self.personal_library.validate()?;
+        self.relay.validate(self)?;
         self.auto_compaction
             .validate()
             .map_err(|_| ConfigError::new("auto_compaction", "invalid_thresholds"))?;

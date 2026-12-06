@@ -1,6 +1,9 @@
 //! A question grants only its own Markdown image references while its exact
 //! browser executor lease and pending invocation remain live.
-use super::{error::Error, http::check_completion_auth};
+use super::{
+    error::Error,
+    guard::{authenticate_active_request, check_completion_auth},
+};
 use crate::{Application, manager::question_images::Request as ImageRequest};
 use axum::{
     extract::{Path, Query, Request, State},
@@ -16,14 +19,7 @@ pub(super) async fn read(
     query: Result<Query<ImageRequest>, axum::extract::rejection::QueryRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let principal = state
-        .auth
-        .authenticate(request.headers())
-        .map_err(IntoResponse::into_response)?;
-    state
-        .auth
-        .check_active(&principal)
-        .map_err(IntoResponse::into_response)?;
+    let principal = authenticate_active_request(&state, &request)?;
     let Path((root, invocation)) = path.map_err(|_| {
         Error::path("Question image requires valid Session and invocation identities")
             .into_response()

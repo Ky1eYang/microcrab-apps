@@ -102,9 +102,9 @@ pub(super) async fn execute(
         return Ok(value);
     }
     if record.archived
-        || source.closing.load(Ordering::Acquire)
-        || source.faulted.load(Ordering::Acquire)
-        || source.suspended.load(Ordering::Acquire)
+        || source.flags.closing.load(Ordering::Acquire)
+        || source.flags.faulted.load(Ordering::Acquire)
+        || source.flags.suspended.load(Ordering::Acquire)
         || source.hub.operation().is_some()
         || source.session.has_continuation()
         || source
@@ -313,6 +313,11 @@ pub(super) async fn execute(
             super::display::fork::record_fork(manager, owner, source, &id, &context)
                 .await
                 .err();
+        manager
+            .personal_library
+            .copy_session_mounts(owner, source_id, &id)
+            .await
+            .map_err(super::library::library_wire_error)?;
         let managed = manager
             .activate(
                 destination,

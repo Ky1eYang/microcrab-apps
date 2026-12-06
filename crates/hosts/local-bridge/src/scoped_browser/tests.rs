@@ -31,7 +31,7 @@ async fn execute(
     browser: &ScopedBrowser,
     id: &str,
     request: WebTransportRequest,
-) -> std::result::Result<(serde_json::Value, Vec<WireFrame>), Error> {
+) -> std::result::Result<(serde_json::Value, Vec<HostFrame>), Error> {
     let admitted_at = Instant::now();
     browser
         .execute(
@@ -208,7 +208,7 @@ async fn independent_sessions_release_and_transfer_bound() {
     let mut bytes = Vec::new();
     let total = chunks.len();
     for (i, chunk) in chunks.into_iter().enumerate() {
-        let WireFrame::TransferChunk {
+        let HostFrame::TransferChunk {
             transfer_id,
             sequence,
             data,

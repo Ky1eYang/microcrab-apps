@@ -1,6 +1,6 @@
 //! Explicit owner-admitted compaction retry. Durable operation intent fences HTTP
 //! replay; this command sends no main request and never renews Turn allowances.
-use super::{Manager, commands, now, safe, view};
+use super::{Manager, commands, now, safe};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_storage::{OperationRecord, RECORD_VERSION, SessionRecord};
 use serde::Deserialize;
@@ -85,9 +85,9 @@ pub(super) async fn retry(
         return manager.inspect(&record).await;
     }
     if record.archived
-        || managed.closing.load(Ordering::Acquire)
-        || managed.faulted.load(Ordering::Acquire)
-        || managed.suspended.load(Ordering::Acquire)
+        || managed.flags.closing.load(Ordering::Acquire)
+        || managed.flags.faulted.load(Ordering::Acquire)
+        || managed.flags.suspended.load(Ordering::Acquire)
     {
         return Err(WireError::new(
             "closed",
@@ -154,5 +154,5 @@ pub(super) async fn retry(
     drop(receipt_owner);
     let snapshot = manager.refresh(&managed).await.map_err(safe)?;
     result?;
-    view::bound_snapshot(snapshot).map_err(safe)
+    Ok(snapshot)
 }

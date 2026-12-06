@@ -57,13 +57,14 @@ pub(in crate::manager) fn check_retired(tools: &[ToolDefinition]) -> Result<(), 
 
 fn definition() -> ToolDefinition {
     ToolDefinition {
+        attachment_types: Vec::new(),
         name: NAME.into(),
         description: "Append a reply to this Turn's admitted external dialogue. Normal assistant text is not relayed. `is_final` closes only this dialogue's append stream; the Turn owns terminal settlement.".into(),
         parameters: json!({
             "type":"object",
             "properties":{
                 "dialogue_id":{"type":"string","pattern":"^[0-9a-f]{8}$","minLength":8,"maxLength":8},
-                "message":{"type":"string","pattern":"\\S","minLength":1,"maxLength":8192,"description":"Nonblank reply text, at most 8192 UTF-8 bytes."},
+                "message":{"type":"string","pattern":"\\S","minLength":1,"description":"Nonblank reply text."},
                 "is_final":{"type":"boolean","default":false}
             },
             "required":["dialogue_id","message"],
@@ -236,7 +237,7 @@ impl Manager {
         project: &str,
     ) -> Arc<()> {
         let mut markers = self
-            .external_messaging_markers
+            .external_messaging.markers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         markers.retain(|_, marker| marker.strong_count() > 0);
@@ -255,7 +256,7 @@ impl Manager {
         project: &str,
     ) -> Result<(), WireError> {
         if self
-            .external_messaging_markers
+            .external_messaging.markers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(owner.to_owned(), project.to_owned()))

@@ -39,7 +39,7 @@ pub(super) fn mutable(manager: &Manager, managed: &Managed, id: &str) -> Result<
     if let Some(error) = super::super::agent_init::failure(&managed.session) {
         return Err(error);
     }
-    if managed.suspended.load(Ordering::Acquire) {
+    if managed.flags.suspended.load(Ordering::Acquire) {
         return Err(WireError::new(
             "host_suspended",
             "Reopen the Session after Host reconciliation before changing variables",

@@ -184,6 +184,7 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
         .context
         .tools
         .push(microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "delegate".into(),
             description: "fixture".into(),
             parameters: json!({"type":"object"}),

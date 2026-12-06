@@ -1,7 +1,127 @@
 //! gRPC is the only server-dialed native carrier. WebSocket addresses stay a client relay.
 use super::*;
-use microcrab_host_protocol::HostFrame;
+use microcrab_host_protocol::{
+    FILE_READ_V1, FileReadPart, FileReadReply, FileReadRequest, HostFrame, NativeControlFeatures,
+};
 use tracing::{Instrument, instrument::WithSubscriber};
+
+const FILE_READ_BYTES: &[u8] = b"\xff\x00native-sequential-read\x80";
+
+#[derive(Default)]
+pub(super) struct FileReadPeer {
+    open: Option<([u8; 16], u64)>,
+    fail_after_prefix: bool,
+}
+
+impl FileReadPeer {
+    pub(super) fn reply(&mut self, frame: HostFrame) -> HostFrame {
+        let HostFrame::FileReadRequest {
+            read_id,
+            lease_generation,
+            request,
+        } = frame
+        else {
+            panic!("expected native file-read request");
+        };
+        assert_eq!(lease_generation, "1");
+        let reply = match request {
+            FileReadRequest::Open { path } => {
+                assert!(self.open.is_none());
+                assert!(matches!(
+                    path.as_str(),
+                    "stream.bin" | "broken-stream.bin" | "unconfirmed-retirement.bin"
+                ));
+                self.fail_after_prefix = path == "broken-stream.bin";
+                self.open = Some((read_id, 0));
+                FileReadReply::Opened(Ok(()))
+            }
+            FileReadRequest::Pull { offset } => {
+                assert_eq!(self.open, Some((read_id, offset)));
+                let result = if offset == 0 {
+                    self.open = Some((read_id, FILE_READ_BYTES.len() as u64));
+                    Ok(FileReadPart::Data(FILE_READ_BYTES.to_vec()))
+                } else if self.fail_after_prefix {
+                    Err(microcrab_host_protocol::WireError::new(
+                        microcrab_host_protocol::ErrorCode::Io,
+                        "fixture source read failed",
+                    ))
+                } else {
+                    Ok(FileReadPart::Eof)
+                };
+                FileReadReply::Pulled { offset, result }
+            }
+            FileReadRequest::Retire => {
+                assert_eq!(
+                    self.open.take(),
+                    Some((read_id, FILE_READ_BYTES.len() as u64)),
+                );
+                FileReadReply::Retired
+            }
+        };
+        HostFrame::FileReadReply {
+            read_id,
+            lease_generation,
+            reply,
+        }
+    }
+}
+
+pub(super) async fn assert_native_file_read(manager: &Manager, supported: bool) {
+    let host = manager.project_host("owner", "a").await.unwrap();
+    assert_eq!(host.supports_file_read(), supported);
+    let context = microcrab_host_api::OpContext::default();
+    let timeout = std::time::Duration::from_secs(3);
+    let mut bytes = Vec::new();
+    let result = tokio::time::timeout(
+        timeout,
+        host.read_file_into(&context, std::path::Path::new("stream.bin"), &mut bytes),
+    )
+    .await
+    .expect("read should complete on the selected carrier");
+    if !supported {
+        assert!(result.is_err());
+        assert!(bytes.is_empty());
+        return;
+    }
+    result.unwrap();
+    assert_eq!(bytes, FILE_READ_BYTES);
+
+    bytes.clear();
+    let error = tokio::time::timeout(
+        timeout,
+        host.read_file_into(
+            &context,
+            std::path::Path::new("broken-stream.bin"),
+            &mut bytes,
+        ),
+    )
+    .await
+    .expect("the ordered carrier should acknowledge retirement after a read error")
+    .unwrap_err();
+    assert!(error.to_string().contains("fixture source read failed"));
+    assert_eq!(bytes, FILE_READ_BYTES);
+    assert!(host.supports_file_read());
+}
+
+#[test]
+fn only_native_reply_allowlist_accepts_file_reads() {
+    let lease_generation = "1".to_owned();
+    let read_id = [1; 16];
+    let reply = HostFrame::FileReadReply {
+        read_id,
+        lease_generation: lease_generation.clone(),
+        reply: FileReadReply::Retired,
+    };
+    let request = HostFrame::FileReadRequest {
+        read_id,
+        lease_generation,
+        request: FileReadRequest::Retire,
+    };
+    assert!(super::super::bindings::is_native_reply(&reply));
+    assert!(!super::super::bindings::is_reply(&reply));
+    assert!(!super::super::bindings::is_native_reply(&request));
+    assert!(serde_json::to_value(reply).is_err());
+}
 
 #[derive(Clone, Default)]
 struct HostLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -46,7 +166,6 @@ async fn websocket_address_is_a_client_relay_and_is_not_dialed() {
                 url: "ws://127.0.0.1:9/host".into(),
                 token: Some("native-pair".into()),
                 directory: None,
-                allow_legacy_binding: true,
                 only_if_unattached: false,
             },
         )
@@ -93,7 +212,6 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
         url: url.into(),
         token: None,
         directory,
-        allow_legacy_binding: false,
         only_if_unattached: false,
     };
     let canonical = parameters("a", Some(descriptor.workspace_root.clone()));
@@ -206,7 +324,7 @@ async fn attach_relay_fixture_with_features(
     socket: &str,
     pair_with_token: bool,
     expected_offer: Option<microcrab_host_protocol::WebTransportFeatures>,
-    acknowledgment: microcrab_host_protocol::WebTransportFeatures,
+    acknowledgment: NativeControlFeatures,
     changed_instance: bool,
 ) -> (
     super::super::direct::RelayRelease,
@@ -214,8 +332,8 @@ async fn attach_relay_fixture_with_features(
 ) {
     use super::super::direct::{Connect, RelayBytes};
     use microcrab_host_protocol::{
-        decode_frame, decode_frame_with_web_transport_features, encode_frame,
-        encode_frame_with_web_transport_features,
+        decode_frame, decode_frame_with_native_control_features, encode_frame,
+        encode_frame_with_native_control_features,
     };
     use tokio::sync::mpsc;
     let id = uuid::Uuid::new_v4();
@@ -227,11 +345,11 @@ async fn attach_relay_fixture_with_features(
     })));
     let task = tokio::spawn(async move {
         let (inspect, offer) =
-            decode_frame_with_web_transport_features(&frames.recv().await.unwrap()).unwrap();
+            decode_frame_with_native_control_features(&frames.recv().await.unwrap()).unwrap();
         assert_eq!(
             offer,
             Default::default(),
-            "inspection never offers web transport"
+            "inspection never offers native Control features"
         );
         let HostFrame::Inspect { request } = inspect else {
             panic!("Inspect required")
@@ -247,13 +365,17 @@ async fn attach_relay_fixture_with_features(
             .await
             .unwrap();
         let (first, offer) =
-            decode_frame_with_web_transport_features(&frames.recv().await.unwrap()).unwrap();
+            decode_frame_with_native_control_features(&frames.recv().await.unwrap()).unwrap();
         assert!(matches!(
             first,
             HostFrame::Pair { .. } | HostFrame::Resume { .. }
         ));
         if let Some(expected_offer) = expected_offer {
-            assert_eq!(offer, expected_offer);
+            assert_eq!(offer.web_transport, expected_offer);
+            assert_eq!(
+                offer.file_read_version,
+                expected_offer.version.map(|_| FILE_READ_V1)
+            );
             assert_eq!(
                 matches!(first, HostFrame::Resume { .. }),
                 !pair_with_token && expected_offer.version.is_some(),
@@ -265,7 +387,7 @@ async fn attach_relay_fixture_with_features(
         }
         reply
             .send(
-                encode_frame_with_web_transport_features(
+                encode_frame_with_native_control_features(
                     &HostFrame::Hello {
                         descriptor,
                         credential: "relay-resume".into(),
@@ -277,6 +399,7 @@ async fn attach_relay_fixture_with_features(
             )
             .await
             .unwrap();
+        let mut file_reader = FileReadPeer::default();
         while let Some(bytes) = frames.recv().await {
             let response = match decode_frame(&bytes).unwrap() {
                 HostFrame::Request {
@@ -290,6 +413,14 @@ async fn attach_relay_fixture_with_features(
                     result: Ok(serde_json::json!([])),
                 },
                 HostFrame::Ping { lease_generation } => HostFrame::Pong { lease_generation },
+                frame @ HostFrame::FileReadRequest { .. } => {
+                    assert!(microcrab_host_protocol::file_read_v1_negotiated(
+                        offer.file_read_version,
+                        acknowledgment.file_read_version,
+                    ));
+                    assert!(!changed_instance);
+                    file_reader.reply(frame)
+                }
                 _ => continue,
             };
             if reply.send(encode_frame(&response).unwrap()).await.is_err() {
@@ -306,7 +437,6 @@ async fn attach_relay_fixture_with_features(
                 url: "ws://127.0.0.1:8788/host".into(),
                 token: pair_with_token.then(|| "synthetic-pair-token".into()),
                 directory: None,
-                allow_legacy_binding: true,
                 only_if_unattached: false,
             },
             outbound,
@@ -381,35 +511,87 @@ async fn browser_relay_web_transport_requires_matching_authenticated_ack_for_eac
         version: None,
         ws_pull: true,
     };
+    let ack = |web_transport, file_read_version| NativeControlFeatures {
+        web_transport,
+        file_read_version,
+    };
+    let both = ack(v1, Some(FILE_READ_V1));
+    let old_peer = ack(absent, None);
+    let web_only = ack(v1, Some(FILE_READ_V1 + 1));
+    let file_only = ack(wrong_version, Some(FILE_READ_V1));
     let mut peers = Vec::new();
-    for (socket, pair_with_token, offer, ack, changed_instance, expected_v1, expected_pull) in [
-        ("unsolicited", false, absent, v1, false, false, false),
-        ("v1-pair", true, v1, v1, false, true, true),
-        ("legacy-v1-resume", false, v1, legacy_v1, false, true, false),
-        ("old-peer-resume", false, v1, absent, false, false, false),
-        ("v1-resume", false, v1, v1, false, true, true),
+    for (socket, pair, offer, acknowledgment, changed_instance, expected) in [
         (
-            "wrong-version",
+            "unsolicited",
+            false,
+            absent,
+            both,
+            false,
+            (false, false, false),
+        ),
+        ("v1-pair", true, v1, both, false, (true, true, true)),
+        (
+            "legacy-v1-resume",
             false,
             v1,
-            wrong_version,
+            ack(legacy_v1, Some(FILE_READ_V1)),
             false,
-            false,
-            false,
+            (true, false, true),
         ),
-        ("pull-only-ack", false, v1, pull_only, false, false, false),
-        ("changed-instance", false, v1, v1, true, false, false),
+        (
+            "old-peer-resume",
+            false,
+            v1,
+            old_peer,
+            false,
+            (false, false, false),
+        ),
+        ("v1-resume", false, v1, both, false, (true, true, true)),
+        (
+            "wrong-file-version",
+            false,
+            v1,
+            web_only,
+            false,
+            (true, true, false),
+        ),
+        (
+            "wrong-web-version",
+            false,
+            v1,
+            file_only,
+            false,
+            (false, false, true),
+        ),
+        (
+            "pull-only-ack",
+            false,
+            v1,
+            ack(pull_only, None),
+            false,
+            (false, false, false),
+        ),
+        (
+            "changed-instance",
+            false,
+            v1,
+            both,
+            true,
+            (false, false, false),
+        ),
     ] {
         let (_release, task) = attach_relay_fixture_with_features(
             &manager,
             socket,
-            pair_with_token,
+            pair,
             Some(offer),
-            ack,
+            acknowledgment,
             changed_instance,
         )
         .await;
+        let (expected_v1, expected_pull, expected_read) = expected;
         assert_web_transport_features(&manager, expected_v1, expected_pull).await;
+        assert_native_file_read(&manager, expected_read).await;
         // Leave the live route installed so the next attach must replace its
         // capability, rather than observing a clean, detached RemoteHost.
         peers.push(task);
@@ -452,7 +634,6 @@ async fn stale_relay_cleanup_cannot_stop_another_socket_or_attachment() {
                 url: "ws://127.0.0.1:8788/host".into(),
                 token: None,
                 directory: None,
-                allow_legacy_binding: false,
                 only_if_unattached: true,
             },
             outbound,
@@ -628,7 +809,6 @@ async fn cancelled_relay_publication_keeps_exact_cleanup_witness() {
                             url: "ws://127.0.0.1:8788/host".into(),
                             token: None,
                             directory: None,
-                            allow_legacy_binding: true,
                             only_if_unattached: false,
                         },
                         outbound,
@@ -686,7 +866,6 @@ async fn grpc_address_requires_the_grpc_carrier() {
                 url: "http://127.0.0.1:9".into(),
                 token: Some("native-pair".into()),
                 directory: None,
-                allow_legacy_binding: true,
                 only_if_unattached: false,
             },
         )
@@ -704,15 +883,13 @@ async fn grpc_address_requires_the_grpc_carrier() {
 }
 
 #[cfg(feature = "grpc")]
-#[tokio::test]
-async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_restart() {
-    let (capture, _subscriber) = capture_host_logs();
-    use microcrab_host_api::{OpContext, PrivateFileBuffer};
+mod grpc_fixture {
+    use super::*;
     use microcrab_host_protocol::{
         GRPC_EXECUTE_TOKEN_HEADER, GRPC_PRIVATE_FILE_HEADER, GRPC_PRIVATE_FILE_V1, HostBridge,
-        HostBridgeServer, HostRequest, TransferRef, WebTransportFeatures, frame_from_proto,
-        frame_from_proto_with_web_transport_features, frame_to_proto,
-        frame_to_proto_with_web_transport_features,
+        HostBridgeServer, HostRequest, InspectAuthentication, TransferRef, WebTransportFeatures,
+        frame_from_proto, frame_from_proto_with_native_control_features, frame_to_proto,
+        frame_to_proto_with_native_control_features,
         pb::{
             self,
             private_file_frame::Body,
@@ -729,6 +906,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     struct Mock {
         attempts: Arc<AtomicUsize>,
         detaches: Arc<AtomicUsize>,
+        inspected_scope: Arc<std::sync::Mutex<Option<microcrab_host_protocol::BindingScope>>>,
     }
     #[tonic::async_trait]
     impl HostBridge for Mock {
@@ -749,11 +927,22 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
             else {
                 panic!("Inspect required")
             };
-            assert!(matches!(
-                request.authentication,
-                microcrab_host_protocol::InspectAuthentication::Pair { .. }
-                    | microcrab_host_protocol::InspectAuthentication::Resume { .. }
-            ));
+            let attempt = self.attempts.load(Ordering::SeqCst);
+            match request.authentication {
+                InspectAuthentication::Pair { token } => {
+                    assert!(matches!(
+                        (attempt, token.as_str()),
+                        (0, "native-pair") | (3, "")
+                    ));
+                }
+                InspectAuthentication::Resume { credential } => {
+                    assert!(matches!(attempt, 1 | 2));
+                    assert_eq!(credential, "private-native-resume");
+                }
+            }
+            assert_eq!(request.scope.project_id(), Some("a"));
+            assert!(request.scope.valid());
+            *self.inspected_scope.lock().unwrap() = Some(request.scope);
             Ok(Response::new(
                 frame_to_proto(&HostFrame::Inspected {
                     request_id: request.request_id,
@@ -780,14 +969,43 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
             let mut inbound = request.into_inner();
             let first = inbound.message().await.unwrap().expect("handshake frame");
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
-            let (handshake, offer) = frame_from_proto_with_web_transport_features(first).unwrap();
+            let (handshake, offer) = frame_from_proto_with_native_control_features(first).unwrap();
+            let (scope, digest, root) = match &handshake {
+                HostFrame::Pair {
+                    scope,
+                    expected_descriptor_digest,
+                    expected_workspace_root,
+                    ..
+                }
+                | HostFrame::Resume {
+                    scope,
+                    expected_descriptor_digest,
+                    expected_workspace_root,
+                    ..
+                } => (scope, expected_descriptor_digest, expected_workspace_root),
+                _ => panic!("expected Pair or Resume"),
+            };
             assert_eq!(
-                offer,
+                self.inspected_scope.lock().unwrap().take().as_ref(),
+                Some(scope)
+            );
+            let descriptor = native_descriptor();
+            assert_eq!(
+                digest.as_deref(),
+                Some(descriptor.descriptor_digest.as_str())
+            );
+            assert_eq!(root.as_deref(), Some(descriptor.workspace_root.as_str()));
+            assert_eq!(
+                offer.web_transport,
                 if attempt == 3 {
                     WebTransportFeatures::default()
                 } else {
                     WebTransportFeatures::V1
                 }
+            );
+            assert_eq!(
+                offer.file_read_version,
+                (attempt != 3).then_some(FILE_READ_V1)
             );
             if attempt == 0 {
                 assert!(matches!(
@@ -811,22 +1029,26 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
             };
             let acknowledgment = match attempt {
                 0 => WebTransportFeatures {
-                    version: offer.version,
+                    version: offer.web_transport.version,
                     ws_pull: false,
                 },
-                1 => offer,
+                1 => offer.web_transport,
                 _ => WebTransportFeatures::default(),
             };
             outbound
-                .send(Ok(frame_to_proto_with_web_transport_features(
+                .send(Ok(frame_to_proto_with_native_control_features(
                     &hello,
-                    acknowledgment,
+                    NativeControlFeatures {
+                        web_transport: acknowledgment,
+                        file_read_version: (attempt == 1).then_some(FILE_READ_V1),
+                    },
                 )
                 .unwrap()))
                 .await
                 .unwrap();
             let detaches = self.detaches.clone();
             tokio::spawn(async move {
+                let mut file_reader = FileReadPeer::default();
                 while let Ok(Some(proto)) = inbound.message().await {
                     let frame = frame_from_proto(proto).unwrap();
                     match frame {
@@ -834,6 +1056,17 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
                             let pong = HostFrame::Pong { lease_generation };
                             if outbound
                                 .send(Ok(frame_to_proto(&pong).unwrap()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        frame @ HostFrame::FileReadRequest { .. } => {
+                            assert_eq!(attempt, 1);
+                            let reply = file_reader.reply(frame);
+                            if outbound
+                                .send(Ok(frame_to_proto(&reply).unwrap()))
                                 .await
                                 .is_err()
                             {
@@ -1006,24 +1239,41 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
             Ok(Response::new(ReceiverStream::new(rx)))
         }
     }
+    pub(super) async fn start(
+        attempts: Arc<AtomicUsize>,
+        detaches: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mock = Mock {
+            attempts,
+            detaches,
+            inspected_scope: Arc::default(),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(HostBridgeServer::new(mock.clone()))
+                .add_service(PrivateFilesServer::new(mock))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        (url, server)
+    }
+}
+
+#[cfg(feature = "grpc")]
+#[tokio::test]
+async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_restart() {
+    use microcrab_host_api::{OpContext, PrivateFileBuffer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (capture, _subscriber) = capture_host_logs();
     let root = tempfile::tempdir().unwrap();
     let configuration = config(root.path());
     let attempts = Arc::new(AtomicUsize::new(0));
     let detaches = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let mock = Mock {
-        attempts: attempts.clone(),
-        detaches: detaches.clone(),
-    };
-    let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(HostBridgeServer::new(mock.clone()))
-            .add_service(PrivateFilesServer::new(mock))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
+    let (url, server) = grpc_fixture::start(attempts.clone(), detaches.clone()).await;
     let owner = Principal::for_test("owner");
     let manager = Manager::new(configuration.clone()).await.unwrap();
     let (old_relay_release, old_relay_task) = attach_relay_fixture(&manager, "old-browser").await;
@@ -1032,7 +1282,6 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
         url: url.clone(),
         token,
         directory: Some(native_descriptor().workspace_root),
-        allow_legacy_binding: true,
         only_if_unattached: false,
     };
     let mut initial = parameters(Some("native-pair".into()));
@@ -1048,6 +1297,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     assert_eq!(connected["ready"], true);
     assert_eq!(connected["transport"], "grpc");
     assert_web_transport_features(&manager, true, false).await;
+    assert_native_file_read(&manager, false).await;
     assert!(connected.get("observed_existing").is_none());
     let view = manager.host_state(&owner, "a").await.unwrap();
     assert_eq!(view["carrier_mode"], "server_direct_grpc");
@@ -1065,7 +1315,6 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     assert!(!connected.to_string().contains("private-native-resume"));
     assert!(!view.to_string().contains("private-native-resume"));
     let mut automatic = parameters(None);
-    automatic.allow_legacy_binding = false;
     automatic.only_if_unattached = true;
     let rejected = manager
         .connect_direct_host(&owner, automatic)
@@ -1140,6 +1389,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_web_transport_features(&manager, true, true).await;
+    assert_native_file_read(&manager, true).await;
     let host = manager.project_host("owner", "a").await.unwrap();
     let remote = manager.routes.lock().await.get("a").unwrap().remote.clone();
     assert!(host.supports_private_file_read());
@@ -1209,6 +1459,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     assert_eq!(resumed["ready"], true);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_web_transport_features(&manager, false, false).await;
+    assert_native_file_read(&manager, false).await;
     manager
         .disconnect_direct_host(
             &owner,
@@ -1271,4 +1522,203 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     ] {
         assert!(!log.contains(secret), "{secret}: {log}");
     }
+}
+
+#[cfg(feature = "grpc")]
+#[tokio::test]
+async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_traffic() {
+    use crate::manager::{host_shell_fixture, typed_agent_fixture};
+    use microcrab_storage::{execution::ProjectBinding, history::FileJournal};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut configuration = config(root.path());
+    configuration.storage = crate::config::Storage::File;
+    configuration.session_defaults.initialization = Some(microcrab_permission::Action::Allow);
+    let catalog = r#"[{"name":"cold-open","modes":[{"name":"execute","role":"both"}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
+    let source = host_shell_fixture::shell_component_source(false, catalog, 0);
+    let bytes =
+        typed_agent_fixture::component_with_init(&source, typed_agent_fixture::READY_INIT_BODY);
+    let component = microcrab_host_protocol::sha256(&bytes);
+    let path = root.path().join("cold-open.wasm");
+    std::fs::write(&path, bytes).unwrap();
+    configuration.agent = Some(crate::config::Agent {
+        path,
+        name: Some("cold-open".into()),
+        mode: Some("execute".into()),
+        restore_only: false,
+    });
+
+    let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configuration.provider.endpoint = format!(
+        "http://{}/v1/chat/completions",
+        provider_listener.local_addr().unwrap()
+    );
+    let provider_requests = Arc::new(AtomicUsize::new(0));
+    let provider = {
+        let requests = provider_requests.clone();
+        let router = axum::Router::new().fallback(move || {
+            let requests = requests.clone();
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::BAD_REQUEST
+            }
+        });
+        tokio::spawn(async move { axum::serve(provider_listener, router).await.unwrap() })
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (url, bridge) = grpc_fixture::start(attempts.clone(), Arc::default()).await;
+    let owner = Principal::for_test("owner");
+    let descriptor = native_descriptor();
+    let connect = |token, directory: &str| super::super::direct::Connect {
+        project_id: "a".into(),
+        url: url.clone(),
+        token,
+        directory: Some(directory.into()),
+        only_if_unattached: false,
+    };
+    let command = |method: &str, session_id: Option<&str>, params: Value| {
+        serde_json::from_value::<microcrab_protocol::application::Command>(json!({
+            "v":1,"type":"command","request_id":uuid::Uuid::new_v4().to_string(),
+            "method":method,"session_id":session_id,"params":params,
+        }))
+        .unwrap()
+    };
+
+    let manager = Manager::new(configuration.clone()).await.unwrap();
+    let paired = manager
+        .connect_direct_host(&owner, connect(Some("native-pair".into()), "."))
+        .await
+        .unwrap();
+    assert_eq!(paired["ready"], true);
+    assert_eq!(paired["transport"], "grpc");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let scope = manager.binding_scope(&owner.owner, "a").await.unwrap();
+    let created = manager
+        .command(
+            &owner,
+            &command(
+                commands::SESSION_CREATE,
+                None,
+                json!({
+                    "project_id":"a","component":component,
+                    "operation_id":uuid::Uuid::new_v4().to_string(),
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["component"], component);
+    let id = created["id"].as_str().unwrap();
+    let project = ProjectBinding {
+        project_id: "a".into(),
+        owner: owner.owner.clone(),
+        host_id: descriptor.host_id,
+        workspace_id: descriptor.workspace_id,
+        workspace_root: descriptor.workspace_root,
+        descriptor_digest: descriptor.descriptor_digest,
+    };
+    let pin = manager.pins.session(id).await.unwrap().unwrap();
+    assert_eq!(
+        manager.pins.project("a").await.unwrap().as_ref(),
+        Some(&project)
+    );
+    assert_eq!(pin.project, project);
+    assert_eq!(pin.session_id, id);
+    assert_eq!(pin.component_digest.as_deref(), Some(component.as_str()));
+    assert_eq!(pin.discovery_digest.len(), 64);
+
+    // Complete the fixture's effect-free initialization through the normal executor gate.
+    let tools = manager.client_tools(id).await.unwrap();
+    manager
+        .client_tool_command(
+            &owner,
+            "cold-open-socket",
+            &command(
+                commands::CLIENT_TOOLS_BIND,
+                Some(id),
+                json!({"client_id":"cold-open-browser","catalog_digest":tools.snapshot().await.catalog_digest}),
+            ),
+        )
+        .await
+        .unwrap();
+    manager
+        .command(
+            &owner,
+            &command(commands::SESSION_OPEN, Some(id), json!({})),
+        )
+        .await
+        .unwrap();
+    let checkpoint = manager
+        .command(
+            &owner,
+            &command(commands::CHECKPOINT_CREATE, Some(id), json!({})),
+        )
+        .await
+        .unwrap();
+    assert!(checkpoint["cursor"]["checkpoint_id"].is_string());
+    manager.close().await.unwrap();
+    drop((tools, manager));
+
+    // Shutdown can write a terminal checkpoint. Compare the durable head selected for open.
+    let directory = configuration.data_dir.join("sessions").join(id);
+    let saved = FileJournal::inspect_head(directory).await.unwrap().unwrap();
+    configuration.agent.as_mut().unwrap().restore_only = true;
+    let manager = Manager::new(configuration).await.unwrap();
+    let resumed = manager
+        .connect_direct_host(&owner, connect(None, &project.workspace_root))
+        .await
+        .unwrap();
+    assert_eq!(resumed["ready"], true);
+    assert_eq!(resumed["transport"], "grpc");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        manager.binding_scope(&owner.owner, "a").await.unwrap(),
+        scope
+    );
+    let catalog = manager
+        .command(
+            &owner,
+            &command(commands::AGENT_CATALOG, None, json!({"project_id":"a"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog["items"], json!([]));
+    assert!(super::super::settings::active(&manager, id).await.is_none());
+    assert_eq!(provider_requests.load(Ordering::SeqCst), 0);
+
+    let opened = manager
+        .command(
+            &owner,
+            &command(commands::SESSION_OPEN, Some(id), json!({})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["session"]["id"], id);
+    assert_eq!(opened["session"]["project_id"], "a");
+    assert_eq!(opened["session"]["agent"], "cold-open");
+    assert_eq!(opened["session"]["mode"], "execute");
+    assert_eq!(opened["session"]["component"], component);
+    let restored = super::super::settings::active(&manager, id).await.unwrap();
+    assert!(restored.session.agent_initialization_complete());
+    assert_eq!(
+        restored.journal.cursor().await.as_ref(),
+        Some(&saved.cursor)
+    );
+    assert_eq!(
+        serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(),
+        serde_json::to_value(&saved.checkpoint.recover.context).unwrap(),
+    );
+    assert_eq!(manager.pins.session(id).await.unwrap().as_ref(), Some(&pin));
+    assert_eq!(
+        manager.pins.project("a").await.unwrap().as_ref(),
+        Some(&project)
+    );
+    assert_eq!(provider_requests.load(Ordering::SeqCst), 0);
+    manager.close().await.unwrap();
+    provider.abort();
+    bridge.abort();
+    let _ = provider.await;
+    let _ = bridge.await;
 }

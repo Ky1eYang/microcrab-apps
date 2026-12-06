@@ -1,13 +1,11 @@
 //! Durable defaults and explicit Session application. Saves never mutate other
 //! live Sessions; desired/applied revisions remain separate on a safe deferral.
-pub(crate) mod bytes;
 pub(crate) mod grants;
 mod variables;
 use super::{Managed, Manager, safe};
-use crate::config::settings::{SettingsOverrides, limits};
+use crate::config::settings::{OWNER_LIMIT_FIELDS, SettingsOverrides, limits, projected_limits};
 use microcrab_protocol::application::{Command, WireError};
-use microcrab_session::state::reference::markdown::ReferenceSource;
-use microcrab_storage::configuration::ConfigurationRecord;
+use microcrab_storage::{SessionRecord, configuration::ConfigurationRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -29,13 +27,16 @@ struct Write {
 #[serde(deny_unknown_fields)]
 struct ReferencesWrite {
     project_id: String,
-    expected_revision: u64,
-    sources: Vec<ReferenceSource>,
+    #[serde(default)]
+    ref_ids: Vec<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Refresh {
-    project_revision: u64,
+    #[serde(default)]
+    project_revision: Option<u64>,
 }
 fn configuration_error(error: microcrab_session::Error) -> WireError {
     if matches!(&error,microcrab_session::Error::Protocol(reason) if reason.public_reason() == Some("configuration revision conflict; reload before saving"))
@@ -55,7 +56,7 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WireError> 
 fn overrides(record: Option<&ConfigurationRecord>) -> Result<SettingsOverrides, WireError> {
     record
         .and_then(|r| r.value.clone())
-        .map(serde_json::from_value)
+        .map(SettingsOverrides::from_stored)
         .transpose()
         .map(|v| v.unwrap_or_default())
         .map_err(|_| {
@@ -66,6 +67,42 @@ fn overrides(record: Option<&ConfigurationRecord>) -> Result<SettingsOverrides, 
         })
 }
 impl Manager {
+    pub(super) async fn output_token_cap(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<(u32, &'static str), WireError> {
+        const KEY: &str = "max_output_tokens";
+        let mut cap = (
+            self.config.limit_ceilings.max_output_tokens,
+            "administrator_ceiling",
+        );
+        let mut restrict = |settings: &SettingsOverrides, source| {
+            if let Some(value) = settings.limits.get(KEY).copied()
+                && value < u64::from(cap.0)
+            {
+                cap = (value as u32, source);
+            }
+        };
+        restrict(&self.config.session_defaults, "administrator");
+        let layers = [
+            Some(("settings", "user", "owner")),
+            record
+                .project_id
+                .as_deref()
+                .map(|id| ("project_settings", id, "project")),
+            Some(("session_settings", record.id.as_str(), "session")),
+        ];
+        for (kind, target, source) in layers.into_iter().flatten() {
+            let stored = self
+                .configuration
+                .get(&record.owner, kind, target)
+                .await
+                .map_err(configuration_error)?;
+            restrict(&overrides(stored.as_ref())?, source);
+        }
+        Ok(cap)
+    }
+
     pub(super) async fn effective_settings(
         &self,
         owner: &str,
@@ -74,12 +111,7 @@ impl Manager {
     ) -> Result<(SettingsOverrides, BTreeMap<String, String>), WireError> {
         let mut result = self.config.session_defaults.clone();
         let mut sources = BTreeMap::new();
-        for key in serde_json::to_value(crate::config::settings::default_limits())
-            .map_err(|_| invalid("Cannot encode limits"))?
-            .as_object()
-            .expect("Limits is object")
-            .keys()
-        {
+        for key in OWNER_LIMIT_FIELDS {
             sources.insert(format!("limits.{key}"), "admin".into());
         }
         for key in [
@@ -92,7 +124,6 @@ impl Manager {
             "review_model",
             "auto_compaction",
             "auto_naming",
-            "agent_wasm_fuel",
             "system_template",
             "compact_template",
             "auto_compact_template",
@@ -154,38 +185,6 @@ impl Manager {
         Ok((result, sources))
     }
 
-    pub(super) async fn resolve_agent_wasm_fuel(
-        &self,
-        owner: &str,
-        project: Option<&str>,
-    ) -> Result<u64, microcrab_session::Error> {
-        self.config
-            .validate_agent_wasm_fuel()
-            .map_err(|error| microcrab_session::Error::Config(error.to_string().into()))?;
-        let Some(project) = project else {
-            return Ok(self.config.agent_wasm_fuel);
-        };
-        let record = self
-            .configuration
-            .get(owner, "project_settings", project)
-            .await?;
-        let saved = overrides(record.as_ref())
-            .map_err(|error| microcrab_session::Error::Config(error.message.into()))?;
-        let Some(fuel) = saved.agent_wasm_fuel else {
-            return Ok(self.config.agent_wasm_fuel);
-        };
-        crate::config::settings::validate_agent_wasm_fuel(
-            fuel,
-            self.config.effective_agent_wasm_fuel_max(),
-        )
-        .map_err(|reason| {
-            microcrab_session::Error::Config(format!(
-                "{reason}; update Project settings or inherit Server default ({})",
-                self.config.agent_wasm_fuel
-            ).into())
-        })?;
-        Ok(fuel)
-    }
 }
 const PROMPT_KEYS: &[&str] = &[
     "system_template",
@@ -259,14 +258,11 @@ fn values(manager: &Manager, settings: &SettingsOverrides) -> Result<Value, Wire
     }
     value["agent"] = json!(settings.agent);
     value["mode"] = json!(settings.mode);
-    value["agent_wasm_fuel"] = json!(
-        settings
-            .agent_wasm_fuel
-            .unwrap_or(manager.config.agent_wasm_fuel)
-    );
     value["review_model"] = json!(settings.review_model.clone().flatten());
+    let resolved_limits =
+        limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
     value["limits"] =
-        json!(limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?);
+        projected_limits(&resolved_limits).map_err(|_| invalid("Cannot encode limits"))?;
     value["model_selection"] = json!(model_selection(manager, settings));
     if settings.review.is_none() {
         value["review"] = json!(true);
@@ -285,7 +281,7 @@ fn values(manager: &Manager, settings: &SettingsOverrides) -> Result<Value, Wire
     }
     Ok(value)
 }
-async fn active(manager: &Manager, id: &str) -> Option<Arc<Managed>> {
+pub(super) async fn active(manager: &Manager, id: &str) -> Option<Arc<Managed>> {
     let slot = manager
         .registry
         .lock()
@@ -322,43 +318,66 @@ pub(super) async fn command(
 ) -> Result<Value, WireError> {
     let method = command.method.as_str();
     if method.starts_with("project.references.") {
-        let (project, sources, expected) = if method.ends_with(".set") {
+        let (project, next_ids) = if method.ends_with(".set") {
             let p: ReferencesWrite = parse(command.params.clone())?;
-            (p.project_id, Some(p.sources), Some(p.expected_revision))
+            let _ = p.expected_revision;
+            (p.project_id, Some(p.ref_ids))
         } else {
             let p: Read = parse(command.params.clone())?;
             (
                 p.project_id.ok_or_else(|| invalid("project_id required"))?,
                 None,
-                None,
             )
         };
         manager.editable_project(owner, &project).await?;
-        let record = if let Some(sources) = sources {
-            validate_references(&sources)?;
-            Some(
+        if let Some(ref_ids) = next_ids {
+            if ref_ids.len() > 256 {
+                return Err(invalid("Project references exceed 256 mounts"));
+            }
+            for ref_id in &ref_ids {
+                if !microcrab_session::state::reference::valid_library_id(ref_id) {
+                    return Err(invalid("Invalid personal library reference id"));
+                }
                 manager
-                    .configuration
-                    .compare_exchange(
-                        owner,
-                        "project_references",
-                        &project,
-                        expected.expect("write has revision"),
-                        Some(json!(sources)),
-                    )
+                    .personal_library
+                    .get(owner, ref_id)
                     .await
-                    .map_err(configuration_error)?,
-            )
-        } else {
-            manager
-                .configuration
-                .get(owner, "project_references", &project)
+                    .map_err(super::library::library_wire_error)?
+                    .ok_or_else(|| invalid("Personal library reference not found for owner"))?;
+            }
+            let current = manager
+                .personal_library
+                .list_project_mounts(owner, &project)
                 .await
-                .map_err(configuration_error)?
-        };
-        return Ok(
-            json!({"revision":record.as_ref().map_or(0,|r|r.revision),"sources":record.and_then(|r|r.value).unwrap_or_else(||json!([]))}),
-        );
+                .map_err(super::library::library_wire_error)?;
+            for item in current {
+                if !ref_ids.iter().any(|id| id == &item.id) {
+                    manager
+                        .personal_library
+                        .unmount_project(owner, &item.id, &project)
+                        .await
+                        .map_err(super::library::library_wire_error)?;
+                }
+            }
+            for ref_id in &ref_ids {
+                manager
+                    .personal_library
+                    .mount_project(owner, ref_id, &project)
+                    .await
+                    .map_err(super::library::library_wire_error)?;
+            }
+        }
+        let items = manager
+            .personal_library
+            .list_project_mounts(owner, &project)
+            .await
+            .map_err(super::library::library_wire_error)?;
+        let ref_ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+        return Ok(json!({
+            "project_id": project,
+            "items": items,
+            "ref_ids": ref_ids,
+        }));
     }
     if method == "session.references.refresh" {
         let p: Refresh = parse(command.params.clone())?;
@@ -367,24 +386,9 @@ pub(super) async fn command(
             .as_deref()
             .ok_or_else(|| invalid("Session path required"))?;
         let record = session_record(manager, owner, id).await?;
-        let project = record
-            .project_id
-            .ok_or_else(|| invalid("Project references require a Project Session"))?;
-        manager.editable_project(owner, &project).await?;
-        let refs = manager
-            .configuration
-            .get(owner, "project_references", &project)
-            .await
-            .map_err(configuration_error)?;
-        if refs.as_ref().map_or(0, |r| r.revision) != p.project_revision {
-            return Err(WireError::new(
-                "revision_conflict",
-                "Project references changed; reload before refresh",
-            ));
+        if let Some(project) = record.project_id.as_deref() {
+            manager.editable_project(owner, project).await?;
         }
-        let sources: Vec<ReferenceSource> =
-            parse(refs.and_then(|r| r.value).unwrap_or_else(|| json!([])))?;
-        validate_references(&sources)?;
         let managed = active(manager, id).await.ok_or_else(|| {
             WireError::new(
                 "closed",
@@ -395,46 +399,14 @@ pub(super) async fn command(
         ensure_mutable(&managed)?;
         managed
             .session
-            .replace_markdown_references(
-                "references".into(),
-                sources.clone(),
-                microcrab_session::state::reference::markdown::ReferenceLimits::default(),
-            )
+            .refresh_references()
             .await
-            .map_err(configuration_error)?;
-        let publication = async {
-            let saved = manager
-                .configuration
-                .get(owner, "session_references", id)
-                .await
-                .map_err(configuration_error)?;
-            manager
-                .configuration
-                .compare_exchange(
-                    owner,
-                    "session_references",
-                    id,
-                    saved.as_ref().map_or(0, |r| r.revision),
-                    Some(json!(sources)),
-                )
-                .await
-                .map_err(configuration_error)?;
-            Ok::<(), WireError>(())
-        }
-        .await;
-        if let Err(error) = publication {
-            return Err(quarantine(
-                &managed,
-                p.project_revision,
-                &json!({}),
-                "reference source metadata publication",
-                error,
-            )
-            .await);
-        }
-        return Ok(
-            json!({"project_revision":p.project_revision,"applied":true,"boundary":"next_state_patch"}),
-        );
+            .map_err(super::library::library_wire_error)?;
+        return Ok(json!({
+            "project_revision": p.project_revision.unwrap_or(0),
+            "applied": true,
+            "boundary": "next_state_patch"
+        }));
     }
     if matches!(
         method,
@@ -523,18 +495,6 @@ pub(super) async fn command(
             next.action_review_template = previous.action_review_template;
             next.client_prompt = previous.client_prompt;
         }
-        if !is_project && next.agent_wasm_fuel.is_some() {
-            return Err(invalid(
-                "settings.agent_wasm_fuel is only configurable in Project settings",
-            ));
-        }
-        if let Some(fuel) = next.agent_wasm_fuel {
-            crate::config::settings::validate_agent_wasm_fuel(
-                fuel,
-                manager.config.effective_agent_wasm_fuel_max(),
-            )
-            .map_err(invalid)?;
-        }
         next.validate(&manager.config.limit_ceilings)
             .map_err(invalid)?;
         let mut candidate = if is_project {
@@ -611,7 +571,7 @@ pub(super) async fn command(
                     }
                     Err(failure) => {
                         if failure.live_changed
-                            || managed.faulted.load(std::sync::atomic::Ordering::Acquire)
+                            || managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
                         {
                             return Err(quarantine(
                                 managed,
@@ -688,16 +648,16 @@ pub(super) async fn command(
             .and_then(|v| v["revision"].as_u64())
             .unwrap_or(0);
         if let Some(managed) = active(manager, id).await {
-            if managed.faulted.load(std::sync::atomic::Ordering::Acquire) {
+            if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire) {
                 application = "deferred";
                 reason=Some("Session is quarantined after a configuration or persistence failure. These are current observations, not an applied acknowledgement. Close and reopen explicitly, inspect current and desired settings, and submit a new revisioned edit; do not replay the previous mutation.".into());
             }
-            actual["limits"] = json!(managed.session.state().limits);
-            actual["agent_wasm_fuel"] = json!(managed.agent_wasm_fuel);
+            actual["limits"] = projected_limits(&managed.session.state().limits)
+                .map_err(|_| invalid("Cannot encode limits"))?;
             actual["mode"] = json!(managed.session.state().selected_mode);
             actual["auto_naming"] = json!(
                 managed
-                    .auto_naming
+                    .naming.auto
                     .load(std::sync::atomic::Ordering::Acquire)
             );
             let live_record = managed.record.lock().await;
@@ -720,8 +680,10 @@ pub(super) async fn command(
     } else {
         stored.as_ref().map_or(0, |r| r.revision)
     };
+    let ceilings = projected_limits(&manager.config.limit_ceilings)
+        .map_err(|_| invalid("Cannot encode limit constraints"))?;
     Ok(
-        json!({"revision":stored.as_ref().map_or(0,|r|r.revision),"overrides":overrides(stored.as_ref())?,"effective":actual,"desired_effective":desired,"sources":sources,"constraints":{"limits":manager.config.limit_ceilings,"agent_wasm_fuel_default":manager.config.agent_wasm_fuel,"agent_wasm_fuel_max":manager.config.effective_agent_wasm_fuel_max()},"applied_revision":applied,"application":application,"reason":reason}),
+        json!({"revision":stored.as_ref().map_or(0,|r|r.revision),"overrides":overrides(stored.as_ref())?,"effective":actual,"desired_effective":desired,"sources":sources,"constraints":{"limits":ceilings},"applied_revision":applied,"application":application,"reason":reason}),
     )
 }
 struct ApplyFailure {
@@ -737,8 +699,8 @@ impl From<WireError> for ApplyFailure {
     }
 }
 fn ensure_mutable(managed: &Managed) -> Result<(), WireError> {
-    if managed.faulted.load(std::sync::atomic::Ordering::Acquire)
-        || managed.closing.load(std::sync::atomic::Ordering::Acquire)
+    if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
+        || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(WireError::new(
             "settings_reconciliation_required",
@@ -755,7 +717,7 @@ async fn quarantine(
     cause: WireError,
 ) -> WireError {
     managed
-        .faulted
+        .flags.faulted
         .store(true, std::sync::atomic::Ordering::Release);
     managed
         .session
@@ -811,8 +773,14 @@ async fn apply(
             .map_err(configuration_error)?;
     }
     let before = managed.session.state().limits;
-    let desired_limits =
+    let mut desired_limits =
         limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
+    // A save only changes exposed limits. Frozen runtime capacities may differ
+    // from the defaults used when assembling new Sessions.
+    desired_limits.max_tool_calls_per_round = before.max_tool_calls_per_round;
+    desired_limits.max_context_bytes = before.max_context_bytes;
+    desired_limits.max_tool_output_bytes = before.max_tool_output_bytes;
+    desired_limits.max_tool_image_bytes = before.max_tool_image_bytes;
     if let Err(error) = managed.session.apply_limits(desired_limits).await {
         return Err(ApplyFailure {
             error: configuration_error(error),
@@ -898,7 +866,7 @@ async fn apply_after_limits(
             .await
             .map_err(configuration_error)?;
     }
-    managed.auto_naming.store(
+    managed.naming.auto.store(
         settings.auto_naming.unwrap_or(manager.config.auto_rename),
         std::sync::atomic::Ordering::Release,
     );
@@ -919,54 +887,5 @@ async fn apply_after_limits(
         )
         .await
         .map_err(configuration_error)?;
-    Ok(())
-}
-fn validate_references(sources: &[ReferenceSource]) -> Result<(), WireError> {
-    if sources.len() > 256 {
-        return Err(invalid("Reference sources exceed 256 entries"));
-    }
-    for source in sources {
-        match source {
-            ReferenceSource::HostPath { path } | ReferenceSource::HostGlob { root: path, .. } => {
-                if path.as_os_str().is_empty()
-                    || path.to_string_lossy().len() > 4096
-                    || path.is_absolute()
-                    || path.components().any(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                        )
-                    })
-                {
-                    return Err(invalid(
-                        "Reference paths must stay relative to the injected Host workspace without parent traversal",
-                    ));
-                }
-                if let ReferenceSource::HostGlob { pattern, .. } = source
-                    && (pattern.is_empty() || pattern.len() > 4096 || pattern.contains(".."))
-                {
-                    return Err(invalid(
-                        "Reference glob must be nonempty, bounded and exclude parent traversal",
-                    ));
-                }
-            }
-            ReferenceSource::Url { url } | ReferenceSource::DirectoryUrl { url } => {
-                let parsed =
-                    url::Url::parse(url).map_err(|_| invalid("Reference URL is malformed"))?;
-                if url.len() > 8192
-                    || !matches!(parsed.scheme(), "http" | "https")
-                    || parsed.host_str().is_none()
-                    || !parsed.username().is_empty()
-                    || parsed.password().is_some()
-                    || parsed.query().is_some()
-                    || parsed.fragment().is_some()
-                {
-                    return Err(invalid(
-                        "Reference URL requires bounded HTTP(S) with host and no credentials/query/fragment",
-                    ));
-                }
-            }
-        }
-    }
     Ok(())
 }

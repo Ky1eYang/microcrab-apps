@@ -4,9 +4,81 @@ use microcrab_session::{Limits, context::AutoCompactionPolicy};
 use microcrab_storage::ModelSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub(crate) const OWNER_LIMIT_FIELDS: &[&str] = &[
+    "max_rounds",
+    "max_output_tokens",
+    "interaction_timeout_ms",
+    "max_pending_executions",
+    "max_retained_executions",
+    "lifecycle_timeout_ms",
+    "max_processes",
+    "max_execution_buffers",
+    "max_retained_processes",
+    "output_buffer_bytes",
+    "sleep_max_ms",
+];
+
+const RETIRED_LIMIT_FIELDS: &[&str] = &[
+    "max_tool_calls_per_round",
+    "max_context_bytes",
+    "max_tool_output_bytes",
+    "max_tool_image_bytes",
+];
+
+pub(super) fn discard_retired_limits(value: &mut serde_json::Value) {
+    if let Some(fields) = value.as_object_mut() {
+        for key in RETIRED_LIMIT_FIELDS {
+            fields.remove(*key);
+        }
+    }
+}
+
+fn deserialize_limit_values<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, u64>, D::Error> {
+    let fields = BTreeMap::<String, u64>::deserialize(deserializer)?;
+    for key in fields.keys() {
+        if !OWNER_LIMIT_FIELDS.contains(&key.as_str()) {
+            return Err(serde::de::Error::unknown_field(key, OWNER_LIMIT_FIELDS));
+        }
+    }
+    Ok(fields)
+}
+
+pub(super) fn deserialize_limit_ceilings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Limits, D::Error> {
+    let mut fields = deserialize_limit_values(deserializer)?;
+    let defaults = encoded_limits(&hard_limits()).map_err(serde::de::Error::custom)?;
+    for key in RETIRED_LIMIT_FIELDS {
+        if let Some(value) = defaults[*key].as_u64() {
+            fields.insert((*key).into(), value);
+        }
+    }
+    let ceilings = serde_json::to_value(fields).map_err(serde::de::Error::custom)?;
+    serde_json::from_value(ceilings).map_err(serde::de::Error::custom)
+}
+
+fn encoded_limits(limits: &Limits) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(limits)?;
+    value["max_tool_image_bytes"] = limits.max_tool_image_bytes.into();
+    Ok(value)
+}
+
+pub(crate) fn projected_limits(limits: &Limits) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(limits)?;
+    value
+        .as_object_mut()
+        .expect("Limits serializes as an object")
+        .retain(|key, _| OWNER_LIMIT_FIELDS.contains(&key.as_str()));
+    Ok(value)
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SettingsOverrides {
+    #[serde(deserialize_with = "deserialize_limit_values")]
     pub limits: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelSelection>,
@@ -29,8 +101,6 @@ pub struct SettingsOverrides {
     pub auto_compaction: Option<AutoCompactionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_naming: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_wasm_fuel: Option<u64>,
     /// Omitted/null inherit; an empty template selects its embedded baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_template: Option<String>,
@@ -74,16 +144,16 @@ pub fn hard_limits() -> Limits {
     }
 }
 pub fn limits(merged: &BTreeMap<String, u64>, ceilings: &Limits) -> Result<Limits, String> {
-    let defaults = default_limits();
-    let mut result = serde_json::to_value(&defaults).map_err(|_| "cannot encode default limits")?;
-    let mut ceiling =
-        serde_json::to_value(ceilings).map_err(|_| "cannot encode administrator ceilings")?;
-    result["max_tool_image_bytes"] = serde_json::json!(defaults.max_tool_image_bytes);
-    ceiling["max_tool_image_bytes"] = serde_json::json!(ceilings.max_tool_image_bytes);
+    let mut result =
+        encoded_limits(&default_limits()).map_err(|_| "cannot encode default limits")?;
+    let ceiling = encoded_limits(ceilings).map_err(|_| "cannot encode administrator ceilings")?;
     for (key, value) in merged {
-        let Some(max) = ceiling.get(key).and_then(serde_json::Value::as_u64) else {
+        if !OWNER_LIMIT_FIELDS.contains(&key.as_str()) {
             return Err(format!("unknown Limits field: {key}"));
-        };
+        }
+        let max = ceiling[key]
+            .as_u64()
+            .ok_or("invalid administrator limit ceiling")?;
         if (*value == 0 && key != "max_retained_processes")
             || *value > max
             || (key == "sleep_max_ms" && *value > 3_600_000)
@@ -124,6 +194,17 @@ fn nullable_override<'de, D: serde::Deserializer<'de>>(
     Option::<ReviewModelSelection>::deserialize(deserializer).map(Some)
 }
 impl SettingsOverrides {
+    pub(crate) fn from_stored(mut value: serde_json::Value) -> serde_json::Result<Self> {
+        // Older Server versions persisted this field with ordinary settings.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("agent_wasm_fuel");
+            if let Some(limits) = fields.get_mut("limits") {
+                discard_retired_limits(limits);
+            }
+        }
+        serde_json::from_value(value)
+    }
+
     pub fn validate(&self, ceilings: &Limits) -> Result<(), String> {
         limits(&self.limits, ceilings)?;
         if self
@@ -183,7 +264,6 @@ impl SettingsOverrides {
             review_model,
             auto_compaction,
             auto_naming,
-            agent_wasm_fuel,
             system_template,
             compact_template,
             auto_compact_template,
@@ -194,65 +274,50 @@ impl SettingsOverrides {
     }
 }
 
-pub fn validate_agent_wasm_fuel(fuel: u64, ceiling: u64) -> Result<(), String> {
-    if fuel == 0 {
-        return Err("settings.agent_wasm_fuel must be a positive integer (>= 1)".into());
-    }
-    if fuel > crate::config::MAX_SAFE_AGENT_WASM_FUEL {
-        return Err(format!(
-            "settings.agent_wasm_fuel exceeds representable safe integer maximum {}",
-            crate::config::MAX_SAFE_AGENT_WASM_FUEL
-        ));
-    }
-    if fuel > ceiling {
-        return Err(format!(
-            "settings.agent_wasm_fuel exceeds maximum allowed value {ceiling}"
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn typed_media_limits_override_and_clamp_independently_of_historical_serde_omission() {
+    fn owner_limit_schema_retains_internal_defaults_and_strips_only_known_legacy_fields() {
         let ceilings = hard_limits();
-        let explicit = BTreeMap::from([("max_tool_image_bytes".into(), 512 * 1024)]);
+        let public = projected_limits(&ceilings).unwrap();
+        let mut legacy = json!({"limits":{"max_rounds":12,"output_buffer_bytes":8192}});
+        for key in RETIRED_LIMIT_FIELDS {
+            legacy["limits"][*key] = json!(1);
+            assert!(public.get(*key).is_none());
+            let override_map = BTreeMap::from([((*key).into(), 1)]);
+            assert!(limits(&override_map, &ceilings).is_err());
+            let fresh = json!({"limits":override_map});
+            assert!(serde_json::from_value::<SettingsOverrides>(fresh).is_err());
+        }
+        let stored = SettingsOverrides::from_stored(legacy.clone()).unwrap();
+        let effective = limits(&stored.limits, &ceilings).unwrap();
+        assert_eq!(effective.max_rounds, 12);
+        assert_eq!(effective.output_buffer_bytes, 8192);
         assert_eq!(
-            limits(&explicit, &ceilings).unwrap().max_tool_image_bytes,
-            512 * 1024
-        );
-        let mut low = ceilings.clone();
-        low.max_tool_image_bytes = 256 * 1024;
-        assert_eq!(
-            limits(&BTreeMap::new(), &low).unwrap().max_tool_image_bytes,
-            256 * 1024
-        );
-        assert!(limits(&explicit, &low).is_err());
-        assert!(limits(&BTreeMap::from([("not_a_limit".into(), 1)]), &ceilings).is_err());
-        let mut project = SettingsOverrides::default();
-        project
-            .limits
-            .insert("max_tool_image_bytes".into(), 512 * 1024);
-        let mut session = project.clone();
-        session.overlay(
-            &serde_json::from_value(json!({"limits":{"max_tool_image_bytes":128*1024}})).unwrap(),
+            effective.max_tool_calls_per_round,
+            default_limits().max_tool_calls_per_round
         );
         assert_eq!(
-            limits(&project.limits, &ceilings)
-                .unwrap()
-                .max_tool_image_bytes,
-            512 * 1024
+            effective.max_context_bytes,
+            default_limits().max_context_bytes
         );
         assert_eq!(
-            limits(&session.limits, &ceilings)
-                .unwrap()
-                .max_tool_image_bytes,
-            128 * 1024
+            effective.max_tool_output_bytes,
+            default_limits().max_tool_output_bytes
         );
+        assert_eq!(
+            effective.max_tool_image_bytes,
+            default_limits().max_tool_image_bytes
+        );
+        assert_eq!(
+            public["output_buffer_bytes"],
+            json!(ceilings.output_buffer_bytes)
+        );
+        legacy["limits"]["max_tool_image_byte"] = json!(1);
+        assert!(SettingsOverrides::from_stored(legacy).is_err());
     }
     #[test]
     fn omitted_and_null_prompts_inherit_but_empty_overrides_are_retained() {

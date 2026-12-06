@@ -320,7 +320,7 @@ async fn pending_mutation_does_not_replace_running_turn_ownership_or_feed_old_in
 
 #[cfg(feature = "storage-file")]
 #[tokio::test]
-async fn delayed_publication_rebinds_current_inbox_and_rechecks_transport_budget() {
+async fn delayed_publication_rebinds_current_inbox_without_dropping_state() {
     let (manager, _) = manager(controlled(), "file").await;
     let id = allocate(&manager).await;
     let managed = manager
@@ -332,8 +332,7 @@ async fn delayed_publication_rebinds_current_inbox_and_rechecks_transport_budget
     let mut delayed = manager.refresh(&managed).await.unwrap();
     let frame = microcrab_protocol::application::MAX_FRAME_BYTES - 16 * 1024;
     delayed["state"] = json!({"padding":"x".repeat(frame - 128 * 1024)});
-    let delayed = view::bound_snapshot(delayed).unwrap();
-    assert!(!delayed["state"].is_null());
+    assert!(serde_json::to_vec(&delayed).unwrap().len() <= frame);
     managed.session.steer("y".repeat(256 * 1024)).unwrap();
     let current = managed.session.inbox_snapshot();
     let published = witness
@@ -342,9 +341,8 @@ async fn delayed_publication_rebinds_current_inbox_and_rechecks_transport_budget
         .unwrap()
         .unwrap();
     assert_eq!(published["inbox"], serde_json::to_value(current).unwrap());
-    assert_eq!(published["state_omitted"], true);
-    assert!(published["state"].is_null());
-    assert!(serde_json::to_vec(&published).unwrap().len() <= frame);
+    assert_eq!(published["state"]["padding"].as_str().unwrap().len(), frame - 128 * 1024);
+    assert!(serde_json::to_vec(&published).unwrap().len() > frame);
     manager.close().await.unwrap();
 }
 

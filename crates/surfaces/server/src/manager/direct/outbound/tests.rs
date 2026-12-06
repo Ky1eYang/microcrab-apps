@@ -10,7 +10,6 @@ fn attempt() -> Attempt {
             url: "ws://127.0.0.1:8788/host".into(),
             token: Some("one-use".into()),
             directory: None,
-            allow_legacy_binding: false,
             only_if_unattached: false,
         },
         deadline: Instant::now() + TTL,

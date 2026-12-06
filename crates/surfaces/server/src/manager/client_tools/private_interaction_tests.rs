@@ -46,6 +46,7 @@ async fn concurrent_secret_submissions_claim_once_and_never_persist_values() {
         .register(
             vec![ClientToolDefinition {
                 definition: ToolDefinition {
+                    attachment_types: Vec::new(),
                     name: "request_secret".into(),
                     description: "Private input fixture".into(),
                     parameters: serde_json::json!({"type":"object"}),
@@ -123,6 +124,94 @@ async fn concurrent_secret_submissions_claim_once_and_never_persist_values() {
         assert!(!persisted.contains(secret));
         assert!(!serde_json::to_string(&receipt).unwrap().contains(secret));
     }
+    tokio::time::timeout(std::time::Duration::from_secs(3), turn)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    bridge.settle_all("test cleanup").await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn detached_request_secret_admits_and_settles_on_bind() {
+    let directory = tempfile::tempdir().unwrap();
+    let bridge = ClientTools::open(directory.path(), "detached_private_session")
+        .await
+        .unwrap();
+    bridge
+        .register(
+            vec![ClientToolDefinition {
+                definition: ToolDefinition {
+                    attachment_types: Vec::new(),
+                    name: "request_secret".into(),
+                    description: "Private input fixture".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                },
+                permissions: vec![],
+                reclaimable: true,
+                interaction: Some(ClientInteraction {
+                    mode_pointer: "/blocking_mode".into(),
+                    wait_timeout_ms: 300_000,
+                    secret_writes: Some(SecretWrites {
+                        keys_pointer: "/secrets".into(),
+                        max_keys: 8,
+                    }),
+                }),
+            }],
+            0,
+        )
+        .await
+        .unwrap();
+    let digest = bridge.snapshot().await.catalog_digest;
+    let runtime = Runtime::new(
+        bridge.registrations().await,
+        Arc::new(AllowTools::new(["request_secret"])),
+    )
+    .unwrap();
+    let session = Session::builder_arc(Arc::new(SecretModel(AtomicUsize::new(0))), runtime)
+        .session_id("detached_private_session")
+        .build()
+        .unwrap();
+    bridge.install_secret_state(&session).await.unwrap();
+    let running = session.clone();
+    let turn = tokio::spawn(async move { running.submit("collect private input").await });
+    let call = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(call) = bridge.snapshot().await.pending.first().cloned() {
+                break call;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(call.status, CallStatus::Pending);
+
+    let bound = bridge
+        .bind(
+            "socket_reattach",
+            &BindRequest {
+                client_id: "client_reattach".into(),
+                catalog_digest: digest,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.pending.len(), 1);
+    assert_eq!(bound.pending[0].invocation_id, call.invocation_id);
+
+    bridge
+        .secret(
+            "socket_reattach",
+            SecretRequest {
+                invocation_id: call.invocation_id,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                values: std::collections::BTreeMap::from([("TOKEN".into(), "DETACHED_SECRET".into())]),
+            },
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), turn)
         .await
         .unwrap()

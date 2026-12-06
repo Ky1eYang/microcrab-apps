@@ -147,10 +147,11 @@ impl Manager {
         body: Option<String>,
     ) -> Result<ExternalInboxReceipt, WireError> {
         let permit = self
-            .admission
+            .permits.session
             .clone()
-            .try_acquire_owned()
-            .map_err(|_| WireError::new("capacity", "Command capacity reached"))?;
+            .acquire_owned()
+            .await
+            .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         let manager = self
             .self_ref
             .upgrade()
@@ -213,7 +214,7 @@ impl Manager {
         if current.owner != record.owner
             || current.project_id != record.project_id
             || current.archived
-            || managed.closing.load(std::sync::atomic::Ordering::Acquire)
+            || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(denied());
         }

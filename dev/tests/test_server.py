@@ -189,7 +189,7 @@ class Lifecycle:
                 self.assertTrue((server.runtime / "directory").is_dir())
                 self.assertTrue((server.runtime / "sessions").is_dir())
             server.restart()
-            self.assertEqual(upgrade_status(server.origin, alice_cookie), 401, "restart must invalidate prior process cookies")
+            self.assertEqual(upgrade_status(server.origin, alice_cookie), 101, "verified login must survive restart")
             restored_browser = Browser(server)
             self.assertEqual(restored_browser.login("alice")["owner"], alice_identity["owner"])
             self.assertEqual(server.native_host.scope, binding_scope)
@@ -353,15 +353,16 @@ class AuthenticationAndProtocol(unittest.TestCase):
                 self.assertEqual(rejected["error"]["code"], "http_required")
                 self.assertEqual(channel.command("session.list")["items"], [])
 
-    def test_expiry_closes_existing_socket_and_rejects_reconnect(self):
-        with Server(ttl=3) as server:
+    def test_legacy_ttl_leaves_existing_socket_and_reconnect_authenticated(self):
+        with legacy_ttl_server() as server:
             browser = Browser(server)
             browser.login()
             cookie = browser.cookie
             with browser.websocket() as active:
                 self.assertEqual(active.command("identity.current")["subject"], "alice")
-                active.expect_closed(timeout=6)
-            self.assertEqual(upgrade_status(server.origin, cookie), 401)
+                time.sleep(4)
+                self.assertTrue(active.command("sessions.watch")["subscription_id"])
+            self.assertEqual(upgrade_status(server.origin, cookie), 101)
 
     def test_malformed_envelope_is_rejected_without_business_mutation(self):
         with Server() as server:
@@ -382,7 +383,7 @@ class AuthenticationAndProtocol(unittest.TestCase):
 
 # unittest's module loader includes imported TestCases; keep focused regressions
 # separate while preserving the parent's established test_server.py invocation.
-from regressions import PrivateHostBoundaries, SlowCommandBoundaries
+from regressions import PrivateHostBoundaries, SlowCommandBoundaries, legacy_ttl_server
 
 
 if __name__ == "__main__":

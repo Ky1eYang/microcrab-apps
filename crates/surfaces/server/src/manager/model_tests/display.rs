@@ -54,12 +54,10 @@ async fn replay(manager: &Manager, id: &str) -> (String, Value, Vec<u64>) {
     let mut timings = vec![];
     let mut selection = None;
     loop {
-        let page = manager
-            .display_page(
-                &crate::auth::Principal::for_test("owner"),
-                id,
-                json!({"after":cursor,"high_water":high,"limit":2}),
-                &mut selection,
+        let page = super::super::display::query_cached(
+                manager, "owner", id,
+                serde_json::from_value(json!({"after":cursor,"high_water":high,"limit":2})).unwrap(),
+                &mut selection, None,
             )
             .await
             .unwrap();
@@ -301,6 +299,25 @@ async fn durable_replay(storage: Storage) {
         let (fork_thought, _, inherited_binding_times) = replay(&manager, &fork_id).await;
         assert_eq!(fork_thought, thought);
         assert!(inherited_binding_times.is_empty());
+        let fork_view = manager.subscribe(&owner, &fork_id).await.unwrap().snapshot;
+        let assistant = fork_view["messages"].as_array().unwrap().iter()
+            .find(|message| message["role"] == "assistant").unwrap();
+        let mut cursor = Value::Null;
+        let mut inherited_body = String::new();
+        loop {
+            let window = manager.display_blocks(&owner, &fork_id, json!({
+                "history_lineage":fork_view["history_view"]["lineage"],
+                "message_ids":[assistant["id"]], "cursor":cursor,
+            })).await.unwrap();
+            assert_eq!(window["coverage"], "available", "{window}");
+            for block in window["blocks"].as_array().unwrap() {
+                assert_eq!(block["message_id"], assistant["id"]);
+                inherited_body.push_str(block["text"].as_str().unwrap());
+            }
+            cursor = window["next_cursor"].clone();
+            if cursor.is_null() { break; }
+        }
+        assert_eq!(inherited_body, thought);
         let fork_page = super::super::display::query(
             &manager,
             "owner",
@@ -393,17 +410,17 @@ async fn durable_replay(storage: Storage) {
         // Detached replay must work without activating a Session/provider/Host.
         assert_eq!(replay(&restarted, &id).await.0, thought.repeat(2));
         assert_eq!(replay(&restarted, &fork_id).await.0, thought);
-        match_older(restarted.command(&owner, &older).await.unwrap());
-        let cold = restarted.subscribe(&owner, &id).await.unwrap();
-        assert_eq!(
-            cold.snapshot["messages"][1]["response_completed_at_ms"],
-            completed
-        );
-        let fork = restarted.subscribe(&owner, &fork_id).await.unwrap();
-        assert_eq!(
-            fork.snapshot["messages"][1]["response_completed_at_ms"],
-            completed
-        );
+        let previous = restarted.command(&owner, &older).await.unwrap();
+        assert_eq!(previous["items"][0]["id"], binding["canonical_message_id"]);
+        for id in [&id, &fork_id] {
+            let attached = restarted.subscribe(&owner, id).await.unwrap();
+            let message = attached.snapshot["messages"][1]["id"].as_str().unwrap();
+            let display = restarted.display_blocks(&owner, id, json!({
+                "history_lineage": attached.snapshot["history_view"]["lineage"],
+                "message_ids": [message],
+            })).await.unwrap();
+            assert_eq!(display["messages"][message]["response_completed_at_ms"], completed);
+        }
         assert!(restarted.registry.lock().unwrap().is_empty());
         assert_eq!(a.wire.requests.lock().unwrap().len(), 2);
         restarted.close().await.unwrap();

@@ -12,9 +12,12 @@ use uuid::Uuid;
 
 pub(super) const HEADER_BYTES: u64 = 88;
 pub(super) const FRAME_BYTES: u64 = 88;
+pub(super) const WAL_HEADER_BYTES: u64 = 56;
+pub(super) const WAL_FRAME_BYTES: u64 = 56;
 const LOG_MAGIC: &[u8; 8] = b"MCRLOG01";
 const FRAME_MAGIC: &[u8; 8] = b"MCRREC01";
-const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+const WAL_MAGIC: &[u8; 8] = b"MCRWAL01";
+const WAL_FRAME_MAGIC: &[u8; 8] = b"MCRWF001";
 
 pub(super) fn hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -22,7 +25,12 @@ pub(super) fn hash(bytes: &[u8]) -> [u8; 32] {
 
 pub(super) fn ordinary_file(path: &Path) -> StorageResult<Option<Metadata>> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !crate::linked(&metadata) && metadata.is_file() => Ok(Some(metadata)),
+        Ok(metadata)
+            if !microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata)
+                && metadata.is_file() =>
+        {
+            Ok(Some(metadata))
+        }
         Ok(_) => Err("receipt storage must be an ordinary file".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -30,7 +38,12 @@ pub(super) fn ordinary_file(path: &Path) -> StorageResult<Option<Metadata>> {
 }
 pub(super) fn ensure_dir(path: &Path) -> StorageResult<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !crate::linked(&metadata) && metadata.is_dir() => Ok(()),
+        Ok(metadata)
+            if !microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata)
+                && metadata.is_dir() =>
+        {
+            Ok(())
+        }
         Ok(_) => Err("receipt directory must be an ordinary directory".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(path)?;
@@ -203,7 +216,7 @@ pub(super) fn read_index<T: DeserializeOwned>(path: &Path) -> StorageResult<Opti
     let Some(metadata) = ordinary_file(path)? else {
         return Ok(None);
     };
-    if metadata.len() < 32 || metadata.len() > MAX_INDEX_BYTES {
+    if metadata.len() < 32 {
         return Ok(None);
     }
     let bytes = std::fs::read(path)?;
@@ -214,9 +227,6 @@ pub(super) fn read_index<T: DeserializeOwned>(path: &Path) -> StorageResult<Opti
 }
 pub(super) fn publish_index(dir: &Path, index: &impl Serialize) -> StorageResult<()> {
     let body = serde_json::to_vec(index)?;
-    if body.len() as u64 + 32 > MAX_INDEX_BYTES {
-        return Err("receipt index exceeds durable limit".into());
-    }
     let path = temporary_path(dir, "index");
     let mut file = OpenOptions::new()
         .write(true)
@@ -233,4 +243,86 @@ pub(super) fn publish_index(dir: &Path, index: &impl Serialize) -> StorageResult
     std::fs::rename(path, &destination)?;
     sync_parent(&destination)?;
     Ok(())
+}
+
+pub(super) fn write_wal_header(file: &mut File, log_id: &[u8; 16]) -> StorageResult<()> {
+    let mut bytes = Vec::with_capacity(WAL_HEADER_BYTES as usize);
+    bytes.extend_from_slice(WAL_MAGIC);
+    bytes.extend_from_slice(log_id);
+    bytes.extend_from_slice(&hash(&bytes));
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+pub(super) fn read_wal_header(file: &mut File, expected_log_id: &[u8; 16]) -> StorageResult<bool> {
+    if file.metadata()?.len() < WAL_HEADER_BYTES {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = [0; WAL_HEADER_BYTES as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(&bytes[..8] == WAL_MAGIC
+        && &bytes[8..24] == expected_log_id
+        && bytes[24..56] == hash(&bytes[..24]))
+}
+pub(super) fn encode_wal_frame(sequence: u64, entry: &impl Serialize) -> StorageResult<Vec<u8>> {
+    let body = serde_json::to_vec(entry)?;
+    let length = u64::try_from(body.len()).map_err(|_| "wal frame overflow")?;
+    let checksum = hash(&body);
+    let mut bytes = Vec::with_capacity(WAL_FRAME_BYTES as usize + body.len());
+    bytes.extend_from_slice(WAL_FRAME_MAGIC);
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.extend_from_slice(&checksum);
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+pub(super) fn append_wal_frame(file: &mut File, offset: u64, bytes: &[u8]) -> StorageResult<u64> {
+    if file.metadata()?.len() != offset {
+        return Err("receipt wal changed outside its owner".into());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(offset + bytes.len() as u64)
+}
+pub(super) fn read_wal_frame<T: DeserializeOwned>(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+) -> StorageResult<Option<(T, u64)>> {
+    let remaining = size.checked_sub(offset).ok_or("wal offset exceeds file")?;
+    if remaining < WAL_FRAME_BYTES {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut header = [0; WAL_FRAME_BYTES as usize];
+    file.read_exact(&mut header)?;
+    if &header[..8] != WAL_FRAME_MAGIC {
+        return Ok(None);
+    }
+    let sequence = u64::from_le_bytes(header[8..16].try_into()?);
+    let length = u64::from_le_bytes(header[16..24].try_into()?);
+    let checksum: [u8; 32] = header[24..56].try_into()?;
+    if sequence == 0 || length == 0 || length > MAX_BODY_BYTES as u64 {
+        return Ok(None);
+    }
+    let Some(end) = offset
+        .checked_add(WAL_FRAME_BYTES)
+        .and_then(|pos| pos.checked_add(length))
+    else {
+        return Ok(None);
+    };
+    if end > size {
+        return Ok(None);
+    }
+    let mut body = vec![0; length as usize];
+    file.read_exact(&mut body)?;
+    if hash(&body) != checksum {
+        return Ok(None);
+    }
+    let Ok(decoded) = serde_json::from_slice::<T>(&body) else {
+        return Ok(None);
+    };
+    Ok(Some((decoded, end)))
 }

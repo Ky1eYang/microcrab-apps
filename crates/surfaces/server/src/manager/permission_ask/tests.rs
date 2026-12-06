@@ -71,6 +71,7 @@ fn answer(id: &str, lease: &str, decision: ReplyDecision) -> Reply {
         request_id: id.into(),
         lease_id: lease.into(),
         decision,
+        user_reason: None,
     }
 }
 #[tokio::test]
@@ -185,7 +186,8 @@ async fn dropped_future_expiry_capacity_and_close_fail_closed_without_persistenc
     let mut subscription = bridge.hub.subscribe();
     let mut tasks = vec![];
     let mut first_id = String::new();
-    for index in 0..MAX_PENDING {
+    const TEST_BATCH: usize = 32;
+    for index in 0..TEST_BATCH {
         let pending_bridge = bridge.clone();
         tasks.push(tokio::spawn(async move {
             pending_bridge
@@ -197,10 +199,6 @@ async fn dropped_future_expiry_capacity_and_close_fail_closed_without_persistenc
             first_id = row["request"]["request_id"].as_str().unwrap().into();
         }
     }
-    assert!(matches!(
-        bridge.ask(&request("parent", "overflow")).await,
-        Err(PermissionError::Unavailable)
-    ));
     let mut oversized = request("parent", "large");
     oversized.arguments = json!("x".repeat(MAX_REQUEST_BYTES));
     assert!(matches!(
@@ -230,7 +228,7 @@ async fn dropped_future_expiry_capacity_and_close_fail_closed_without_persistenc
             .as_array()
             .unwrap()
             .len(),
-        MAX_PENDING - 2
+        TEST_BATCH - 2
     );
     bridge.close();
     for task in tasks {
@@ -279,6 +277,7 @@ struct Effect(Arc<AtomicUsize>);
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "effect".into(),
             description: "test effect".into(),
             parameters: json!({"type":"object"}),
@@ -485,4 +484,112 @@ async fn runtime_interrupt_cancels_but_questions_outlive_old_tool_deadline() {
         assert_eq!(count.load(Ordering::SeqCst), if cancelled { 0 } else { 1 });
         session.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn user_denial_reason_validation_propagation_and_duplicate_idempotency() {
+    let (_root, bridge, lease) = setup().await;
+    let mut subscription = bridge.hub.subscribe();
+
+    // 1) Direct Deny without reason succeeds cleanly with user_reason = None.
+    let pending_bridge = bridge.clone();
+    let waiting = tokio::spawn(async move {
+        pending_bridge.ask(&request("parent", "direct-deny")).await
+    });
+    let req_evt = event(&mut subscription, "permission.requested").await;
+    let id1 = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    let denied = bridge
+        .reply("socket_a", answer(&id1, &lease, ReplyDecision::Deny))
+        .await
+        .unwrap();
+    assert_eq!(denied["decision"], "deny");
+    assert_eq!(denied["user_reason"], Value::Null);
+    let ask_reply = waiting.await.unwrap().unwrap();
+    assert_eq!(ask_reply.action, Action::Deny);
+    assert_eq!(ask_reply.user_reason, None);
+    let settled_evt = event(&mut subscription, "permission.settled").await;
+    assert_eq!(settled_evt["reason"], "user_once");
+    assert_eq!(settled_evt["user_reason"], Value::Null);
+
+    // 2) Allow with user_reason is rejected; Deny with invalid control char / oversized is rejected.
+    let pending_bridge = bridge.clone();
+    let waiting = tokio::spawn(async move {
+        pending_bridge.ask(&request("parent", "reason-deny")).await
+    });
+    let req_evt = event(&mut subscription, "permission.requested").await;
+    let id2 = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+
+    let bad_allow = bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: id2.clone(),
+                lease_id: lease.clone(),
+                decision: ReplyDecision::Allow,
+                user_reason: Some("not allowed on allow".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_allow.code, "invalid_params");
+
+    let bad_ctrl = bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: id2.clone(),
+                lease_id: lease.clone(),
+                decision: ReplyDecision::Deny,
+                user_reason: Some("bad\x00reason".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_ctrl.code, "invalid_params");
+
+    // 3) Valid Deny with user_reason settles together and survives duplicate replay without rewrite.
+    let ok_deny = bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: id2.clone(),
+                lease_id: lease.clone(),
+                decision: ReplyDecision::Deny,
+                user_reason: Some("  use read-only check first  ".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_deny["decision"], "deny");
+    assert_eq!(ok_deny["user_reason"], "use read-only check first");
+    assert_eq!(ok_deny["duplicate"], false);
+
+    let ask_reply2 = waiting.await.unwrap().unwrap();
+    assert_eq!(ask_reply2.action, Action::Deny);
+    assert_eq!(
+        ask_reply2.user_reason.as_deref(),
+        Some("use read-only check first")
+    );
+    let settled_evt2 = event(&mut subscription, "permission.settled").await;
+    assert_eq!(settled_evt2["reason"], "user_once");
+    assert_eq!(settled_evt2["user_reason"], "use read-only check first");
+
+    let duplicate_diff_reason = bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: id2.clone(),
+                lease_id: lease.clone(),
+                decision: ReplyDecision::Deny,
+                user_reason: Some("rewritten reason".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_diff_reason["duplicate"], true);
+    assert_eq!(duplicate_diff_reason["decision"], "deny");
+    assert_eq!(
+        duplicate_diff_reason["user_reason"],
+        "use read-only check first"
+    );
 }

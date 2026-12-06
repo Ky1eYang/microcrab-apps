@@ -1,6 +1,5 @@
 //! One receipt owner serializes durable declarations, never the effects themselves.
 //! The index is a checked projection; result bodies are read only when requested.
-mod legacy;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -11,11 +10,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use storage::{BodyRef, Header, ReadFrame};
 
-pub(crate) const MAX_RECEIPTS: usize = 4096;
 type StorageResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_BODY_BYTES: usize = 262144 + 8192;
 
@@ -193,9 +191,43 @@ impl Index {
             entries: BTreeMap::new(),
         }
     }
+    fn validate_fence_entry(
+        entry: &Fence,
+        watermark: u64,
+        sequence: u64,
+    ) -> StorageResult<()> {
+        let identity = OperationReceipt {
+            operation_id: entry.operation_id.clone(),
+            payload_digest: entry.payload_digest.clone(),
+            scope: entry.scope.clone(),
+            state: ReceiptState::Intent,
+        };
+        if !valid_identity(&identity) {
+            return Err("invalid fence identity".into());
+        }
+        let body = entry
+            .body
+            .ok_or("compacted receipt bodies are not supported")?;
+        for reference in [Some(body), entry.reason].into_iter().flatten() {
+            if reference.offset < storage::HEADER_BYTES
+                || reference.length > MAX_BODY_BYTES as u64
+                || reference.sequence == 0
+                || reference.sequence > sequence
+                || reference.end()? > watermark
+            {
+                return Err("receipt reference exceeds durable watermark".into());
+            }
+        }
+        if (entry.reason.is_some() && entry.phase == Phase::Intent)
+            || entry.reason.is_some() != entry.reason_hash.is_some()
+        {
+            return Err("invalid unknown reason projection".into());
+        }
+        Ok(())
+    }
     fn validate(&self, header: &Header) -> StorageResult<()> {
-        if self.version != 1 || self.log_id != header.log_id || self.entries.len() > MAX_RECEIPTS {
-            return Err("invalid receipt index identity or capacity".into());
+        if self.version != 1 || self.log_id != header.log_id {
+            return Err("invalid receipt index identity".into());
         }
         match self.anchor {
             Some(anchor) if anchor.end()? == self.watermark && anchor.sequence == self.sequence => {
@@ -206,37 +238,14 @@ impl Index {
             _ => return Err("invalid receipt index watermark".into()),
         }
         for (id, entry) in &self.entries {
-            let identity = OperationReceipt {
-                operation_id: entry.operation_id.clone(),
-                payload_digest: entry.payload_digest.clone(),
-                scope: entry.scope.clone(),
-                state: ReceiptState::Intent,
-            };
-            if id != &entry.operation_id || !valid_identity(&identity) {
+            if id != &entry.operation_id {
                 return Err("invalid fence identity".into());
             }
-            let body = entry
-                .body
-                .ok_or("compacted receipt bodies are not supported")?;
-            for reference in [Some(body), entry.reason].into_iter().flatten() {
-                if reference.offset < storage::HEADER_BYTES
-                    || reference.length > MAX_BODY_BYTES as u64
-                    || reference.sequence == 0
-                    || reference.sequence > self.sequence
-                    || reference.end()? > self.watermark
-                {
-                    return Err("receipt reference exceeds durable watermark".into());
-                }
-            }
-            if (entry.reason.is_some() && entry.phase == Phase::Intent)
-                || entry.reason.is_some() != entry.reason_hash.is_some()
-            {
-                return Err("invalid unknown reason projection".into());
-            }
+            Self::validate_fence_entry(entry, self.watermark, self.sequence)?;
         }
         Ok(())
     }
-    fn fold(&mut self, record: &Record, reference: BodyRef) -> StorageResult<()> {
+    fn prepare_fold(&self, record: &Record, reference: BodyRef) -> StorageResult<Fence> {
         record.validate()?;
         if reference.offset != self.watermark
             || reference.sequence
@@ -250,11 +259,7 @@ impl Index {
         let id = &record.receipt.operation_id;
         let previous = self.entries.get(id);
         match previous {
-            None if record.phase == Phase::Intent => {
-                if self.entries.len() >= MAX_RECEIPTS {
-                    return Err("receipt retention capacity exceeded".into());
-                }
-            }
+            None if record.phase == Phase::Intent => {}
             Some(entry) if entry.matches(&record.receipt) && entry.phase.unresolved() => {
                 if record.phase == Phase::Intent
                     || (entry.reason.is_some() && record.original_reason.is_some())
@@ -280,39 +285,79 @@ impl Index {
             Some(reason) => Some(storage::hash(&serde_json::to_vec(reason)?)),
             None => previous.and_then(|entry| entry.reason_hash),
         };
-        self.entries.insert(
-            id.clone(),
-            Fence {
-                operation_id: id.clone(),
-                payload_digest: record.receipt.payload_digest.clone(),
-                scope: record.receipt.scope.clone(),
-                phase: record.phase,
-                consumption_key: record
-                    .consumption_key
-                    .clone()
-                    .or_else(|| previous.and_then(|entry| entry.consumption_key.clone())),
-                body: Some(reference),
-                reason,
-                reason_hash,
-            },
-        );
+        Ok(Fence {
+            operation_id: id.clone(),
+            payload_digest: record.receipt.payload_digest.clone(),
+            scope: record.receipt.scope.clone(),
+            phase: record.phase,
+            consumption_key: record
+                .consumption_key
+                .clone()
+                .or_else(|| previous.and_then(|entry| entry.consumption_key.clone())),
+            body: Some(reference),
+            reason,
+            reason_hash,
+        })
+    }
+    fn apply_fence(&mut self, fence: Fence, reference: BodyRef) -> StorageResult<()> {
+        self.entries.insert(fence.operation_id.clone(), fence);
         self.watermark = reference.end()?;
         self.sequence = reference.sequence;
         self.anchor = Some(reference);
         Ok(())
     }
+    #[cfg(test)]
+    fn fold(&mut self, record: &Record, reference: BodyRef) -> StorageResult<()> {
+        let fence = self.prepare_fold(record, reference)?;
+        self.apply_fence(fence, reference)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WalEntry {
+    sequence: u64,
+    watermark: u64,
+    anchor: BodyRef,
+    fence: Fence,
 }
 
 pub(crate) struct ReceiptStore {
-    dir: PathBuf,
+    #[cfg(test)]
+    dir: std::path::PathBuf,
     log: File,
+    wal: File,
+    wal_offset: u64,
     index: Index,
     fresh_intents: HashSet<String>,
+    unresolved: HashSet<String>,
+    non_done: HashSet<String>,
     poisoned: bool,
     #[cfg(test)]
     body_reads: usize,
 }
 impl ReceiptStore {
+    fn open_or_create_wal(dir: &Path, log_id: &[u8; 16]) -> StorageResult<(File, u64, bool)> {
+        let wal_path = dir.join("fence.wal");
+        let wal_exists = storage::ordinary_file(&wal_path)?.is_some();
+        if wal_exists {
+            let mut wal = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+            if storage::read_wal_header(&mut wal, log_id)? {
+                return Ok((wal, storage::WAL_HEADER_BYTES, true));
+            }
+            drop(wal);
+            std::fs::remove_file(&wal_path)?;
+        }
+        let mut wal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&wal_path)?;
+        storage::write_wal_header(&mut wal, log_id)?;
+        storage::sync_parent(&wal_path)?;
+        Ok((wal, storage::WAL_HEADER_BYTES, false))
+    }
+
     /// Caller holds the workspace instance lock. A published log always wins over
     /// legacy files, even when its checked index was never published or is lost.
     pub(crate) fn open(state_dir: &Path, workspace_id: &str) -> StorageResult<Self> {
@@ -326,7 +371,7 @@ impl ReceiptStore {
             if index_exists {
                 return Err("receipt index exists without authoritative log".into());
             }
-            Self::migrate(state_dir, &dir, workspace_id)?;
+            Self::initialize(&dir, workspace_id)?;
         }
         let mut log = OpenOptions::new().read(true).write(true).open(&log_path)?;
         let header = storage::read_header(&mut log, workspace_id)?;
@@ -335,27 +380,84 @@ impl ReceiptStore {
         let size = log.metadata()?.len();
         // A valid projection is durable evidence of its watermark even when its
         // anchor was subsequently damaged. Never truncate inside that boundary.
-        let protected = checked
+        let mut protected = checked
             .as_ref()
             .map_or(storage::HEADER_BYTES, |index| index.watermark);
         if size < protected {
             return Err("receipt log is shorter than its durable watermark".into());
         }
-        let anchored = match &checked {
+        let mut anchored = match &checked {
             Some(index) => Self::check_anchor(&mut log, index).is_ok(),
             None => false,
         };
         let mut index = if anchored {
-            checked.ok_or("receipt checkpoint unavailable")?
+            checked.clone().ok_or("receipt checkpoint unavailable")?
         } else {
             Index::empty(&header)
         };
-        let mut changed = !anchored;
+        let (mut wal, mut wal_offset, wal_reused) = Self::open_or_create_wal(&dir, &header.log_id)?;
+        if wal_reused {
+            let wal_size = wal.metadata()?.len();
+            let base_index = index.clone();
+            let mut wal_valid = true;
+            let mut cursor = storage::WAL_HEADER_BYTES;
+            while cursor < wal_size {
+                let Some((entry, next_cursor)) =
+                    storage::read_wal_frame::<WalEntry>(&mut wal, cursor, wal_size)?
+                else {
+                    break;
+                };
+                if entry.watermark > size {
+                    return Err("receipt log is shorter than its durable watermark".into());
+                }
+                if entry.watermark <= index.watermark {
+                    if entry.sequence > index.sequence {
+                        wal_valid = false;
+                        break;
+                    }
+                    cursor = next_cursor;
+                    continue;
+                }
+                if entry.sequence != index.sequence + 1
+                    || entry.anchor.end().ok() != Some(entry.watermark)
+                    || entry.anchor.sequence != entry.sequence
+                    || Index::validate_fence_entry(&entry.fence, entry.watermark, entry.sequence)
+                        .is_err()
+                {
+                    wal_valid = false;
+                    break;
+                }
+                index.apply_fence(entry.fence, entry.anchor)?;
+                cursor = next_cursor;
+            }
+            if !wal_valid || Self::check_anchor(&mut log, &index).is_err() {
+                index = base_index;
+                wal.set_len(storage::WAL_HEADER_BYTES)?;
+                wal.sync_all()?;
+                wal_offset = storage::WAL_HEADER_BYTES;
+            } else {
+                protected = protected.max(index.watermark);
+                anchored = anchored || index.anchor.is_some();
+                if cursor < wal_size {
+                    wal.set_len(cursor)?;
+                    wal.sync_all()?;
+                }
+                wal_offset = cursor;
+            }
+        }
         while index.watermark < size {
             match storage::read_frame(&mut log, index.watermark, size)? {
                 ReadFrame::Complete(record, reference) => {
-                    index.fold(&record, reference)?;
-                    changed = true;
+                    let fence = index.prepare_fold(&record, reference)?;
+                    let wal_entry = WalEntry {
+                        sequence: reference.sequence,
+                        watermark: reference.end()?,
+                        anchor: reference,
+                        fence: fence.clone(),
+                    };
+                    let wal_bytes = storage::encode_wal_frame(wal_entry.sequence, &wal_entry)?;
+                    wal_offset = storage::append_wal_frame(&mut wal, wal_offset, &wal_bytes)?;
+                    index.apply_fence(fence, reference)?;
                 }
                 ReadFrame::Incomplete { header } => {
                     // With no valid checkpoint a partial header supplies no safe
@@ -372,19 +474,30 @@ impl ReceiptStore {
                     }
                     log.set_len(index.watermark)?;
                     log.sync_all()?;
-                    changed = true;
                     break;
                 }
             }
         }
-        if changed {
-            storage::publish_index(&dir, &index)?;
+        let mut unresolved = HashSet::new();
+        let mut non_done = HashSet::new();
+        for (id, fence) in &index.entries {
+            if fence.phase.unresolved() {
+                unresolved.insert(id.clone());
+            }
+            if fence.phase != Phase::Done {
+                non_done.insert(id.clone());
+            }
         }
         Ok(Self {
+            #[cfg(test)]
             dir,
             log,
+            wal,
+            wal_offset,
             index,
             fresh_intents: HashSet::new(),
+            unresolved,
+            non_done,
             poisoned: false,
             #[cfg(test)]
             body_reads: 0,
@@ -407,8 +520,7 @@ impl ReceiptStore {
         }
         Ok(())
     }
-    fn migrate(state_dir: &Path, dir: &Path, workspace_id: &str) -> StorageResult<()> {
-        let legacy = legacy::load(state_dir)?;
+    fn initialize(dir: &Path, workspace_id: &str) -> StorageResult<()> {
         let header = Header::new(workspace_id);
         let path = storage::temporary_path(dir, "import");
         let mut file = OpenOptions::new()
@@ -417,63 +529,14 @@ impl ReceiptStore {
             .create_new(true)
             .open(&path)?;
         storage::write_header(&mut file, &header)?;
-        let mut index = Index::empty(&header);
-        for (receipt, reason) in legacy {
-            let mut intent = receipt.clone();
-            intent.state = ReceiptState::Intent;
-            Self::import_record(
-                &mut file,
-                &mut index,
-                Record {
-                    version: 1,
-                    phase: Phase::Intent,
-                    receipt: intent,
-                    original_reason: None,
-                    consumption_key: None,
-                },
-            )?;
-            if reason.is_some() || matches!(receipt.state, ReceiptState::Indeterminate) {
-                let mut unknown = receipt.clone();
-                unknown.state = ReceiptState::Indeterminate;
-                Self::import_record(
-                    &mut file,
-                    &mut index,
-                    Record {
-                        version: 1,
-                        phase: Phase::Unknown,
-                        receipt: unknown,
-                        original_reason: reason,
-                        consumption_key: None,
-                    },
-                )?;
-            }
-            let phase = match &receipt.state {
-                ReceiptState::Completed(_) => Some(Phase::Done),
-                ReceiptState::FailedUnknown { .. } => Some(Phase::Failed),
-                _ => None,
-            };
-            if let Some(phase) = phase {
-                Self::import_record(
-                    &mut file,
-                    &mut index,
-                    Record {
-                        version: 1,
-                        phase,
-                        receipt,
-                        original_reason: None,
-                        consumption_key: None,
-                    },
-                )?;
-            }
-        }
+        let index = Index::empty(&header);
         file.sync_all()?;
         drop(file);
-        // active.log is published only after the entire legacy import is durable.
-        // A crash before index publication therefore needs no migration marker.
         std::fs::rename(&path, dir.join("active.log"))?;
         storage::sync_parent(&dir.join("active.log"))?;
         storage::publish_index(dir, &index)
     }
+    #[cfg(test)]
     fn import_record(file: &mut File, index: &mut Index, record: Record) -> StorageResult<()> {
         let (bytes, reference) =
             storage::encode_frame(&record, index.watermark, index.sequence + 1)?;
@@ -481,6 +544,7 @@ impl ReceiptStore {
         file.write_all(&bytes)?;
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.index.entries.len()
     }
@@ -491,8 +555,15 @@ impl ReceiptStore {
     pub(crate) fn fence(&self, id: &str) -> Option<&Fence> {
         self.index.entries.get(id)
     }
-    pub(crate) fn fences(&self) -> impl Iterator<Item = &Fence> {
-        self.index.entries.values()
+    pub(crate) fn unresolved_fences(&self) -> impl Iterator<Item = &Fence> {
+        self.unresolved
+            .iter()
+            .filter_map(|id| self.index.entries.get(id))
+    }
+    pub(crate) fn non_done_fences(&self) -> impl Iterator<Item = &Fence> {
+        self.non_done
+            .iter()
+            .filter_map(|id| self.index.entries.get(id))
     }
     pub(crate) fn ready(&self) -> Result<(), WireError> {
         if self.poisoned {
@@ -595,32 +666,70 @@ impl ReceiptStore {
                 )
                 .with_cause(Some(HostCause::ReceiptStoreUnavailable))
             })?;
-        let mut next = self.index.clone();
-        next.fold(&record, reference).map_err(|error| {
+        let fence = self
+            .index
+            .prepare_fold(&record, reference)
+            .map_err(|error| {
+                WireError::new(
+                    ErrorCode::OperationConflict,
+                    format!("receipt declaration conflicts with durable fence: {error}"),
+                )
+            })?;
+        let watermark = reference.end().map_err(|_| io_error())?;
+        let wal_entry = WalEntry {
+            sequence,
+            watermark,
+            anchor: reference,
+            fence: fence.clone(),
+        };
+        let wal_bytes = storage::encode_wal_frame(sequence, &wal_entry).map_err(|error| {
             WireError::new(
-                ErrorCode::OperationConflict,
-                format!("receipt declaration conflicts with durable fence: {error}"),
+                ErrorCode::Io,
+                format!("cannot encode durable receipt wal: {error}"),
             )
+            .with_cause(Some(HostCause::ReceiptStoreUnavailable))
         })?;
-        // Seek and write happen under Bridge.receipts, including both syncs and
-        // checkpoint publication. No caller can dispatch from partial intent.
+        // Seek and write happen under Bridge.receipts, including O(1) log + wal
+        // append. No full-index clone or rewrite occurs on steady-state writes.
         let result = storage::append_frame(&mut self.log, self.index.watermark, &bytes)
-            .and_then(|()| storage::publish_index(&self.dir, &next));
-        if let Err(error) = result {
+            .and_then(|()| storage::append_wal_frame(&mut self.wal, self.wal_offset, &wal_bytes));
+        let next_wal_offset = match result {
+            Ok(next) => next,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(WireError::new(
+                    ErrorCode::Io,
+                    format!("cannot persist durable receipt: {error}"),
+                )
+                .with_cause(Some(HostCause::ReceiptStoreUnavailable)));
+            }
+        };
+        let op_id = fence.operation_id.clone();
+        let phase = fence.phase;
+        if let Err(error) = self.index.apply_fence(fence, reference) {
             self.poisoned = true;
             return Err(WireError::new(
                 ErrorCode::Io,
-                format!("cannot persist durable receipt: {error}"),
+                format!("cannot apply durable receipt: {error}"),
             )
             .with_cause(Some(HostCause::ReceiptStoreUnavailable)));
         }
-        if record.phase == Phase::Intent {
-            self.fresh_intents
-                .insert(record.receipt.operation_id.clone());
+        self.wal_offset = next_wal_offset;
+        if phase == Phase::Intent {
+            self.fresh_intents.insert(op_id.clone());
         } else {
-            self.fresh_intents.remove(&record.receipt.operation_id);
+            self.fresh_intents.remove(&op_id);
         }
-        self.index = next;
+        if phase.unresolved() {
+            self.unresolved.insert(op_id.clone());
+        } else {
+            self.unresolved.remove(&op_id);
+        }
+        if phase != Phase::Done {
+            self.non_done.insert(op_id);
+        } else {
+            self.non_done.remove(&op_id);
+        }
         Ok(())
     }
     pub(crate) fn intent(&mut self, receipt: &OperationReceipt) -> Result<(), WireError> {
@@ -631,12 +740,6 @@ impl ReceiptStore {
         receipt: &OperationReceipt,
         consumption_key: Option<String>,
     ) -> Result<(), WireError> {
-        if self.len() >= MAX_RECEIPTS && self.fence(&receipt.operation_id).is_none() {
-            return Err(WireError::new(
-                ErrorCode::Limit,
-                "durable receipt capacity reached",
-            ));
-        }
         self.append(Record {
             version: 1,
             phase: Phase::Intent,

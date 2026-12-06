@@ -46,8 +46,8 @@ fn config(root: &std::path::Path) -> Config {
     crate::project::seed_test_projects(
         &config.data_dir,
         serde_json::json!([
-            {"id":"a","name":"Project A","root":root.join("project-a"),"owners":["owner"]},
-            {"id":"b","name":"Project B","root":root.join("project-b"),"owners":["owner"]}
+            {"id":"a","name":"Project A","root":root.join("project-a"),"owners":["owner"],"provisional":true},
+            {"id":"b","name":"Project B","root":root.join("project-b"),"owners":["owner"],"provisional":true}
         ]),
     );
     config
@@ -150,7 +150,7 @@ async fn durable_project_api_is_authoritative_without_startup_assignments() {
 }
 
 #[tokio::test]
-async fn startup_backend_uses_startup_namespace_and_protects_server_paths() {
+async fn startup_backend_uses_startup_namespace_and_keeps_process_execution_disabled() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     std::fs::write(root.path().join("startup.txt"), "startup").unwrap();
@@ -174,28 +174,16 @@ async fn startup_backend_uses_startup_namespace_and_protects_server_paths() {
             .unwrap(),
         b"startup"
     );
-    for path in [
-        config.data_dir.join("private.txt"),
-        config.frontend_dir.join("index.html"),
-        root.path().join("server.json"),
-        selected,
-    ] {
-        let error = host
-            .read_file(path.canonicalize().unwrap(), 1024, CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            &error,
-            ToolError::Host(cause) if cause.category == microcrab_host_api::ErrorCategory::Permission
-        ));
-        assert_eq!(
-            error.public_reason(),
-            Some("target path is protected by Host private-directory policy")
-        );
-        for private in ["private config", "private component", "private.txt"] {
-            assert!(!error.to_string().contains(private));
-        }
-    }
+    assert_eq!(
+        host.read_file(
+            config.data_dir.join("private.txt").canonicalize().unwrap(),
+            1024,
+            CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        b"private"
+    );
     assert!(
         !host
             .tool_capabilities()
@@ -252,7 +240,6 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
     second.session.checkpoint().await.unwrap();
 
     let child_catalog = vec![AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "reviewer".into(),
         modes: vec![AgentMode {
             description: String::new(),
@@ -462,7 +449,6 @@ async fn attach_fixture(
                 project_id: "a".into(),
                 descriptor,
                 lease_generation: generation.to_string(),
-                allow_legacy_binding: true,
             },
             sender,
             generation,
@@ -524,8 +510,8 @@ async fn project_binding_refuses_second_owner_host_root_and_stale_socket() {
     crate::project::seed_test_projects(
         &configuration.data_dir,
         serde_json::json!([
-            {"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner","second"]},
-            {"id":"b","name":"Project B","root":root.path().join("project-b"),"owners":["owner"]}
+            {"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner","second"],"provisional":true},
+            {"id":"b","name":"Project B","root":root.path().join("project-b"),"owners":["owner"],"provisional":true}
         ]),
     );
     let manager = Manager::new(configuration.clone()).await.unwrap();
@@ -561,7 +547,6 @@ async fn project_binding_refuses_second_owner_host_root_and_stale_socket() {
                     project_id: "a".into(),
                     descriptor: changed,
                     lease_generation: "lease".into(),
-                    allow_legacy_binding: false,
                 },
                 sender,
                 generation,
@@ -587,7 +572,6 @@ async fn project_binding_refuses_second_owner_host_root_and_stale_socket() {
                 project_id: "a".into(),
                 descriptor: upgraded,
                 lease_generation: generation.to_string(),
-                allow_legacy_binding: false,
             },
             sender,
             generation,
@@ -777,9 +761,9 @@ async fn suspended_session_reopen_keeps_pins_without_global_workspace_verificati
     let managed = create(&manager, "a").await;
     managed.session.checkpoint().await.unwrap();
     let record = managed.record.lock().await.clone();
-    managed.suspended.store(true, Ordering::Release);
+    managed.flags.suspended.store(true, Ordering::Release);
     assert!(manager.active(record, true).await.is_ok());
-    assert!(!managed.suspended.load(Ordering::Acquire));
+    assert!(!managed.flags.suspended.load(Ordering::Acquire));
     manager.close().await.unwrap();
 }
 
@@ -822,10 +806,10 @@ async fn route_loss_returns_before_contended_activation_and_never_skips_suspensi
             code: microcrab_session::HostDetachCode::Disconnected,
         })
     ));
-    assert!(!managed.suspended.load(Ordering::Acquire));
+    assert!(!managed.flags.suspended.load(Ordering::Acquire));
     drop(guard);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !managed.suspended.load(Ordering::Acquire) {
+        while !managed.flags.suspended.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })

@@ -204,9 +204,10 @@ async fn continuity(storage: &str) {
         drain(&mut subscription, &mut events);
         assert!(events.iter().any(|event| matches!(event, SessionRuntimeEvent::BlocksUpsert(_))),
             "the real Hub must publish canonical deltas during the Turn");
-        assert!(events.iter().all(|event| !matches!(event,
-            SessionRuntimeEvent::HistoryReset(_) | SessionRuntimeEvent::ResyncRequired(_))),
-            "linear admission/settlement must not reset or reconnect inspection");
+        let resets: Vec<_> = events.iter().filter(|event| matches!(event,
+            SessionRuntimeEvent::HistoryReset(_) | SessionRuntimeEvent::ResyncRequired(_))).collect();
+        assert!(resets.is_empty(),
+            "linear admission/settlement must not reset or reconnect inspection: {resets:?}");
         assert_eq!(model.calls.load(Ordering::SeqCst), 4);
 
         let boundary = events.len();
@@ -216,9 +217,13 @@ async fn continuity(storage: &str) {
         drain(&mut subscription, &mut events);
         assert_ne!(publication::lineage(&settled), publication::lineage(&undone));
         assert_eq!(ids(&undone), ids(&before));
-        assert!(publication::diff(&settled, &undone).iter().any(|event| matches!(event, SessionRuntimeEvent::HistoryReset(_))));
-        assert!(events[boundary..].iter().any(|event| matches!(event, SessionRuntimeEvent::HistoryReset(_))),
-            "actual history selection must invalidate the previously inspected tool rows");
+        let is_transition = |event: &SessionRuntimeEvent| {
+            matches!(event, SessionRuntimeEvent::BlocksUpsert(payload)
+                if payload["transition"]["lineage"].as_str() == publication::lineage(&undone))
+        };
+        assert!(publication::diff(&settled, &undone).iter().any(is_transition));
+        assert!(events[boundary..].iter().any(is_transition),
+            "the proven suffix transition must invalidate the previously inspected tool rows");
         assert!(!ids(&undone).contains(first_canonical.as_str().unwrap()));
         assert_eq!(model.calls.load(Ordering::SeqCst), 4);
         manager.close().await.unwrap();

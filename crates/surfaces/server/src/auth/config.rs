@@ -64,10 +64,9 @@ pub struct AuthConfig {
     pub jwt_audience: String,
     #[serde(default = "secure")]
     pub cookie_secure: bool,
-    /// Fixed application-session lifetime, independent of callback ID-token
-    /// expiry. Defaults to 12 hours; explicit deployments may choose up to 7 days.
-    #[serde(default = "lifetime")]
-    pub session_ttl_seconds: u64,
+    // Accept existing deployments' setting while upgrading to persistent logins.
+    #[serde(default, rename = "session_ttl_seconds")]
+    pub(super) _legacy_session_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub allow_http_loopback: bool,
 }
@@ -103,9 +102,6 @@ fn jwt_audience() -> String {
 }
 fn secure() -> bool {
     true
-}
-fn lifetime() -> u64 {
-    12 * 3600
 }
 fn loopback(url: &Url) -> bool {
     match url.host_str() {
@@ -145,8 +141,6 @@ impl AuthConfig {
             || self.jwt_issuer.len() > 256
             || self.jwt_audience.is_empty()
             || self.jwt_audience.len() > 256
-            || self.session_ttl_seconds == 0
-            || self.session_ttl_seconds > 7 * 24 * 3600
             || self.allowed_origins.is_empty()
             || self.allowed_origins.len() > 16
             || !self.post_login_redirect.starts_with('/')

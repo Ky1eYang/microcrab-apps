@@ -1,11 +1,11 @@
 //! Opt-in real-component acceptance; no staged runtime or live services are used.
 //!
-//! Pass absolute paths to the composed Zig candidate (`MICROCRAB_TEST_ZIG_CODING_COMPONENT`),
-//! the exact retained Rust Coding predecessor (`MICROCRAB_TEST_CODING_COMPONENT`), and
-//! maintained Rust Universal (`MICROCRAB_TEST_UNIVERSAL_COMPONENT`). Artifact provenance
-//! is supplied by the caller; the fixture derives and verifies the selected byte digests.
-//! Run this ignored test by name with `--ignored --test-threads=1`, with a LocalHost
-//! interpreter available (Bash on Unix or PowerShell on Windows).
+//! Pass absolute paths to maintained Zig Coding (`MICROCRAB_TEST_ZIG_CODING_COMPONENT`)
+//! and Rust Universal (`MICROCRAB_TEST_UNIVERSAL_COMPONENT`). The restore fixture
+//! derives a byte-distinct predecessor from Zig Coding in a temporary directory.
+//! Run these ignored tests by name with `--ignored --test-threads=1`. LocalHost
+//! needs Bash on Unix or PowerShell on Windows. File tools require Linux LocalHost
+//! with file version authority.
 
 use super::*;
 use crate::config::Agent;
@@ -58,8 +58,54 @@ fn stop_reply() -> Value {
         "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
 }
 
-#[tokio::test]
-#[ignore = "requires built Coding Component and real LocalHost"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT"]
+async fn coding_return_child_mounts_its_workspace_references() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("AGENTS.md"), "# Delegated workspace fixture\n").unwrap();
+    let delegate = tool_reply("coding-child", "delegate", &json!({
+        "target": "coding", "mode": "build", "interaction": "return", "input": "child task"
+    }));
+    let provider = scripted_provider(3, vec![delegate, stop_reply(), stop_reply()]).await;
+    let mut config = config(root.path(), &provider, &provider);
+    crate::project::seed_test_projects(&config.data_dir, json!([
+        {"id":"project","name":"Project","root":workspace,"owners":[OWNER]}
+    ]));
+    config.session_defaults.review = Some(false);
+    config.session_defaults.permissions = Some(serde_json::from_value(json!([
+        {"tool":{"kind":"exact","value":"delegate"},"action":"allow"}
+    ])).unwrap());
+    let (coding, digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
+    config.agent = Some(coding);
+    let host = Arc::new(LocalHost::new(&workspace, Default::default()).unwrap());
+    let owner = Principal::for_test(OWNER);
+    let manager = Manager::with_host(config, host).await.unwrap();
+    let catalog = catalog(&manager, &owner).await;
+    let (id, managed, _) = create_selected(&manager, &owner, catalog_entry(&catalog, "coding", &digest), "build").await;
+    let mut changed = managed.session.executions().subscribe();
+    let operation = submit_scripted_turn(&manager, &owner, &id, "start delegate").await;
+    settle_turn(&manager, &managed, &operation).await;
+    let row = tokio::time::timeout(DEADLINE, async {
+        loop {
+            if let Some(row) = managed.session.execution_snapshots().into_iter().find(|row| {
+                row.call_id == "coding-child" && !row.status.is_pending()
+            }) {
+                break row;
+            }
+            changed.changed().await.unwrap();
+        }
+    }).await.unwrap();
+    assert_eq!(row.status, microcrab_session::runtime::execution::ExecutionStatus::Succeeded, "{:?}", row.failure);
+    assert!(row.delegate_child.is_some());
+    assert!(row.output.is_some_and(|output| output.bytes > 0 && output.closed));
+    manager.close().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and Linux LocalHost file version authority"]
 async fn trajectory_execution_ids_survive_dormant_history() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
@@ -105,23 +151,23 @@ async fn trajectory_execution_ids_survive_dormant_history() {
     settle_turn(&manager, &managed, &operation).await;
     let mut live = std::collections::BTreeMap::new();
     while let Ok(envelope) = events.receiver.try_recv() {
-        if let super::super::hub::SessionRuntimeEvent::Tool(event) = &envelope.event {
-            if matches!(event["phase"].as_str(), Some("completed" | "failed")) {
-                let call = event["call_id"].as_str().unwrap();
-                let execution_id = event["execution_id"].as_u64().unwrap();
-                let row = managed.session.execution_snapshots().into_iter()
-                    .find(|row| row.execution_id.0 == execution_id && row.call_id == call)
-                    .expect("same actual runtime invocation");
-                let status = serde_json::to_value(row.status).unwrap();
-                assert_eq!(event["phase"], if status == "succeeded" { json!("completed") } else { status }, "{call}");
-                if call == "read-missing" {
-                    assert_eq!(event["phase"], "failed");
-                }
-                assert!(
-                    live.insert(call.to_owned(), event["execution_id"].as_u64().unwrap())
-                        .is_none()
-                );
+        if let super::super::hub::SessionRuntimeEvent::Tool(event) = &envelope.event
+            && matches!(event["phase"].as_str(), Some("completed" | "failed"))
+        {
+            let call = event["call_id"].as_str().unwrap();
+            let execution_id = event["execution_id"].as_u64().unwrap();
+            let row = managed.session.execution_snapshots().into_iter()
+                .find(|row| row.execution_id.0 == execution_id && row.call_id == call)
+                .expect("same actual runtime invocation");
+            let status = serde_json::to_value(row.status).unwrap();
+            assert_eq!(event["phase"], if status == "succeeded" { json!("completed") } else { status }, "{call}");
+            if call == "read-missing" {
+                assert_eq!(event["phase"], "failed");
             }
+            assert!(
+                live.insert(call.to_owned(), event["execution_id"].as_u64().unwrap())
+                    .is_none()
+            );
         }
     }
     assert_eq!(live.len(), calls.len(), "actual terminal observations");
@@ -279,7 +325,7 @@ async fn settle_turn(manager: &Manager, managed: &Managed, operation: &str) {
         .await
         .expect("turn must settle")
         .expect("turn worker must not panic");
-    assert!(!managed.faulted.load(Ordering::Acquire));
+    assert!(!managed.flags.faulted.load(Ordering::Acquire));
     let receipt = manager
         .directory
         .get_operation(OWNER, operation)
@@ -394,7 +440,7 @@ fn wire_result(provider: &ProviderMock, before: usize, call: &str, tool: &str) -
 // peer runnable on another worker instead of blocking its only executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT with the negotiated file-version ABI"]
-async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing_exact_cas() {
+async fn short_file_hashes_round_trip_after_file_and_sqlite_reopen_without_changing_exact_cas() {
     use crate::config::Storage;
     let (coding, component_digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
     for storage in [
@@ -415,10 +461,10 @@ async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing
             let read_ref = read_ref.clone();
             move |index| Some(match index {
                 0 => tool_reply("short-read", "read", &json!({"path":FILE})),
-                2 => tool_reply("short-edit", "edit", &json!({"path":FILE,"expected_version":*read_ref.lock().unwrap(),"old_string":ORIGINAL,"new_string":UPDATED})),
-                4 => tool_reply("wrong-path-ref", "write", &json!({"path":"other.txt","expected_version":*receipt_ref.lock().unwrap(),"content":"forbidden change"})),
-                6 => tool_reply("stale-content-ref", "write", &json!({"path":FILE,"expected_version":*read_ref.lock().unwrap(),"content":"stale change"})),
-                8 => tool_reply("short-write", "write", &json!({"path":FILE,"expected_version":*receipt_ref.lock().unwrap(),"content":PATCHED})),
+                2 => tool_reply("short-edit", "edit", &json!({"path":FILE,"expected_hash":*read_ref.lock().unwrap(),"old_string":ORIGINAL,"new_string":UPDATED})),
+                4 => tool_reply("wrong-path-ref", "patch", &json!({"path":"other.txt","expected_hash":*receipt_ref.lock().unwrap(),"replacements":[{"old_string":UPDATED,"new_string":"forbidden change"}]})),
+                6 => tool_reply("stale-content-ref", "edit", &json!({"path":FILE,"expected_hash":*receipt_ref.lock().unwrap(),"old_string":UPDATED,"new_string":"stale change"})),
+                8 => tool_reply("short-patch", "patch", &json!({"path":FILE,"expected_hash":*receipt_ref.lock().unwrap(),"replacements":[{"old_string":UPDATED,"new_string":PATCHED}]})),
                 _ => stop_reply(),
             })
         }).await;
@@ -447,6 +493,7 @@ async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing
         let (tools, result) = wire_result(&provider, 0, "short-read", "read");
         let alias = short_file_version(&result);
         assert_read(&result, alias);
+        assert_eq!(alias, short_hash(ORIGINAL.as_bytes()));
         assert!(
             !provider.wire.requests.lock().unwrap()[1]
                 .1
@@ -471,25 +518,35 @@ async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing
         let lease = bind_ask(&manager, &owner, &id).await;
         for (before, call, tool, needs_ask) in [
             (2, "short-edit", "edit", true),
-            (4, "wrong-path-ref", "write", false),
-            (6, "stale-content-ref", "write", true),
-            (8, "short-write", "write", true),
+            (4, "wrong-path-ref", "patch", false),
+            (6, "stale-content-ref", "edit", true),
+            (8, "short-patch", "patch", true),
         ] {
+            let edited_externally = format!("{UPDATED}Manual edit outside the replacement.\n");
+            let before_content = match before {
+                2 => ORIGINAL,
+                6 => {
+                    fs::write(&file, &edited_externally).unwrap();
+                    &edited_externally
+                }
+                _ => UPDATED,
+            };
             let mut events = session.hub.subscribe();
             let operation = submit_scripted_turn(&manager, &owner, &id, call).await;
             if needs_ask {
                 let request = pending_ask(&mut events, call, tool, "build").await;
-                assert_eq!(
-                    fs::read_to_string(&file).unwrap(),
-                    if before == 2 { ORIGINAL } else { UPDATED }
-                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), before_content);
                 decide_ask(&manager, &owner, &id, &lease, &request, "allow").await;
             }
             settle_turn(&manager, &session, &operation).await;
             let (round_tools, result) = wire_result(&provider, before, call, tool);
             assert_eq!(tools, round_tools);
             match before {
-                2 => *receipt_ref.lock().unwrap() = short_file_version(&result).to_owned(),
+                2 => {
+                    let hash = short_file_version(&result);
+                    assert_eq!(hash, short_hash(UPDATED.as_bytes()));
+                    *receipt_ref.lock().unwrap() = hash.to_owned();
+                }
                 4 => assert!(result.to_string().contains("reread"), "{result}"),
                 6 => assert!(result.to_string().contains("conflict"), "{result}"),
                 8 => assert_ne!(
@@ -509,16 +566,19 @@ async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing
                 .unwrap();
             let args: Value =
                 serde_json::from_str(replayed["function"]["arguments"].as_str().unwrap()).unwrap();
-            let expected = if matches!(before, 2 | 6) {
-                &read_ref
-            } else {
-                &receipt_ref
-            };
-            assert_eq!(args["expected_version"], expected.lock().unwrap().as_str());
+            let expected = if before == 2 { &read_ref } else { &receipt_ref };
+            assert_eq!(args["expected_hash"], expected.lock().unwrap().as_str());
             assert_eq!(
                 fs::read_to_string(&file).unwrap(),
-                if before == 8 { PATCHED } else { UPDATED }
+                match before {
+                    6 => edited_externally.as_str(),
+                    8 => PATCHED,
+                    _ => UPDATED,
+                }
             );
+            if before == 6 {
+                fs::write(&file, UPDATED).unwrap();
+            }
             assert_eq!(
                 fs::read_to_string(workspace.join("other.txt")).unwrap(),
                 UPDATED
@@ -528,11 +588,14 @@ async fn short_versions_round_trip_after_file_and_sqlite_reopen_without_changing
     }
 }
 
-#[cfg(target_os = "linux")]
+fn short_hash(content: &[u8]) -> String {
+    format!("fv_{}", &digest(content)[..16])
+}
+
 fn short_file_version(result: &Value) -> &str {
-    let version = result["version"]
+    let version = result["file_hash"]
         .as_str()
-        .unwrap_or_else(|| panic!("missing version: {result}"));
+        .unwrap_or_else(|| panic!("missing file_hash: {result}"));
     let suffix = version.strip_prefix("fv_").expect("negotiated namespace");
     assert!(
         [16, 20, 24].contains(&suffix.len())
@@ -552,7 +615,7 @@ fn assert_read(result: &Value, version: &str) {
     );
     assert_eq!(result["start_line"], 1);
     assert_eq!(result["truncated"], false);
-    assert_eq!(result["version"], version);
+    assert_eq!(result["file_hash"], version);
 }
 
 fn assert_denied(result: &Value) {
@@ -567,31 +630,36 @@ fn assert_denied(result: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT, MICROCRAB_TEST_CODING_COMPONENT, and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
-async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
+async fn zig_coding_preserves_exact_pins_and_host_policy() {
     let (zig, zig_digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
-    let (mut rust, rust_digest) = component("MICROCRAB_TEST_CODING_COMPONENT");
     let (universal, universal_digest) = component("MICROCRAB_TEST_UNIVERSAL_COMPONENT");
-    assert_ne!(
-        zig_digest, rust_digest,
-        "the candidate cannot be the predecessor"
-    );
-    assert_ne!(zig_digest, universal_digest);
-    assert_ne!(rust_digest, universal_digest);
-
     let root = tempfile::tempdir().unwrap();
+    let mut predecessor = zig.clone();
+    predecessor.path = root.path().join("predecessor-coding.wasm");
+    let mut bytes = fs::read(&zig.path).unwrap();
+    // The inert `old` custom section gives these bytes a distinct digest and identical WIT.
+    bytes.extend([0, 4, 3, b'o', b'l', b'd']);
+    fs::write(&predecessor.path, &bytes).unwrap();
+    let predecessor_digest = digest(&bytes);
+    assert_ne!(predecessor_digest, zig_digest);
+    assert_ne!(predecessor_digest, universal_digest);
+    assert_ne!(zig_digest, universal_digest);
+
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     let file = workspace.join(FILE);
     let shell_marker = workspace.join(SHELL_MARKER);
     fs::write(&file, ORIGINAL).unwrap();
-    let version = digest(ORIGINAL.as_bytes());
     let host = Arc::new(
         LocalHost::new(&workspace, Default::default()).expect("real shell-capable LocalHost"),
     );
+    let file_tools = cfg!(target_os = "linux");
+    if file_tools {
+        assert!(host.file_version_authority().is_some());
+    }
     let info = host.info().unwrap();
     let shell = info.shell_tool_name().expect("Host advertises shell");
-    // Fixed harmless scripts: no supplied text or external paths are interpolated.
     let (plan_script, control_script) = match shell {
         "bash" => (
             "printf '%s' 'approved shell fixture' > plan-shell.txt && printf 'plan-ok'",
@@ -603,97 +671,96 @@ async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
         ),
         _ => panic!("unsupported LocalHost shell in this fixture: {shell}"),
     };
-    let read_args = json!({"path":FILE});
     let shell_args = json!({"command":plan_script,"cwd":".","yield_ms":5000});
-    let write_args = json!({"path":FILE,"content":UPDATED,"expected_version":version});
-    let stale_args =
-        json!({"path":FILE,"content":"must not overwrite\n","expected_version":version});
-    let added = workspace.join(PATCH_FILE);
-    let patch_args = |expected_version: &str| {
-        json!({
-            "patch":format!("*** Begin Patch\n*** Add File: {PATCH_FILE}\n+{PATCH_ADDED}*** Update File: {FILE}\n@@\n-{UPDATED}+{PATCHED}*** End Patch\n"),
-            "preconditions":[
-                {"path":PATCH_FILE,"expected":"missing"},
-                {"path":FILE,"expected":{"version":expected_version}}
-            ]
-        })
-    };
-    let stale_patch = patch_args(&version);
-    let patch = patch_args(&digest(UPDATED.as_bytes()));
-    let calls = [
-        ("rust-read", "read", &read_args),
-        ("rust-plan-shell", shell, &shell_args),
-        ("zig-read", "read", &read_args),
-        ("zig-plan-write", "write", &write_args),
-        ("zig-shell-denied", shell, &shell_args),
-        ("zig-shell-approved", shell, &shell_args),
-        ("zig-write", "write", &write_args),
-        ("zig-stale-write", "write", &stale_args),
-        ("zig-stale-apply-patch", "apply_patch", &stale_patch),
-        ("zig-apply-patch", "apply_patch", &patch),
+    let version = short_hash(ORIGINAL.as_bytes());
+    let updated_version = short_hash(UPDATED.as_bytes());
+    let write_args = |content| json!({"path":FILE,"content":content});
+    let glob_args = json!({"root":".","pattern":"*.txt"});
+    let mut calls = vec![
+        ("predecessor-glob", "glob", glob_args.clone()),
+        ("restored-shell-denied", shell, shell_args.clone()),
+        ("zig-glob", "glob", glob_args),
+        ("zig-shell-denied", shell, shell_args.clone()),
+        ("zig-shell-approved", shell, shell_args.clone()),
         (
             "universal-shell",
             shell,
-            &json!({"command":control_script,"cwd":".","yield_ms":5000}),
+            json!({"command":control_script,"cwd":".","yield_ms":5000}),
         ),
     ];
+    let stale_patch = patch_arguments(&version);
+    let patch = patch_arguments(&updated_version);
+    if file_tools {
+        calls.extend([
+            ("zig-plan-read", "read", json!({"path":FILE})),
+            ("zig-plan-write", "write", write_args(UPDATED)),
+            ("zig-build-read", "read", json!({"path":FILE})),
+            ("zig-write", "write", write_args(UPDATED)),
+            ("zig-stale-apply-patch", "apply_patch", stale_patch.clone()),
+            ("zig-apply-patch", "apply_patch", patch.clone()),
+        ]);
+    }
     let replies: Vec<_> = calls
         .iter()
         .flat_map(|(id, tool, args)| [tool_reply(id, tool, args), stop_reply()])
         .collect();
-    let provider = scripted_provider(replies.len(), replies).await;
+    let request_count = replies.len();
+    let provider = scripted_provider(request_count, replies).await;
     let mut config = config(root.path(), &provider, &provider);
     crate::project::seed_test_projects(
         &config.data_dir,
-        json!([
-            {"id":"project","name":"Project","root":workspace,"owners":[OWNER]}
-        ]),
+        json!([{"id":"project","name":"Project","root":workspace,"owners":[OWNER]}]),
     );
-    // Disable model review only; leave native Agent mode permissions untouched.
     config.session_defaults.review = Some(false);
-    config.agent = Some(rust.clone());
+    config.agent = Some(predecessor.clone());
     config.agents = vec![universal.clone()];
     let owner = Principal::for_test(OWNER);
 
-    // Create actual predecessor history before introducing the candidate.
     let original = Manager::with_host(config.clone(), host.clone())
         .await
         .unwrap();
     let items = catalog(&original, &owner).await;
-    let (rust_id, old, _) = create_selected(
+    let (old_id, old, _) = create_selected(
         &original,
         &owner,
-        catalog_entry(&items, "coding", &rust_digest),
+        catalog_entry(&items, "coding", &predecessor_digest),
         "plan",
     )
     .await;
-    let operation = submit_scripted_turn(&original, &owner, &rust_id, "rust-read").await;
+    let operation = submit_scripted_turn(&original, &owner, &old_id, "predecessor-glob").await;
     settle_turn(&original, &old, &operation).await;
-    let (rust_tools, read) = wire_result(&provider, 0, "rust-read", "read");
-    assert_read(&read, &version);
+    let (predecessor_tools, glob) = wire_result(&provider, 0, "predecessor-glob", "glob");
+    assert_eq!(glob["groups"], json!([{"kind":"file","path":[FILE]}]), "glob result: {glob}");
+    assert_eq!(glob["truncated"], false);
     let pin = original
         .pins
-        .component(&rust_id)
+        .component(&old_id)
         .await
         .unwrap()
-        .expect("persisted exact Rust pin");
-    assert_eq!(pin.component_digest.as_deref(), Some(rust_digest.as_str()));
+        .expect("exact predecessor pin");
+    assert_eq!(
+        pin.component_digest.as_deref(),
+        Some(predecessor_digest.as_str())
+    );
     let frozen = old.session.context_snapshot().unwrap();
     original.close().await.unwrap();
-    drop(old);
-    drop(original);
+    drop((old, original));
 
-    // The old bytes remain admissible only for restoration, not new selection.
-    rust.restore_only = true;
+    predecessor.restore_only = true;
+    let zig_path = zig.path.clone();
     config.agent = Some(zig);
-    config.agents = vec![universal.clone(), rust];
+    config.agents = vec![universal, predecessor];
     let manager = Manager::with_host(config.clone(), host.clone())
         .await
         .unwrap();
     let items = catalog(&manager, &owner).await;
     let coding = catalog_entry(&items, "coding", &zig_digest);
     let universal_entry = catalog_entry(&items, "universal", &universal_digest);
-    assert!(items.iter().all(|item| item["component"] != rust_digest));
+    assert!(
+        items
+            .iter()
+            .all(|item| item["component"] != predecessor_digest)
+    );
     let unselected = manager
         .command(
             &owner,
@@ -710,58 +777,49 @@ async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
         .unwrap_err();
     assert_eq!(unselected.code, "component_required");
     let rejected = manager
-        .command(&owner, &create_command("coding", "plan", &rust_digest))
+        .command(
+            &owner,
+            &create_command("coding", "plan", &predecessor_digest),
+        )
         .await
         .unwrap_err();
     assert_eq!(rejected.code, "component_unavailable");
-    let reopened = manager
-        .command(&owner, &command("session.open", Some(&rust_id), json!({})))
-        .await
-        .unwrap();
+    let open = command("session.open", Some(&old_id), json!({}));
+    let reopened = manager.command(&owner, &open).await.unwrap();
     assert_eq!(reopened["session"]["mode"], "plan");
     let old = manager
-        .active(manager.record(OWNER, &rust_id).await.unwrap(), true)
+        .active(manager.record(OWNER, &old_id).await.unwrap(), true)
         .await
         .unwrap();
     assert_eq!(
-        manager.pins.component(&rust_id).await.unwrap().as_ref(),
+        manager.pins.component(&old_id).await.unwrap().as_ref(),
         Some(&pin)
     );
     let restored = old.session.context_snapshot().unwrap();
     assert_eq!(restored.epoch, frozen.epoch);
     assert_eq!(restored.tools, frozen.tools);
-    // With an executor bound, an accidental Ask (rather than the old Deny)
-    // would suspend the turn instead of returning the immediate denial below.
-    bind_ask(&manager, &owner, &rust_id).await;
-    let operation = submit_scripted_turn(&manager, &owner, &rust_id, "rust-plan-shell").await;
+    let lease = bind_ask(&manager, &owner, &old_id).await;
+    let mut events = old.hub.subscribe();
+    let operation = submit_scripted_turn(&manager, &owner, &old_id, "restored-shell-denied").await;
+    let request = pending_ask(&mut events, "restored-shell-denied", shell, "plan").await;
+    assert_eq!(request["arguments"], shell_args);
+    assert!(!shell_marker.try_exists().unwrap());
+    decide_ask(&manager, &owner, &old_id, &lease, &request, "deny").await;
     settle_turn(&manager, &old, &operation).await;
-    let (reopened_tools, denied) = wire_result(&provider, 2, "rust-plan-shell", shell);
-    assert_eq!(reopened_tools, rust_tools);
+    let (restored_tools, denied) = wire_result(&provider, 2, "restored-shell-denied", shell);
+    assert_eq!(restored_tools, predecessor_tools);
     assert_denied(&denied);
     assert!(!shell_marker.try_exists().unwrap());
 
     let (plan_id, plan, lease) = create_selected(&manager, &owner, coding, "plan").await;
-    let operation = submit_scripted_turn(&manager, &owner, &plan_id, "zig-read").await;
+    let operation = submit_scripted_turn(&manager, &owner, &plan_id, "zig-glob").await;
     settle_turn(&manager, &plan, &operation).await;
-    let (zig_tools, read) = wire_result(&provider, 4, "zig-read", "read");
-    assert_read(&read, &version);
-    let tool_names = |tools: Value| {
-        tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["function"]["name"].as_str().unwrap().to_owned())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    assert_eq!(tool_names(zig_tools), tool_names(rust_tools));
-    let operation = submit_scripted_turn(&manager, &owner, &plan_id, "zig-plan-write").await;
-    settle_turn(&manager, &plan, &operation).await;
-    assert_denied(&wire_result(&provider, 6, "zig-plan-write", "write").1);
-    assert_eq!(fs::read_to_string(&file).unwrap(), ORIGINAL);
-
+    let (zig_tools, zig_glob) = wire_result(&provider, 4, "zig-glob", "glob");
+    assert_eq!(zig_glob, glob);
+    assert_eq!(zig_tools, predecessor_tools);
     for (before, call, decision) in [
-        (8, "zig-shell-denied", "deny"),
-        (10, "zig-shell-approved", "allow"),
+        (6, "zig-shell-denied", "deny"),
+        (8, "zig-shell-approved", "allow"),
     ] {
         let mut events = plan.hub.subscribe();
         let operation = submit_scripted_turn(&manager, &owner, &plan_id, call).await;
@@ -771,11 +829,7 @@ async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
             !shell_marker.try_exists().unwrap(),
             "shell reached LocalHost before approval"
         );
-        assert_eq!(
-            provider.wire.requests.lock().unwrap().len(),
-            before + 1,
-            "provider must wait for the pending decision"
-        );
+        assert_eq!(provider.wire.requests.lock().unwrap().len(), before + 1);
         decide_ask(&manager, &owner, &plan_id, &lease, &request, decision).await;
         settle_turn(&manager, &plan, &operation).await;
         let (_, result) = wire_result(&provider, before, call, shell);
@@ -791,80 +845,6 @@ async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
         }
     }
 
-    let (build_id, build, lease) = create_selected(&manager, &owner, coding, "build").await;
-    for (before, call, expected) in [
-        (12, "zig-write", ORIGINAL),
-        (14, "zig-stale-write", UPDATED),
-    ] {
-        let mut events = build.hub.subscribe();
-        let operation = submit_scripted_turn(&manager, &owner, &build_id, call).await;
-        let request = pending_ask(&mut events, call, "write", "build").await;
-        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
-        decide_ask(&manager, &owner, &build_id, &lease, &request, "allow").await;
-        settle_turn(&manager, &build, &operation).await;
-        let (_, result) = wire_result(&provider, before, call, "write");
-        if call == "zig-write" {
-            assert_eq!(
-                result["version"],
-                digest(UPDATED.as_bytes()),
-                "write result: {result}"
-            );
-            assert_eq!(result["bytes"], UPDATED.len());
-        } else {
-            assert_eq!(
-                result["failure"]["code"], "conflict",
-                "stale mutation result: {result}"
-            );
-        }
-        assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
-    }
-
-    // Put Add before the stale Update: whole-call preflight must protect the
-    // earlier destination as well as the source. The next turn supplies the
-    // current version to the same patch, then checks ordered commit receipts.
-    for (before, call, args, succeeds) in [
-        (16, "zig-stale-apply-patch", &stale_patch, false),
-        (18, "zig-apply-patch", &patch, true),
-    ] {
-        let mut events = build.hub.subscribe();
-        let operation = submit_scripted_turn(&manager, &owner, &build_id, call).await;
-        let request = pending_ask(&mut events, call, "apply_patch", "build").await;
-        assert_eq!(&request["arguments"], args);
-        assert!(!added.try_exists().unwrap());
-        assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
-        decide_ask(&manager, &owner, &build_id, &lease, &request, "allow").await;
-        settle_turn(&manager, &build, &operation).await;
-        let (_, result) = wire_result(&provider, before, call, "apply_patch");
-        if succeeds {
-            assert_eq!(result["complete"], true, "apply_patch result: {result}");
-            assert_eq!(result["replay_safe"], false);
-            let receipts = result["receipts"]
-                .as_array()
-                .expect("ordered patch receipts");
-            assert_eq!(receipts.len(), 2);
-            for (index, path, contents) in [(0, PATCH_FILE, PATCH_ADDED), (1, FILE, PATCHED)] {
-                let receipt = &receipts[index];
-                assert_eq!(receipt["operation"], index + 1);
-                assert_eq!(receipt["paths"], json!([path]));
-                assert_eq!(receipt["status"], "committed");
-                assert_eq!(receipt["outcome"]["version"], digest(contents.as_bytes()));
-                assert_eq!(fs::read_to_string(workspace.join(path)).unwrap(), contents);
-            }
-        } else {
-            assert_eq!(
-                result["failure"]["code"], "conflict",
-                "apply_patch result: {result}"
-            );
-            assert!(
-                !added.try_exists().unwrap(),
-                "stale Update must prevent earlier Add"
-            );
-            assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
-        }
-    }
-
-    // Universal still advertises and runs the same Host shell in execute, with
-    // no permission executor left after init, and never inherits Coding file tools.
     assert_eq!(universal_entry["tools"].as_array().unwrap().len(), 1);
     assert_eq!(universal_entry["tools"][0]["name"], shell);
     let (control_id, control, lease) =
@@ -884,44 +864,136 @@ async fn zig_coding_candidate_preserves_rust_pins_and_host_policy() {
     assert_eq!(unbound["detached"], true);
     let operation = submit_scripted_turn(&manager, &owner, &control_id, "universal-shell").await;
     settle_turn(&manager, &control, &operation).await;
-    let (control_tools, result) = wire_result(&provider, 20, "universal-shell", shell);
-    assert!(!tool_names(control_tools).contains("read"));
+    let (control_tools, result) = wire_result(&provider, 10, "universal-shell", shell);
+    assert!(
+        control_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["function"]["name"] != "read")
+    );
     assert_shell(&result, "control-ok");
-    manager.close().await.unwrap();
-    drop((manager, old, plan, build, control));
 
-    // Simulate missing retained bytes without modifying the supplied artifact.
-    let missing_path = root.path().join("missing-retained-coding.wasm");
-    assert!(!missing_path.try_exists().unwrap());
-    config.agents[1].path = missing_path;
-    let manager = Manager::with_host(config, host).await.unwrap();
-    let error = manager
-        .command(&owner, &command("session.open", Some(&rust_id), json!({})))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "invalid_request");
-    assert!(
-        error.message.contains("pinned agent component unavailable"),
-        "{error:?}"
-    );
-    assert!(
-        error.message.contains(&format!("SHA-256 {rust_digest}")),
-        "{error:?}"
-    );
-    assert!(
-        error.message.contains("Restore the exact Agent component"),
-        "{error:?}"
-    );
-    assert_eq!(
-        manager.pins.component(&rust_id).await.unwrap().as_ref(),
-        Some(&pin)
-    );
-    assert_eq!(
-        provider.wire.requests.lock().unwrap().len(),
-        calls.len() * 2,
-        "failed recovery must not call the model"
-    );
+    if file_tools {
+        let operation = submit_scripted_turn(&manager, &owner, &plan_id, "zig-plan-read").await;
+        settle_turn(&manager, &plan, &operation).await;
+        let (_, read) = wire_result(&provider, 12, "zig-plan-read", "read");
+        assert_read(&read, short_file_version(&read));
+        let operation = submit_scripted_turn(&manager, &owner, &plan_id, "zig-plan-write").await;
+        settle_turn(&manager, &plan, &operation).await;
+        assert_denied(&wire_result(&provider, 14, "zig-plan-write", "write").1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), ORIGINAL);
+
+        let (build_id, build, lease) = create_selected(&manager, &owner, coding, "build").await;
+        let operation = submit_scripted_turn(&manager, &owner, &build_id, "zig-build-read").await;
+        settle_turn(&manager, &build, &operation).await;
+        let (_, read) = wire_result(&provider, 16, "zig-build-read", "read");
+        assert_read(&read, &version);
+        {
+            let call = "zig-write";
+            let mut events = build.hub.subscribe();
+            let operation = submit_scripted_turn(&manager, &owner, &build_id, call).await;
+            let request = pending_ask(&mut events, call, "write", "build").await;
+            assert_eq!(fs::read_to_string(&file).unwrap(), ORIGINAL);
+            decide_ask(&manager, &owner, &build_id, &lease, &request, "allow").await;
+            settle_turn(&manager, &build, &operation).await;
+            let (_, result) = wire_result(&provider, 18, call, "write");
+            assert_eq!(short_file_version(&result), updated_version);
+            assert_eq!(result["bytes"], UPDATED.len());
+            assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
+        }
+
+        let added = workspace.join(PATCH_FILE);
+        for (before, call, args, succeeds) in [
+            (20, "zig-stale-apply-patch", &stale_patch, false),
+            (22, "zig-apply-patch", &patch, true),
+        ] {
+            let mut events = build.hub.subscribe();
+            let operation = submit_scripted_turn(&manager, &owner, &build_id, call).await;
+            let request = pending_ask(&mut events, call, "apply_patch", "build").await;
+            assert_eq!(&request["arguments"], args);
+            assert!(!added.try_exists().unwrap());
+            assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
+            decide_ask(&manager, &owner, &build_id, &lease, &request, "allow").await;
+            settle_turn(&manager, &build, &operation).await;
+            let (_, result) = wire_result(&provider, before, call, "apply_patch");
+            if succeeds {
+                assert_eq!(result["complete"], true, "apply_patch result: {result}");
+                assert_eq!(result["replay_safe"], false);
+                let receipts = result["receipts"]
+                    .as_array()
+                    .expect("ordered patch receipts");
+                assert_eq!(receipts.len(), 2);
+                for (index, path, contents) in [(0, PATCH_FILE, PATCH_ADDED), (1, FILE, PATCHED)] {
+                    let receipt = &receipts[index];
+                    assert_eq!(receipt["operation"], index + 1);
+                    assert_eq!(receipt["paths"], json!([path]));
+                    assert_eq!(receipt["status"], "committed");
+                    assert_eq!(
+                        short_file_version(&receipt["outcome"]),
+                        short_hash(contents.as_bytes())
+                    );
+                    assert_eq!(fs::read_to_string(workspace.join(path)).unwrap(), contents);
+                }
+            } else {
+                assert_eq!(
+                    result["failure"]["code"], "conflict",
+                    "stale patch: {result}"
+                );
+                assert!(
+                    !added.try_exists().unwrap(),
+                    "stale Update must prevent earlier Add"
+                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), UPDATED);
+            }
+        }
+    }
     manager.close().await.unwrap();
+    drop((manager, old, plan, control));
+
+    let missing_path = root.path().join("missing-predecessor-coding.wasm");
+    assert!(!missing_path.try_exists().unwrap());
+    for unavailable in [missing_path, zig_path] {
+        config.agents[1].path = unavailable;
+        let manager = Manager::with_host(config.clone(), host.clone())
+            .await
+            .unwrap();
+        let error = manager.command(&owner, &open).await.unwrap_err();
+        let short_digest = &predecessor_digest[..16];
+        assert_eq!(error.code, "invalid_request");
+        assert!(
+            error.message.contains("pinned agent component unavailable"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains(&format!("SHA-256 {short_digest}…")),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("Restore the exact Agent component"),
+            "{error:?}"
+        );
+        assert_eq!(
+            manager.pins.component(&old_id).await.unwrap().as_ref(),
+            Some(&pin)
+        );
+        assert_eq!(
+            provider.wire.requests.lock().unwrap().len(),
+            request_count,
+            "failed recovery must not call the model"
+        );
+        manager.close().await.unwrap();
+    }
+}
+
+fn patch_arguments(expected_hash: &str) -> Value {
+    json!({
+        "patch":format!("*** Begin Patch\n*** Add File: {PATCH_FILE}\n+{PATCH_ADDED}*** Update File: {FILE}\n@@\n-{UPDATED}+{PATCHED}*** End Patch\n"),
+        "preconditions":[
+            {"path":PATCH_FILE,"expected":"missing"},
+            {"path":FILE,"expected":expected_hash}
+        ]
+    })
 }
 
 fn assert_shell(result: &Value, expected: &str) {
@@ -930,5 +1002,6 @@ fn assert_shell(result: &Value, expected: &str) {
     assert_eq!(result["stderr"], "");
 }
 
+#[cfg(target_os = "linux")]
 #[path = "zig_plan_markdown_acceptance.rs"]
 mod zig_plan_markdown_acceptance;

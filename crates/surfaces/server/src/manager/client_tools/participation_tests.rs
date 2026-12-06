@@ -79,23 +79,3 @@ async fn stale_unbind_does_not_revoke_current_reader_membership() {
     assert_eq!(before.participation_id, after.participation_id);
     assert_eq!(before.lease_id, after.lease_id);
 }
-
-#[tokio::test]
-async fn executor_takeover_requires_bound_idle_participant() {
-    let (_directory, bridge, tool, binding) = setup(false).await;
-    let request = BindRequest {
-        client_id: "client_b".into(),
-        catalog_digest: binding.catalog_digest,
-    };
-    assert!(bridge.takeover_idle("socket_b", &request).await.is_err());
-    bridge.bind("socket_b", &request).await.unwrap();
-    let task =
-        tokio::spawn(async move { tool.execute(json!({}), context("effect-in-flight")).await });
-    pending(&bridge).await;
-    assert!(bridge.takeover_idle("socket_b", &request).await.is_err());
-    bridge.settle_all("fixture cancellation").await.unwrap();
-    let _ = task.await.unwrap();
-    let next = bridge.takeover_idle("socket_b", &request).await.unwrap();
-    assert_eq!(next.role, ClientRole::Executor);
-    assert_ne!(next.lease_id, binding.lease_id);
-}

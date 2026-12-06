@@ -20,7 +20,7 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
     let (control, incoming) = mpsc::channel(1);
     let (chunks, chunk_incoming) = mpsc::channel(1);
     control
-        .send(WireFrame::Response {
+        .send(HostFrame::Response {
             request_id: "request".into(),
             operation_id: "operation".into(),
             result: Ok(serde_json::json!({"transfer_id":"transfer"})),
@@ -28,7 +28,7 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
         .await
         .unwrap();
     chunks
-        .send(WireFrame::TransferChunk {
+        .send(HostFrame::TransferChunk {
             transfer_id: "transfer".into(),
             sequence: 0,
             data: vec![1],
@@ -38,13 +38,13 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
         .unwrap();
     let (diagnostics, diagnostic_incoming) = mpsc::channel(1);
     diagnostics
-        .try_send(WireFrame::Pong {
+        .try_send(HostFrame::Pong {
             lease_generation: "diagnostic-lane-fixture".into(),
         })
         .unwrap();
     assert!(
         diagnostics
-            .try_send(WireFrame::Pong {
+            .try_send(HostFrame::Pong {
                 lease_generation: "overflow".into()
             })
             .is_err()
@@ -64,23 +64,23 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
     };
     assert!(matches!(
         decode_frame(&first).unwrap(),
-        WireFrame::Response { .. }
+        HostFrame::Response { .. }
     ));
     // The reader can queue a control reply while the writer is blocked, and
     // neither lane retains an unlimited backlog under pressure.
     control
-        .try_send(WireFrame::Pong {
+        .try_send(HostFrame::Pong {
             lease_generation: "lease".into(),
         })
         .unwrap();
     assert!(matches!(
-        control.try_send(WireFrame::Pong {
+        control.try_send(HostFrame::Pong {
             lease_generation: "lease".into()
         }),
         Err(mpsc::error::TrySendError::Full(_))
     ));
     assert!(matches!(
-        chunks.try_send(WireFrame::TransferChunk {
+        chunks.try_send(HostFrame::TransferChunk {
             transfer_id: "next".into(),
             sequence: 0,
             data: vec![],
@@ -98,7 +98,7 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
     };
     assert!(matches!(
         decode_frame(&second).unwrap(),
-        WireFrame::Pong { .. }
+        HostFrame::Pong { .. }
     ));
     gate.add_permits(1);
     let third = tokio::time::timeout(Duration::from_secs(2), messages.recv())
@@ -110,7 +110,7 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
     };
     assert!(matches!(
         decode_frame(&third).unwrap(),
-        WireFrame::TransferChunk {
+        HostFrame::TransferChunk {
             sequence: 0,
             eof: true,
             ..
@@ -126,7 +126,7 @@ async fn blocked_writer_bounds_queues_and_sends_control_before_chunks() {
     };
     assert!(matches!(
         decode_frame(&fourth).unwrap(),
-        WireFrame::Pong { lease_generation } if lease_generation == "diagnostic-lane-fixture"
+        HostFrame::Pong { lease_generation } if lease_generation == "diagnostic-lane-fixture"
     ));
     writer.abort();
     assert!(writer.await.unwrap_err().is_cancelled());

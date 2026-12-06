@@ -14,7 +14,7 @@ async fn provenance_records_safe_native_results_and_rejects_private_labels() {
         ),
         (
             "/api/v1/projects/workspace/host/connect",
-            json!({"url":"private-url-value", "token":"private-token-value", "allow_legacy_binding":false}),
+            json!({"url":"private-url-value", "token":"private-token-value"}),
             StatusCode::BAD_REQUEST,
         ),
     ] {

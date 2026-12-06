@@ -11,6 +11,13 @@ import unittest
 from harness import Browser, Server, eventually, operation_id, upgrade_status
 
 
+def legacy_ttl_server():
+    server = Server(ttl=3)
+    server.config_path = server.runtime / "config.jsonc"
+    server.manage_host = False
+    return server
+
+
 def _turn(phase):
     return {"operation_id": operation_id(), "input": {"parts": [{"type": "text", "text": phase}],
         "variables": {"set": {}, "remove": []}}}
@@ -92,25 +99,23 @@ class SlowCommandBoundaries(unittest.TestCase):
             self.assert_cancelled_after_auth_loss(browser, identifier, compact)
             self.assertFalse(server.provider.compact_release.is_set(), "logout cancellation must not depend on provider release")
 
-    def test_expiry_closes_same_socket_during_held_compaction(self):
-        with Server(ttl=8) as server:
+    def test_legacy_ttl_keeps_same_socket_during_held_compaction(self):
+        with legacy_ttl_server() as server:
             browser = Browser(server)
             browser.login()
-            with browser.websocket() as setup:
-                identifier = self.create_session(setup)
-            # Refresh after guest construction so that only the active socket's
-            # auth window is measured by this bounded slow-command regression.
-            principal = browser.login()
             with browser.websocket() as channel:
+                conversation = operation_id()
+                channel.command("conversation.binding", params={"conversation_id": conversation,
+                    "browser_id": operation_id(), "workspace_id": operation_id(), "host_flavor": "chat_only"})
+                identifier = channel.command("session.create", params={"conversation_id": conversation,
+                    "agent": "coding", "mode": "plan", "title": "Held compaction regression",
+                    "operation_id": operation_id()})["id"]
                 compact = self.hold(channel, server, identifier)
-                expired_cookie = browser.cookie
-                allowance = max(0.1, principal["expires_at"] - time.time()) + 2.5
-                channel.expect_closed(timeout=allowance)
-                self.assertLess(time.time(), principal["expires_at"] + 2.5)
-                self.assertFalse(server.provider.compact_release.is_set(), "expiry close must not wait for provider release")
-            self.assertEqual(upgrade_status(server.origin, expired_cookie), 401)
-            self.assert_cancelled_after_auth_loss(browser, identifier, compact)
-            self.assertFalse(server.provider.compact_release.is_set(), "expiry cancellation must not depend on provider release")
+                time.sleep(4)
+                self.assertTrue(channel.command("sessions.watch")["subscription_id"])
+                receipt = channel.command("turn.get", identifier, {"operation_id": compact})
+                self.assertIn(receipt["status"], ("accepted", "running"))
+                server.provider.compact_release.set()
 
 
 class PrivateHostBoundaries(unittest.TestCase):

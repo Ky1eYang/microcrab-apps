@@ -110,5 +110,27 @@ async fn child_resources_are_parent_scoped_readonly_and_validate_query_limits() 
     let after = body(fixture.request("GET", &detail_path, None).await).await;
     assert_eq!(after["availability"], "pending");
     assert_eq!(after["accepts_user_input"], false);
+
+    let perm_path = format!("{path}/{child}/permission");
+    let foreign_perm = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&perm_path)
+                .header("cookie", format!("microcrab_session={other}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign_perm.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        fixture
+            .request("GET", &format!("{path}/0123456789abcdef/permission"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     fixture.state.manager.close().await.unwrap();
 }

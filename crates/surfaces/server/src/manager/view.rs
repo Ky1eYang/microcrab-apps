@@ -51,7 +51,12 @@ pub(super) fn operation_page(
     mut operations: Vec<OperationRecord>,
     retry_operation: Option<&str>,
 ) -> (Vec<OperationRecord>, bool) {
-    operations.retain(|operation| operation.method != "model.route.legacy");
+    operations.retain(|operation| {
+        !matches!(
+            operation.method.as_str(),
+            "model.route.legacy" | "history.travel"
+        )
+    });
     const LIMIT: usize = 32;
     let truncated = operations.len() > LIMIT;
     operations.sort_by(|left, right| {
@@ -156,6 +161,7 @@ pub(super) struct DisplayMessages {
     pub messages: Vec<Value>,
     pub historical_heads: Vec<(u64, Option<String>)>,
     pub legacy_completions: super::display::anchors::LegacyCompletions,
+    pub projection_error: Option<Value>,
 }
 pub(super) async fn display_messages(
     journal: &microcrab_storage::CreatorJournal,
@@ -184,7 +190,17 @@ pub(super) async fn display_messages(
     }
     let mut display = vec![];
     let mut historical_heads = vec![];
-    for checkpoint in journal.compacted_history_with_evidence(marker).await? {
+    let retained = match journal.compacted_history_with_evidence(marker).await {
+        Ok(retained) => retained,
+        Err(error) => {
+            return Ok(DisplayMessages {
+                messages: marked(current, epoch, session_id, marker),
+                projection_error: Some(history_diagnostic(error, "page")),
+                ..Default::default()
+            });
+        }
+    };
+    for checkpoint in retained {
         let recover = checkpoint.recover;
         historical_heads.push((recover.state.epoch_id, checkpoint.request_head));
         let mut previous = marked(
@@ -224,6 +240,7 @@ pub(super) async fn display_messages(
         messages: display,
         historical_heads,
         legacy_completions: Default::default(),
+        projection_error: None,
     })
 }
 pub(super) fn compactions(
@@ -261,11 +278,10 @@ fn project_messages(
     items: Vec<ContentItem>,
     epoch: u64,
     session_id: &str,
-    include_presentation: bool,
+    _include_presentation: bool,
 ) -> Vec<Value> {
     let mut calls = HashMap::<String, (String, Value)>::new();
     let mut messages: Vec<Value> = vec![];
-    let mut assistant_index = None;
     let mut projection = serde_json::Map::new();
     let mut pending_users = Vec::<usize>::new();
     for (index, item) in items.into_iter().enumerate() {
@@ -297,46 +313,6 @@ fn project_messages(
         };
         let mut message = match item {
             ContentItem::State(_) => unreachable!("State frames are projected above"),
-            ContentItem::User {
-                parts,
-                envelope:
-                    Some(microcrab_transport::CarrierEnvelopeVersion::RetainedToolImage { call_id }),
-                source: provenance,
-            } => {
-                if let Some(result_index) = messages
-                    .iter()
-                    .rposition(|message| message["role"] == "tool" && message["call_id"] == call_id)
-                {
-                    let (before, results) = messages.split_at_mut(result_index);
-                    let result = &mut results[0];
-                    if let (
-                        Some(original_id),
-                        Some(microcrab_protocol::InputPart::Image { source }),
-                    ) = (result["id"].as_str(), parts.get(1))
-                    {
-                        result["parts"] =
-                            json!([super::images::reference(session_id, original_id, 0, source)]);
-                        result["image_retention"] = json!("retained");
-                        // This framework carrier is emitted only by the HTTPS
-                        // image archive, not by arbitrary tools with image output.
-                        if include_presentation
-                            && provenance == Some(microcrab_transport::UserSource::Framework)
-                            && matches!(source, microcrab_protocol::ImageSource::Data { .. })
-                            && let Some(call) = assistant_index
-                                .and_then(|index: usize| before.get_mut(index))
-                                .and_then(|assistant| assistant["tool_calls"].as_array_mut())
-                                .and_then(|calls| {
-                                    calls.iter_mut().find(|call| call["id"] == call_id)
-                                })
-                        {
-                            let presentation = json!(super::presentation::Presentation::ViewImage);
-                            call["presentation"] = presentation.clone();
-                            result["presentation"] = presentation;
-                        }
-                    }
-                }
-                continue;
-            }
             ContentItem::User { parts, source, .. } => {
                 let text = parts
                     .iter()
@@ -359,6 +335,7 @@ fn project_messages(
                         microcrab_protocol::InputPart::Image { source } => {
                             super::images::reference(session_id, &id, part_index, &source)
                         }
+                        part @ microcrab_protocol::InputPart::Attachment { .. } => json!(part),
                     })
                     .collect();
                 pending_users.push(messages.len());
@@ -374,7 +351,6 @@ fn project_messages(
                 tool_calls,
                 ..
             } => {
-                assistant_index = Some(messages.len());
                 let scope = position(&projection);
                 for call in &tool_calls {
                     calls.insert(call.id.clone(), (call.name.clone(), scope.clone()));
@@ -408,6 +384,7 @@ fn project_messages(
                         microcrab_protocol::InputPart::Image { source } => {
                             Some(super::images::reference(session_id, &id, index, source))
                         }
+                        part @ microcrab_protocol::InputPart::Attachment { .. } => Some(json!(part)),
                         _ => None,
                     })
                     .collect();
@@ -475,47 +452,61 @@ pub(super) fn selected_client_invocations(messages: &[Value]) -> Vec<String> {
         .filter_map(|message| message["client_invocation_id"].as_str().map(str::to_owned))
         .collect()
 }
+pub(super) fn runtime_status(managed: &Managed, inbox_active: bool) -> &'static str {
+    if managed.flags.closing.load(Ordering::Acquire) {
+        "closed"
+    } else if managed.session.is_faulted() || managed.flags.faulted.load(Ordering::Acquire) {
+        "faulted"
+    } else if managed.hub.operation().is_some() || inbox_active {
+        "running"
+    } else {
+        "idle"
+    }
+}
+
 pub(super) async fn snapshot(
     managed: &Managed,
     record: &SessionRecord,
     model: &str,
     operations: Vec<OperationRecord>,
     witness: &super::statistics::PublicationWitness,
+    defer_history: bool,
 ) -> Result<Value, Error> {
-    let status = if managed.closing.load(Ordering::Acquire) {
-        "closed"
-    } else if managed.faulted.load(Ordering::Acquire) {
-        "faulted"
-    } else if managed.hub.operation().is_some() || managed.session.inbox_snapshot().active {
-        "running"
-    } else {
-        "idle"
-    };
+    let status = runtime_status(managed, managed.session.inbox_snapshot().active);
     let policy = managed
         .session
         .permission_controller()
         .snapshot()
         .map_err(|_| Error::protocol("permission snapshot unavailable"))?;
-    let (display, lineage, display_epoch) = coherent_messages(managed, &record.id).await?;
+    let capture = coherent_messages(managed, &record.id).await?;
+    let display = capture.display;
     let visible_messages = display.messages;
     let selected_invocation_ids = selected_client_invocations(&visible_messages);
     let compactions = compactions(managed.session.compaction().as_ref(), &visible_messages);
-    let statistics = managed
-        .statistics
-        .snapshot(managed, record, &operations, witness)
-        .await?;
+    let mut statistics_error = Value::Null;
+    let statistics = if defer_history {
+        witness.published_statistics(managed)
+    } else {
+        match managed
+            .statistics
+            .snapshot(managed, record, &operations, witness)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::debug!(reason = %error.diagnostic_reason(), "Session statistics unavailable");
+                statistics_error =
+                    json!({"code":"history_statistics_unavailable","stage":"statistics"});
+                Value::Null
+            }
+        }
+    };
     let mut operations = operations;
     retain_context_failures(&mut operations, &visible_messages);
     let superseded_failure_operation_ids = retry_supersession(&mut operations, &visible_messages)?;
     let mut page = page(visible_messages.clone(), None, 64);
-    let head = managed
-        .journal
-        .history_anchor()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .request_head
-        .clone();
-    if let Some(items) = page["items"].as_array_mut() {
+    let head = capture.request_head;
+    if !defer_history && let Some(items) = page["items"].as_array_mut() {
         managed
             .statistics
             .message_usage(
@@ -530,21 +521,23 @@ pub(super) async fn snapshot(
     let mut history_view = history_view(
         &visible_messages,
         &page,
-        &lineage,
-        display_epoch,
+        &capture.journal.lineage,
+        capture.epoch,
         active_state
             .turn_id
             .map(|turn| (active_state.epoch_id, turn)),
     );
-    managed
-        .statistics
-        .turn_usage(
-            head,
-            &display.historical_heads,
-            &visible_messages,
-            &mut history_view,
-        )
-        .await;
+    if !defer_history {
+        managed
+            .statistics
+            .turn_usage(
+                head,
+                &display.historical_heads,
+                &visible_messages,
+                &mut history_view,
+            )
+            .await;
+    }
     let retry_operation = if status == "idle" && managed.session.retry_ready() {
         retry_operation_id(
             &operations,
@@ -593,85 +586,89 @@ pub(super) async fn snapshot(
     let mut client_tools = serde_json::to_value(managed.client_tools.snapshot().await)
         .map_err(|_| Error::protocol("client tool snapshot serialization failed"))?;
     client_tools["selected_invocation_ids"] = json!(selected_invocation_ids);
-    let history_available = managed.journal.history_available().await?;
-    let snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":history_available,"state":state,"executions":executions,"client_tools":client_tools,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":managed.journal.cursor().await,"usage":usage});
-    bound_snapshot(snapshot)
+    let mut snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":null,"travel_failure":null,"state":state,"executions":executions,"client_tools":client_tools,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":capture.journal.cursor,"usage":usage});
+    snapshot["statistics_error"] = statistics_error;
+    snapshot["history_page_error"] = json!(display.projection_error);
+    if defer_history {
+        let published = managed.hub.snapshot();
+        if published["history"] == snapshot["history"]
+            && published["history_view"]["lineage"] == snapshot["history_view"]["lineage"]
+        {
+            snapshot["history_available"] = published["history_available"].clone();
+            snapshot["history_availability_error"] =
+                published["history_availability_error"].clone();
+            snapshot["travel_failure"] = published["travel_failure"].clone();
+        }
+    } else {
+        for (key, value) in history_fields(
+            managed.journal.history_available().await,
+            managed.journal.travel_failure().await,
+        ) {
+            snapshot[key] = value;
+        }
+    }
+    Ok(complete_snapshot(snapshot))
 }
 
-/// Apply the transport bound after every response-specific snapshot addition.
-/// State remains available through state.get when omitted from this projection.
-pub(super) fn bound_snapshot(mut snapshot: Value) -> Result<Value, Error> {
+pub(super) fn history_diagnostic(error: Error, stage: &'static str) -> Value {
+    tracing::debug!(reason = %error.diagnostic_reason(), stage, "Session history read failed");
+    if error.public_reason() == Some(microcrab_storage::history::UNSUPPORTED_V5_FORMAT) {
+        return json!({"code":"history_format_unsupported","stage":stage,"format":5,"required_format":6});
+    }
+    let code = match (stage, &error) {
+        ("availability", Error::Limit(_)) => "history_probe_limit",
+        ("availability", _) => "history_probe_failed",
+        ("page", Error::Limit(_)) => "history_page_limit",
+        ("page", _) => "history_page_failed",
+        ("recovery", Error::Limit(_)) => "history_recovery_limit",
+        _ => "history_recovery_unavailable",
+    };
+    json!({"code":code,"stage":stage})
+}
+
+pub(super) fn history_fields(
+    result: Result<microcrab_storage::history::HistoryAvailable, Error>,
+    travel_failure: Result<Option<microcrab_session::runtime::journal::TravelFailureRecord>, Error>,
+) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    let (available, diagnostic) = match result {
+        Ok(available) => (json!(available), Value::Null),
+        Err(error) => (Value::Null, history_diagnostic(error, "availability")),
+    };
+    let failure = match travel_failure {
+        Ok(failure) => json!(failure),
+        Err(error) => {
+            tracing::debug!(reason = %error.diagnostic_reason(), "Session travel failure read failed");
+            Value::Null
+        }
+    };
+    fields.insert("history_available".into(), available);
+    fields.insert("history_availability_error".into(), diagnostic);
+    fields.insert("travel_failure".into(), failure);
+    fields
+}
+
+pub(super) async fn refresh_for_attach(
+    directory: &dyn Directory,
+    managed: &Managed,
+    model: &str,
+) -> Result<Value, Error> {
+    Ok(refresh_view(directory, managed, model, true)
+        .await?
+        .unwrap_or_else(|| managed.hub.snapshot()))
+}
+
+/// Normalize the logical view before publication. Socket framing owns size.
+pub(super) fn complete_snapshot(mut snapshot: Value) -> Value {
     if snapshot.get("executions").is_some_and(Value::is_array) {
         snapshot["executions_omitted"] = json!(false);
     }
-    // Full State remains authoritative through state.get. The subscription must
-    // still deliver canonical history when custom values exceed its frame cap.
-    let frame_budget = microcrab_protocol::application::MAX_FRAME_BYTES.saturating_sub(16 * 1024);
-    if serde_json::to_vec(&snapshot)
-        .map_err(|_| Error::protocol("snapshot serialization failed"))?
-        .len()
-        > frame_budget
-    {
-        snapshot["state"] = Value::Null;
-        snapshot["state_omitted"] = json!(true);
-    }
-    if serde_json::to_vec(&snapshot)
-        .map_err(|_| Error::protocol("snapshot serialization failed"))?
-        .len()
-        > frame_budget
-        && snapshot
-            .get("executions")
-            .is_some_and(|value| !value.is_null())
-    {
-        // Null is unavailable, never an empty history assertion. The separate
-        // executions.list route retains its own bounded paging contract.
-        snapshot["executions"] = Value::Null;
-        snapshot["executions_omitted"] = json!(true);
-    }
-    if serde_json::to_vec(&snapshot)
-        .map_err(|_| Error::protocol("snapshot serialization failed"))?
-        .len()
-        > frame_budget
-    {
-        return Err(Error::Limit(
-            "subscription snapshot metadata exceeds transport budget".into(),
-        ));
-    }
-    Ok(snapshot)
+    snapshot
 }
 pub(super) fn page(messages: Vec<Value>, before: Option<usize>, limit: usize) -> Value {
     let end = before.unwrap_or(messages.len()).min(messages.len());
-    let mut start = end;
-    let mut budget = 96 * 1024;
-    let mut items = vec![];
-    for original in messages[..end].iter().rev().take(limit.clamp(1, 128)) {
-        let mut message = original.clone();
-        let size = serde_json::to_vec(&message)
-            .map(|bytes| bytes.len())
-            .unwrap_or(usize::MAX);
-        if size > 32 * 1024 {
-            let text = message["text"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(8192)
-                .collect::<String>();
-            message["text"] = json!(text);
-            message["parts"] = super::images::references(&message["parts"]);
-            message["tool_calls"] = json!([]);
-            message["content_truncated"] = json!(true);
-        }
-        let size = serde_json::to_vec(&message)
-            .map(|bytes| bytes.len())
-            .unwrap_or(usize::MAX);
-        if size > budget {
-            break;
-        }
-        budget -= size;
-        items.push(message);
-        start -= 1;
-    }
-    items.reverse();
+    let start = end.saturating_sub(limit.clamp(1, 128));
+    let items = &messages[start..end];
     json!({"items":items,"truncated":start>0,"next_cursor":if start>0{Some(start)}else{None}})
 }
 pub(super) async fn refresh(
@@ -679,37 +676,66 @@ pub(super) async fn refresh(
     managed: &Managed,
     model: &str,
 ) -> Result<Value, Error> {
+    Ok(refresh_view(directory, managed, model, false)
+        .await?
+        .unwrap_or_else(|| managed.hub.snapshot()))
+}
+
+/// The observer only completes a retry generation after witness-checked publication.
+pub(super) async fn refresh_for_observer(
+    directory: &dyn Directory,
+    managed: &Managed,
+    model: &str,
+) -> Result<Value, Error> {
+    refresh_view(directory, managed, model, false)
+        .await?
+        .ok_or(Error::Busy)
+}
+
+async fn refresh_view(
+    directory: &dyn Directory,
+    managed: &Managed,
+    model: &str,
+    defer_history: bool,
+) -> Result<Option<Value>, Error> {
     for _ in 0..3 {
         let record = managed.record.lock().await.clone();
         let witness = super::statistics::PublicationWitness::capture(managed, &record)?;
         let operations = directory.list_operations(&record.owner, &record.id).await?;
-        let value = snapshot(managed, &record, model, operations, &witness).await?;
+        let value = snapshot(managed, &record, model, operations, &witness, defer_history).await?;
         if let Some(value) = witness.publish(managed, value, true).await? {
-            return Ok(value);
+            return Ok(Some(value));
         }
     }
-    // A continuously changing foreground Context will publish its next semantic
-    // observation. Return the canonical value, never the rejected old calculation.
-    Ok(managed.hub.snapshot())
+    Ok(None)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn snapshot_bounds_history_independently_from_current_state() {
-        let snapshot = bound_snapshot(json!({
+    fn bootstrap_latest_window_keeps_all_selected_rows_over_the_batch_target() {
+        let messages = (0..70)
+            .map(|index| json!({"id":index, "text":"x".repeat(4096)}))
+            .collect();
+        let selected = page(messages, None, 64);
+        assert_eq!(selected["items"].as_array().unwrap().len(), 64);
+        assert_eq!(selected["items"][0]["id"], 6);
+        assert_eq!(selected["items"][63]["id"], 69);
+        assert_eq!(selected["next_cursor"], 6);
+    }
+
+    #[test]
+    fn logical_snapshot_keeps_full_state_execution_and_history() {
+        let output = "x".repeat(microcrab_protocol::application::MAX_FRAME_BYTES);
+        let snapshot = complete_snapshot(json!({
             "state":{"custom":7},
-            "executions":[{"execution_id":1,"tool":"x".repeat(microcrab_protocol::application::MAX_FRAME_BYTES)}],
+            "executions":[{"execution_id":1,"tool":output}],
             "session":{"id":"s"}, "messages":[{"id":"m","text":"visible"}]
-        })).unwrap();
-        assert!(snapshot["state"].is_null());
-        assert_eq!(snapshot["state_omitted"], true);
-        assert!(snapshot["executions"].is_null());
-        assert_eq!(snapshot["executions_omitted"], true);
+        }));
+        assert_eq!(snapshot["state"]["custom"], 7);
+        assert_eq!(snapshot["executions"][0]["tool"], output);
+        assert_eq!(snapshot["executions_omitted"], false);
         assert_eq!(snapshot["messages"][0]["text"], "visible");
-        let small = bound_snapshot(json!({"state":{},"executions":[]})).unwrap();
-        assert_eq!(small["executions"], json!([]));
-        assert_eq!(small["executions_omitted"], false);
     }
     #[test]
     fn framework_source_is_explicit_and_ordinary_message_shape_is_unchanged() {

@@ -139,9 +139,9 @@ async fn dial(signal: &Signal, origin: &str) -> Result<WebSocketStream<Box<dyn S
 // transport text. Suppress its per-I/O logging; log only closed route facts.
 async fn write_frames<S: futures_util::Sink<Message> + Unpin>(
     mut sink: S,
-    mut controls: mpsc::Receiver<WireFrame>,
-    mut transfers: mpsc::Receiver<WireFrame>,
-    mut diagnostics: mpsc::Receiver<WireFrame>,
+    mut controls: mpsc::Receiver<HostFrame>,
+    mut transfers: mpsc::Receiver<HostFrame>,
+    mut diagnostics: mpsc::Receiver<HostFrame>,
 ) {
     loop {
         let frame = tokio::select! {biased;frame=controls.recv()=>frame,frame=transfers.recv()=>frame,frame=diagnostics.recv()=>frame};
@@ -196,7 +196,7 @@ pub(crate) async fn run(
     .await;
     let frame = match first {
         Ok(Some(Ok(Message::Binary(bytes)))) => {
-            decode_frame_with_web_transport_features(&bytes).ok()
+            decode_frame_with_native_control_features(&bytes).ok()
         }
         _ => None,
     };
@@ -204,9 +204,9 @@ pub(crate) async fn run(
         let _=progress.send(json!({"status":"failed","phase":"pre_auth","message":"Server handshake frame was not received"})).await;
         return;
     };
-    if let WireFrame::Inspect { request } = frame {
+    if let HostFrame::Inspect { request } = frame {
         let reply = bridge.inspect(request).await;
-        let accepted = matches!(&reply, WireFrame::Inspected { result: Ok(_), .. });
+        let accepted = matches!(&reply, HostFrame::Inspected { result: Ok(_), .. });
         let Ok(bytes) = encode_frame(&reply) else {
             return;
         };
@@ -230,7 +230,7 @@ pub(crate) async fn run(
         .await
         {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                match decode_frame_with_web_transport_features(&bytes) {
+                match decode_frame_with_native_control_features(&bytes) {
                     Ok(frame) => frame,
                     Err(_) => return,
                 }
@@ -241,7 +241,7 @@ pub(crate) async fn run(
     let (bridge, hello) = match bridge.authenticate(frame).await {
         Ok(value) => value,
         Err(error) => {
-            if let Ok(bytes) = encode_frame(&WireFrame::HandshakeRejected {
+            if let Ok(bytes) = encode_frame(&HostFrame::HandshakeRejected {
                 error: error.clone(),
             }) {
                 let _ = tokio::time::timeout(
@@ -258,15 +258,18 @@ pub(crate) async fn run(
             return;
         }
     };
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         lease_generation, ..
     } = &hello
     else {
         return;
     };
     let generation = lease_generation.clone();
-    let (ack, browser) = crate::session::negotiate_browser(&bridge, &generation, offer).await;
-    let Ok(bytes) = encode_frame_with_web_transport_features(&hello, ack) else {
+    let Ok((ack, features)) = crate::session::negotiate_control(&bridge, &generation, offer).await
+    else {
+        return;
+    };
+    let Ok(bytes) = encode_frame_with_native_control_features(&hello, ack) else {
         return;
     };
     if !matches!(
@@ -295,7 +298,7 @@ pub(crate) async fn run(
         chunks,
         diagnostics,
         false,
-        (false, false, browser),
+        (false, false, features),
     );
     let notifications = live.watch_processes();
     let (sink, mut stream) = socket.split();
@@ -326,7 +329,7 @@ pub(crate) async fn run(
             }
         }
     };
-    tokio::select! {_=writer=>(),_=reader=>(),_=health=>(),_=live.browser_lease_replaced()=>()}
+    tokio::select! {_=writer=>(),_=reader=>(),_=health=>(),_=live.route_stopped()=>()}
     notifications.abort();
     live.shutdown("outbound_connection_closed").await;
 }
@@ -362,7 +365,7 @@ mod tests {
         let (chunks, transfers) = mpsc::channel(1);
         let (_diagnostics, diagnostic_frames) = mpsc::channel(1);
         chunks
-            .try_send(WireFrame::TransferChunk {
+            .try_send(HostFrame::TransferChunk {
                 transfer_id: "bulk".into(),
                 sequence: 0,
                 data: vec![1],
@@ -375,7 +378,7 @@ mod tests {
             .unwrap()
             .unwrap();
         chunks
-            .try_send(WireFrame::TransferChunk {
+            .try_send(HostFrame::TransferChunk {
                 transfer_id: "bulk".into(),
                 sequence: 1,
                 data: vec![2],
@@ -384,7 +387,7 @@ mod tests {
             .unwrap();
         assert!(
             chunks
-                .try_send(WireFrame::TransferChunk {
+                .try_send(HostFrame::TransferChunk {
                     transfer_id: "overflow".into(),
                     sequence: 0,
                     data: vec![3],
@@ -393,7 +396,7 @@ mod tests {
                 .is_err()
         );
         control
-            .try_send(WireFrame::Pong {
+            .try_send(HostFrame::Pong {
                 lease_generation: "lease".into(),
             })
             .unwrap();
@@ -407,7 +410,7 @@ mod tests {
         };
         assert!(matches!(
             decode_frame(&bytes).unwrap(),
-            WireFrame::Pong { .. }
+            HostFrame::Pong { .. }
         ));
         writer.abort();
     }
@@ -416,6 +419,7 @@ mod tests {
         use axum::{Router, extract::WebSocketUpgrade, routing::get};
         use microcrab_host_api::web_transport::ConnectionScope;
         let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("source.bin"), b"native").unwrap();
         let (bridge, token) = BridgeService::open(root.path(), &[], true, None).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -434,7 +438,7 @@ mod tests {
             get(move |ws: WebSocketUpgrade| async move {
                 ws.on_upgrade(move |mut socket| async move {
                     let binding = BindingScope::project("backend".into(), "binding".into(), "project".into());
-                    let pair = WireFrame::Pair {
+                    let pair = HostFrame::Pair {
                         token: token.unwrap(),
                         scope: binding.clone(),
                         directory: None,
@@ -443,9 +447,10 @@ mod tests {
                         expected_descriptor_digest: None,
                         expected_workspace_root: None,
                     };
+                    let offer = NativeControlFeatures { web_transport: WebTransportFeatures::V1, file_read_version: Some(FILE_READ_V1) };
                     socket
                         .send(axum::extract::ws::Message::Binary(
-                            encode_frame_with_web_transport_features(&pair, WebTransportFeatures::V1).unwrap().into(),
+                            encode_frame_with_native_control_features(&pair, offer).unwrap().into(),
                         ))
                         .await
                         .unwrap();
@@ -453,15 +458,26 @@ mod tests {
                     else {
                         panic!("Hello required")
                     };
-                    let (hello, ack) = decode_frame_with_web_transport_features(&bytes).unwrap();
-                    assert_eq!(ack, WebTransportFeatures::V1);
-                    let WireFrame::Hello { lease_generation, .. } = hello
+                    let (hello, ack) = decode_frame_with_native_control_features(&bytes).unwrap();
+                    assert_eq!(ack, offer);
+                    let HostFrame::Hello { lease_generation, .. } = hello
                     else {
                         panic!("Hello required")
                     };
+                    let read_id = *uuid::Uuid::new_v4().as_bytes();
+                    let open = HostFrame::FileReadRequest {
+                        read_id,
+                        lease_generation: lease_generation.clone(),
+                        request: FileReadRequest::Open { path: "source.bin".into() },
+                    };
+                    socket.send(axum::extract::ws::Message::Binary(encode_frame(&open).unwrap().into())).await.unwrap();
+                    let Some(Ok(axum::extract::ws::Message::Binary(bytes))) = socket.recv().await else { panic!("file read reply required") };
+                    assert!(matches!(decode_frame(&bytes).unwrap(), HostFrame::FileReadReply {
+                        read_id: actual, reply: FileReadReply::Opened(Ok(())), ..
+                    } if actual == read_id));
                     observed.send("hello").await.unwrap();
                     let BindingScope::Project(binding) = binding else { unreachable!() };
-                    let request = WireFrame::Request {
+                    let request = HostFrame::Request {
                         request_id: "open".into(), operation_id: "open-op".into(),
                         lease_generation: lease_generation.clone(), remaining_budget_ms: 2000,
                         method: HostRequest::WebTransport(WebTransportRequest::WsOpen {
@@ -470,10 +486,10 @@ mod tests {
                     };
                     socket.send(axum::extract::ws::Message::Binary(encode_frame(&request).unwrap().into())).await.unwrap();
                     let Some(Ok(axum::extract::ws::Message::Binary(bytes))) = socket.recv().await else { panic!("open reply required") };
-                    assert!(matches!(decode_frame(&bytes).unwrap(), WireFrame::Response { result: Ok(value), .. } if value.is_null()));
+                    assert!(matches!(decode_frame(&bytes).unwrap(), HostFrame::Response { result: Ok(value), .. } if value.is_null()));
                     socket
                         .send(axum::extract::ws::Message::Binary(
-                            encode_frame(&WireFrame::Ping { lease_generation })
+                            encode_frame(&HostFrame::Ping { lease_generation })
                                 .unwrap()
                                 .into(),
                         ))
@@ -482,7 +498,7 @@ mod tests {
                     while let Some(Ok(axum::extract::ws::Message::Binary(bytes))) =
                         socket.recv().await
                     {
-                        if matches!(decode_frame(&bytes).unwrap(), WireFrame::Pong { .. }) {
+                        if matches!(decode_frame(&bytes).unwrap(), HostFrame::Pong { .. }) {
                             observed.send("pong").await.unwrap();
                             break;
                         }

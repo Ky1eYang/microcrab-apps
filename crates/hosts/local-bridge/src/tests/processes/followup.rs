@@ -15,7 +15,15 @@ async fn queued_fifth_start_does_not_block_controls_or_scope_inventory() {
         }
         let fifth = rpc(&bridge, &lease, request(interactive()));
         tokio::pin!(fifth);
-        assert!(futures_util::poll!(&mut fifth).is_pending());
+        let started_at = std::time::Instant::now();
+        loop {
+            assert!(futures_util::poll!(&mut fifth).is_pending());
+            if !bridge.executing.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(started_at.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         // Polling the start once reaches the exhausted native permit. No lock
         // needed by these controls may be retained by that pending admission.
         let inventory: Vec<ProcessStarted> = serde_json::from_value(
@@ -84,7 +92,7 @@ async fn retained_bridge_inventory_identifies_orphan_processes_across_controller
     // The same bridge survives while a newly authenticated backend controller
     // has no Session ownership. Inventory supplies real identities for cleanup.
     let hello = bridge
-        .authenticate(WireFrame::Resume {
+        .authenticate(HostFrame::Resume {
             credential,
             scope: scope(),
             directory: None,
@@ -95,7 +103,7 @@ async fn retained_bridge_inventory_identifies_orphan_processes_across_controller
         })
         .await
         .unwrap();
-    let WireFrame::Hello {
+    let HostFrame::Hello {
         lease_generation, ..
     } = hello
     else {

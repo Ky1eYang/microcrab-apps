@@ -2,7 +2,8 @@
 //! `conversation_host` lane. Host replies bypass business admission because a
 //! pending attach can be awaiting this very reply.
 use super::{
-    GlobalMethod, Rejected, ServerFrame, command_completed, command_span, decode_value, params,
+    GlobalMethod, HOST_TEXT_FRAME_BYTES, Rejected, ServerFrame, command_completed, command_span,
+    decode_value, fragment::FragmentDecoder, params,
     writer::{self, Delivery, LANE, send},
 };
 use crate::{Application, auth::Principal};
@@ -63,6 +64,7 @@ pub(super) async fn connection(
         outgoing,
         Some(host_outgoing),
         Some(relay_outgoing),
+        None,
         cancellation.clone(),
         log.evidence.clone(),
     );
@@ -70,6 +72,7 @@ pub(super) async fn connection(
     let mut host_forwarders = HashMap::<(String, u64), JoinHandle<()>>::new();
     let mut watcher: Option<JoinHandle<()>> = None;
     let mut project_watch: Option<(String, CancellationToken)> = None;
+    let mut fragments = FragmentDecoder::default();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -85,22 +88,35 @@ pub(super) async fn connection(
                 if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
             },
             incoming = source.next() => {
-                let message = match incoming { Some(Ok(message)) => message, Some(Err(_)) => { log.reason = "reader_error"; break; }, None => { log.reason = "reader_eof"; break; } };
+                let message = match incoming {
+                    Some(Ok(message)) => message,
+                    Some(Err(_)) => { log.reason = "reader_error"; break; },
+                    None => { log.reason = if fragments.is_pending() { "fragment_incomplete" } else { "reader_eof" }; break; },
+                };
                 if state.auth.check_active(&principal).is_err() { log.reason = "authentication_lost"; break; }
                 let text = match message {
                     Message::Text(text) => text,
                     Message::Ping(_) | Message::Pong(_) => continue,
                     Message::Binary(bytes) => {
+                        if fragments.is_pending() { log.reason = "fragment_interleaved"; break; }
                         if bytes.len() > microcrab_host_protocol::MAX_FRAME_BYTES { log.reason = "host_frame_too_large"; break; }
                         let inbound = relay_in.lock().unwrap_or_else(|error| error.into_inner()).as_ref().map(|relay| relay.sender.clone());
                         if let Some(inbound) = inbound {
                             // Losing a native protocol frame would leave effect receipt
                             // ownership indeterminate. Tear down rather than dropping it.
-                            if inbound.try_send(bytes.to_vec()).is_err() { log.reason = "relay_delivery_failed"; break; }
+                            // Backpressure rather than dropping or failing on burst frames.
+                            tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => { log.reason = "delivery_cancelled"; break; }
+                                res = inbound.send(bytes.to_vec()) => if res.is_err() { log.reason = "relay_delivery_failed"; break; }
+                            }
                         }
                         continue;
                     },
-                    Message::Close(_) => { log.reason = "peer_closed"; break; },
+                    Message::Close(_) => {
+                        log.reason = if fragments.is_pending() { "fragment_incomplete" } else { "peer_closed" };
+                        break;
+                    },
                 };
                 let value: Value = match serde_json::from_str(&text) {
                     Ok(value) => value,
@@ -112,7 +128,8 @@ pub(super) async fn connection(
                     }
                 };
                 if value.get("lane").and_then(Value::as_str) == Some("conversation_host") {
-                    if text.len() > microcrab_host_protocol::MAX_FRAME_BYTES + 4096 { log.reason = "host_frame_too_large"; break; }
+                    if fragments.is_pending() { log.reason = "fragment_interleaved"; break; }
+                    if text.len() > HOST_TEXT_FRAME_BYTES { log.reason = "host_frame_too_large"; break; }
                     let Ok(envelope) = serde_json::from_value::<HostEnvelope>(value) else { log.reason = "invalid_host_envelope"; break };
                     let Ok(generation) = envelope.connection_generation.parse::<u64>() else { log.reason = "invalid_host_generation"; break };
                     let (Some(id), "conversation_host") = (envelope.conversation_id.as_deref(), envelope.lane.as_str()) else { log.reason = "invalid_host_lane"; break };
@@ -123,6 +140,15 @@ pub(super) async fn connection(
                     }
                     continue;
                 }
+                let value = match fragments.push_parsed(&text, value, state.manager.config.max_frame_bytes) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        log.reason = error.code();
+                        writer::finish(&sender, ServerFrame::result("invalid".into(), Err(WireError::new(error.code(), error.message()))), &cancellation).await;
+                        break;
+                    }
+                };
                 let (command, method) = match decode_value::<GlobalMethod>(value) {
                     Ok(decoded) => decoded,
                     Err(Rejected::Malformed) => {
@@ -181,10 +207,6 @@ pub(super) async fn connection(
                         if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { break; }
                     }
                     GlobalMethod::HostRelayAttach => {
-                        if requests.len() >= 32 {
-                            let result: Result<Value, WireError> = Err(WireError::new("command_limit", "Too many pending commands")); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
-                            continue;
-                        }
                         let attach = match params::<crate::manager::direct::Connect>(&command) {
                             Ok(attach) => attach,
                             Err(error) => { let result: Result<Value, WireError> = Err(error); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; } continue; }
@@ -217,10 +239,6 @@ pub(super) async fn connection(
                         }.instrument(span));
                     }
                     GlobalMethod::ConversationAttach => {
-                        if requests.len() >= 32 {
-                            let result: Result<Value, WireError> = Err(WireError::new("command_limit", "Too many pending commands")); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
-                            continue;
-                        }
                         let attach = match params::<crate::manager::conversations::Attach>(&command) {
                             Ok(attach) => attach,
                             Err(error) => { let result: Result<Value, WireError> = Err(error); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; } continue; }
@@ -230,10 +248,6 @@ pub(super) async fn connection(
                             continue;
                         }
                         host_forwarders.retain(|_, task| !task.is_finished());
-                        if host_forwarders.len() >= 8 {
-                            let result: Result<Value, WireError> = Err(WireError::new("host_route_limit", "Too many Host routes")); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
-                            continue;
-                        }
                         let generation = state.manager.next_connection_generation();
                         let (outbound, host_frames) = mpsc::channel::<HostFrame>(LANE);
                         let id = attach.conversation_id.clone();
@@ -247,10 +261,6 @@ pub(super) async fn connection(
                         }.instrument(span));
                     }
                     GlobalMethod::ConversationBinding => {
-                        if requests.len() >= 32 {
-                            let result: Result<Value, WireError> = Err(WireError::new("command_limit", "Too many pending commands")); span.in_scope(|| command_completed(&result, started)); if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
-                            continue;
-                        }
                         let (task_state, task_principal, task_command) = (state.clone(), principal.clone(), command);
                         requests.spawn(async move {
                             let started = std::time::Instant::now();

@@ -1,9 +1,11 @@
 //! Transport regression checks: owner isolation, browser mutation admission,
 //! durable create reconciliation and logical deletion remain Manager contracts.
 mod attachments;
-mod bytes;
+mod library;
 mod citations;
 mod children;
+#[path = "dashboard_tests.rs"]
+mod dashboard;
 mod execution_history;
 mod external_reply;
 mod external_speakers;
@@ -53,6 +55,14 @@ impl Fixture {
         client: Option<Arc<dyn microcrab_session::Client>>,
         storage: crate::config::Storage,
     ) -> Self {
+        Self::with_storage_and_frame(embedded, client, storage, None).await
+    }
+    async fn with_storage_and_frame(
+        embedded: bool,
+        client: Option<Arc<dyn microcrab_session::Client>>,
+        storage: crate::config::Storage,
+        max_frame_bytes: Option<usize>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut value: Value =
             serde_json::from_str(include_str!("../../config.example.json")).unwrap();
@@ -68,6 +78,9 @@ impl Fixture {
         value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
         value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
         value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
+        if let Some(max_frame_bytes) = max_frame_bytes {
+            value["max_frame_bytes"] = json!(max_frame_bytes);
+        }
         let mut config: crate::config::Config = serde_json::from_value(value).unwrap();
         config.resolve(root.path()).unwrap();
         config.storage = storage;
@@ -281,9 +294,9 @@ async fn api_errors_are_json_and_unsafe_requests_require_cookie_origin_json_and_
         (
             Some("http://127.0.0.1:4096"),
             "application/json",
-            " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request_too_large",
+            format!("{}[]", " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1)),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
         ),
     ] {
         let mut request = Request::builder()
@@ -406,6 +419,68 @@ async fn http_delete_requires_the_current_revision_and_leaves_no_session_behind(
         )
         .await;
     assert_eq!(archive.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn create_operation_lookup_http_observes_owner_receipts_without_replaying() {
+    let fixture = Fixture::new(true).await;
+    let capabilities = body(fixture.request("GET", "/api/v1/capabilities", None).await).await;
+    assert!(
+        capabilities["methods"].as_array().unwrap().iter()
+            .any(|method| method == crate::manager::commands::SESSION_CREATE_OPERATION)
+    );
+    let operation = uuid::Uuid::new_v4().to_string();
+    let response = fixture
+        .request(
+            "POST",
+            "/api/v1/sessions",
+            Some(json!({"project_id":"workspace","operation_id":operation})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = body(response).await;
+    let path = format!("/api/v1/sessions/operations/{operation}");
+    let response = fixture.request("GET", &path, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let receipt = body(response).await;
+    assert_eq!(receipt["id"], operation);
+    assert_eq!(receipt["session_id"], session["id"]);
+    assert_eq!(receipt["method"], "session.create");
+    assert_eq!(receipt["status"], "completed");
+    assert_eq!(receipt["result"], session);
+
+    let intruder = fixture.state.auth.login_for_test("intruder");
+    for token in [None, Some(intruder)] {
+        let mut request = Request::builder().uri(&path);
+        let expected = if let Some(token) = token {
+            request = request.header("cookie", format!("microcrab_session={token}"));
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        let response = fixture
+            .router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::NOT_FOUND {
+            assert_eq!(body(response).await["error"]["code"], "operation_not_found");
+        }
+    }
+
+    let missing = format!("/api/v1/sessions/operations/{}", uuid::Uuid::new_v4());
+    let response = fixture.request("GET", &missing, None).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body(response).await["error"]["code"], "operation_not_found");
+    let invalid = fixture
+        .request("GET", "/api/v1/sessions/operations/invalid", None)
+        .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let sessions = body(fixture.request("GET", "/api/v1/sessions", None).await).await;
+    assert_eq!(sessions["items"].as_array().unwrap().len(), 1);
+    fixture.state.manager.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -589,10 +664,10 @@ async fn auth_loss_after_admission_marks_only_mutations_as_unknown() {
         .request("POST", "/api/auth/logout", Some(json!({})))
         .await;
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
-    let mutation = http::check_completion_auth(&fixture.state.auth, &principal, true).unwrap_err();
+    let mutation = guard::check_completion_auth(&fixture.state.auth, &principal, true).unwrap_err();
     assert_eq!(mutation.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(body(mutation).await["error"]["code"], "outcome_unknown");
-    let read = http::check_completion_auth(&fixture.state.auth, &principal, false).unwrap_err();
+    let read = guard::check_completion_auth(&fixture.state.auth, &principal, false).unwrap_err();
     assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(body(read).await["error"]["code"], "unauthenticated");
     let admission = fixture

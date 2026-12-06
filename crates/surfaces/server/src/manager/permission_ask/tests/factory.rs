@@ -48,7 +48,6 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
     let host: Arc<dyn microcrab_host_api::Host> = Arc::new(crate::noop::NoopHost);
     let effect = Arc::new(Effect(count.clone()));
     let catalog = vec![AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "child-agent".into(),
         modes: vec![AgentMode {
             name: "execute".into(),
@@ -222,6 +221,163 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
         "the admitted child effect executes exactly once"
     );
     assert_eq!(bridge.snapshot().await["requests"], json!([]));
+    parent.close().await.unwrap();
+    children.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
+    struct AutoAllowModel(std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl Client for AutoAllowModel {
+        async fn complete(
+            &self,
+            _: &Content,
+            _: &dyn Auditor,
+            _: &dyn VariableView,
+            _: CancellationToken,
+        ) -> Result<Response, microcrab_transport::Error> {
+            Ok(Response {
+                provider_metadata: None,
+                content: "settled".into(),
+                tool_calls: if self.0.swap(false, Ordering::AcqRel) {
+                    vec![ToolCall {
+                        provider_metadata: None,
+                        id: "dlg-call-1".into(),
+                        name: "delegate".into(),
+                        arguments: json!({
+                            "action": "start",
+                            "target": "child-agent",
+                            "mode": "execute",
+                            "input": "hello",
+                            "auto_allow": [{"tool": "read"}]
+                        }),
+                    }]
+                } else {
+                    vec![]
+                },
+                usage: Usage::default(),
+            })
+        }
+    }
+
+    let (root, bridge, lease) = setup().await;
+    let children = microcrab_creator::Children::default();
+    let host: Arc<dyn microcrab_host_api::Host> = Arc::new(crate::noop::NoopHost);
+    let catalog = vec![AgentInfo {
+        name: "child-agent".into(),
+        modes: vec![AgentMode {
+            name: "execute".into(),
+            description: "Exec".into(),
+            prompt: "Work".into(),
+            role: AgentRole::SubAgent,
+            permissions: vec![],
+        }],
+        tools: vec![],
+        variables: Variable::default(),
+    }];
+    let runtime = Runtime::new(
+        vec![ToolRegistration::Builtin(BuiltinTool::Delegate)],
+        bridge.clone(),
+    )
+    .unwrap();
+    let aggregate = microcrab_creator::UsageLedger::open(None).unwrap();
+    let factory = NativeChildFactory::new(NativeDelegateConfig {
+        children: children.clone(),
+        aggregate,
+        client: Arc::new(AutoAllowModel(std::sync::atomic::AtomicBool::new(false))),
+        host: host.clone(),
+        wasm: vec![],
+        external: vec![],
+        catalog: catalog.clone(),
+        permissions: runtime.permission_controller(),
+        limits: Limits::default(),
+        directory: root.path().join("children"),
+        disk: false,
+        system: None,
+        auditors: None,
+        journals: None,
+    })
+    .with_permission_adapter(bridge.clone());
+    let parent = Session::builder(
+        AutoAllowModel(std::sync::atomic::AtomicBool::new(true)),
+        runtime.with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(
+            children.clone(),
+            Arc::new(factory),
+        ))),
+    )
+    .host(host)
+    .catalog(catalog)
+    .permissions(PermissionConfig {
+        overrides: vec![serde_json::from_value(json!({
+            "tool": {"kind": "exact", "value": "delegate"},
+            "action": "allow"
+        }))
+        .unwrap()],
+        review: false,
+        ..Default::default()
+    })
+    .session_id("parent")
+    .build()
+    .unwrap();
+    let mut subscription = bridge.hub.subscribe();
+    let submitting = parent.clone();
+    let mut turn = tokio::spawn(async move {
+        submitting.submit(SessionInput::text("go")).await
+    });
+    let row = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                res = &mut turn => {
+                    let ctx = parent.context_snapshot();
+                    panic!("turn finished early before permission.requested: {res:?}; context={ctx:?}");
+                }
+                evt = subscription.receiver.recv() => {
+                    let n = evt.unwrap();
+                    if matches!(&n.event, crate::manager::SessionRuntimeEvent::PermissionRequested(_)) {
+                        break n.event.payload().clone();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected permission.requested event");
+    assert_eq!(row["request"]["tool"], "delegate");
+    assert_eq!(row["request"]["phase"], "waiting_user");
+    let req_id = row["request"]["request_id"].as_str().unwrap().to_owned();
+    let ok = bridge
+        .reply("socket_a", answer(&req_id, &lease, ReplyDecision::Allow))
+        .await
+        .unwrap();
+    assert_eq!(ok["decision"], "allow");
+    assert_eq!(ok["duplicate"], false);
+    assert!(turn.await.unwrap().is_ok());
+
+    let child_id = parent
+        .executions()
+        .snapshot()
+        .into_iter()
+        .find(|r| r.call_id == "dlg-call-1")
+        .and_then(|r| r.delegate_child.map(|c| c.session_id))
+        .unwrap();
+    assert!(!child_id.is_empty());
+    let dup = bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: req_id,
+                lease_id: lease,
+                decision: ReplyDecision::Deny,
+                user_reason: Some("late deny".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["decision"], "allow");
+    assert_eq!(dup["tool"], "delegate");
+    assert_eq!(dup["call_id"], "dlg-call-1");
     parent.close().await.unwrap();
     children.close().await.unwrap();
 }

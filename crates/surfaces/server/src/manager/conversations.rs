@@ -101,7 +101,7 @@ impl Manager {
         owner: &str,
         params: Binding,
     ) -> Result<ConversationScope, WireError> {
-        if self.embedded || self.closed.load(Ordering::Acquire) {
+        if self.embedded || self.shutdown.closed.load(Ordering::Acquire) {
             return Err(unavailable());
         }
         for id in [
@@ -190,7 +190,7 @@ impl Manager {
         })
     }
     pub(crate) async fn allows_conversation(&self, principal: &Principal, id: &str) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        !self.shutdown.closed.load(Ordering::Acquire)
             && principal.expires_at > super::now() / 1000
             && self
                 .pins
@@ -426,15 +426,15 @@ impl Manager {
                     })?;
                     while let Some(joined) = drivers.try_join_next() {
                         if !matches!(joined, Ok(Ok(()))) {
-                            managed.faulted.store(true, Ordering::Release);
+                            managed.flags.faulted.store(true, Ordering::Release);
                             return Err(WireError::new(
                                 "host_takeover_busy",
                                 "Child execution cleanup requires reconciliation",
                             ));
                         }
                     }
-                    if managed.faulted.load(Ordering::Acquire)
-                        || managed.closing.load(Ordering::Acquire)
+                    if managed.flags.faulted.load(Ordering::Acquire)
+                        || managed.flags.closing.load(Ordering::Acquire)
                         || managed.session.is_faulted()
                         || managed.hub.operation().is_some()
                         || managed
