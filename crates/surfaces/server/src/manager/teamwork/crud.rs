@@ -79,7 +79,9 @@ pub(crate) struct TeamworkMemberView {
     pub(crate) session_id: String,
     pub(crate) session_title: Option<String>,
     pub(crate) agent: Option<String>,
+    pub(crate) agent_description: String,
     pub(crate) mode: Option<String>,
+    pub(crate) mode_description: String,
     pub(crate) role_summary: String,
     pub(crate) enabled: bool,
     pub(crate) available: bool,
@@ -152,10 +154,143 @@ async fn session_runtime_status(manager: &Manager, owner: &str, session_id: &str
     "idle".into()
 }
 
+async fn refresh_live_coordinator_state(manager: &Manager, owner: &str, session_id: &str) {
+    let slot = manager
+        .registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned();
+    let Some(slot) = slot else {
+        return;
+    };
+    let managed = slot.active.lock().await.clone();
+    let Some(managed) = managed else {
+        return;
+    };
+    let same_owner = managed.record.lock().await.owner == owner;
+    if same_owner {
+        let _ = managed.session.refresh_references().await;
+    }
+}
+
+async fn resolve_member_agent_descriptions(
+    manager: &Manager,
+    owner: &str,
+    members: &[TeamworkMember],
+    sessions: &[Option<microcrab_storage::SessionRecord>],
+) -> Vec<(String, String)> {
+    let mut catalogs_by_project: BTreeMap<
+        String,
+        Vec<super::super::assembly::ComponentCatalog>,
+    > = BTreeMap::new();
+    for (member, session) in members.iter().zip(sessions.iter()) {
+        if session.as_ref().and_then(|s| s.agent.as_ref()).is_none() {
+            continue;
+        }
+        if catalogs_by_project.contains_key(&member.project_id) {
+            continue;
+        }
+        let host = match manager.project_host(owner, &member.project_id).await {
+            Ok(host) => host,
+            Err(_) => std::sync::Arc::new(super::super::user_agents::ReadOnlyProbeHost),
+        };
+        let project = if manager.embedded {
+            None
+        } else {
+            Some(member.project_id.as_str())
+        };
+        let loaded = super::super::assembly::component_catalog_for_owner(
+            manager, owner, host, project, false,
+        )
+        .await
+        .map(|outcome| outcome.components)
+        .unwrap_or_default();
+        catalogs_by_project.insert(member.project_id.clone(), loaded);
+    }
+
+    let mut resolved = Vec::with_capacity(members.len());
+    for (member, session) in members.iter().zip(sessions.iter()) {
+        let Some(rec) = session.as_ref() else {
+            resolved.push((String::new(), String::new()));
+            continue;
+        };
+        let Some(agent_name) = rec.agent.as_deref() else {
+            resolved.push((String::new(), String::new()));
+            continue;
+        };
+        let catalogs = catalogs_by_project
+            .get(&member.project_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let pinned_digest = manager
+            .pins
+            .session(&rec.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|pin| pin.component_digest);
+        let matched = pinned_digest
+            .as_deref()
+            .and_then(|digest| {
+                catalogs
+                    .iter()
+                    .find(|comp| comp.digest == digest)
+                    .and_then(|comp| comp.agents.iter().find(|agent| agent.name == agent_name))
+            })
+            .or_else(|| {
+                catalogs
+                    .iter()
+                    .flat_map(|comp| comp.agents.iter())
+                    .find(|agent| agent.name == agent_name)
+            });
+        let Some(agent_info) = matched else {
+            resolved.push((String::new(), String::new()));
+            continue;
+        };
+        let agent_description = agent_info
+            .variables
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mode_description = rec
+            .mode
+            .as_deref()
+            .and_then(|mode_name| {
+                agent_info
+                    .modes
+                    .iter()
+                    .find(|mode| mode.name == mode_name)
+                    .map(|mode| mode.description.clone())
+            })
+            .unwrap_or_default();
+        resolved.push((agent_description, mode_description));
+    }
+    resolved
+}
+
 pub(crate) async fn project_teamwork_view(
     manager: &Manager,
     owner: &str,
     record: TeamworkRecord,
+) -> Result<TeamworkView, WireError> {
+    project_teamwork_view_inner(manager, owner, record, true).await
+}
+
+pub(crate) async fn project_teamwork_topology_summary(
+    manager: &Manager,
+    owner: &str,
+    record: TeamworkRecord,
+) -> Result<TeamworkView, WireError> {
+    project_teamwork_view_inner(manager, owner, record, false).await
+}
+
+async fn project_teamwork_view_inner(
+    manager: &Manager,
+    owner: &str,
+    record: TeamworkRecord,
+    include_live_status: bool,
 ) -> Result<TeamworkView, WireError> {
     let projects = manager.projects.list(owner).await;
     let project_map: BTreeMap<String, _> = projects
@@ -164,29 +299,55 @@ pub(crate) async fn project_teamwork_view(
         .collect();
     let host_project = project_map.get(&record.host_project_id);
     let host_project_name = host_project.map(|p| p.name.clone());
-    let host_connected = manager
-        .project_host(owner, &record.host_project_id)
-        .await
-        .is_ok();
-    let teamwork_session_status = session_runtime_status(manager, owner, &record.teamwork_session_id).await;
-    let active_dialogues = manager.teamwork_broker.open_dialogues_for_teamwork(&record.id);
+    let host_connected = if include_live_status {
+        manager
+            .project_host(owner, &record.host_project_id)
+            .await
+            .is_ok()
+    } else {
+        true
+    };
+    let teamwork_session_status = if include_live_status {
+        session_runtime_status(manager, owner, &record.teamwork_session_id).await
+    } else {
+        "idle".into()
+    };
+    let active_dialogues = if include_live_status {
+        manager.teamwork_broker.open_dialogues_for_teamwork(&record.id)
+    } else {
+        Vec::new()
+    };
 
-    let mut members = Vec::with_capacity(record.members.len());
-    for member in record.members {
-        let project = project_map.get(&member.project_id);
+    let mut sessions = Vec::with_capacity(record.members.len());
+    for member in &record.members {
         let session = manager
             .directory
             .get(owner, &member.session_id)
             .await
             .map_err(safe)?
             .filter(|rec| !rec.archived && rec.project_id.as_deref() == Some(member.project_id.as_str()));
+        sessions.push(session);
+    }
+    let descriptions =
+        resolve_member_agent_descriptions(manager, owner, &record.members, &sessions).await;
+
+    let mut members = Vec::with_capacity(record.members.len());
+    for ((member, session), (agent_description, mode_description)) in record
+        .members
+        .into_iter()
+        .zip(sessions.into_iter())
+        .zip(descriptions.into_iter())
+    {
+        let project = project_map.get(&member.project_id);
         let available = project.is_some() && session.is_some();
         let diagnostic = if !available {
             Some("member_unavailable")
         } else {
             None
         };
-        let session_status = if available {
+        let session_status = if !include_live_status {
+            String::new()
+        } else if available {
             session_runtime_status(manager, owner, &member.session_id).await
         } else {
             "unavailable".into()
@@ -211,7 +372,9 @@ pub(crate) async fn project_teamwork_view(
             session_id: member.session_id,
             session_title: session.as_ref().map(|s| s.title.clone()),
             agent: session.as_ref().and_then(|s| s.agent.clone()),
+            agent_description,
             mode: session.as_ref().and_then(|s| s.mode.clone()),
+            mode_description,
             role_summary: member.role_summary,
             enabled: member.enabled,
             available,
@@ -421,6 +584,7 @@ pub(crate) async fn create_teamwork(
             .map_err(safe)?;
         let _ = managed.session.replace_external_tools(tools).await;
     }
+    refresh_live_coordinator_state(manager, owner, &teamwork_session_id).await;
     project_teamwork_view(manager, owner, created).await
 }
 
@@ -478,6 +642,7 @@ pub(crate) async fn update_teamwork(
         .replace(owner, req.expected_revision, current)
         .await
         .map_err(map_store_error)?;
+    refresh_live_coordinator_state(manager, owner, &updated.teamwork_session_id).await;
     project_teamwork_view(manager, owner, updated).await
 }
 
@@ -582,6 +747,7 @@ pub(crate) async fn replace_teamwork_members(
         .replace(owner, req.expected_revision, candidate)
         .await
         .map_err(map_store_error)?;
+    refresh_live_coordinator_state(manager, owner, &updated.teamwork_session_id).await;
     project_teamwork_view(manager, owner, updated).await
 }
 
@@ -629,6 +795,8 @@ pub(crate) async fn delete_teamwork(
             None,
         )
         .await?;
+    } else {
+        refresh_live_coordinator_state(manager, owner, &record.teamwork_session_id).await;
     }
     Ok(json!({
         "deleted": true,

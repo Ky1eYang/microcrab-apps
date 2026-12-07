@@ -152,7 +152,7 @@ fn base_session(record: &SessionRecord, legacy_model: &str, status: &str) -> Val
         .as_ref()
         .map(|selection| selection.model.as_str())
         .unwrap_or(legacy_model);
-    json!({"id":record.id,"title":record.title,"project_id":record.project_id,"status":status,"agent":record.agent,"mode":null,"configured_mode":record.mode,"model":model,"model_selection":record.model_selection,"created_at_ms":record.created_at_ms,"updated_at_ms":record.updated_at_ms,"revision":record.revision,"archived":record.archived})
+    json!({"id":record.id,"title":record.title,"project_id":record.project_id,"status":status,"awaiting_interaction":false,"agent":record.agent,"mode":null,"configured_mode":record.mode,"model":model,"model_selection":record.model_selection,"created_at_ms":record.created_at_ms,"updated_at_ms":record.updated_at_ms,"revision":record.revision,"archived":record.archived})
 }
 /// Internal display evidence travels with the exact selected compaction contexts.
 /// Audit anchors never become user message fields or frozen Context content.
@@ -583,7 +583,11 @@ pub(super) async fn snapshot(
         &managed.presentations,
     )
     .map_err(|_| Error::protocol("execution metadata serialization failed"))?;
-    let mut client_tools = serde_json::to_value(managed.client_tools.snapshot().await)
+    let client_tools_snapshot = managed.client_tools.snapshot().await;
+    projection["awaiting_interaction"] = json!(
+        managed.permission_ask.has_pending() || !client_tools_snapshot.pending.is_empty()
+    );
+    let mut client_tools = serde_json::to_value(client_tools_snapshot)
         .map_err(|_| Error::protocol("client tool snapshot serialization failed"))?;
     client_tools["selected_invocation_ids"] = json!(selected_invocation_ids);
     let mut snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":null,"travel_failure":null,"state":state,"executions":executions,"client_tools":client_tools,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":capture.journal.cursor,"usage":usage});

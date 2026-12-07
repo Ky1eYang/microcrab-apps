@@ -410,6 +410,7 @@ fn spawn_reply_forwarder(
                             &manager,
                             &record.owner,
                             &record.teamwork_session_id,
+                            super::teamwork_reply_source_identity(&alias),
                             update,
                         )
                         .await;

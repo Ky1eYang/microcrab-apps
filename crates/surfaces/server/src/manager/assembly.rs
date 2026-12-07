@@ -514,6 +514,7 @@ pub(super) async fn create_from(
     let permissions = runtime.permission_controller();
     let tool_hub = hub.clone();
     let client_tool_changes = Arc::new(tokio::sync::Notify::new());
+    permission_ask.set_change_notifier(client_tool_changes.clone());
     let tool_change = client_tool_changes.clone();
     client_tools.set_observer(Arc::new(move |event| {
         let payload = serde_json::json!({"call": event.call});
@@ -1644,5 +1645,11 @@ async fn assemble_session_references(
         DynReference::new(CompositeReference::new("skills", skill_members))?
     };
 
-    Ok(vec![references_kind, skills_kind, media_ref])
+    let teamwork_ref = DynReference::new(super::teamwork::reference::TeamworkTopologyReference::new(
+        manager.self_ref.clone(),
+        record.owner.clone(),
+        record.id.clone(),
+    ))?;
+
+    Ok(vec![references_kind, skills_kind, media_ref, teamwork_ref])
 }

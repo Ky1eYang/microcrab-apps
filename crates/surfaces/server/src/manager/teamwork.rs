@@ -2,6 +2,7 @@
 //! and Session coordinator tools. Zero Core awareness of Project or Teamwork.
 pub(crate) mod broker;
 pub(crate) mod crud;
+pub(crate) mod reference;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tools;
@@ -10,6 +11,16 @@ pub(in crate::manager) use broker::BrokerState;
 
 use super::Manager;
 use microcrab_storage::TeamworkRecord;
+
+pub(in crate::manager) fn teamwork_reply_source_identity(alias: &str) -> String {
+    const PREFIX: &str = "teamwork_";
+    let max_alias = 64 - PREFIX.len();
+    let mut take = alias.len().min(max_alias);
+    while !alias.is_char_boundary(take) {
+        take = take.saturating_sub(1);
+    }
+    format!("{PREFIX}{}", &alias[..take])
+}
 
 pub(in crate::manager) fn speaker_identity_for(teamwork_id: &str, alias: &str) -> String {
     use sha2::{Digest, Sha256};

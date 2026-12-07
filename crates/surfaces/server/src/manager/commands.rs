@@ -33,6 +33,7 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
     manager: &Manager,
     owner: &str,
     session_id: &str,
+    source_identity: String,
     text: String,
 ) -> Result<Value, WireError> {
     let record = manager.record(owner, session_id).await?;
@@ -49,7 +50,15 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
             "activate_if_idle": true,
         }),
     };
-    inbox::insert(manager, managed, &command, None).await
+    inbox::insert_sourced(
+        manager,
+        managed,
+        &command,
+        microcrab_session::UserSource::External {
+            identity: source_identity,
+        },
+    )
+    .await
 }
 
 use super::{Managed, Manager, now, safe, unavailable, view};

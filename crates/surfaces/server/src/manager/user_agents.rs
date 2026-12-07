@@ -40,7 +40,7 @@ impl UserAgentsState {
 
 /// Read-only fallback host for probing components when no live Project Host is selected.
 /// WasmAgent::probe checks `supports()` and links WIT imports without invoking any Host effect.
-struct ReadOnlyProbeHost;
+pub(in crate::manager) struct ReadOnlyProbeHost;
 impl ProcessApi for ReadOnlyProbeHost {}
 impl FsApi for ReadOnlyProbeHost {}
 impl NetApi for ReadOnlyProbeHost {}

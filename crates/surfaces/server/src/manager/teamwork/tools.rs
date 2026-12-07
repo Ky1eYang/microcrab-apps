@@ -14,12 +14,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
-pub(crate) const TOOL_LIST_MEMBERS: &str = "teamwork_list_members";
+pub(crate) const TOOL_STATUS: &str = "teamwork_status";
 pub(crate) const TOOL_DISPATCH: &str = "teamwork_dispatch";
 pub(crate) const TOOL_CLOSE_DIALOGUE: &str = "teamwork_close_dialogue";
 
 pub(in crate::manager) fn reserved(name: &str) -> bool {
-    matches!(name, TOOL_LIST_MEMBERS | TOOL_DISPATCH | TOOL_CLOSE_DIALOGUE)
+    matches!(name, TOOL_STATUS | TOOL_DISPATCH | TOOL_CLOSE_DIALOGUE)
 }
 
 pub(super) fn build_coordinator_tools(
@@ -32,7 +32,7 @@ pub(super) fn build_coordinator_tools(
         teamwork_id: record.id,
     });
     vec![
-        Arc::new(ListMembersTool {
+        Arc::new(TeamworkStatusTool {
             scope: scope.clone(),
         }),
         Arc::new(DispatchTool {
@@ -54,17 +54,17 @@ impl TeamworkToolScope {
     }
 }
 
-struct ListMembersTool {
+struct TeamworkStatusTool {
     scope: Arc<TeamworkToolScope>,
 }
 
 #[async_trait]
-impl Tool for ListMembersTool {
+impl Tool for TeamworkStatusTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             attachment_types: Vec::new(),
-            name: TOOL_LIST_MEMBERS.into(),
-            description: "List bound Teamwork member Projects/Sessions, enabled status, session availability, and open external dialogue IDs.".into(),
+            name: TOOL_STATUS.into(),
+            description: "Query real-time Teamwork member runtime status (session_status, available, diagnostic, open_dialogues). Static member topology and agent descriptions are already projected in <state><teamwork>; use this tool when you need live execution status or active dialogue IDs.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
@@ -77,7 +77,7 @@ impl Tool for ListMembersTool {
         vec![Permission {
             agent: None,
             mode: None,
-            tool: Some(Matcher::Exact(TOOL_LIST_MEMBERS.into())),
+            tool: Some(Matcher::Exact(TOOL_STATUS.into())),
             args: vec![],
             action: Action::Allow,
         }]
@@ -130,7 +130,7 @@ impl Tool for DispatchTool {
         ToolDefinition {
             attachment_types: Vec::new(),
             name: TOOL_DISPATCH.into(),
-            description: "Dispatch a coordinated request to a bound Teamwork member Session across Projects. Optionally shares read-only PersonalLibrary ref_ids and waits up to yield_ms for initial replies while keeping cross-turn reply updates flowing back.".into(),
+            description: "Dispatch an asynchronous request to a bound Teamwork member Session across Projects. Optionally shares read-only PersonalLibrary ref_ids and waits up to yield_ms for an initial response. Member replies automatically wake this session as external-source updates, so you do not need to force sleep polling while waiting.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

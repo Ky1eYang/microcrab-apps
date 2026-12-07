@@ -7,6 +7,25 @@ pub(super) async fn insert(
     command: &Command,
     sender_socket: Option<String>,
 ) -> Result<Value, WireError> {
+    insert_with_source(manager, managed, command, sender_socket, None).await
+}
+
+pub(super) async fn insert_sourced(
+    manager: &Manager,
+    managed: Arc<Managed>,
+    command: &Command,
+    source: microcrab_session::UserSource,
+) -> Result<Value, WireError> {
+    insert_with_source(manager, managed, command, None, Some(source)).await
+}
+
+async fn insert_with_source(
+    manager: &Manager,
+    managed: Arc<Managed>,
+    command: &Command,
+    sender_socket: Option<String>,
+    source: Option<microcrab_session::UserSource>,
+) -> Result<Value, WireError> {
     let mut params: Submit = parse(command)?;
     if params.activate_if_idle && command.method != TURN_QUEUE {
         return Err(WireError::new(
@@ -26,9 +45,13 @@ pub(super) async fn insert(
     {
         return replay(reconcile(manager, operation).await?, command, &digest);
     }
-    let resolver = sender_socket
-        .map(|socket| browser_input_resolver(&managed, socket, &mut params.input))
-        .transpose()?;
+    let resolver = if source.is_none() {
+        sender_socket
+            .map(|socket| browser_input_resolver(&managed, socket, &mut params.input))
+            .transpose()?
+    } else {
+        None
+    };
     let timestamp = now();
     let mut operation = manager
         .directory
@@ -50,16 +73,23 @@ pub(super) async fn insert(
     // No await separates the existing inbox mutation and recording its outcome.
     // A process loss before durable terminal publication is interrupted/unknown,
     // never a reason to replay this insertion automatically.
-    let naming_input = params.input.clone();
-    let result = match resolver {
-        Some(resolver) => managed.session.queue_submission_with_important(
+    let is_direct_user = source.is_none();
+    let naming_input = is_direct_user.then(|| params.input.clone());
+    let result = match (source, resolver) {
+        (Some(source), _) => managed.session.queue_sourced_submission(
+            params.input,
+            operation.id.clone(),
+            source,
+            params.activate_if_idle,
+        ),
+        (None, Some(resolver)) => managed.session.queue_submission_with_important(
             params.input,
             operation.id.clone(),
             command.method == TURN_STEER,
             params.activate_if_idle,
             resolver,
         ),
-        None => managed.session.queue_submission(
+        (None, None) => managed.session.queue_submission(
             params.input,
             operation.id.clone(),
             command.method == TURN_STEER,
@@ -102,7 +132,10 @@ pub(super) async fn insert(
             ));
         }
     };
-    if receipt.status == "completed" && managed.naming.auto.load(Ordering::Acquire) {
+    if receipt.status == "completed"
+        && managed.naming.auto.load(Ordering::Acquire)
+        && let Some(naming_input) = naming_input
+    {
         super::super::naming::start_admitted(
             managed.clone(),
             manager.directory.clone(),

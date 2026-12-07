@@ -593,3 +593,47 @@ async fn user_denial_reason_validation_propagation_and_duplicate_idempotency() {
         "use read-only check first"
     );
 }
+
+#[tokio::test]
+async fn permission_ask_tracks_pending_state_and_notifies_waiters() {
+    let (_root, bridge, lease) = setup().await;
+    let hub = bridge.hub.clone();
+    let mut subscription = hub.subscribe();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    bridge.set_change_notifier(notify.clone());
+    assert!(!bridge.has_pending());
+
+    let notified_open = notify.notified();
+    let interaction = bridge
+        .open(
+            &request("s_await", "call_await"),
+            &AskAttribution {
+                controller_id: 1,
+                owning_session_id: "parent".into(),
+            },
+        )
+        .await
+        .unwrap();
+    notified_open.await;
+    assert!(bridge.has_pending());
+
+    let req_evt = event(&mut subscription, "permission.requested").await;
+    let req_id = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+
+    let notified_close = notify.notified();
+    bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: req_id,
+                lease_id: lease,
+                decision: ReplyDecision::Allow,
+                user_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    notified_close.await;
+    assert!(!bridge.has_pending());
+    drop(interaction);
+}
