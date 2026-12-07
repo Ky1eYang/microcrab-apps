@@ -29,6 +29,29 @@ pub(super) use permissions::{permission, permission_projection};
 #[cfg(test)]
 pub(super) use turn::submit;
 
+pub(in crate::manager) async fn enqueue_teamwork_update(
+    manager: &Manager,
+    owner: &str,
+    session_id: &str,
+    text: String,
+) -> Result<Value, WireError> {
+    let record = manager.record(owner, session_id).await?;
+    let managed = manager.active(record, true).await?;
+    let command = Command {
+        v: microcrab_protocol::application::VERSION,
+        kind: microcrab_protocol::application::CommandKind::Command,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        method: TURN_QUEUE.into(),
+        session_id: Some(session_id.to_owned()),
+        params: json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "input": microcrab_protocol::SessionInput::text(text),
+            "activate_if_idle": true,
+        }),
+    };
+    inbox::insert(manager, managed, &command, None).await
+}
+
 use super::{Managed, Manager, now, safe, unavailable, view};
 use crate::auth::Principal;
 #[allow(unused_imports)]
@@ -823,15 +846,27 @@ pub(super) async fn execute_with_sender(
                 .acknowledge_pending()
                 .await
                 .map_err(safe)?;
+            let (owner, session_id) = {
+                let rec = managed.record.lock().await;
+                (rec.owner.clone(), rec.id.clone())
+            };
             drop(record);
             if let Some(registrations) = managed.client_tools.pending_registrations().await {
-                let tools = registrations
+                let mut tools: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
                     .into_iter()
                     .filter_map(|entry| match entry {
                         microcrab_session::runtime::ToolRegistration::External(tool) => Some(tool),
                         _ => None,
                     })
                     .collect();
+                super::teamwork::extend_external_tools_for_session(
+                    manager,
+                    &owner,
+                    &session_id,
+                    &mut tools,
+                )
+                .await
+                .map_err(safe)?;
                 managed
                     .session
                     .replace_external_tools(tools)

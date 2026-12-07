@@ -57,6 +57,7 @@ pub(crate) mod settings;
 #[cfg(feature = "storage-sqlite")]
 mod sqlite;
 mod statistics;
+pub(crate) mod teamwork;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -181,6 +182,8 @@ pub struct Manager {
     self_ref: std::sync::Weak<Manager>,
     client_override: Option<Arc<dyn microcrab_session::Client>>,
     pub(crate) personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary>,
+    pub(crate) teamworks: Arc<dyn microcrab_storage::TeamworkStore>,
+    pub(in crate::manager) teamwork_broker: teamwork::BrokerState,
     pub(crate) git_skills: git_skills::GitSkillsService,
     permits: AdmissionPermits,
     shutdown: ShutdownState,
@@ -693,6 +696,38 @@ impl Manager {
                     }
                 }
             };
+        let teamworks: Arc<dyn microcrab_storage::TeamworkStore> = match config.storage {
+            Storage::File => {
+                #[cfg(feature = "storage-file")]
+                {
+                    Arc::new(
+                        microcrab_storage::FileTeamworkStore::open(
+                            config.data_dir.join("teamworks"),
+                        )
+                        .await?,
+                    )
+                }
+                #[cfg(not(feature = "storage-file"))]
+                {
+                    return Err(Error::config("File storage support is not compiled"));
+                }
+            }
+            Storage::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    Arc::new(
+                        microcrab_storage::SqliteTeamworkStore::open(
+                            config.data_dir.join("storage.sqlite"),
+                        )
+                        .await?,
+                    )
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    return Err(Error::config("SQLite support is not compiled"));
+                }
+            }
+        };
         config
             .session_defaults
             .validate(&config.limit_ceilings)
@@ -767,6 +802,8 @@ impl Manager {
             self_ref: weak.clone(),
             client_override,
             personal_library,
+            teamworks,
+            teamwork_broker: teamwork::BrokerState::default(),
             git_skills: git_skills::GitSkillsService::new(),
             permits: AdmissionPermits {
                 library: Arc::new(Semaphore::new(4)),
@@ -1503,6 +1540,7 @@ impl Manager {
     async fn shutdown_inner(&self) -> Result<(), Error> {
         self.stop_relay();
         self.stop_external_reply_reads();
+        self.teamwork_broker.stop_all();
         let _shutdown = self.shutdown.gate.lock().await;
         if let Some(result) = self
             .shutdown.result
@@ -1595,6 +1633,11 @@ impl Manager {
             failure = Some(error);
         }
         if let Err(error) = self.configuration.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.teamworks.close().await
             && failure.is_none()
         {
             failure = Some(error);

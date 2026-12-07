@@ -1169,7 +1169,7 @@ impl Manager {
         Ok(())
     }
 
-    async fn try_refresh_session(&self, session_id: &str) {
+    pub(in crate::manager) async fn try_refresh_session(&self, session_id: &str) {
         if let Some(managed) = active(self, session_id).await
             && managed.commands.try_lock().is_ok()
         {

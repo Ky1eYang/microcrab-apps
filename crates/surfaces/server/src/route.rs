@@ -26,6 +26,7 @@ mod settings;
 mod skills;
 mod socket;
 pub(crate) mod system;
+mod teamwork;
 #[cfg(all(test, feature = "storage-file"))]
 mod tests;
 

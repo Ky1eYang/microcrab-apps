@@ -17,6 +17,7 @@ mod prompt_history;
 mod provenance;
 mod providers;
 mod question_images;
+mod teamwork;
 mod v018;
 mod validation;
 mod variables;

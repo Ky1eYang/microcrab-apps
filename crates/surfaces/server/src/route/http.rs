@@ -58,6 +58,7 @@ pub(super) fn router(state: Arc<Application>) -> Router<Arc<Application>> {
             axum::routing::post(super::attachment::upload),
         )
         .merge(super::library::router())
+        .merge(super::teamwork::router())
         .route(
             "/api/v1/sessions/{session_id}/attachments/{attachment_id}",
             get(super::attachment::read),

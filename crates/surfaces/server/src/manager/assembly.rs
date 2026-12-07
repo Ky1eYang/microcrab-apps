@@ -444,6 +444,15 @@ pub(super) async fn create_from(
     let external = client_tools.registrations().await;
     let mut tools: Vec<_> = wasm.iter().cloned().map(ToolRegistration::Wasm).collect();
     tools.extend(external.iter().cloned());
+    let mut teamwork_tools = Vec::new();
+    super::teamwork::extend_external_tools_for_session(
+        manager,
+        &record.owner,
+        &record.id,
+        &mut teamwork_tools,
+    )
+    .await?;
+    tools.extend(teamwork_tools.into_iter().map(ToolRegistration::External));
     if let Some(reply) = model_admission.initial_registration().await? {
         tools.push(ToolRegistration::DialogueReply(reply));
     }
@@ -896,13 +905,20 @@ pub(super) async fn create_from(
         }
     };
     if let Some(registrations) = client_tools.pending_registrations().await {
-        let pending = registrations
+        let mut pending: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
             .into_iter()
             .filter_map(|entry| match entry {
                 ToolRegistration::External(tool) => Some(tool),
                 _ => None,
             })
             .collect();
+        super::teamwork::extend_external_tools_for_session(
+            manager,
+            &record.owner,
+            &record.id,
+            &mut pending,
+        )
+        .await?;
         session.replace_external_tools(pending).await?;
     }
     *observed_executions

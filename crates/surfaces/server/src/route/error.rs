@@ -122,6 +122,8 @@ impl From<WireError> for Error {
             | "component_mismatch"
             | "binding_mismatch"
             | "project_in_use"
+            | "external_messaging_opt_in_required"
+            | "teamwork_host_in_use"
             | "project_not_provisional"
             | "component_required"
             | "route_replaced" => StatusCode::CONFLICT,

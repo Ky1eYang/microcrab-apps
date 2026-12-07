@@ -322,13 +322,27 @@ pub(super) async fn travel(
     let applied = publish_outcome(manager, operation.clone(), "applied", None).await;
     super::super::display::finish_selection(manager, managed, intent, true).await;
     if let Some(registrations) = managed.client_tools.pending_registrations().await {
-        let tools = registrations
+        let mut tools: Vec<std::sync::Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
             .into_iter()
             .filter_map(|entry| match entry {
                 microcrab_session::runtime::ToolRegistration::External(tool) => Some(tool),
                 _ => None,
             })
             .collect();
+        let (owner, session_id) = {
+            let rec = managed.record.lock().await;
+            (rec.owner.clone(), rec.id.clone())
+        };
+        if let Err(error) = super::super::teamwork::extend_external_tools_for_session(
+            manager,
+            &owner,
+            &session_id,
+            &mut tools,
+        )
+        .await
+        {
+            tracing::warn!(reason = %error.diagnostic_reason(), "post-history teamwork tool assembly failed");
+        }
         if let Err(error) = managed.session.replace_external_tools(tools).await {
             tracing::warn!(reason = %error.diagnostic_reason(), "post-history tool catalog publication failed");
         }

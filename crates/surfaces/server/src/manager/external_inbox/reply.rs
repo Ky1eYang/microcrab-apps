@@ -234,6 +234,63 @@ impl Manager {
         }
     }
 
+    pub(in crate::manager) fn register_internal_dialogue_subscriber(
+        &self,
+        session_id: &str,
+        alias: &str,
+    ) {
+        let mut liveness = self
+            .external_messaging
+            .dialogue_liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = liveness
+            .entry((session_id.to_owned(), alias.to_owned()))
+            .or_default();
+        entry.internal_subscribers = entry.internal_subscribers.saturating_add(1);
+        entry.disconnected_at = None;
+    }
+
+    pub(in crate::manager) fn unregister_internal_dialogue_subscriber(
+        &self,
+        session_id: &str,
+        alias: &str,
+    ) {
+        let mut liveness = self
+            .external_messaging
+            .dialogue_liveness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = liveness.get_mut(&(session_id.to_owned(), alias.to_owned())) {
+            entry.internal_subscribers = entry.internal_subscribers.saturating_sub(1);
+            if entry.sse_count == 0 && entry.internal_subscribers == 0 && !entry.closed {
+                entry.disconnected_at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    pub(in crate::manager) async fn close_internal_dialogue(
+        &self,
+        session_id: &str,
+        alias: &str,
+    ) {
+        {
+            let mut liveness = self
+                .external_messaging
+                .dialogue_liveness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = liveness
+                .entry((session_id.to_owned(), alias.to_owned()))
+                .or_default();
+            entry.internal_subscribers = 0;
+            entry.closed = true;
+            entry.disconnected_at = None;
+        }
+        self.settle_session_external_dialogue(session_id, alias)
+            .await;
+    }
+
     pub(in crate::manager) fn is_dialogue_stale(
         &self,
         session_id: &str,
