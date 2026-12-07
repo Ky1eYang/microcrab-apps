@@ -342,8 +342,9 @@ async fn dispatch_inner(
                     _ => return Err(invalid("Specify exactly one project_id or conversation_id")),
                 }
             };
-            let items: Vec<_> = super::super::assembly::component_catalog(
-                &manager.config,
+            let items: Vec<_> = super::super::assembly::component_catalog_for_owner(
+                manager,
+                owner,
                 host,
                 project,
                 false,

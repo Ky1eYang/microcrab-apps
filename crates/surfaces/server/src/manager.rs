@@ -58,6 +58,7 @@ pub(crate) mod settings;
 mod sqlite;
 mod statistics;
 pub(crate) mod teamwork;
+pub(crate) mod user_agents;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -184,6 +185,7 @@ pub struct Manager {
     pub(crate) personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary>,
     pub(crate) teamworks: Arc<dyn microcrab_storage::TeamworkStore>,
     pub(in crate::manager) teamwork_broker: teamwork::BrokerState,
+    pub(in crate::manager) user_agents: user_agents::UserAgentsState,
     pub(crate) git_skills: git_skills::GitSkillsService,
     permits: AdmissionPermits,
     shutdown: ShutdownState,
@@ -804,6 +806,7 @@ impl Manager {
             personal_library,
             teamworks,
             teamwork_broker: teamwork::BrokerState::default(),
+            user_agents: user_agents::UserAgentsState::default(),
             git_skills: git_skills::GitSkillsService::new(),
             permits: AdmissionPermits {
                 library: Arc::new(Semaphore::new(4)),

@@ -290,7 +290,9 @@ pub(in crate::manager) async fn create(
     } else {
         project_id.as_deref()
     };
-    let catalog = super::super::assembly::component_catalog(&manager.config, host, project, false)
+    let catalog = super::super::assembly::component_catalog_for_owner(
+        manager, owner, host, project, false,
+    )
         .await
         .and_then(|catalog| {
             if params.component.is_some() {

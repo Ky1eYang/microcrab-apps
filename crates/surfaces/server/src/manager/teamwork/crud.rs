@@ -18,6 +18,8 @@ pub(crate) struct CreateTeamworkRequest {
     pub(crate) description: String,
     pub(crate) host_project_id: String,
     #[serde(default)]
+    pub(crate) component: Option<String>,
+    #[serde(default)]
     pub(crate) agent: Option<String>,
     #[serde(default)]
     pub(crate) mode: Option<String>,
@@ -265,9 +267,10 @@ async fn resolve_default_coordinator_agent(
     owner: &str,
     host_project_id: &str,
     requested_agent: Option<String>,
-) -> Result<Option<String>, WireError> {
-    if let Some(agent) = requested_agent {
-        return Ok(Some(agent));
+    requested_component: Option<String>,
+) -> Result<(Option<String>, Option<String>), WireError> {
+    if let Some(component) = requested_component {
+        return Ok((requested_agent, Some(component)));
     }
     let host = manager.project_host(owner, host_project_id).await?;
     let project = if manager.embedded {
@@ -276,11 +279,25 @@ async fn resolve_default_coordinator_agent(
         Some(host_project_id)
     };
     let Ok(outcome) =
-        super::super::assembly::component_catalog(&manager.config, host, project, false).await
+        super::super::assembly::component_catalog_for_owner(manager, owner, host, project, false)
+            .await
     else {
-        return Ok(None);
+        return Ok((requested_agent, None));
     };
-    let has_orchestrator = outcome.components.iter().any(|comp| {
+    if let Some(agent_name) = requested_agent {
+        let mut matches = outcome
+            .components
+            .iter()
+            .filter(|comp| comp.agents.iter().any(|agent| agent.name == agent_name));
+        let first = matches.next();
+        let second = matches.next();
+        let resolved_component = match (first, second) {
+            (Some(comp), None) => Some(comp.digest.clone()),
+            _ => None,
+        };
+        return Ok((Some(agent_name), resolved_component));
+    }
+    let mut orchestrators = outcome.components.iter().filter(|comp| {
         comp.agents.iter().any(|agent| {
             agent.name == "orchestrator"
                 && agent
@@ -289,7 +306,13 @@ async fn resolve_default_coordinator_agent(
                     .any(|m| matches!(m.role, AgentRole::MainAgent | AgentRole::Both))
         })
     });
-    Ok(has_orchestrator.then(|| "orchestrator".to_owned()))
+    if let (Some(comp), None) = (orchestrators.next(), orchestrators.next()) {
+        return Ok((Some("orchestrator".to_owned()), Some(comp.digest.clone())));
+    }
+    if outcome.components.len() == 1 {
+        return Ok((None, Some(outcome.components[0].digest.clone())));
+    }
+    Ok((None, None))
 }
 
 pub(crate) async fn create_teamwork(
@@ -307,13 +330,22 @@ pub(crate) async fn create_teamwork(
         ));
     }
     let id = generate_teamwork_id();
-    let chosen_agent =
-        resolve_default_coordinator_agent(manager, owner, &req.host_project_id, req.agent).await?;
+    let (chosen_agent, chosen_component) = resolve_default_coordinator_agent(
+        manager,
+        owner,
+        &req.host_project_id,
+        req.agent,
+        req.component,
+    )
+    .await?;
     let mut create_params = json!({
         "operation_id": uuid::Uuid::new_v4().to_string(),
         "project_id": req.host_project_id,
         "title": req.name.trim(),
     });
+    if let Some(component) = chosen_component {
+        create_params["component"] = json!(component);
+    }
     if let Some(agent) = chosen_agent {
         create_params["agent"] = json!(agent);
     }

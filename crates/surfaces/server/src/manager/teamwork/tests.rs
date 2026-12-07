@@ -119,6 +119,7 @@ async fn teamwork_crud_cas_opt_in_gate_and_host_delete_guard() {
             name: "Alpha Team".into(),
             description: "Cross-repo coordination".into(),
             host_project_id: "proj_host".into(),
+            component: None,
             agent: None,
             mode: None,
             model_selection: None,
@@ -198,6 +199,30 @@ async fn teamwork_crud_cas_opt_in_gate_and_host_delete_guard() {
     assert_eq!(del["deleted"], true);
     assert!(mgr.directory.get("owner", &member_sid).await.unwrap().is_some());
     assert!(mgr.projects.find("proj_b").await.is_some());
+
+    mgr.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn teamwork_create_forwards_explicit_component_digest() {
+    let (mgr, root) = setup_manager("sqlite").await;
+    let err = crud::create_teamwork(
+        &mgr,
+        "owner",
+        crud::CreateTeamworkRequest {
+            name: "Pinned Team".into(),
+            description: String::new(),
+            host_project_id: "proj_host".into(),
+            component: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+            agent: Some("orchestrator".into()),
+            mode: None,
+            model_selection: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "component_unavailable");
 
     mgr.close().await.unwrap();
     let _ = std::fs::remove_dir_all(root);

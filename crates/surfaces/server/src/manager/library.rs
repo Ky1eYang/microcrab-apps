@@ -322,6 +322,13 @@ impl SessionLibraryBacking {
         }
     }
 
+    async fn effective_limits(&self) -> LibraryLimits {
+        if let Some(manager) = self.manager.upgrade() {
+            return manager.effective_library_limits(&self.owner).await;
+        }
+        self.limits
+    }
+
     fn verify_shortcut_scope(&self, target: &ShortcutTarget) -> Result<(), Error> {
         let bound_project = match target {
             ShortcutTarget::HostPath { project_id, .. }
@@ -673,11 +680,12 @@ impl SessionLibraryBacking {
             return Err(ReferenceError::cancelled());
         }
         let req = self.write_to_create_request(input).map_err(session_err_to_ref)?;
+        let limits = self.effective_limits().await;
         let created = self
             .store
             .create(
                 &self.owner,
-                self.limits,
+                limits,
                 req,
                 Some(&self.session_id),
                 None,
@@ -755,11 +763,12 @@ impl SessionLibraryBacking {
         } else {
             None
         };
+        let limits = self.effective_limits().await;
         let updated = self
             .store
             .update(
                 &self.owner,
-                self.limits,
+                limits,
                 id,
                 UpdateLibraryObject {
                     expected_revision: patch.expected_revision,
@@ -816,11 +825,16 @@ impl SessionLibraryBacking {
         if cancel.is_cancelled() {
             return Err(ReferenceError::cancelled());
         }
-        self.store
+        let mut quota = self
+            .store
             .quota(&self.owner, self.limits)
             .await
-            .map(Some)
-            .map_err(session_err_to_ref)
+            .map_err(session_err_to_ref)?;
+        if let Some(manager) = self.manager.upgrade() {
+            let agent_bytes = manager.user_agent_storage_bytes(&self.owner).await;
+            quota.used_bytes = quota.used_bytes.saturating_add(agent_bytes);
+        }
+        Ok(Some(quota))
     }
 }
 
@@ -1062,12 +1076,7 @@ fn record_json(record: &LibraryObjectRecord) -> Value {
 
 impl Manager {
     pub(crate) async fn library_quota(&self, principal: &Principal) -> Result<Value, WireError> {
-        let quota = self
-            .personal_library
-            .quota(&principal.owner, self.config.personal_library.limits())
-            .await
-            .map_err(library_wire_error)?;
-        Ok(json!(quota))
+        self.unified_storage_quota(&principal.owner).await
     }
 
     pub(crate) async fn library_list(
@@ -1114,11 +1123,7 @@ impl Manager {
             }
             items.push(record_json(&record));
         }
-        let quota = self
-            .personal_library
-            .quota(&principal.owner, self.config.personal_library.limits())
-            .await
-            .map_err(library_wire_error)?;
+        let quota = self.unified_storage_quota(&principal.owner).await?;
         Ok(json!({ "items": items, "quota": quota }))
     }
 
@@ -1192,7 +1197,7 @@ impl Manager {
             mount_project_id.as_deref(),
         )
         .await?;
-        let limits = self.config.personal_library.limits();
+        let limits = self.effective_library_limits(&owner).await;
         let store = self.personal_library.clone();
         let created = self
             .track(async move {
@@ -1225,11 +1230,12 @@ impl Manager {
         if !valid_library_id(id) {
             return Err(unavailable());
         }
+        let limits = self.effective_library_limits(&principal.owner).await;
         let updated = self
             .personal_library
             .update(
                 &principal.owner,
-                self.config.personal_library.limits(),
+                limits,
                 id,
                 update,
             )

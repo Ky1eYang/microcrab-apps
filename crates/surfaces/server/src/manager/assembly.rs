@@ -107,6 +107,25 @@ pub(super) async fn component_catalog(
         .filter(|source| restore || !source.restore_only)
         .cloned()
         .collect();
+    component_catalog_for_candidates(candidates, host, project).await
+}
+
+pub(super) async fn component_catalog_for_owner(
+    manager: &Manager,
+    owner: &str,
+    host: Arc<dyn Host>,
+    project: Option<&str>,
+    restore: bool,
+) -> Result<CatalogOutcome, Error> {
+    let candidates = manager.resolve_owner_agent_sources(owner, restore).await;
+    component_catalog_for_candidates(candidates, host, project).await
+}
+
+async fn component_catalog_for_candidates(
+    candidates: Vec<Agent>,
+    host: Arc<dyn Host>,
+    project: Option<&str>,
+) -> Result<CatalogOutcome, Error> {
     let project = project.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let mut catalogs = Vec::<ComponentCatalog>::new();
@@ -262,8 +281,9 @@ pub(super) async fn create_from(
     } else {
         record.project_id.as_deref()
     };
-    let catalog = component_catalog(
-        &manager.config,
+    let catalog = component_catalog_for_owner(
+        manager,
+        &record.owner,
         host.clone(),
         project,
         restore && component_identity.is_some(),

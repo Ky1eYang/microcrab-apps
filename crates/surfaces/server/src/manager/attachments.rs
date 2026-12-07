@@ -417,7 +417,7 @@ impl Manager {
         let personal_library = self.personal_library.clone();
         let owner = principal.owner.clone();
         let session_id = record.id.clone();
-        let limits = self.config.personal_library.limits();
+        let limits = self.effective_library_limits(&owner).await;
         if principal.expires_at <= now() / 1000 || !check_active() {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }

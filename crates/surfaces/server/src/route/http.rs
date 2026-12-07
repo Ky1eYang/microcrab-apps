@@ -59,6 +59,7 @@ pub(super) fn router(state: Arc<Application>) -> Router<Arc<Application>> {
         )
         .merge(super::library::router())
         .merge(super::teamwork::router())
+        .merge(super::user_agents::router())
         .route(
             "/api/v1/sessions/{session_id}/attachments/{attachment_id}",
             get(super::attachment::read),
