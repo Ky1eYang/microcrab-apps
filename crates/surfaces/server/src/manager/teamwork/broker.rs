@@ -123,6 +123,8 @@ pub(crate) struct DispatchOutcome {
     pub(crate) chunks: Vec<DispatchedChunk>,
     pub(crate) is_final: bool,
     pub(crate) pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_step: Option<&'static str>,
 }
 
 pub(crate) async fn dispatch(
@@ -339,6 +341,11 @@ pub(crate) async fn dispatch(
         chunks,
         is_final,
         pending: !is_final,
+        next_step: if !is_final {
+            Some("end_turn_to_receive_async_reply")
+        } else {
+            None
+        },
     })
 }
 

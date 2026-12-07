@@ -270,11 +270,19 @@ async fn teamwork_reply_wakeup_preserves_sourced_external_identity_and_status_to
     let managed = slot.active.lock().await.clone().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let msgs = super::super::view::coherent_messages(&managed, &created.teamwork_session_id)
-                .await
-                .unwrap()
-                .display
-                .messages;
+            let msgs = match super::super::view::coherent_messages(
+                &managed,
+                &created.teamwork_session_id,
+            )
+            .await
+            {
+                Ok(view) => view.display.messages,
+                Err(microcrab_session::Error::Busy) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+                Err(other) => panic!("unexpected coherent_messages error: {other:?}"),
+            };
             if msgs.iter().any(|m| {
                 m["role"] == "user"
                     && m["source"]["external"]["identity"] == json!("teamwork_core-comux")

@@ -130,7 +130,7 @@ impl Tool for DispatchTool {
         ToolDefinition {
             attachment_types: Vec::new(),
             name: TOOL_DISPATCH.into(),
-            description: "Dispatch an asynchronous request to a bound Teamwork member Session across Projects. Optionally shares read-only PersonalLibrary ref_ids and waits up to yield_ms for an initial response. Member replies automatically wake this session as external-source updates, so you do not need to force sleep polling while waiting.".into(),
+            description: "Dispatch an asynchronous request to a bound Teamwork member Session across Projects. Optionally shares read-only PersonalLibrary ref_ids and waits up to yield_ms for an initial response. When the result has pending=true (status='open'), member replies are queued and delivered as a NEW turn only after you finish the current turn — briefly inform the user and end your turn instead of calling sleep or polling in the same turn, because sleeping blocks delivery of queued replies.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
