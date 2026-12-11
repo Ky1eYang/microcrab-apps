@@ -15,7 +15,7 @@ impl microcrab_session::Client for ToolModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert!(content.tools.iter().any(|tool| tool.name == "client_echo"));
         let completed = content.items.iter().any(|item| matches!(item, microcrab_session::context::ContentItem::Tool { call_id, content, .. } if call_id == "echo-call" && (self.deferred || content.contains("actual client reply"))));
         Ok(Response {

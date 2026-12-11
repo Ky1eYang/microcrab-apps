@@ -25,7 +25,7 @@ impl microcrab_session::Client for DelegateOnce {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             content: "maintained Both child answer".into(),
             tool_calls: if self.0.swap(false, Ordering::AcqRel) {

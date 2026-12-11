@@ -27,7 +27,7 @@ impl microcrab_session::Client for AttachModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         if content.subagent.as_deref() == Some("rename") {
             assert!(content.tools.is_empty());
             assert_eq!(content.items.len(), 1);
@@ -51,7 +51,7 @@ impl microcrab_session::Client for AttachModel {
         );
         self.entered[round].add_permits(1);
         tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release[round].acquire() => permit.unwrap().forget(),
         }
         Ok(Response {

@@ -246,11 +246,11 @@ async fn actual_provider_switch_preserves_context_and_restores_selected_wire_mod
     .await
     .unwrap();
     assert_eq!(preview["statistics"]["usage"]["main"]["samples"], 3);
-    let child_content = microcrab_transport::Content {
+    let child_content = microcrab_generate_transport::Content {
         epoch: 0,
         subagent: Some("child".into()),
         system: "Child system".into(),
-        items: vec![microcrab_transport::ContentItem::User {
+        items: vec![microcrab_generate_transport::ContentItem::User {
             envelope: None,
             source: None,
             parts: vec![microcrab_protocol::InputPart::Text {
@@ -392,7 +392,7 @@ async fn google_selection_streams_native_wire_and_restores_selected_protocol() {
     let config = Config::read(&server_path).unwrap();
     assert_eq!(
         config.provider.protocol,
-        microcrab_transport::Protocol::OpenaiCompatible
+        microcrab_generate_transport::Protocol::OpenaiCompatible
     );
     assert!(
         config
@@ -677,11 +677,11 @@ async fn functional_issue_route_is_pinned_before_its_future_is_polled() {
     let managed = create(&manager).await;
     let epoch = managed.session.state().epoch_id;
     let helper = managed.routing.epoch_client(epoch);
-    let issued = microcrab_transport::Content {
+    let issued = microcrab_generate_transport::Content {
         epoch,
         subagent: Some("rename".into()),
         system: "issued helper".into(),
-        items: vec![microcrab_transport::ContentItem::User {
+        items: vec![microcrab_generate_transport::ContentItem::User {
             envelope: None,
             source: None,
             parts: vec![microcrab_protocol::InputPart::Text {

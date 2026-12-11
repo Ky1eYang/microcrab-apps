@@ -1761,9 +1761,9 @@ fn safe(error: Error) -> WireError {
                 details["provider_code"] = serde_json::json!("empty_assistant_response");
                 details["reasoning_present"] = serde_json::json!(empty.reasoning_present);
                 details["finish_reason"] = serde_json::json!(match empty.finish {
-                    microcrab_transport::EmptyCompletionFinish::Stop => "stop",
-                    microcrab_transport::EmptyCompletionFinish::Length => "length",
-                    microcrab_transport::EmptyCompletionFinish::Unknown => "unknown",
+                    microcrab_generate_transport::EmptyCompletionFinish::Stop => "stop",
+                    microcrab_generate_transport::EmptyCompletionFinish::Length => "length",
+                    microcrab_generate_transport::EmptyCompletionFinish::Unknown => "unknown",
                 });
             }
             if let Some(failure) = cause.failure_details() {

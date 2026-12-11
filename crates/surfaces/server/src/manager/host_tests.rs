@@ -262,7 +262,7 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
             _: &dyn microcrab_session::Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             Ok(microcrab_protocol::Response {
                 content: "host fixture".into(),
                 tool_calls: if self.0.swap(false, Ordering::AcqRel) {

@@ -390,7 +390,7 @@ async fn preview_pressure_during_bootstrap_preserves_ready_and_reliable_delivery
     };
     use crate::manager::{Hub, SessionRuntimeEvent};
     use microcrab_storage::display::ArchiveRecord;
-    use microcrab_transport::{ModelObservation, ObservationState};
+    use microcrab_generate_transport::{ModelObservation, ObservationState};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 

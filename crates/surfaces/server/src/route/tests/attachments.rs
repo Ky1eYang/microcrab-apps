@@ -3,7 +3,7 @@ use super::*;
 use crate::manager::SessionRuntimeEvent;
 use futures_util::StreamExt;
 use microcrab_protocol::{ImageSource, InputPart};
-use microcrab_transport::ContentItem;
+use microcrab_generate_transport::ContentItem;
 use sha2::{Digest, Sha256};
 
 struct AttachmentClient(Vec<u8>);
@@ -11,11 +11,11 @@ struct AttachmentClient(Vec<u8>);
 impl microcrab_session::Client for AttachmentClient {
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         assert!(
             content.items.iter().any(|item| {
                 let ContentItem::User { parts, .. } = item else {

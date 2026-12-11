@@ -47,7 +47,7 @@ async fn start_with(config: AuthConfig) -> Fixture {
         auth,
         provider,
         base: format!("http://{address}"),
-        client: microcrab_transport::http::client_builder()
+        client: microcrab_generate_transport::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),

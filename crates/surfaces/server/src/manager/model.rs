@@ -12,7 +12,7 @@ use microcrab_creator::{RetryPolicy, RetryingClient};
 use microcrab_protocol::{Response, application::WireError};
 use microcrab_session::{Client, Error};
 use microcrab_storage::{ModelSelection, SessionRecord};
-use microcrab_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
+use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -339,7 +339,7 @@ impl Client for RoutedClient {
     async fn observe_input_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         submissions: &[(usize, String)],
     ) {
         let anchors = if self.main {
@@ -358,7 +358,7 @@ impl Client for RoutedClient {
     async fn observe_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         producer: Option<&str>,
     ) {
         let anchors = if self.main {
@@ -377,7 +377,7 @@ impl Client for RoutedClient {
     async fn observe_response_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         attempt: Option<&ModelAttempt>,
     ) {
@@ -407,7 +407,7 @@ impl Client for RoutedClient {
     async fn observe_tool_result_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         call_index: usize,
         execution_id: u64,
@@ -442,7 +442,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.stream_admitted_outcome(content, auditor, variables, cancellation, events)
             .await
             .map(|outcome| outcome.response)
@@ -454,7 +454,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<ResponseOutcome, microcrab_transport::Error> {
+    ) -> Result<ResponseOutcome, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(true);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -479,7 +479,7 @@ impl Client for RoutedClient {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(false);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -505,7 +505,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(false);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -568,7 +568,7 @@ fn retry_policy() -> RetryPolicy {
 struct PreparedModelRoute {
     witness: String,
     legacy_witness: Option<String>,
-    protocol: microcrab_transport::Protocol,
+    protocol: microcrab_generate_transport::Protocol,
     endpoint: url::Url,
     client: RetryingClient,
     context_window_tokens: Option<u64>,

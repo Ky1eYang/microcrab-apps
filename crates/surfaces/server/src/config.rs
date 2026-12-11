@@ -59,7 +59,7 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests;
-use microcrab_transport::{AuthMode, Protocol, TransportConfig};
+use microcrab_generate_transport::{AuthMode, Protocol, TransportConfig};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -317,7 +317,7 @@ pub struct Agent {
 #[derive(Clone)]
 pub(crate) struct ResolvedProviderSelection {
     pub provider: Provider,
-    pub options: microcrab_transport::OpenAiCompatibleRequestOptions,
+    pub options: microcrab_generate_transport::OpenAiCompatibleRequestOptions,
 }
 
 impl Config {
@@ -435,7 +435,7 @@ impl Config {
             return Err(ConfigError::new("model_selection", "unsupported_variant"));
         }
         provider.model = model.into();
-        let options = microcrab_transport::OpenAiCompatibleRequestOptions {
+        let options = microcrab_generate_transport::OpenAiCompatibleRequestOptions {
             reasoning_effort: variant.map(str::to_owned),
         };
         options
@@ -512,7 +512,7 @@ impl Config {
         }
         config.provider.validate_media_capability()?;
         if config.provider_catalog.is_none() || !config.provider.model.is_empty() {
-            microcrab_transport::TransportClient::new(config.provider.client_transport_config())
+            microcrab_generate_transport::TransportClient::new(config.provider.client_transport_config())
                 .map_err(|error| {
                     ConfigError::with_cause(
                         "provider",

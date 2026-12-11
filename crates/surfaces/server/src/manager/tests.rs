@@ -43,7 +43,7 @@ mod variables;
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage, application::Command};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -60,10 +60,10 @@ impl microcrab_session::Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
-        let permit = tokio::select! {_ = token.cancelled()=>return Err(microcrab_transport::Error::Cancelled),permit=self.release.acquire()=>permit.map_err(|_|microcrab_transport::Error::Cancelled)?};
+        let permit = tokio::select! {_ = token.cancelled()=>return Err(microcrab_generate_transport::Error::Cancelled),permit=self.release.acquire()=>permit.map_err(|_|microcrab_generate_transport::Error::Cancelled)?};
         permit.forget();
         Ok(Response {
             provider_metadata: None,
@@ -87,16 +87,16 @@ impl microcrab_session::Client for ConcurrentModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         let permit = tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
-            permit = self.release[call].acquire() => permit.map_err(|_| microcrab_transport::Error::Cancelled)?,
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
+            permit = self.release[call].acquire() => permit.map_err(|_| microcrab_generate_transport::Error::Cancelled)?,
         };
         permit.forget();
         if call == 0 && self.fail_rename {
-            return Err(microcrab_transport::Error::ProviderStatus { status: 500 });
+            return Err(microcrab_generate_transport::Error::ProviderStatus { status: 500 });
         }
         Ok(Response {
             provider_metadata: None,

@@ -4,7 +4,7 @@
 //! display failure without revoking an already admitted response or retrying it.
 use microcrab_creator::display::DisplayRecorder;
 use microcrab_storage::display::DisplaySource;
-use microcrab_transport::ContentItem;
+use microcrab_generate_transport::ContentItem;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

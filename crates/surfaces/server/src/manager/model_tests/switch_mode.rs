@@ -189,7 +189,7 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         let mut projected = json!({});
         for item in &settled.items {
             if let ContentItem::State(frame) = item {
-                microcrab_transport::apply_state_patch(&mut projected, frame).unwrap();
+                microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap();
             }
         }
         assert_eq!(projected["mode"], applied);

@@ -1,6 +1,6 @@
 use super::*;
 use microcrab_protocol::{ImageSource, InputPart, ToolCall, ToolDefinition};
-use microcrab_transport::ContentItem;
+use microcrab_generate_transport::ContentItem;
 use serde_json::json;
 
 fn content() -> Content {

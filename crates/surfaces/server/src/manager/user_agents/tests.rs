@@ -6,7 +6,7 @@ use crate::config::Config;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage};
 use microcrab_storage::library::{CreateLibraryObject, LocalBlobOrigin};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ impl microcrab_session::Client for IdleClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "ok".into(),

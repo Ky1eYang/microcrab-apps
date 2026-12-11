@@ -250,7 +250,7 @@ async fn login_issues_pkce_nonce_and_browser_binding_but_wrong_binding_never_exc
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = microcrab_transport::http::client_builder()
+    let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -310,7 +310,7 @@ async fn logout_requires_origin_and_invalidates_the_session_probe() {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = microcrab_transport::http::client_builder().build().unwrap();
+    let client = microcrab_generate_transport::http::client_builder().build().unwrap();
     let cookie = format!("{SESSION_COOKIE}={token}");
     let url = format!("http://{address}/api/auth/logout");
     let rejected = client

@@ -111,11 +111,11 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
     impl microcrab_session::Client for ModeAClient {
         async fn complete(
             &self,
-            content: &microcrab_transport::Content,
+            content: &microcrab_generate_transport::Content,
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             let has_tw_dispatch = content
                 .tools
                 .iter()
@@ -128,7 +128,7 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
                     content.tools.iter().map(|t| t.name.clone()).collect();
                 self.observed_member_tools.lock().unwrap().push(tool_names);
                 for item in &content.items {
-                    if let microcrab_transport::ContentItem::Tool { content, .. } = item
+                    if let microcrab_generate_transport::ContentItem::Tool { content, .. } = item
                         && (content.contains("dialogue_finalized") || content.contains("dialogue_stale"))
                     {
                         *self.observed_stale_error.lock().unwrap() = Some(content.clone());
@@ -201,7 +201,7 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
             let _ = self.teamwork_session_id.lock().unwrap().as_ref();
             let _ = self.member_session_id.lock().unwrap().as_ref();
             for item in &content.items {
-                if let microcrab_transport::ContentItem::User { parts, .. } = item {
+                if let microcrab_generate_transport::ContentItem::User { parts, .. } = item {
                     for part in parts {
                         if let microcrab_protocol::InputPart::Text { text } = part
                             && text.contains("[Teamwork Reply Update")
@@ -246,7 +246,7 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
         }
     }
 
-    fn extract_dialogue_id(content: &microcrab_transport::Content) -> Option<String> {
+    fn extract_dialogue_id(content: &microcrab_generate_transport::Content) -> Option<String> {
         let serialized = serde_json::to_string(&content.items).ok()?;
         let marker = "dialogue_id=\\\"";
         if let Some(pos) = serialized.find(marker) {

@@ -5,11 +5,11 @@ struct CitationClient;
 impl microcrab_session::Client for CitationClient {
     async fn complete(
         &self,
-        _: &microcrab_transport::Content,
+        _: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         Ok(microcrab_protocol::Response {
             content: "[report](report.txt) [svg](picture.svg)".into(),
             provider_metadata: None,

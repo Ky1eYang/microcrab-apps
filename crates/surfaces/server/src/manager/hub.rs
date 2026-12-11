@@ -9,7 +9,7 @@ pub use subscription::SubscriptionReceiver;
 
 use microcrab_creator::display::DisplayRecorder;
 use microcrab_storage::display::ArchiveRecord;
-use microcrab_transport::{ModelObservation, ModelObserver};
+use microcrab_generate_transport::{ModelObservation, ModelObserver};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -694,7 +694,7 @@ mod tests {
     }
     #[test]
     fn recorded_prefix_is_atomic_with_attach_and_failed_body_is_a_reference() {
-        use microcrab_transport::ObservationState;
+        use microcrab_generate_transport::ObservationState;
         let hub = Hub::new();
         hub.replace(json!({"messages":[]}));
         let observation = |state| ModelObservation {
@@ -779,7 +779,7 @@ mod tests {
                 turn: Some(1),
                 round: Some(1),
                 subagent: None,
-                state: microcrab_transport::ObservationState::TextDelta {
+                state: microcrab_generate_transport::ObservationState::TextDelta {
                     text: "temporary".into(),
                 },
             },

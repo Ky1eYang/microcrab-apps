@@ -60,11 +60,11 @@ struct InboxClient;
 impl microcrab_session::Client for InboxClient {
     async fn complete(
         &self,
-        _: &microcrab_transport::Content,
+        _: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         Ok(microcrab_protocol::Response {
             provider_metadata: None,
             content: "inbox fixture completed".into(),
@@ -311,16 +311,16 @@ async fn speaker_http_management_is_owner_authenticated_redacted_and_reconcilabl
 
 #[tokio::test]
 async fn project_toggle_changes_provider_catalog_without_replacing_browser_tools() {
-    struct Capture(tokio::sync::mpsc::UnboundedSender<microcrab_transport::Content>);
+    struct Capture(tokio::sync::mpsc::UnboundedSender<microcrab_generate_transport::Content>);
     #[async_trait::async_trait]
     impl microcrab_session::Client for Capture {
         async fn complete(
             &self,
-            content: &microcrab_transport::Content,
+            content: &microcrab_generate_transport::Content,
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             self.0.send(content.clone()).unwrap();
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
@@ -367,7 +367,7 @@ async fn project_toggle_changes_provider_catalog_without_replacing_browser_tools
             assert_eq!(body(response).await["enabled"], enabled);
         };
     let submit = async |requests: &mut tokio::sync::mpsc::UnboundedReceiver<
-        microcrab_transport::Content,
+        microcrab_generate_transport::Content,
     >| {
         let command = serde_json::from_value(json!({
             "v":1,"type":"command","request_id":uuid::Uuid::new_v4().to_string(),

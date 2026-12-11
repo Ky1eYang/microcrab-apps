@@ -604,7 +604,7 @@ impl Client for SequenceClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(self
             .0
             .lock()
@@ -680,7 +680,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let text = format!("{:?}", content.items);
             if text.contains("task-1") {
                 if !text.contains("c1-write") {

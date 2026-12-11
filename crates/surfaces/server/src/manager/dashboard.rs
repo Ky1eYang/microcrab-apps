@@ -9,7 +9,7 @@ use microcrab_auditor::{
     AuditBody, AuditOutcome, Auditor, AuditorError, BoxFuture, HookContext, Injection,
 };
 use microcrab_protocol::{Moment, Usage};
-use microcrab_transport::Protocol;
+use microcrab_generate_transport::Protocol;
 pub(crate) use report::{Filter, Range, Window};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

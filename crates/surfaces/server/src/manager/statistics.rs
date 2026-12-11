@@ -12,7 +12,7 @@ use microcrab_creator::{
 use microcrab_protocol::Usage;
 use microcrab_session::{Error, context::ContextMeasurement};
 use microcrab_storage::{ModelSelection, OperationRecord, SessionRecord};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -157,9 +157,9 @@ impl<'a> FingerprintAuditor<'a> {
         inner: &'a dyn Auditor,
         content: &Content,
         selection: &ModelSelection,
-    ) -> Result<Self, microcrab_transport::Error> {
+    ) -> Result<Self, microcrab_generate_transport::Error> {
         let measurement = ContextMeasurement::for_content(content)
-            .map_err(|_| microcrab_transport::Error::protocol("context measurement failed"))?;
+            .map_err(|_| microcrab_generate_transport::Error::protocol("context measurement failed"))?;
         Ok(Self {
             inner,
             fingerprint: measurement.fingerprint,

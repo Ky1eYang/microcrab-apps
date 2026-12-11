@@ -11,7 +11,7 @@ impl microcrab_session::Client for DeferredResult {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let done = content.items.iter().any(|item| matches!(item,
             microcrab_session::context::ContentItem::Tool { call_id, .. } if call_id == "retained-sleep"));
         Ok(Response {
@@ -407,20 +407,20 @@ impl microcrab_session::Client for AnswerWakeModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call == 2 {
             assert!(content.items.iter().any(|item| matches!(
                 item,
                 microcrab_session::context::ContentItem::User {
-                    source: Some(microcrab_transport::UserSource::Framework),
+                    source: Some(microcrab_generate_transport::UserSource::Framework),
                     ..
                 }
             )));
             self.entered.notify_one();
             let permit = tokio::select! {
-                _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
-                permit = self.release.acquire() => permit.map_err(|_| microcrab_transport::Error::Cancelled)?,
+                _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
+                permit = self.release.acquire() => permit.map_err(|_| microcrab_generate_transport::Error::Cancelled)?,
             };
             permit.forget();
         }

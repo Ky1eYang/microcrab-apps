@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::project::ProjectRecord;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage, application::Command};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ impl microcrab_session::Client for IdleClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "ok".into(),

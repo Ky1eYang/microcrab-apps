@@ -2,7 +2,7 @@
 //! Inputs and parser errors may contain credentials; public errors use static codes.
 use super::{ConfigError, ModelChoice, Provider};
 mod discovery;
-use microcrab_transport::{AuthMode, Protocol};
+use microcrab_generate_transport::{AuthMode, Protocol};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -378,7 +378,7 @@ pub(super) fn resolve(
             route
                 .validate_media_capability()
                 .map_err(|error| model_failure(error.code, &error.cause))?;
-            microcrab_transport::TransportClient::new(route.client_transport_config()).map_err(
+            microcrab_generate_transport::TransportClient::new(route.client_transport_config()).map_err(
                 |error| model_failure("invalid_model_route", &error.diagnostic_reason()),
             )?;
             routes.insert((provider_id.clone(), id.clone()), route);
@@ -396,7 +396,7 @@ pub(super) fn resolve(
                         "explicit reasoning-effort variants require the effective openai-compatible or openai-responses protocol",
                     ));
                 }
-                let options = microcrab_transport::OpenAiCompatibleRequestOptions {
+                let options = microcrab_generate_transport::OpenAiCompatibleRequestOptions {
                     reasoning_effort: Some(variant.clone()),
                 };
                 options.validate().map_err(|error| {

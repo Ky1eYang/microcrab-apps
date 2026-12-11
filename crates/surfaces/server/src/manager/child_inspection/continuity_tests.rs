@@ -34,7 +34,7 @@ async fn child_display(manager: &Manager, child: &str, lineage: &Value) -> Value
 #[tokio::test]
 async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_partial_settlement() {
     use microcrab_protocol::{Response, ToolCall, ToolDefinition};
-    use microcrab_transport::{ModelObservation, ModelRecording, ObservationState};
+    use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;

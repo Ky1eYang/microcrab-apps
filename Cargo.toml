@@ -56,7 +56,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 microcrab-protocol = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
 microcrab-permission = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
 microcrab-auditor = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
-microcrab-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
+microcrab-generate-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
 microcrab-host-api = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
 microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "f12c6e8bf87b39fa674199b55078ce84dbd63d78" }
 

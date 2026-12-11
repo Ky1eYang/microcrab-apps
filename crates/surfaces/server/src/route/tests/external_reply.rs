@@ -20,11 +20,11 @@ struct ReplyClient {
 impl microcrab_session::Client for ReplyClient {
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         assert!(
             content
                 .tools
@@ -34,7 +34,7 @@ impl microcrab_session::Client for ReplyClient {
         let calls = if self.first.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let mut alias = self.alias.clone();
             let alias = tokio::select! {
-                _ = cancel.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = cancel.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 alias = alias.wait_for(Option::is_some) => alias.unwrap().clone().unwrap(),
             };
             vec![microcrab_protocol::ToolCall {
@@ -47,7 +47,7 @@ impl microcrab_session::Client for ReplyClient {
             // Pause the following provider round, proving `is_final` itself
             // cannot settle the SSE stream. The test releases exactly once.
             tokio::select! {
-                _ = cancel.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = cancel.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 permit = self.provider_release.acquire() => permit.unwrap().forget(),
             }
             Vec::new()
@@ -529,11 +529,11 @@ async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() 
     impl microcrab_session::Client for ScriptedReplyClient {
         async fn complete(
             &self,
-            content: &microcrab_transport::Content,
+            content: &microcrab_generate_transport::Content,
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             let reply_tool = content
                 .tools
                 .iter()
@@ -542,7 +542,7 @@ async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() 
             assert!(reply_tool.description.contains("one-shot"));
             assert!(reply_tool.description.contains("Teamwork"));
             for item in &content.items {
-                if let microcrab_transport::ContentItem::Tool { content, .. } = item {
+                if let microcrab_generate_transport::ContentItem::Tool { content, .. } = item {
                     self.observed_tool_results
                         .lock()
                         .unwrap()

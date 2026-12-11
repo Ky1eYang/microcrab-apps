@@ -207,7 +207,7 @@ impl Auth {
     }
 }
 fn http_client() -> Result<reqwest::Client, AuthError> {
-    microcrab_transport::http::client_builder()
+    microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()

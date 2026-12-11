@@ -43,7 +43,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_input_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         submissions: &[(usize, String)],
     ) {
         self.client
@@ -53,7 +53,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         producer: Option<&str>,
     ) {
         // The callback precedes provider issuance and follows actual Context
@@ -86,9 +86,9 @@ impl microcrab_session::Client for Admission {
     async fn observe_response_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
-        attempt: Option<&microcrab_transport::ModelAttempt>,
+        attempt: Option<&microcrab_generate_transport::ModelAttempt>,
     ) {
         self.client
             .observe_response_admitted(epoch, items, assistant_index, attempt)
@@ -97,7 +97,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_tool_result_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         call_index: usize,
         execution_id: u64,
@@ -116,47 +116,47 @@ impl microcrab_session::Client for Admission {
     }
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.client
             .complete(content, auditor, variables, cancellation)
             .await
     }
     async fn stream(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.client
             .stream(content, auditor, variables, cancellation, events)
             .await
     }
     async fn stream_admitted(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.stream_admitted_outcome(content, auditor, variables, cancellation, events)
             .await
             .map(|outcome| outcome.response)
     }
     async fn stream_admitted_outcome(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_transport::ResponseOutcome, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_generate_transport::ResponseOutcome, microcrab_generate_transport::Error> {
         let managed = self
             .managed
             .lock()

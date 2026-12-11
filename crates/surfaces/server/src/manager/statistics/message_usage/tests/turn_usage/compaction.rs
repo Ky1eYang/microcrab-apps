@@ -216,11 +216,11 @@ struct EnvironmentModel {
 impl microcrab_session::Client for EnvironmentModel {
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         let call = format!("epoch-{}", content.epoch);
         let usage = if content.epoch == 0 {
             json!({"input_tokens":10,"output_tokens":3})

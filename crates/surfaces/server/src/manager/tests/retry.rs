@@ -14,18 +14,18 @@ impl microcrab_session::Client for RetryModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen
             .lock()
             .unwrap()
             .push(serde_json::to_value(content).unwrap());
         match self.calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
-                return Err(microcrab_transport::Error::Protocol(
+                return Err(microcrab_generate_transport::Error::Protocol(
                     "response JSON expected colon at line 1 column 8".into(),
                 ));
             }
-            1 => return Err(microcrab_transport::Error::Cancelled),
+            1 => return Err(microcrab_generate_transport::Error::Cancelled),
             _ => {}
         }
         Ok(Response {

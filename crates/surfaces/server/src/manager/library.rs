@@ -109,7 +109,7 @@ impl DirectoryUrlMarkdownCollection {
                 "directory_url must be HTTPS and end with /",
             ));
         }
-        let client = microcrab_transport::http::client_builder()
+        let client = microcrab_generate_transport::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -260,7 +260,7 @@ pub(crate) async fn resolve_shortcut_content(
             }
         }
         ShortcutTarget::PublicHttps { url } => {
-            let parsed = microcrab_transport::public_https::PublicHttpsUrl::parse(url)
+            let parsed = microcrab_generate_transport::public_https::PublicHttpsUrl::parse(url)
                 .map_err(|error| Error::tool_dynamic(error.to_string()))?;
             let target = parsed.admit(cancel).await.map_err(|error| {
                 if cancel.is_cancelled() {

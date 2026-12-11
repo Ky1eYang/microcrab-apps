@@ -3,7 +3,7 @@ use super::{Call, Failure, usage};
 use crate::route::body_frames::json_string_prefix;
 use axum::{body::Bytes, http::StatusCode};
 use microcrab_protocol::Response;
-use microcrab_transport::ModelEvent;
+use microcrab_generate_transport::ModelEvent;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};

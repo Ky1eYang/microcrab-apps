@@ -138,11 +138,11 @@ struct AnswerClient;
 impl microcrab_session::Client for AnswerClient {
     async fn complete(
         &self,
-        _content: &microcrab_transport::Content,
+        _content: &microcrab_generate_transport::Content,
         _auditor: &dyn microcrab_auditor::Auditor,
         _variables: &dyn microcrab_auditor::VariableView,
         _cancellation: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         Ok(microcrab_protocol::Response {
             content: "A complete host-independent answer.".into(),
             tool_calls: vec![],

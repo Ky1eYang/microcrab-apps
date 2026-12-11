@@ -1,6 +1,6 @@
 //! Failed previews are durable display facts, never an admitted model response.
 use super::*;
-use microcrab_transport::{IdleTimeout, ModelObservation, ModelObserver, ObservationState};
+use microcrab_generate_transport::{IdleTimeout, ModelObservation, ModelObserver, ObservationState};
 use serde_json::json;
 
 const PARTIAL_TEXT: &str = "This visible answer remains incomplete.";
@@ -33,17 +33,17 @@ impl microcrab_session::Client for StreamFailureModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.requests.lock().unwrap().push(content.clone());
         self.entered.add_permits(1);
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = cancellation.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         if call == 0 {
-            Err(microcrab_transport::Error::ProviderIdleTimeout(
+            Err(microcrab_generate_transport::Error::ProviderIdleTimeout(
                 IdleTimeout {
                     timeout_ms: 60_000,
                     elapsed_ms: 95_000,

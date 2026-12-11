@@ -53,7 +53,7 @@ microcrab-host-protocol = { workspace = true }
 microcrab-host-ssh = { workspace = true, optional = true }
 microcrab-agent-types.workspace = true
 microcrab-app-bootstrap = { path = "../../bootstrap", features = ["session", "logging"] }
-microcrab-transport.workspace = true
+microcrab-generate-transport.workspace = true
 microcrab-session = { workspace = true }
 microcrab-storage = { workspace = true, default-features = false }
 microcrab-creator = { workspace = true, default-features = false }

@@ -17,7 +17,7 @@ impl Client for DelegateModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let delegated = content.items.iter().any(|item| {
             matches!(item, ContentItem::Assistant { tool_calls, .. }
                 if tool_calls.iter().any(|call| call.name == "delegate"))
@@ -238,7 +238,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "settled".into(),

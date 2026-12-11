@@ -147,7 +147,7 @@ async fn rp(config: AuthConfig) -> Rp {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = router(auth.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = microcrab_transport::http::client_builder()
+    let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();

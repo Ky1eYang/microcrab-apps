@@ -140,11 +140,11 @@ fn assert_public_route_privacy(value: &Value, gateway: &Gateway) {
 }
 
 fn assert_retained_state_uses_patches(
-    before: &[microcrab_transport::ContentItem],
-    after: &[microcrab_transport::ContentItem],
+    before: &[microcrab_generate_transport::ContentItem],
+    after: &[microcrab_generate_transport::ContentItem],
     epoch: u64,
 ) {
-    use microcrab_transport::{ContentItem, StateFrame};
+    use microcrab_generate_transport::{ContentItem, StateFrame};
     assert!(
         after.starts_with(before),
         "epoch changes retain the exact prior content prefix"
@@ -174,7 +174,7 @@ fn assert_retained_state_uses_patches(
     let mut projected = json!({});
     for item in after {
         if let ContentItem::State(frame) = item {
-            microcrab_transport::apply_state_patch(&mut projected, frame).unwrap();
+            microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap();
         }
     }
     assert_eq!(
@@ -232,11 +232,11 @@ async fn default_override_selection_helpers_and_restart_use_effective_model_rout
         .rename_with_model("name using current chat route")
         .await
         .unwrap();
-    let content = microcrab_transport::Content {
+    let content = microcrab_generate_transport::Content {
         epoch: initial_epoch,
         subagent: Some("child".into()),
         system: "Synthetic helper".into(),
-        items: vec![microcrab_transport::ContentItem::User {
+        items: vec![microcrab_generate_transport::ContentItem::User {
             envelope: None,
             source: None,
             parts: vec![microcrab_protocol::InputPart::Text {

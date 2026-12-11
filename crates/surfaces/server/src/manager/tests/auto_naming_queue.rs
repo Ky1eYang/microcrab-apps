@@ -41,7 +41,7 @@ impl microcrab_session::Client for NamingModel {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let rename = content.subagent.as_deref() == Some("rename");
         let index = if rename {
             self.renames.fetch_add(1, Ordering::SeqCst)
@@ -65,7 +65,7 @@ impl microcrab_session::Client for NamingModel {
                 },
             )
             .await
-            .map_err(|_| microcrab_transport::Error::Transport)?;
+            .map_err(|_| microcrab_generate_transport::Error::Transport)?;
         auditor.publish(
             Moment::RequestPrepared,
             AuditBody {
@@ -104,16 +104,16 @@ impl microcrab_session::Client for NamingModel {
             &self.release
         };
         tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = release.acquire() => permit.unwrap().forget(),
         }
         if !rename && self.fail_primary {
             // Ordinary provider failure preserves the Session for retry. A
             // Protocol error instead quarantines it and invalidates helpers.
-            return Err(microcrab_transport::Error::ProviderStatus { status: 500 });
+            return Err(microcrab_generate_transport::Error::ProviderStatus { status: 500 });
         }
         if rename && self.fail_naming {
-            return Err(microcrab_transport::Error::Protocol(
+            return Err(microcrab_generate_transport::Error::Protocol(
                 "fixture rejection".into(),
             ));
         }

@@ -20,7 +20,7 @@ impl microcrab_session::Client for InboxModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen
             .lock()
@@ -28,45 +28,45 @@ impl microcrab_session::Client for InboxModel {
             .push(serde_json::to_value(content).unwrap());
         self.entered.add_permits(1);
         tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         if (call == 0 || self.failure_kind == Some("empty_completion"))
             && let Some(kind) = self.failure_kind
         {
             return Err(match kind {
-                "protocol" => microcrab_transport::Error::Protocol(
+                "protocol" => microcrab_generate_transport::Error::Protocol(
                     "provider schema mismatch; token=private invalid response".into(),
                 ),
-                "known_protocol" => microcrab_transport::Error::Protocol(
-                    microcrab_transport::ProtocolError::with_private_reason(
+                "known_protocol" => microcrab_generate_transport::Error::Protocol(
+                    microcrab_generate_transport::ProtocolError::with_private_reason(
                         "invalid tool arguments JSON",
                         "invalid tool arguments JSON for private_call_id".into(),
                     ),
                 ),
-                "known_provider_protocol" => microcrab_transport::Error::Provider(
-                    microcrab_transport::ProviderError::protocol(
-                        microcrab_transport::ProtocolError::with_private_reason(
+                "known_provider_protocol" => microcrab_generate_transport::Error::Provider(
+                    microcrab_generate_transport::ProviderError::protocol(
+                        microcrab_generate_transport::ProtocolError::with_private_reason(
                             "invalid tool arguments JSON",
                             "invalid tool arguments JSON for private_call_id".into(),
                         ),
                     ),
                 ),
-                "empty_completion" => microcrab_transport::Error::Provider(
-                    microcrab_transport::ProviderError::empty_completion(
-                        microcrab_transport::EmptyCompletionFacts {
+                "empty_completion" => microcrab_generate_transport::Error::Provider(
+                    microcrab_generate_transport::ProviderError::empty_completion(
+                        microcrab_generate_transport::EmptyCompletionFacts {
                             reasoning_present: true,
-                            finish: microcrab_transport::EmptyCompletionFinish::Stop,
+                            finish: microcrab_generate_transport::EmptyCompletionFinish::Stop,
                         },
                     ),
                 ),
-                "limit" => microcrab_transport::Error::Limit("private limit details".into()),
-                "cancelled" => microcrab_transport::Error::Cancelled,
+                "limit" => microcrab_generate_transport::Error::Limit("private limit details".into()),
+                "cancelled" => microcrab_generate_transport::Error::Cancelled,
                 _ => unreachable!(),
             });
         }
         if call == 0 && self.fail_first {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         Ok(Response {
             provider_metadata: None,
@@ -536,12 +536,12 @@ async fn busy_queue_and_steer_use_actual_lanes_and_replays_never_duplicate() {
     entered(&model).await;
     {
         let seen = model.seen.lock().unwrap();
-        let items: Vec<microcrab_transport::ContentItem> =
+        let items: Vec<microcrab_generate_transport::ContentItem> =
             serde_json::from_value(seen[1]["items"].clone()).unwrap();
         let inputs: Vec<_> = items
             .into_iter()
             .filter_map(|item| match item {
-                microcrab_transport::ContentItem::User {
+                microcrab_generate_transport::ContentItem::User {
                     parts,
                     source: None,
                     ..
@@ -609,12 +609,12 @@ async fn busy_queue_and_steer_use_actual_lanes_and_replays_never_duplicate() {
     entered(&model).await;
     {
         let seen = model.seen.lock().unwrap();
-        let items: Vec<microcrab_transport::ContentItem> =
+        let items: Vec<microcrab_generate_transport::ContentItem> =
             serde_json::from_value(seen[2]["items"].clone()).unwrap();
         let inputs: Vec<_> = items
             .into_iter()
             .filter_map(|item| match item {
-                microcrab_transport::ContentItem::User {
+                microcrab_generate_transport::ContentItem::User {
                     parts,
                     source: None,
                     ..

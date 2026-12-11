@@ -147,7 +147,7 @@ async fn durable_replay(storage: Storage) {
             .items
             .iter()
             .filter_map(|item| match item {
-                microcrab_transport::ContentItem::Assistant {
+                microcrab_generate_transport::ContentItem::Assistant {
                     content,
                     tool_calls,
                     provider_metadata,

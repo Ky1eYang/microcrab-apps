@@ -281,7 +281,7 @@ pub(super) fn messages(items: Vec<ContentItem>, epoch: u64, session_id: &str) ->
         let id = match &item {
             ContentItem::State(frame) => {
                 let mut value = Value::Object(std::mem::take(&mut projection));
-                microcrab_transport::apply_state_patch(&mut value, frame)
+                microcrab_generate_transport::apply_state_patch(&mut value, frame)
                     .expect("published Context State frames are validated");
                 let Value::Object(state) = value else {
                     unreachable!("State is an object")
@@ -739,7 +739,7 @@ mod tests {
         let projected = messages(
             vec![
                 user(None),
-                user(Some(microcrab_transport::UserSource::Framework)),
+                user(Some(microcrab_generate_transport::UserSource::Framework)),
             ],
             0,
             "session",
@@ -750,7 +750,7 @@ mod tests {
     }
     #[test]
     fn communication_sources_preserve_identity_without_state_conversation_blocks() {
-        use microcrab_transport::{CarrierEnvelopeVersion, StateFrame, UserSource};
+        use microcrab_generate_transport::{CarrierEnvelopeVersion, StateFrame, UserSource};
         let source = |source| ContentItem::User {
             source: Some(source),
             envelope: Some(CarrierEnvelopeVersion::V1),
@@ -791,7 +791,7 @@ mod tests {
     }
     #[test]
     fn messages_keep_recorded_positions_across_tool_rounds_and_epochs() {
-        use microcrab_transport::StateFrame;
+        use microcrab_generate_transport::StateFrame;
         let items = vec![
             ContentItem::User {
                 envelope: None,
