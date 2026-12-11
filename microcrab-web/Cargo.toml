@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xtask",
+    "crates/client/plugins/fixture",
+]
+
+[workspace.package]
+version = "0.5.19"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Ky1eYang/microcrab-apps"
+
+[workspace.dependencies]
+serde_json = "1"

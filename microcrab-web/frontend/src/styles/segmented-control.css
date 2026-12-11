@@ -1,0 +1,51 @@
+.segmented-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  max-inline-size: 100%;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+}
+
+.segmented-control-option {
+  min-block-size: 28px;
+  padding: 2px var(--sp-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.segmented-control-option:hover {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.segmented-control-option[aria-checked="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.segmented-control-option:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .segmented-control-option[aria-checked="true"] {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  .segmented-control-option:focus-visible {
+    outline-color: Highlight;
+  }
+}

@@ -1,0 +1,34 @@
+.input-card-header {
+  border-block-end: var(--stroke) solid var(--border-strong);
+  padding-block-end: var(--sp-2);
+  color: var(--text-2);
+  font: 500 var(--fs-xs) / 1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.input-card-body {
+  min-inline-size: 0;
+  margin-block-start: var(--sp-2);
+}
+
+.output-notice {
+  --notice-accent: var(--control-border);
+  border-inline-start: var(--stroke-accent) solid var(--notice-accent);
+  margin-block: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.output-notice[data-tone="warn"] { --notice-accent: var(--warn); }
+.output-notice[data-tone="danger"] { --notice-accent: var(--danger); }
+
+.output-notice-heading {
+  display: block;
+  font-weight: 600;
+}
+
+.output-notice-content {
+  margin-block-start: var(--sp-1);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

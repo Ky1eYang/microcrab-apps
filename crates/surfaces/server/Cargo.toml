@@ -9,7 +9,7 @@ repository.workspace = true
 default = ["storage-sqlite", "storage-file"]
 dev = ["dep:rsa"]
 storage-file = ["microcrab-storage/storage-file", "microcrab-creator/storage-file"]
-storage-sqlite = ["microcrab-storage/storage-sqlite", "microcrab-creator/storage-sqlite", "dep:rusqlite"]
+storage-sqlite = ["microcrab-storage/storage-sqlite-system", "microcrab-creator/storage-sqlite-system", "dep:rusqlite"]
 grpc = ["microcrab-host-protocol/grpc", "dep:tonic", "dep:tokio-stream", "dep:hyper", "dep:hyper-util", "dep:tower"]
 ssh = ["grpc", "dep:microcrab-host-ssh"]
 

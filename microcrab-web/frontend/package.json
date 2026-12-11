@@ -1,0 +1,64 @@
+{
+  "name": "microcrab-web",
+  "version": "0.5.19",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ky1eYang/microcrab-apps.git",
+    "directory": "microcrab-web/frontend"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 8080",
+    "build": "tsc -b && vite build",
+    "check": "tsc -b",
+    "check:tests": "tsc -p tsconfig.tests.json --noEmit",
+    "lint": "biome lint src scripts vite.config.ts",
+    "check:arch": "node scripts/check-arch.mjs",
+    "test:browser": "playwright test",
+    "test:plugin-abi": "playwright test tests/client-plugin-abi-v4.spec.ts --workers=1",
+    "format": "prettier --write \"src/**/*.{ts,tsx}\" tests playwright.config.ts vite.config.ts",
+    "preview": "vite preview --host 127.0.0.1 --port 8080",
+    "fixture": "node fixture/serve.mjs"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "1.41.0",
+    "@bytecodealliance/jco-transpile": "0.23.0",
+    "@bytecodealliance/preview2-shim": "0.31.0",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@lezer/highlight": "^1.2.5",
+    "@mercuryworkshop/epoxy-tls": "2.1.20-1",
+    "echarts": "6.1.0",
+    "katex": "0.19.1",
+    "mermaid": "11.17.2",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "6.0.0",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5"
+  },
+  "overrides": {
+    "katex": "$katex"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@playwright/test": "^1.64.1",
+    "@types/katex": "0.16.8",
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.0",
+    "prettier": "^3.9.10",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
+  }
+}

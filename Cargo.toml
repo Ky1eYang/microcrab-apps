@@ -9,6 +9,7 @@ members = [
     "crates/hosts/host",
     "crates/surfaces/server",
 ]
+exclude = ["microcrab-web"]
 
 [workspace.package]
 version = "0.5.19"

@@ -34,7 +34,7 @@ cargo test --workspace --all-features --locked --offline -- --test-threads=1
 ```
 
 Runtime acceptance also requires prepared Agent components and, for browser flows,
-the separately built [web frontend](https://github.com/Ky1eYang/microcrab-frontend).
+the integrated [`microcrab-web`](microcrab-web/README.md) UI.
 Prepare Zig Coding and Rust Universal through the superproject build and supply
 their paths explicitly. Deploy frontend build output into `public/` or set
 `frontend_dir` in the server config.

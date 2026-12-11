@@ -18,7 +18,7 @@
   // Changing the backend does not migrate existing data; use a fresh namespace
   // or a separately verified migration. Keep the existing backend for old data.
   "storage": "sqlite",
-  // Copy microcrab-frontend/frontend/dist CONTENTS here after preparing its
+  // Copy microcrab-web/frontend/dist CONTENTS here after preparing its
   // plugin and browser Host assets. Must not overlap private data/config paths.
   "frontend_dir": "public",
   // Concurrent active Sessions, 1..4096. This is not the stored-session count.

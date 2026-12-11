@@ -1,0 +1,24 @@
+/* Line decoration does not participate in layout or pointer handling. */
+.header-compound-root,
+.auth-wordmark {
+  background-image: linear-gradient(var(--control-border), var(--control-border));
+  background-position: left bottom;
+  background-repeat: no-repeat;
+  background-size: var(--sp-6) var(--stroke);
+}
+
+.auth-wordmark {
+  padding-block-end: var(--sp-2);
+  font-family: var(--font-mono);
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .header-compound-root,
+  .auth-wordmark {
+    animation: frame-rule-draw var(--dur-draw) var(--ease-draw) both;
+  }
+}
+
+@keyframes frame-rule-draw {
+  from { background-size: 0 var(--stroke); }
+}

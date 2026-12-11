@@ -1,0 +1,99 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: grid;
+  place-items: center;
+  overscroll-behavior: contain;
+  z-index: var(--z-modal);
+}
+
+.dialog {
+  width: min(680px, calc(100dvw - 48px));
+  max-block-size: calc(100dvh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-frame);
+  padding: 20px;
+  box-shadow: var(--shadow-modal);
+}
+
+.dialog h2 {
+  margin: 0 0 12px;
+  font-size: var(--fs-lg);
+  text-wrap: balance;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* Buttons: three variants (primary / ghost / danger) and one size modifier (sm). */
+.primary-btn,
+.ghost-btn,
+.danger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  padding: 0 var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.primary-btn {
+  background: var(--ink);
+  color: var(--ink-contrast);
+}
+
+.primary-btn:hover:not(:disabled) {
+  background: var(--text-2);
+}
+
+.ghost-btn {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text);
+}
+
+.ghost-btn:hover:not(:disabled) {
+  background: var(--bg-muted);
+}
+
+.danger-btn {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+.danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 85%, var(--text));
+}
+
+/* Disabled buttons keep a visible outline in both themes. */
+.primary-btn:disabled,
+.ghost-btn:disabled,
+.danger-btn:disabled {
+  border-color: var(--border-strong);
+}
+
+.btn-sm {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-full);
+  font-size: var(--fs-xs);
+}
+
