@@ -494,3 +494,129 @@ async fn prompt_snapshot_survives_defaults_edits_unrelated_save_restart_and_fork
     );
     restarted.close().await.unwrap();
 }
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn agent_prompt_overrides_and_provenance_survive_settings_fork_and_restart() {
+    use microcrab_session::{AgentMode, AgentPromptOverrides, AgentRole, PromptTemplateSource};
+
+    let (manager, _root) = manager(model(), "file").await;
+    let agent = microcrab_session::AgentInfo {
+        name: "memory-agent".into(),
+        modes: vec![AgentMode {
+            name: "work".into(),
+            description: String::new(),
+            prompt: String::new(),
+            role: AgentRole::MainAgent,
+            permissions: vec![],
+        }],
+        tools: vec![],
+        variables: Default::default(),
+        prompt_overrides: Some(AgentPromptOverrides {
+            compact: Some("AGENT COMPACT {{ user_input }}".into()),
+            auto_compact: Some("AGENT AUTO".into()),
+            rename: None,
+            action_review: Some("AGENT REVIEW {{ tool }}".into()),
+        }),
+        lifecycle_events: vec![],
+    };
+    let settings = crate::config::settings::SettingsOverrides {
+        compact_template: Some("SESSION COMPACT {{ user_input }}".into()),
+        rename_template: Some("".into()),
+        ..Default::default()
+    };
+    let (resolved, prov) =
+        super::super::prompt_defaults::resolve_with_agent(&settings, Some(&agent)).unwrap();
+    assert_eq!(prov.compact, PromptTemplateSource::Session);
+    assert_eq!(prov.auto_compact, PromptTemplateSource::Agent);
+    assert_eq!(prov.rename, PromptTemplateSource::Default);
+    assert_eq!(prov.action_review, PromptTemplateSource::Agent);
+
+    let id = create(
+        &manager,
+        json!({
+            "compact_template": resolved.compact_template,
+            "auto_compact_template": resolved.auto_compact_template,
+            "action_review_template": resolved.action_review_template,
+        }),
+    )
+    .await;
+    let existing_prov_rev = manager
+        .configuration
+        .get("owner", "session_prompt_provenance", &id)
+        .await
+        .unwrap()
+        .map_or(0, |r| r.revision);
+    manager
+        .configuration
+        .compare_exchange(
+            "owner",
+            "session_prompt_provenance",
+            &id,
+            existing_prov_rev,
+            Some(json!(prov)),
+        )
+        .await
+        .unwrap();
+    let cfg = manager.config.clone();
+    manager.close().await.unwrap();
+
+    // Restart and activate so stored session_prompt_provenance is loaded into Session.
+    let manager = Manager::with_client(cfg, model()).await.unwrap();
+    let managed = manager
+        .active(manager.record("owner", &id).await.unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(managed.session.prompt_provenance(), &prov);
+
+    // Active settings.get reports stored provenance.
+    let active_settings = super::super::settings::command(
+        &manager,
+        "owner",
+        &command("session.settings.get", Some(&id), json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active_settings["prompt_provenance"]["compact"], "session");
+    assert_eq!(active_settings["prompt_provenance"]["auto_compact"], "agent");
+    assert_eq!(active_settings["prompt_provenance"]["rename"], "default");
+    assert_eq!(
+        active_settings["prompt_provenance"]["action_review"],
+        "agent"
+    );
+
+    // Verify fork retains provenance both active and dormant after restart.
+    let fork = super::super::fork::execute(
+        &manager,
+        "owner",
+        &command(
+            "session.fork",
+            Some(&id),
+            json!({"operation_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap();
+    let fork_id = fork["id"].as_str().unwrap().to_owned();
+    let cfg = manager.config.clone();
+    manager.close().await.unwrap();
+
+    let restarted = Manager::with_client(cfg, model()).await.unwrap();
+    let dormant_fork = super::super::settings::command(
+        &restarted,
+        "owner",
+        &command("session.settings.get", Some(&fork_id), json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dormant_fork["prompt_provenance"]["action_review"],
+        "agent"
+    );
+    let reopened = restarted
+        .active(restarted.record("owner", &id).await.unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(reopened.session.prompt_provenance(), &prov);
+    restarted.close().await.unwrap();
+}

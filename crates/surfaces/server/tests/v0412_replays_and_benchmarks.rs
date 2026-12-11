@@ -11,9 +11,9 @@ use microcrab_creator::{
 use microcrab_host_api::{
     Host, OpContext, ProcessApi, WritePrecondition, WriteRequest, process::ProcessSpec,
 };
-use microcrab_host_local::LocalHost;
+use microcrab_host_native::NativeHost;
 use microcrab_host_protocol::{BindingScope, HostFrame, ReceiptState, decode_frame, encode_frame};
-use microcrab_host_remote::RemoteHost;
+use microcrab_host_proxy::HostProxy;
 use microcrab_permission::{Action, Decision, Matcher, Permission, PermissionConfig};
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
@@ -70,11 +70,11 @@ fn bridge_bin() -> PathBuf {
         return PathBuf::from(path);
     }
     let release =
-        PathBuf::from(r"E:\MicroCrab\target\root-build\integration\release\microcrab-local-bridge.exe");
+        PathBuf::from(r"E:\MicroCrab\target\root-build\integration\release\microcrab-host.exe");
     if release.exists() {
         return release;
     }
-    PathBuf::from(r"E:\MicroCrab\target\root-build\integration\debug\microcrab-local-bridge.exe")
+    PathBuf::from(r"E:\MicroCrab\target\root-build\integration\debug\microcrab-host.exe")
 }
 
 fn coding_wasm_path() -> PathBuf {
@@ -109,7 +109,7 @@ fn record_metric_section(section: &str, value: Value) {
 struct LiveBridgeConn {
     _child: ChildGuard,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    remote: Arc<RemoteHost>,
+    remote: Arc<HostProxy>,
 }
 impl Drop for LiveBridgeConn {
     fn drop(&mut self) {
@@ -138,7 +138,7 @@ async fn connect_bridge(workspace: &Path, generation: u64) -> LiveBridgeConn {
         .arg(&ready_rel)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let child = ChildGuard(Some(cmd.spawn().expect("spawn microcrab-local-bridge")));
+    let child = ChildGuard(Some(cmd.spawn().expect("spawn microcrab-host")));
     let ready: Value = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(bytes) = std::fs::read(&ready_path)
@@ -189,7 +189,7 @@ async fn connect_bridge(workspace: &Path, generation: u64) -> LiveBridgeConn {
         } => (descriptor, lease_generation),
         other => panic!("expected Hello, got {other:?}"),
     };
-    let remote = RemoteHost::new(descriptor).unwrap();
+    let remote = HostProxy::new(descriptor).unwrap();
     remote.set_scope(scope).unwrap();
     let (tx, mut rx) = mpsc::channel::<HostFrame>(128);
     remote.attach_with_lease(tx, 1, lease_generation).unwrap();
@@ -622,7 +622,7 @@ impl Client for SequenceClient {
 #[tokio::test]
 async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edits_and_deny_reason() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
     let coding_bytes = std::fs::read(coding_wasm_path()).expect("read coding.component.wasm");
     let coding = WasmAgent::load(&coding_bytes, WasmLimits::default(), host.clone()).unwrap();
     let coding_info = coding.agents()[0].clone();
@@ -1002,7 +1002,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     assert!(!grant_a.revoked);
     let c_snap = child_a_ctrl.snapshot().unwrap();
     let (_, updated_grants) = child_a_ctrl
-        .replace_child_policy(c_snap.revision, vec![], &[grant_a.grant_id.clone()])
+        .replace_child_policy(c_snap.revision, vec![], std::slice::from_ref(&grant_a.grant_id))
         .unwrap();
     let revoked_grant = updated_grants
         .into_iter()
@@ -1074,7 +1074,7 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
         .unwrap();
     let long_bridge_delta_us = long_write_start.elapsed().as_micros() as u64;
 
-    // Separate spawned OS child process latency via live Bridge (RemoteHost)
+    // Separate spawned OS child process latency via live Bridge (HostProxy)
     let cmd = if cfg!(windows) {
         ("cmd.exe", vec!["/C".into(), "echo v0412_process_ok".into()])
     } else {
@@ -1092,6 +1092,7 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
                 cwd: None,
                 env: Default::default(),
                 pty: None,
+                detach_descendants: false,
             },
         )
         .await

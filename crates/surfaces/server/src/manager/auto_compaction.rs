@@ -143,7 +143,7 @@ pub(super) async fn retry(
     }
     .into();
     operation.result = Some(match &result {
-        Ok(compacted) => json!({"compacted":compacted}),
+        Ok(compacted) => json!({"compacted":compacted,"trigger":"auto"}),
         Err(error) => json!({"error":error}),
     });
     manager

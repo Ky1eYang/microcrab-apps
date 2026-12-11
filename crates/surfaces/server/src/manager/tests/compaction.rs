@@ -108,8 +108,10 @@ async fn compact_is_owned_idempotent_and_restores_its_explicit_marker() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt.status, "completed");
+    assert_eq!(receipt.result.as_ref().unwrap()["trigger"], "user");
     let marker = managed.session.compaction().unwrap();
     assert_eq!(marker.summary, "canonical answer");
+    assert_eq!(marker.trigger, Some(microcrab_session::CompactTrigger::User));
     assert!(
         managed
             .session
@@ -120,6 +122,7 @@ async fn compact_is_owned_idempotent_and_restores_its_explicit_marker() {
             .pending_epoch
     );
     assert_eq!(managed.hub.snapshot()["compactions"][0]["id"], marker.id);
+    assert_eq!(managed.hub.snapshot()["compactions"][0]["trigger"], "user");
     assert_eq!(
         model.calls.load(Ordering::SeqCst),
         1,
@@ -133,6 +136,7 @@ async fn compact_is_owned_idempotent_and_restores_its_explicit_marker() {
     let record = reopened.record("owner", &id).await.unwrap();
     let restored = reopened.inspect(&record).await.unwrap();
     assert_eq!(restored["compactions"][0]["id"], marker.id);
+    assert_eq!(restored["compactions"][0]["trigger"], "user");
     assert_eq!(restored["compactions"][0]["summary"], marker.summary);
     assert_eq!(
         model.calls.load(Ordering::SeqCst),
@@ -190,4 +194,28 @@ async fn interrupt_compact_settles_cancelled_without_installing_a_summary() {
             .is_empty()
     );
     manager.close().await.unwrap();
+}
+
+#[test]
+fn view_compactions_projects_trigger_provenance_and_defaults_legacy_markers_to_user() {
+    use microcrab_session::{CompactTrigger, context::CompactionMarker};
+
+    let messages = [serde_json::json!({"id":"msg_1","role":"user","text":"hi"})];
+    for (trigger, expected) in [
+        (Some(CompactTrigger::SelfTriggered), "self"),
+        (Some(CompactTrigger::Auto), "auto"),
+        (Some(CompactTrigger::User), "user"),
+        (None, "user"),
+    ] {
+        let marker = CompactionMarker {
+            id: "cmp_1".into(),
+            epoch: 2,
+            summary: "summary text".into(),
+            trigger,
+        };
+        let projected = view::compactions(Some(&marker), &messages);
+        assert_eq!(projected[0]["trigger"], expected);
+        assert_eq!(projected[0]["id"], "cmp_1");
+        assert_eq!(projected[0]["epoch"], 2);
+    }
 }

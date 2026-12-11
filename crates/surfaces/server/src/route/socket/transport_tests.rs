@@ -628,8 +628,10 @@ async fn reconnect_pulls_assembled_display_blocks_and_frames_stay_contiguous() {
                 if call > 0 {
                     let (sender, receiver) = tokio::sync::mpsc::channel(1);
                     tokio::spawn(async move {
-                        for _ in 0..20 {
-                            let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"fragment \"}}]}\n\n";
+                        for i in 0..20 {
+                            let chunk = format!(
+                                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"frag-{i:02} \"}}}}]}}\n\n"
+                            );
                             if sender.send(Ok::<_, std::convert::Infallible>(chunk)).await.is_err() { return; }
                         }
                         provider_paused.add_permits(1);
@@ -638,7 +640,7 @@ async fn reconnect_pulls_assembled_display_blocks_and_frames_stay_contiguous() {
                             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"resumed answer\"}}]}\n\n",
                             "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                             "data: [DONE]\n\n"
-                        ))).await;
+                        ).to_owned())).await;
                     });
                     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
                         receiver.recv().await.map(|value| (value, receiver))
@@ -796,16 +798,21 @@ async fn reconnect_pulls_assembled_display_blocks_and_frames_stay_contiguous() {
         .unwrap()
         .unwrap()
         .forget();
-    let expected = "fragment ".repeat(20);
+    let expected = (0..20).map(|i| format!("frag-{i:02} ")).collect::<String>();
     let (attempt_id, delta_frames) = tokio::time::timeout(Duration::from_secs(4), async {
         let mut accumulated = String::new();
         let mut attempt_id = None;
         let mut delta_frames = 0usize;
+        let mut accepted = false;
         loop {
             let next = frame(&mut resumed).await;
             sequence += 1;
             assert_eq!(next["sequence"], sequence, "{next}");
-            if next["type"] == "event"
+            if next["type"] == "result" {
+                assert_eq!(next["request_id"], "submit-paused", "{next}");
+                assert_eq!(next["ok"], true, "{next}");
+                accepted = true;
+            } else if next["type"] == "event"
                 && next["event"] == "model_observation"
                 && next["data"]["phase"] == "reasoning_delta"
             {
@@ -816,12 +823,12 @@ async fn reconnect_pulls_assembled_display_blocks_and_frames_stay_contiguous() {
                 if let Some(text) = next["data"]["text"].as_str() {
                     accumulated.push_str(text);
                 }
-                if accumulated == expected {
-                    return (
-                        attempt_id.expect("reasoning_delta must carry attempt_id"),
-                        delta_frames,
-                    );
-                }
+            }
+            if accepted && accumulated == expected {
+                return (
+                    attempt_id.expect("reasoning_delta must carry attempt_id"),
+                    delta_frames,
+                );
             }
         }
     })

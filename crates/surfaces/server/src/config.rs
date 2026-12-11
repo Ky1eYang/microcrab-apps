@@ -151,6 +151,8 @@ pub struct Config {
     pub limit_ceilings: microcrab_session::Limits,
     #[serde(default = "max_sessions")]
     pub max_active_sessions: usize,
+    #[serde(default)]
+    pub ssh_host_bins_dir: Option<PathBuf>,
     #[serde(skip)]
     pub startup_dir: PathBuf,
     #[serde(skip)]
@@ -319,6 +321,13 @@ pub(crate) struct ResolvedProviderSelection {
 }
 
 impl Config {
+    #[cfg(feature = "ssh")]
+    pub(crate) fn effective_ssh_host_bins_dir(&self) -> PathBuf {
+        self.ssh_host_bins_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("host-bins"))
+    }
+
     pub(crate) fn configured_agents(&self) -> impl Iterator<Item = &Agent> {
         self.agent.iter().chain(&self.agents)
     }
@@ -442,6 +451,10 @@ impl Config {
             .map_err(|error| ConfigError::io_source("configuration", &error))?;
         Self::read_default_at(&startup)
     }
+    pub fn read_default_in(work_dir: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
+        let work_dir = ensure_work_dir(work_dir.as_ref())?;
+        Self::read_default_at(&work_dir)
+    }
     fn read_default_at(startup: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         Self::read_at(&startup.join(DEFAULT_CONFIG_PATH), startup)
     }
@@ -449,6 +462,13 @@ impl Config {
         let startup = std::env::current_dir()
             .map_err(|error| ConfigError::io_source("configuration", &error))?;
         Self::read_at(path.as_ref(), &startup)
+    }
+    pub fn read_in(
+        path: impl AsRef<Path>,
+        work_dir: impl AsRef<Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let work_dir = ensure_work_dir(work_dir.as_ref())?;
+        Self::read_at(path.as_ref(), &work_dir)
     }
     fn read_at(path: &Path, startup: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path
@@ -595,7 +615,7 @@ impl Config {
     pub fn resolve(&mut self, startup: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.validate_frame_bytes()?;
         self.personal_library.validate()?;
-        self.relay.validate(self)?;
+        self.relay.validate()?;
         self.auto_compaction
             .validate()
             .map_err(|_| ConfigError::new("auto_compaction", "invalid_thresholds"))?;
@@ -624,6 +644,11 @@ impl Config {
         }
         std::fs::create_dir_all(&self.data_dir)?;
         self.data_dir = self.data_dir.canonicalize()?;
+        if let Some(bins_dir) = &mut self.ssh_host_bins_dir
+            && !bins_dir.is_absolute()
+        {
+            *bins_dir = startup.join(&*bins_dir);
+        }
         if !self.private_paths.contains(&self.data_dir) {
             self.private_paths.push(self.data_dir.clone());
         }
@@ -661,6 +686,16 @@ impl Config {
         Ok(())
     }
 }
+fn ensure_work_dir(work_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(work_dir)
+        .map_err(|error| ConfigError::io_source("configuration", &error))?;
+    std::fs::create_dir_all(work_dir.join(".microcrab"))
+        .map_err(|error| ConfigError::io_source("configuration", &error))?;
+    work_dir
+        .canonicalize()
+        .map_err(|error| ConfigError::io_source("configuration", &error).into())
+}
+
 fn resolve_secret(value: &str) -> Result<String, Box<dyn std::error::Error>> {
     if let Some(name) = value.strip_prefix("env:") {
         if name.is_empty()

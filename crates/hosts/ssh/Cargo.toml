@@ -1,0 +1,33 @@
+[package]
+name = "microcrab-host-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hyper-util.workspace = true
+dirs = "7"
+rand = "0.10"
+russh.workspace = true
+russh-sftp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ssh2-config.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+microcrab-host = { path = "../host", features = ["grpc"] }
+microcrab-host-protocol = { workspace = true, features = ["grpc"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream.workspace = true
+
+[lints]
+workspace = true

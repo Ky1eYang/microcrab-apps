@@ -249,7 +249,7 @@ pub(super) async fn mode_manager(
         mode: default.map(str::to_owned),
         restore_only: false,
     });
-    let host = microcrab_host_local::LocalHost::new(root, Default::default()).unwrap();
+    let host = microcrab_host_native::NativeHost::new(root, Default::default()).unwrap();
     Manager::with_host(configuration, Arc::new(host))
         .await
         .unwrap()

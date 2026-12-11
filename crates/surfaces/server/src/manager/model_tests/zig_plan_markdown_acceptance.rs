@@ -1,4 +1,4 @@
-//! Opt-in PLAN acceptance using the composed Zig Coding candidate, real LocalHost,
+//! Opt-in PLAN acceptance using the composed Zig Coding candidate, real NativeHost,
 //! and a scripted HTTP provider on loopback. Set `MICROCRAB_TEST_ZIG_PLAN_COMPONENT`
 //! to the absolute path of the candidate, then run the ignored test by name.
 
@@ -124,7 +124,7 @@ fn assert_plan(text: &str, session_id: &str, body: &str, earliest: u64, latest: 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires MICROCRAB_TEST_ZIG_PLAN_COMPONENT and a real LocalHost"]
+#[ignore = "requires MICROCRAB_TEST_ZIG_PLAN_COMPONENT and a real NativeHost"]
 async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
     let (candidate, candidate_digest) = component(CANDIDATE);
     let root = tempfile::tempdir().unwrap();
@@ -162,7 +162,7 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
     );
     config.session_defaults.review = Some(false);
     config.agent = Some(candidate);
-    let host = Arc::new(LocalHost::new(&workspace, Default::default()).expect("real LocalHost"));
+    let host = Arc::new(NativeHost::new(&workspace, Default::default()).expect("real NativeHost"));
     let manager = Manager::with_host(config, host)
         .await
         .expect("configure Manager with the candidate and loopback provider");

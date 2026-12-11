@@ -52,7 +52,7 @@ async fn chat_only_maintained_components_preserve_client_tools_in_provider_paylo
     configuration.agents = vec![serde_json::from_value(json!({"path":universal})).unwrap()];
     // Match ChatOnlyHost metadata and empty execution capabilities. NoopHost
     // deliberately has unsupported info(), so it cannot exercise this admission.
-    // Route admission/identity is separately exercised with RemoteHost.
+    // Route admission/identity is separately exercised with HostProxy.
     let manager = Manager::with_host(configuration, Arc::new(ChatHost))
         .await
         .unwrap();

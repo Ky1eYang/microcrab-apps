@@ -76,11 +76,12 @@ pub(super) struct DeferredCompletion {
     pub(super) record: CallRecord,
     pub(super) finished: bool,
 }
+pub(super) type CallContextKey = (String, String, u64, Option<u64>, Option<u64>, Option<String>);
+
 pub(super) struct State {
     pub(super) durable: Durable,
     pub(super) calls_by_id: HashMap<String, usize>,
-    pub(super) calls_by_context:
-        HashSet<(String, String, u64, Option<u64>, Option<u64>, Option<String>)>,
+    pub(super) calls_by_context: HashSet<CallContextKey>,
     pub(super) secret_ops_by_id: HashMap<String, usize>,
     pub(super) lease: Option<Lease>,
     committed_inventory: Option<input_admission::CommittedInventory>,

@@ -30,7 +30,7 @@ pub(super) fn configuration(root: &std::path::Path, mode: &str, effects: bool) -
 /// cleanup may kill a fast shell before it writes a file; its returned native
 /// handle is the deterministic witness that the Host actually launched it.
 pub(super) struct ObservedHost {
-    local: microcrab_host_local::LocalHost,
+    local: microcrab_host_native::NativeHost,
     pub launches: std::sync::atomic::AtomicUsize,
 }
 use microcrab_host_api::{
@@ -143,7 +143,7 @@ impl Host for ObservedHost {
 }
 pub(super) fn host(root: &std::path::Path) -> Arc<ObservedHost> {
     Arc::new(ObservedHost {
-        local: microcrab_host_local::LocalHost::new(root.join("project-a"), Default::default())
+        local: microcrab_host_native::NativeHost::new(root.join("project-a"), Default::default())
             .unwrap(),
         launches: std::sync::atomic::AtomicUsize::new(0),
     })

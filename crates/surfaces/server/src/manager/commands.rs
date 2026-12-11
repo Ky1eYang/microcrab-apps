@@ -29,6 +29,38 @@ pub(super) use permissions::{permission, permission_projection};
 #[cfg(test)]
 pub(super) use turn::submit;
 
+pub(in crate::manager) async fn enqueue_teamwork_update(
+    manager: &Manager,
+    owner: &str,
+    session_id: &str,
+    source_identity: String,
+    text: String,
+) -> Result<Value, WireError> {
+    let record = manager.record(owner, session_id).await?;
+    let managed = manager.active(record, true).await?;
+    let command = Command {
+        v: microcrab_protocol::application::VERSION,
+        kind: microcrab_protocol::application::CommandKind::Command,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        method: TURN_QUEUE.into(),
+        session_id: Some(session_id.to_owned()),
+        params: json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "input": microcrab_protocol::SessionInput::text(text),
+            "activate_if_idle": true,
+        }),
+    };
+    inbox::insert_sourced(
+        manager,
+        managed,
+        &command,
+        microcrab_session::UserSource::External {
+            identity: source_identity,
+        },
+    )
+    .await
+}
+
 use super::{Managed, Manager, now, safe, unavailable, view};
 use crate::auth::Principal;
 #[allow(unused_imports)]
@@ -66,6 +98,12 @@ pub(crate) const PROJECT_HOST_OUTBOUND_CANCEL: &str = "project.host_outbound_can
 pub(crate) const PROJECT_HOST_CONNECT: &str = "project.host_connect";
 pub(crate) const PROJECT_HOST_DISCONNECT: &str = "project.host_disconnect";
 pub(crate) const PROJECT_HOST_REFRESH: &str = "project.host_refresh";
+pub(crate) const HOST_SSH_CONFIG_HOSTS: &str = "host.ssh.config_hosts";
+pub(crate) const HOST_SSH_KEYGEN: &str = "host.ssh.keygen";
+pub(crate) const HOST_SSH_KNOWN_HOSTS_REMOVE: &str = "host.ssh.known_hosts.remove";
+pub(crate) const HOST_SSH_VAULT_SAVE_PROFILE: &str = "host.ssh.vault.save_profile";
+pub(crate) const HOST_SSH_VAULT_DELETE_PROFILE: &str = "host.ssh.vault.delete_profile";
+pub(crate) const HOST_SSH_VAULT_DELETE_KEY: &str = "host.ssh.vault.delete_key";
 pub(crate) const PROJECT_DELETE_PROVISIONAL: &str = "project.delete_provisional";
 /// Query available model configurations.
 pub(crate) const MODEL_LIST: &str = "model.list";
@@ -211,6 +249,12 @@ const METHODS: &[&str] = &[
     PROJECT_HOST_OUTBOUND_CANCEL,
     PROJECT_HOST_DISCONNECT,
     PROJECT_HOST_REFRESH,
+    HOST_SSH_CONFIG_HOSTS,
+    HOST_SSH_KEYGEN,
+    HOST_SSH_KNOWN_HOSTS_REMOVE,
+    HOST_SSH_VAULT_SAVE_PROFILE,
+    HOST_SSH_VAULT_DELETE_PROFILE,
+    HOST_SSH_VAULT_DELETE_KEY,
     PROJECT_DELETE_PROVISIONAL,
     MODEL_LIST,
     MODEL_METADATA_GET,
@@ -743,13 +787,7 @@ pub(super) async fn execute_with_sender(
     }
     let requires_host = !matches!(
         command.method.as_str(),
-        "session.open"
-            | SESSION_BLOCKS
-            | "permission.get"
-            | STATE_GET
-            | CLIENT_TOOLS_SET
-            | EXECUTIONS_CANCEL
-            | "session.rename"
+        "session.open" | "permission.get" | CLIENT_TOOLS_SET | "session.rename"
     );
     if !manager.embedded && requires_host {
         let current_record = managed.record.lock().await.clone();
@@ -823,15 +861,24 @@ pub(super) async fn execute_with_sender(
                 .acknowledge_pending()
                 .await
                 .map_err(safe)?;
+            let (owner, session_id) = (record.owner.clone(), record.id.clone());
             drop(record);
             if let Some(registrations) = managed.client_tools.pending_registrations().await {
-                let tools = registrations
+                let mut tools: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
                     .into_iter()
                     .filter_map(|entry| match entry {
                         microcrab_session::runtime::ToolRegistration::External(tool) => Some(tool),
                         _ => None,
                     })
                     .collect();
+                super::teamwork::extend_external_tools_for_session(
+                    manager,
+                    &owner,
+                    &session_id,
+                    &mut tools,
+                )
+                .await
+                .map_err(safe)?;
                 managed
                     .session
                     .replace_external_tools(tools)

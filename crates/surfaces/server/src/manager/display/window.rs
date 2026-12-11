@@ -245,21 +245,21 @@ impl Manager {
             if high == 0 {
                 return Ok((json!({"history_lineage": request.history_lineage, "coverage":"available", "blocks": [], "next_cursor": null}), None));
             }
-            let mut lease = cache.take(scope, &archive)?;
+            let mut lease = cache.take(scope, archive)?;
             let mut index = lease.index.take().ok_or_else(busy)?;
             let indexed = index.graph().high_water;
             if high < indexed {
                 return Err(stale());
             }
             let target = high.min(indexed.saturating_add(INDEX_STEP));
-            if let Err(reason) = index.refresh_at(&archive, target) {
+            if let Err(reason) = index.refresh_at(archive, target) {
                 tracing::debug!(cause = %microcrab_protocol::diagnostic::sanitize(&reason, 256), "Display block index unavailable");
                 return Err(super::error("The selected display block index could not be read"));
             }
             let result = if target < high {
                 Ok((json!({"history_lineage": request.history_lineage, "coverage":"preparing", "blocks": [], "next_cursor": null}), None))
             } else {
-                project(&archive, &index, &request, selected_attempt.as_deref(), failure.as_ref().map(|(id, high)| (id.as_str(), *high)))
+                project(archive, &index, &request, selected_attempt.as_deref(), failure.as_ref().map(|(id, high)| (id.as_str(), *high)))
             };
             lease.publish(index);
             result

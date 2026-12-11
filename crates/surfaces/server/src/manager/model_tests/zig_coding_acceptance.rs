@@ -3,13 +3,13 @@
 //! Pass absolute paths to maintained Zig Coding (`MICROCRAB_TEST_ZIG_CODING_COMPONENT`)
 //! and Rust Universal (`MICROCRAB_TEST_UNIVERSAL_COMPONENT`). The restore fixture
 //! derives a byte-distinct predecessor from Zig Coding in a temporary directory.
-//! Run these ignored tests by name with `--ignored --test-threads=1`. LocalHost
-//! needs Bash on Unix or PowerShell on Windows. File tools require Linux LocalHost
+//! Run these ignored tests by name with `--ignored --test-threads=1`. NativeHost
+//! needs Bash on Unix or PowerShell on Windows. File tools require Linux NativeHost
 //! with file version authority.
 
 use super::*;
 use crate::config::Agent;
-use microcrab_host_local::LocalHost;
+use microcrab_host_native::NativeHost;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Duration};
 
@@ -79,7 +79,7 @@ async fn coding_return_child_mounts_its_workspace_references() {
     ])).unwrap());
     let (coding, digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
     config.agent = Some(coding);
-    let host = Arc::new(LocalHost::new(&workspace, Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
     let owner = Principal::for_test(OWNER);
     let manager = Manager::with_host(config, host).await.unwrap();
     let catalog = catalog(&manager, &owner).await;
@@ -105,7 +105,7 @@ async fn coding_return_child_mounts_its_workspace_references() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and Linux LocalHost file version authority"]
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and Linux NativeHost file version authority"]
 async fn trajectory_execution_ids_survive_dormant_history() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
@@ -133,7 +133,7 @@ async fn trajectory_execution_ids_survive_dormant_history() {
     config.session_defaults.review = Some(false);
     let (coding, digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
     config.agent = Some(coding);
-    let host = Arc::new(LocalHost::new(&workspace, Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
     let owner = Principal::for_test(OWNER);
     let manager = Manager::with_host(config.clone(), host.clone())
         .await
@@ -240,7 +240,7 @@ async fn catalog(manager: &Manager, owner: &Principal) -> Vec<Value> {
             &command("agent.catalog", None, json!({"project_id":"project"})),
         )
         .await
-        .expect("discover components on the actual LocalHost")["items"]
+        .expect("discover components on the actual NativeHost")["items"]
         .as_array()
         .expect("catalog items")
         .clone()
@@ -477,7 +477,7 @@ async fn short_file_hashes_round_trip_after_file_and_sqlite_reopen_without_chang
             json!([{"id":"project","name":"Project","root":workspace,"owners":[OWNER]}]),
         );
         let owner = Principal::for_test(OWNER);
-        let host = || Arc::new(LocalHost::new(&workspace, Default::default()).unwrap());
+        let host = || Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
         let manager = Manager::with_host(config.clone(), host()).await.unwrap();
         let items = catalog(&manager, &owner).await;
         let (id, session, _) = create_selected(
@@ -652,7 +652,7 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
     let shell_marker = workspace.join(SHELL_MARKER);
     fs::write(&file, ORIGINAL).unwrap();
     let host = Arc::new(
-        LocalHost::new(&workspace, Default::default()).expect("real shell-capable LocalHost"),
+        NativeHost::new(&workspace, Default::default()).expect("real shell-capable NativeHost"),
     );
     let file_tools = cfg!(target_os = "linux");
     if file_tools {
@@ -669,7 +669,7 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
             "Set-Content -LiteralPath plan-shell.txt -Value 'approved shell fixture' -Encoding ascii -NoNewline; Write-Output 'plan-ok'",
             "Write-Output 'control-ok'",
         ),
-        _ => panic!("unsupported LocalHost shell in this fixture: {shell}"),
+        _ => panic!("unsupported NativeHost shell in this fixture: {shell}"),
     };
     let shell_args = json!({"command":plan_script,"cwd":".","yield_ms":5000});
     let version = short_hash(ORIGINAL.as_bytes());
@@ -827,7 +827,7 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
         assert_eq!(request["arguments"], shell_args);
         assert!(
             !shell_marker.try_exists().unwrap(),
-            "shell reached LocalHost before approval"
+            "shell reached NativeHost before approval"
         );
         assert_eq!(provider.wire.requests.lock().unwrap().len(), before + 1);
         decide_ask(&manager, &owner, &plan_id, &lease, &request, decision).await;

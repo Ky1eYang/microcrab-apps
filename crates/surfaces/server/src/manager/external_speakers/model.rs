@@ -623,6 +623,53 @@ impl Configuration {
         Ok(())
     }
 
+    pub(super) fn provision_teamwork_speakers(
+        &mut self,
+        desired: &[(String, String, String)],
+        removed: &[(String, String)],
+        enable_projects: &[String],
+    ) -> Result<(), WireError> {
+        for project_id in enable_projects {
+            self.enabled_projects.insert(project_id.clone());
+        }
+        for (session_id, identity) in removed {
+            if let Some(local) = self.sessions.get_mut(session_id) {
+                local.speakers.0.remove(identity);
+                if local.speakers.0.is_empty() && local.inherited_rebinds.is_empty() {
+                    self.sessions.remove(session_id);
+                }
+            }
+        }
+        for (project_id, session_id, identity) in desired {
+            validate_identity(identity)?;
+            let local = self
+                .sessions
+                .entry(session_id.clone())
+                .or_insert_with(|| SessionLayer {
+                    project_id: Some(project_id.clone()),
+                    speakers: Layer::default(),
+                    inherited_rebinds: BTreeMap::new(),
+                });
+            if local.project_id.as_deref() != Some(project_id.as_str()) {
+                local.project_id = Some(project_id.clone());
+                local.inherited_rebinds.clear();
+            }
+            if !matches!(local.speakers.0.get(identity), Some(Binding::Set { .. })) {
+                if local.speakers.0.len() >= MAX_SPEAKERS {
+                    return Err(invalid("External speaker layer exceeds 128 identities"));
+                }
+                local.speakers.0.insert(
+                    identity.clone(),
+                    Binding::Set {
+                        key: SecretKey::generate(),
+                        witness: Some(Witness::mint()),
+                    },
+                );
+            }
+        }
+        self.validate()
+    }
+
     pub(super) fn validate(&self) -> Result<(), WireError> {
         // A project key may be inherited by many Sessions, but each stored key has one origin.
         // This prevents a Session custom key from becoming a cross-Session credential.
@@ -653,7 +700,7 @@ impl Configuration {
                 }
             }
         }
-        for (session, local) in &self.sessions {
+        for local in self.sessions.values() {
             let project = local
                 .project_id
                 .as_ref()
@@ -677,7 +724,6 @@ impl Configuration {
                     ));
                 }
             }
-            let _ = session;
         }
         Ok(())
     }

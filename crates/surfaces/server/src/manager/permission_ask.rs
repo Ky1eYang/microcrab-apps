@@ -101,6 +101,7 @@ pub(super) struct PermissionAsk {
     hub: Arc<Hub>,
     presentations: Arc<Presentations>,
     state: Mutex<State>,
+    notifier: Mutex<Option<Arc<tokio::sync::Notify>>>,
     timeout: Duration,
     weak: Weak<Self>,
 }
@@ -161,9 +162,31 @@ impl PermissionAsk {
             hub,
             presentations,
             state: Mutex::new(State::default()),
+            notifier: Mutex::new(None),
             timeout: ASK_TIMEOUT,
             weak: weak.clone(),
         })
+    }
+    pub(super) fn set_change_notifier(&self, notify: Arc<tokio::sync::Notify>) {
+        *self.notifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(notify);
+    }
+    pub(super) fn has_pending(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_empty()
+    }
+    fn notify_change(&self) {
+        if let Some(notify) = self
+            .notifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            notify.notify_one();
+        }
     }
     fn finish(
         &self,
@@ -202,6 +225,7 @@ impl PermissionAsk {
             .publish(super::SessionRuntimeEvent::PermissionSettled(
                 evidence.clone(),
             ));
+        self.notify_change();
         state.settled.push_back(Settled {
             request_id: id.into(),
             decision: action,
@@ -225,6 +249,7 @@ impl PermissionAsk {
             // as unavailable; do not retain a closed question waiting on failed disk.
             state.pending.remove(id);
             self.hub.publish(super::SessionRuntimeEvent::PermissionSettled(json!({"request_id":id,"decision":"deny","reason":"outcome_unavailable","durable":false,"cause":error.diagnostic_reason()})));
+            self.notify_change();
         }
     }
     pub(super) fn close(&self) {
@@ -351,6 +376,7 @@ impl PermissionAsk {
                     .publish(super::SessionRuntimeEvent::PermissionRequested(
                         json!({"request":row}),
                     ));
+                self.notify_change();
                 Ok(())
             })
             .await?;

@@ -385,6 +385,112 @@ impl Manager {
         }
         Ok(record.project_id)
     }
+
+    /// Provision or revoke Server-managed `tw_*` external speakers for Teamwork
+    /// members under the owner fence. Requires explicit confirmation to enable
+    /// external messaging on any Project that currently has it disabled.
+    pub(in crate::manager) async fn sync_teamwork_speakers(
+        &self,
+        owner: &str,
+        desired: &[(String, String, String)],
+        removed: &[(String, String)],
+        enable_projects: &[String],
+    ) -> Result<(), WireError> {
+        self.ensure_external_messaging_available(owner)?;
+        let gate = self.speaker_gate(owner).lock_owned().await;
+        let (revision, mut config) = store::load(self.configuration.as_ref(), owner).await?;
+        let mut unconfirmed: Vec<String> = Vec::new();
+        for (project_id, _, _) in desired {
+            if !config.enabled(Some(project_id))
+                && !enable_projects.iter().any(|confirmed| confirmed == project_id)
+                && !unconfirmed.contains(project_id)
+            {
+                unconfirmed.push(project_id.clone());
+            }
+        }
+        if !unconfirmed.is_empty() {
+            let mut err = WireError::new(
+                "external_messaging_opt_in_required",
+                "Enabling Teamwork on one or more Projects requires explicit external messaging confirmation",
+            );
+            err.details = Some(Box::new(serde_json::json!({
+                "project_ids": unconfirmed,
+            })));
+            return Err(err);
+        }
+        config.provision_teamwork_speakers(desired, removed, enable_projects)?;
+        let op_id = uuid::Uuid::new_v4().to_string();
+        if let Err(error) =
+            store::save(self.configuration.as_ref(), owner, revision, &config, &op_id).await
+        {
+            if error.code == "outcome_unknown" {
+                self.mark_external_messaging_uncertain(owner);
+            }
+            return Err(error);
+        }
+        drop(gate);
+        for project_id in enable_projects {
+            self.synchronize_live_speakers(owner, Some(project_id.as_str()))
+                .await;
+        }
+        if enable_projects.is_empty() {
+            self.synchronize_live_speakers(owner, None).await;
+        }
+        Ok(())
+    }
+
+    pub(in crate::manager) async fn revoke_teamwork_speakers(
+        &self,
+        owner: &str,
+        removed: &[(String, String)],
+    ) -> Result<(), WireError> {
+        if removed.is_empty() {
+            return Ok(());
+        }
+        self.ensure_external_messaging_available(owner)?;
+        let gate = self.speaker_gate(owner).lock_owned().await;
+        let (revision, mut config) = store::load(self.configuration.as_ref(), owner).await?;
+        config.provision_teamwork_speakers(&[], removed, &[])?;
+        let op_id = uuid::Uuid::new_v4().to_string();
+        if let Err(error) =
+            store::save(self.configuration.as_ref(), owner, revision, &config, &op_id).await
+        {
+            if error.code == "outcome_unknown" {
+                self.mark_external_messaging_uncertain(owner);
+            }
+            return Err(error);
+        }
+        drop(gate);
+        self.synchronize_live_speakers(owner, None).await;
+        Ok(())
+    }
+
+    /// Internal-only bearer lookup for Mode-A Teamwork dispatch. Never exposed to models or UI.
+    pub(in crate::manager) async fn resolve_teamwork_bearer(
+        &self,
+        owner: &str,
+        project_id: &str,
+        session_id: &str,
+        speaker_identity: &str,
+    ) -> Result<String, WireError> {
+        self.ensure_external_messaging_available(owner)?;
+        let _gate = self.speaker_gate(owner).lock_owned().await;
+        let (_, config) = store::load(self.configuration.as_ref(), owner).await?;
+        if !config.enabled(Some(project_id)) {
+            return Err(WireError::new(
+                "external_messaging_opt_in_required",
+                "Target member Project has external messaging disabled",
+            ));
+        }
+        let effective = config.effective(Some(project_id), Some(session_id))?;
+        let speaker = effective.get(speaker_identity).ok_or_else(|| {
+            WireError::new(
+                "speaker_missing",
+                "Managed Teamwork external speaker is not bound on target Session",
+            )
+        })?;
+        Ok(speaker.key.expose().to_owned())
+    }
 }
 
 fn operation_id(value: &str) -> Result<(), WireError> {

@@ -402,6 +402,12 @@ async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wa
     let output = fixture.output();
     assert_eq!(output, fixture.answer.result.as_ref().unwrap().to_string());
     let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o644);
+    }
+    #[cfg(not(unix))]
     perms.set_readonly(false);
     std::fs::set_permissions(&wal_path, perms).unwrap();
     let mut conflict = fixture.answer.clone();

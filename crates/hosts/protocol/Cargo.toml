@@ -1,0 +1,29 @@
+[package]
+name = "microcrab-host-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["ws"]
+ws = []
+grpc = ["dep:tonic", "dep:tonic-build"]
+both = ["ws", "grpc"]
+
+[dependencies]
+microcrab-host-api.workspace = true
+microcrab-protocol.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tonic = { workspace = true, optional = true }
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+tonic-build = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -10,7 +10,8 @@ default = ["storage-sqlite", "storage-file"]
 dev = ["dep:rsa"]
 storage-file = ["microcrab-storage/storage-file", "microcrab-creator/storage-file"]
 storage-sqlite = ["microcrab-storage/storage-sqlite", "microcrab-creator/storage-sqlite", "dep:rusqlite"]
-grpc = ["microcrab-host-protocol/grpc", "dep:tonic", "dep:tokio-stream"]
+grpc = ["microcrab-host-protocol/grpc", "dep:tonic", "dep:tokio-stream", "dep:hyper", "dep:hyper-util", "dep:tower"]
+ssh = ["grpc", "dep:microcrab-host-ssh"]
 
 [dependencies]
 axum = { workspace = true, features = ["json", "query"] }
@@ -39,13 +40,17 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 tokio-stream = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 microcrab-protocol.workspace = true
 microcrab-permission.workspace = true
 microcrab-auditor.workspace = true
 microcrab-host-api.workspace = true
-microcrab-host-local.workspace = true
-microcrab-host-remote = { workspace = true }
+microcrab-host-native.workspace = true
+microcrab-host-proxy = { workspace = true }
 microcrab-host-protocol = { workspace = true }
+microcrab-host-ssh = { workspace = true, optional = true }
 microcrab-agent-types.workspace = true
 microcrab-app-bootstrap = { path = "../../bootstrap", features = ["session", "logging"] }
 microcrab-transport.workspace = true
@@ -57,6 +62,7 @@ microcrab-creator = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 wat = "1"
 tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [lints]
 workspace = true

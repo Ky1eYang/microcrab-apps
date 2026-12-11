@@ -99,7 +99,6 @@ pub(super) fn select_component<'a>(
 pub(super) async fn component_catalog(
     config: &Config,
     host: Arc<dyn Host>,
-    project: Option<&str>,
     restore: bool,
 ) -> Result<CatalogOutcome, Error> {
     let candidates: Vec<_> = config
@@ -107,12 +106,28 @@ pub(super) async fn component_catalog(
         .filter(|source| restore || !source.restore_only)
         .cloned()
         .collect();
-    let project = project.map(str::to_owned);
+    component_catalog_for_candidates(candidates, host).await
+}
+
+pub(super) async fn component_catalog_for_owner(
+    manager: &Manager,
+    owner: &str,
+    host: Arc<dyn Host>,
+    restore: bool,
+) -> Result<CatalogOutcome, Error> {
+    let candidates = manager.resolve_owner_agent_sources(owner, restore).await;
+    component_catalog_for_candidates(candidates, host).await
+}
+
+async fn component_catalog_for_candidates(
+    candidates: Vec<Agent>,
+    host: Arc<dyn Host>,
+) -> Result<CatalogOutcome, Error> {
     tokio::task::spawn_blocking(move || {
         let mut catalogs = Vec::<ComponentCatalog>::new();
         let mut execution_failure = None;
         for source in candidates {
-            match load(&source, host.clone(), project.as_deref()) {
+            match load(&source, host.clone()) {
                 Ok((agent, digest)) => {
                     if !catalogs.iter().any(|entry| entry.digest == digest) {
                         catalogs.push(ComponentCatalog {
@@ -149,11 +164,7 @@ pub(super) async fn component_catalog(
     .map_err(|_| Error::protocol("catalog worker failed"))?
 }
 
-fn load(
-    source: &Agent,
-    host: Arc<dyn Host>,
-    _project: Option<&str>,
-) -> Result<(WasmAgent, String), Error> {
+fn load(source: &Agent, host: Arc<dyn Host>) -> Result<(WasmAgent, String), Error> {
     let (agent, digest) = microcrab_app_bootstrap::agent::load(&source.path, host)?;
     if agent
         .tools()
@@ -257,15 +268,10 @@ pub(super) async fn create_from(
                 .as_ref()
                 .map(|pin| (&pin.component_digest, &pin.discovery_digest))
         });
-    let project = if manager.embedded {
-        None
-    } else {
-        record.project_id.as_deref()
-    };
-    let catalog = component_catalog(
-        &manager.config,
+    let catalog = component_catalog_for_owner(
+        manager,
+        &record.owner,
         host.clone(),
-        project,
         restore && component_identity.is_some(),
     )
     .await?;
@@ -310,7 +316,6 @@ pub(super) async fn create_from(
         prompt_config.render_system(selected_agent)?;
     }
     let source = component.map(|component| component.source.clone());
-    let project = project.map(str::to_owned);
     let expected_digest = component.map(|component| component.digest.clone());
     let component_digest = expected_digest.clone();
     let expected_discovery = component_identity.map(|(_, digest)| digest.clone());
@@ -323,7 +328,7 @@ pub(super) async fn create_from(
         std::fs::create_dir_all(&storage)?;
         let loaded = source
             .as_ref()
-            .map(|source| load(source, host.clone(), project.as_deref()))
+            .map(|source| load(source, host.clone()))
             .transpose()?;
         if loaded.as_ref().map(|(_, digest)| digest) != expected_digest.as_ref() {
             return Err(Error::config("agent component changed during assembly"));
@@ -435,6 +440,12 @@ pub(super) async fn create_from(
         fork_source.map(|source| source.session.prompt_config()),
     );
     prompt_config.validate()?;
+    let stored_provenance = manager
+        .configuration
+        .get(&record.owner, "session_prompt_provenance", &record.id)
+        .await?
+        .and_then(|entry| entry.value)
+        .and_then(|value| serde_json::from_value::<microcrab_session::PromptProvenance>(value).ok());
     let client_tools = manager.client_tools(&record.id).await?;
     if let Some(recover) = recover.as_ref() {
         client_tools
@@ -444,6 +455,15 @@ pub(super) async fn create_from(
     let external = client_tools.registrations().await;
     let mut tools: Vec<_> = wasm.iter().cloned().map(ToolRegistration::Wasm).collect();
     tools.extend(external.iter().cloned());
+    let mut teamwork_tools = Vec::new();
+    super::teamwork::extend_external_tools_for_session(
+        manager,
+        &record.owner,
+        &record.id,
+        &mut teamwork_tools,
+    )
+    .await?;
+    tools.extend(teamwork_tools.into_iter().map(ToolRegistration::External));
     if let Some(reply) = model_admission.initial_registration().await? {
         tools.push(ToolRegistration::DialogueReply(reply));
     }
@@ -485,6 +505,7 @@ pub(super) async fn create_from(
     let permissions = runtime.permission_controller();
     let tool_hub = hub.clone();
     let client_tool_changes = Arc::new(tokio::sync::Notify::new());
+    permission_ask.set_change_notifier(client_tool_changes.clone());
     let tool_change = client_tool_changes.clone();
     client_tools.set_observer(Arc::new(move |event| {
         let payload = serde_json::json!({"call": event.call});
@@ -777,8 +798,19 @@ pub(super) async fn create_from(
     let runtime = runtime.with_delegate_executor(Arc::new(delegate));
     let main_client = routing.client(true);
     let naming_admission = super::naming::Admission::new(manager, main_client);
+    let prompt_provenance = fork_source
+        .map(|source| source.session.prompt_provenance().clone())
+        .or_else(|| {
+            stored_provenance.filter(|_| {
+                recover
+                    .as_ref()
+                    .is_none_or(|point| point.prompt_config.is_some())
+            })
+        })
+        .unwrap_or_else(|| prompt_config.infer_provenance(agent.as_ref()));
     let builder = Session::builder_arc(naming_admission.clone(), runtime)
         .prompt_config(prompt_config)
+        .prompt_provenance(prompt_provenance)
         .model_admission(model_admission)
         .turn_routing(route_admission)
         .auto_compaction(
@@ -896,13 +928,20 @@ pub(super) async fn create_from(
         }
     };
     if let Some(registrations) = client_tools.pending_registrations().await {
-        let pending = registrations
+        let mut pending: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
             .into_iter()
             .filter_map(|entry| match entry {
                 ToolRegistration::External(tool) => Some(tool),
                 _ => None,
             })
             .collect();
+        super::teamwork::extend_external_tools_for_session(
+            manager,
+            &record.owner,
+            &record.id,
+            &mut pending,
+        )
+        .await?;
         session.replace_external_tools(pending).await?;
     }
     *observed_executions
@@ -1608,5 +1647,11 @@ async fn assemble_session_references(
         DynReference::new(CompositeReference::new("skills", skill_members))?
     };
 
-    Ok(vec![references_kind, skills_kind, media_ref])
+    let teamwork_ref = DynReference::new(super::teamwork::reference::TeamworkTopologyReference::new(
+        manager.self_ref.clone(),
+        record.owner.clone(),
+        record.id.clone(),
+    ))?;
+
+    Ok(vec![references_kind, skills_kind, media_ref, teamwork_ref])
 }

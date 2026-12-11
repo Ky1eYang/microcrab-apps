@@ -430,6 +430,7 @@ impl Manager {
                 url,
                 directory: attempt.params.directory.clone(),
                 credential: accepted.credential.clone(),
+                ssh: None,
             }),
         )
         .await?;
@@ -473,6 +474,7 @@ impl Manager {
             token: None,
             directory: attempt.params.directory.clone(),
             only_if_unattached: attempt.params.only_if_unattached,
+            ssh: None,
         };
         let result = self
             .publish_carrier(

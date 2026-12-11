@@ -14,7 +14,7 @@ const LOG_CONFIG: LogConfig = LogConfig {
 // Debug candidates correlate sanitized Guest checkpoints with the native
 // operation ID. Release keeps its existing narrow filter and verbosity.
 #[cfg(debug_assertions)]
-const DEFAULT_LOG_FILTER: &str = "microcrab_server=info,microcrab_session::runtime::wasm=debug,microcrab_host_remote::web_transport=debug";
+const DEFAULT_LOG_FILTER: &str = "microcrab_server=info,microcrab_session::runtime::wasm=debug,microcrab_host_proxy::web_transport=debug";
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER: &str = "microcrab_server=info,microcrab_session::runtime::wasm=error";
 
@@ -83,21 +83,76 @@ fn startup_diagnostic(error: &(dyn std::error::Error + 'static)) -> String {
         sanitize(&message, 4096)
     )
 }
+enum CliAction {
+    Help,
+    Run {
+        work_dir: Option<std::path::PathBuf>,
+        config_path: Option<std::path::PathBuf>,
+    },
+}
+
+fn parse_cli_args<I>(args: I) -> Result<CliAction, Box<dyn std::error::Error>>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut work_dir: Option<std::path::PathBuf> = None;
+    let mut config_path: Option<std::path::PathBuf> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(CliAction::Help),
+            "--work-dir" => {
+                let value = iter.next().ok_or("missing path after --work-dir")?;
+                if value.trim().is_empty() || work_dir.is_some() {
+                    return Err("invalid or duplicate --work-dir".into());
+                }
+                work_dir = Some(std::path::PathBuf::from(value));
+            }
+            "--config" => {
+                let value = iter.next().ok_or("missing path after --config")?;
+                if value.trim().is_empty() || config_path.is_some() {
+                    return Err("invalid or duplicate --config".into());
+                }
+                config_path = Some(std::path::PathBuf::from(value));
+            }
+            _ => {
+                eprintln!(
+                    "usage: microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc>]"
+                );
+                return Err("invalid startup arguments".into());
+            }
+        }
+    }
+    Ok(CliAction::Run {
+        work_dir,
+        config_path,
+    })
+}
+
 async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let config = match (args.next().as_deref(), args.next(), args.next()) {
-        (None, None, None) => Config::read_default()?,
-        (Some("--config"), Some(path), None) => Config::read(path)?,
-        (Some("--help"), None, None) => {
+    let config = match parse_cli_args(std::env::args().skip(1))? {
+        CliAction::Help => {
             println!(
-                "microcrab-server [--config <private configuration.jsonc>]\nDefault: {DEFAULT_CONFIG_PATH} relative to the startup directory\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API."
+                "microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc>]\nDefault: {DEFAULT_CONFIG_PATH} relative to --work-dir or the startup directory\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API."
             );
             return Ok(());
         }
-        _ => {
-            eprintln!("usage: microcrab-server [--config <private configuration.jsonc>]");
-            return Err("invalid startup arguments".into());
-        }
+        CliAction::Run {
+            work_dir: Some(work_dir),
+            config_path: Some(path),
+        } => Config::read_in(path, work_dir)?,
+        CliAction::Run {
+            work_dir: Some(work_dir),
+            config_path: None,
+        } => Config::read_default_in(work_dir)?,
+        CliAction::Run {
+            work_dir: None,
+            config_path: Some(path),
+        } => Config::read(path)?,
+        CliAction::Run {
+            work_dir: None,
+            config_path: None,
+        } => Config::read_default()?,
     };
     let writer = PersistentWriter::open(&config.data_dir, LOG_CONFIG)?;
     *flush = Some(writer.guard());
@@ -183,7 +238,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::error!(target: "microcrab_session::runtime::wasm::evidence", evidence_id = "fixture-id", "wasm failure fixture");
             tracing::debug!(target: "microcrab_session::runtime::wasm::evidence", "wasm debug fixture");
-            tracing::debug!(target: "microcrab_host_remote::web_transport", "operation correlation fixture");
+            tracing::debug!(target: "microcrab_host_proxy::web_transport", "operation correlation fixture");
             tracing::info!(target: "unrelated_library", "suppressed unrelated fixture");
         });
         let bytes = output.0.lock().unwrap();
@@ -194,5 +249,30 @@ mod tests {
         assert_eq!(text.contains("wasm debug fixture"), cfg!(debug_assertions));
         assert_eq!(text.contains("operation correlation fixture"), cfg!(debug_assertions));
         assert!(!text.contains("suppressed"));
+    }
+
+    #[test]
+    fn cli_parses_work_dir_and_config_flags() {
+        assert!(matches!(
+            parse_cli_args(["--work-dir".into(), "/srv/mc".into()]).unwrap(),
+            CliAction::Run {
+                work_dir: Some(ref wd),
+                config_path: None,
+            } if wd == std::path::Path::new("/srv/mc")
+        ));
+        assert!(matches!(
+            parse_cli_args([
+                "--work-dir".into(),
+                "/srv/mc".into(),
+                "--config".into(),
+                "/etc/mc.jsonc".into(),
+            ])
+            .unwrap(),
+            CliAction::Run {
+                work_dir: Some(_),
+                config_path: Some(_),
+            }
+        ));
+        assert!(parse_cli_args(["--bogus".into()]).is_err());
     }
 }

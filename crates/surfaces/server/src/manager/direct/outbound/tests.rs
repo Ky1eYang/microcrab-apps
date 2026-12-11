@@ -11,6 +11,7 @@ fn attempt() -> Attempt {
             token: Some("one-use".into()),
             directory: None,
             only_if_unattached: false,
+            ssh: None,
         },
         deadline: Instant::now() + TTL,
         capability: Mutex::new(Some("a".repeat(64))),

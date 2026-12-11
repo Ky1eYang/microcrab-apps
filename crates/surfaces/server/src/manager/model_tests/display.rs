@@ -91,7 +91,9 @@ async fn replay(manager: &Manager, id: &str) -> (String, Value, Vec<u64>) {
 async fn durable_replay(storage: Storage) {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let root = tempfile::tempdir().unwrap();
-        let thought = "Synthetic durable reasoning 界🦀\n".repeat(12_000);
+        let thought = (0..10_000)
+            .map(|i| format!("Synthetic durable reasoning #{i:05} 界🦀\n"))
+            .collect::<String>();
         assert!(thought.len() > 256 * 1024);
         let a = thinking_provider(&thought).await;
         let b = provider(10).await;
@@ -368,17 +370,18 @@ async fn durable_replay(storage: Storage) {
             1,
             "display replay must not append another assistant input"
         );
-        assert_eq!(replayed_assistants[0]["reasoning_content"], thought);
+        assert!(
+            replayed_assistants[0].get("reasoning_content").is_none(),
+            "v0.5.9 chat replay isolates prior OpenaiCompatible reasoning"
+        );
         assert_eq!(replayed_assistants[0]["content"], "Wire answer");
         for message in next_messages {
             assert!(message.get("provider_metadata").is_none());
             assert!(message.get("replay_hints").is_none());
-            if message["role"] != "assistant" {
-                assert!(
-                    !message.to_string().contains("Synthetic durable reasoning"),
-                    "display reasoning must not be injected as user, State or system input"
-                );
-            }
+            assert!(
+                !message.to_string().contains("Synthetic durable reasoning"),
+                "display reasoning must not be re-injected into chat replay messages"
+            );
         }
         // The fork references its captured prefix, never later source observations.
         assert_eq!(replay(&manager, &fork_id).await.0, thought);

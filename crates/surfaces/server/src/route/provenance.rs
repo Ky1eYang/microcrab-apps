@@ -91,14 +91,19 @@ pub(super) fn actions(method: &str, params: &serde_json::Value) {
                         .as_ref()
                         .is_some_and(|value| !value.is_empty()),
                 );
-                let carrier = url::Url::parse(&connect.url)
-                    .ok()
-                    .map(|url| match url.scheme() {
-                        "grpc" | "grpcs" | "http" | "https" => "grpc",
-                        "ws" | "wss" => "ws",
-                        _ => "invalid",
-                    })
-                    .unwrap_or("invalid");
+                let carrier = if connect.ssh.is_some() && connect.url.trim().is_empty() {
+                    "ssh"
+                } else {
+                    url::Url::parse(&connect.url)
+                        .ok()
+                        .map(|url| match url.scheme() {
+                            "grpc" | "grpcs" | "http" | "https" => "grpc",
+                            "ws" | "wss" => "ws",
+                            "ssh" => "ssh",
+                            _ => "invalid",
+                        })
+                        .unwrap_or("invalid")
+                };
                 span.record("carrier", carrier);
             }
         }

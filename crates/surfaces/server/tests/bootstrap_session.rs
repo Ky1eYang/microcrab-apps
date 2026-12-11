@@ -78,7 +78,7 @@ fn builder(
 async fn create_restore_and_fork_leave_start_to_the_caller() {
     let root = tempfile::tempdir().unwrap();
     let host =
-        microcrab_host_local::LocalHost::new_filesystem(root.path(), Default::default()).unwrap();
+        microcrab_host_native::NativeHost::new_filesystem(root.path(), Default::default()).unwrap();
     let catalog = r#"[{"name":"fixture","modes":[{"name":"execute","role":"both"}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
     let wat = host_shell_fixture::shell_component_source(false, catalog, 0);
     let wasm = typed_agent_fixture::component(&wat);

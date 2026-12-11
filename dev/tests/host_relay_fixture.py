@@ -113,10 +113,10 @@ def main():
         signal.signal(item, stop)
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, stop)
-    executable = "microcrab-local-bridge.exe" if os.name == "nt" else "microcrab-local-bridge"
-    binary = Path(os.environ.get("MICROCRAB_LOCAL_BRIDGE_BIN", str(REPOSITORY / "target" / "debug" / executable))).resolve()
+    executable = "microcrab-host.exe" if os.name == "nt" else "microcrab-host"
+    binary = Path(os.environ.get("MICROCRAB_HOST_BIN") or os.environ.get("MICROCRAB_LOCAL_BRIDGE_BIN") or str(REPOSITORY / "target" / "debug" / executable)).resolve()
     if not binary.is_file():
-        raise AssertionError("Host bridge binary missing; parent must complete its native gate")
+        raise AssertionError("Host binary missing; parent must complete its native gate")
     with RelayServer(args.storage, provider_config, args.provider_name, auto_rename=args.auto_rename) as server:
         browser = Browser(server)
         browser.login()

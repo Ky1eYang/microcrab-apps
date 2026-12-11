@@ -31,6 +31,7 @@ fn request(session: &str, call: &str) -> PermissionRequest {
         tool: "effect".into(),
         arguments: json!({"path":"file"}),
         revision: 1,
+        confirmation: None,
     }
 }
 async fn setup() -> (tempfile::TempDir, Arc<PermissionAsk>, String) {
@@ -592,4 +593,93 @@ async fn user_denial_reason_validation_propagation_and_duplicate_idempotency() {
         duplicate_diff_reason["user_reason"],
         "use read-only check first"
     );
+}
+
+#[tokio::test]
+async fn permission_ask_tracks_pending_state_and_notifies_waiters() {
+    let (_root, bridge, lease) = setup().await;
+    let hub = bridge.hub.clone();
+    let mut subscription = hub.subscribe();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    bridge.set_change_notifier(notify.clone());
+    assert!(!bridge.has_pending());
+
+    let notified_open = notify.notified();
+    let interaction = bridge
+        .open(
+            &request("s_await", "call_await"),
+            &AskAttribution {
+                controller_id: 1,
+                owning_session_id: "parent".into(),
+            },
+        )
+        .await
+        .unwrap();
+    notified_open.await;
+    assert!(bridge.has_pending());
+
+    let req_evt = event(&mut subscription, "permission.requested").await;
+    let req_id = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+
+    let notified_close = notify.notified();
+    bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: req_id,
+                lease_id: lease,
+                decision: ReplyDecision::Allow,
+                user_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    notified_close.await;
+    assert!(!bridge.has_pending());
+    drop(interaction);
+}
+
+#[tokio::test]
+async fn permission_requested_and_snapshot_preserve_conditional_confirmation_metadata() {
+    let (_root, bridge, lease) = setup().await;
+    let mut subscription = bridge.hub.subscribe();
+    let mut req = request("parent", "call-cond");
+    req.confirmation = Some(microcrab_permission::ConditionalConfirmationContext {
+        claim: "coding.plan.other-session".into(),
+        reason: "PLAN file 'docs/p.md' belongs to session-other".into(),
+    });
+    let interaction = bridge
+        .open(
+            &req,
+            &AskAttribution {
+                controller_id: 1,
+                owning_session_id: "parent".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let req_evt = event(&mut subscription, "permission.requested").await;
+    assert_eq!(
+        req_evt["request"]["confirmation"],
+        json!({
+            "claim": "coding.plan.other-session",
+            "reason": "PLAN file 'docs/p.md' belongs to session-other",
+        })
+    );
+    let snap = bridge.snapshot().await;
+    assert_eq!(snap["requests"][0]["confirmation"], req_evt["request"]["confirmation"]);
+    let req_id = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    bridge
+        .reply(
+            "socket_a",
+            Reply {
+                request_id: req_id,
+                lease_id: lease,
+                decision: ReplyDecision::Allow,
+                user_reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    drop(interaction);
 }

@@ -31,7 +31,7 @@ impl microcrab_session::Client for InboxModel {
             _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
-        if call == 0
+        if (call == 0 || self.failure_kind == Some("empty_completion"))
             && let Some(kind) = self.failure_kind
         {
             return Err(match kind {
@@ -203,7 +203,8 @@ async fn autonomous_known_protocol_causes_survive_queue_publication_without_priv
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
             .unwrap();
-        model.release.add_permits(1);
+        let expected_calls = if kind == "empty_completion" { 3 } else { 1 };
+        model.release.add_permits(expected_calls);
         let snapshot = published(&managed, |snapshot| {
             snapshot["operations"].as_array().is_some_and(|operations| {
                 operations
@@ -243,7 +244,7 @@ async fn autonomous_known_protocol_causes_survive_queue_publication_without_priv
         assert!(!snapshot.to_string().contains("private_call_id"));
         // Refresh after settlement does not resume or replay the failed queue item.
         manager.refresh(&managed).await.unwrap();
-        assert_eq!(model.calls.load(Ordering::SeqCst), 1, "{kind}");
+        assert_eq!(model.calls.load(Ordering::SeqCst), expected_calls, "{kind}");
         manager.close().await.unwrap();
     }
 }

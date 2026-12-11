@@ -1,11 +1,11 @@
-//! A verified Server-direct Control installs this reader on just its RemoteHost
+//! A verified Server-direct Control installs this reader on just its HostProxy
 //! route generation. The dedicated protobuf stream never enters HostFrame.
 use microcrab_host_api::{ErrorCategory, HostError, PrivateFileBuffer, ToolError};
 use microcrab_host_protocol::{
     GRPC_EXECUTE_TOKEN_HEADER, GRPC_PRIVATE_FILE_HEADER, GRPC_PRIVATE_FILE_V1, MAX_FRAME_BYTES,
     pb::private_files_client::PrivateFilesClient,
 };
-use microcrab_host_remote::{PrivateFileReader, PrivateFileTransfer};
+use microcrab_host_proxy::{PrivateFileReader, PrivateFileTransfer};
 use tonic::{
     Code, Request, Status,
     metadata::{Ascii, MetadataMap, MetadataValue},

@@ -96,7 +96,7 @@ fn test_config(root: &std::path::Path) -> crate::config::Config {
     config.provider.endpoint = "https://provider.example.org/v1/chat/completions".into();
     config.provider.model = "test-model".into();
     config.relay.enabled = true;
-    config.relay.validate(&config).unwrap();
+    config.relay.validate().unwrap();
     config
 }
 

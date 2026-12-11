@@ -90,6 +90,7 @@ async fn dispatch_inner(
                     "image_path": false,
                     "image_url": false,
                     "process_execution": manager.host.tool_capabilities().iter().any(|capability| capability == "shell"),
+                    "ssh_host": cfg!(feature = "ssh"),
                 },
                 "limits": {
                     "attachment_image_bytes": microcrab_session::admission::image::MAX_IMAGE_BYTES,
@@ -326,27 +327,70 @@ async fn dispatch_inner(
             let params: ProjectParams = parse(command)?;
             return Ok(Some(manager.refresh_direct_host(principal, params.project_id).await?));
         }
+        super::HOST_SSH_CONFIG_HOSTS => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            let _: Empty = parse(command)?;
+            return Ok(Some(manager.ssh_config_hosts(owner).await?));
+        }
+        super::HOST_SSH_KEYGEN => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            let _: Empty = parse(command)?;
+            return Ok(Some(manager.ssh_ensure_keypair(owner).await?));
+        }
+        super::HOST_SSH_KNOWN_HOSTS_REMOVE => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            return Ok(Some(
+                manager.ssh_remove_known_host(owner, parse(command)?).await?,
+            ));
+        }
+        super::HOST_SSH_VAULT_SAVE_PROFILE => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            return Ok(Some(
+                manager.ssh_save_vault_profile(owner, parse(command)?).await?,
+            ));
+        }
+        super::HOST_SSH_VAULT_DELETE_PROFILE => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            return Ok(Some(
+                manager
+                    .ssh_delete_vault_profile(owner, parse(command)?)
+                    .await?,
+            ));
+        }
+        super::HOST_SSH_VAULT_DELETE_KEY => {
+            if command.session_id.is_some() {
+                return Err(invalid("This command does not accept session_id"));
+            }
+            return Ok(Some(
+                manager.ssh_delete_vault_key(owner, parse(command)?).await?,
+            ));
+        }
         "agent.catalog" => {
             let params: CatalogParams = parse(command)?;
-            let (host, project) = if manager.embedded {
-                (manager.host.clone(), None)
+            let host = if manager.embedded {
+                manager.host.clone()
             } else {
                 match (
                     params.project_id.as_deref(),
                     params.conversation_id.as_deref(),
                 ) {
-                    (Some(project), None) => {
-                        (manager.project_host(owner, project).await?, Some(project))
-                    }
-                    (None, Some(id)) => (manager.conversation_host(owner, id).await?, None),
+                    (Some(project), None) => manager.project_host(owner, project).await?,
+                    (None, Some(id)) => manager.conversation_host(owner, id).await?,
                     _ => return Err(invalid("Specify exactly one project_id or conversation_id")),
                 }
             };
-            let items: Vec<_> = super::super::assembly::component_catalog(
-                &manager.config,
-                host,
-                project,
-                false,
+            let items: Vec<_> = super::super::assembly::component_catalog_for_owner(
+                manager, owner, host, false,
             )
                 .await
                 .and_then(super::super::assembly::CatalogOutcome::discovered)

@@ -167,6 +167,7 @@ async fn websocket_address_is_a_client_relay_and_is_not_dialed() {
                 token: Some("native-pair".into()),
                 directory: None,
                 only_if_unattached: false,
+                ssh: None,
             },
         )
         .await
@@ -213,6 +214,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
         token: None,
         directory,
         only_if_unattached: false,
+        ssh: None,
     };
     let canonical = parameters("a", Some(descriptor.workspace_root.clone()));
     assert!(
@@ -438,6 +440,7 @@ async fn attach_relay_fixture_with_features(
                 token: pair_with_token.then(|| "synthetic-pair-token".into()),
                 directory: None,
                 only_if_unattached: false,
+                ssh: None,
             },
             outbound,
             inbound,
@@ -593,7 +596,7 @@ async fn browser_relay_web_transport_requires_matching_authenticated_ack_for_eac
         assert_web_transport_features(&manager, expected_v1, expected_pull).await;
         assert_native_file_read(&manager, expected_read).await;
         // Leave the live route installed so the next attach must replace its
-        // capability, rather than observing a clean, detached RemoteHost.
+        // capability, rather than observing a clean, detached HostProxy.
         peers.push(task);
     }
     manager.close().await.unwrap();
@@ -635,6 +638,7 @@ async fn stale_relay_cleanup_cannot_stop_another_socket_or_attachment() {
                 token: None,
                 directory: None,
                 only_if_unattached: true,
+                ssh: None,
             },
             outbound,
             inbound,
@@ -810,6 +814,7 @@ async fn cancelled_relay_publication_keeps_exact_cleanup_witness() {
                             token: None,
                             directory: None,
                             only_if_unattached: false,
+                            ssh: None,
                         },
                         outbound,
                         inbound,
@@ -867,6 +872,7 @@ async fn grpc_address_requires_the_grpc_carrier() {
                 token: Some("native-pair".into()),
                 directory: None,
                 only_if_unattached: false,
+                ssh: None,
             },
         )
         .await
@@ -1283,6 +1289,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
         token,
         directory: Some(native_descriptor().workspace_root),
         only_if_unattached: false,
+        ssh: None,
     };
     let mut initial = parameters(Some("native-pair".into()));
     initial.directory = Some(".".into());
@@ -1577,6 +1584,7 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
         token,
         directory: Some(directory.into()),
         only_if_unattached: false,
+        ssh: None,
     };
     let command = |method: &str, session_id: Option<&str>, params: Value| {
         serde_json::from_value::<microcrab_protocol::application::Command>(json!({

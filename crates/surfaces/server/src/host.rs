@@ -2,7 +2,7 @@
 //! every session shares this execution namespace and its concurrency controls.
 use crate::config::Config;
 use microcrab_host_api::Host;
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_session::Error;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// filesystem-only assembly preserves the server's process-disabled policy
 /// without probing interpreters.
 pub fn startup_local_host(config: &Config) -> Result<Arc<dyn Host>, Error> {
-    let host = LocalHost::new_filesystem(&config.startup_dir, ResourceLimits::default())
+    let host = NativeHost::new_filesystem(&config.startup_dir, ResourceLimits::default())
         .map_err(|_| Error::config("startup Host unavailable"))?;
     Ok(Arc::new(host))
 }

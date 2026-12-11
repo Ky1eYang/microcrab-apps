@@ -4,7 +4,7 @@ use super::{Manager, unavailable};
 use crate::auth::Principal;
 use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
-use microcrab_host_remote::RemoteHost;
+use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
 use microcrab_storage::execution::ProjectBinding;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,8 @@ pub(super) fn is_native_reply(frame: &HostFrame) -> bool {
 #[serde(rename_all = "snake_case")]
 pub(super) enum ProjectCarrierMode {
     ServerDirectGrpc,
+    #[cfg_attr(not(feature = "ssh"), allow(dead_code))]
+    ServerDirectSsh,
     ServerDirectOutbound,
     BrowserRelay,
 }
@@ -108,6 +110,7 @@ impl ProjectCarrierMode {
     pub(super) fn transport(self) -> &'static str {
         match self {
             Self::ServerDirectGrpc => "grpc",
+            Self::ServerDirectSsh => "ssh",
             Self::ServerDirectOutbound => "outbound_wss",
             Self::BrowserRelay => "relay",
         }
@@ -117,11 +120,11 @@ impl ProjectCarrierMode {
 /// Route-local extensions come from authenticated Control, not the durable pin.
 pub(super) struct NativeRouteOptions {
     pub(super) mode: ProjectCarrierMode,
-    pub(super) private_files: Option<Arc<dyn microcrab_host_remote::PrivateFileReader>>,
+    pub(super) private_files: Option<Arc<dyn microcrab_host_proxy::PrivateFileReader>>,
     pub(super) glob_ignore: bool,
     pub(super) glob_paths: bool,
     pub(super) web_transport: Option<WebTransportProof>,
-    pub(super) file_read: Option<(BindingScope, microcrab_host_remote::NativeFileReadRoute)>,
+    pub(super) file_read: Option<(BindingScope, microcrab_host_proxy::NativeFileReadRoute)>,
 }
 
 /// v1 was acknowledged for this authenticated route and exact Project scope.
@@ -132,7 +135,7 @@ pub(super) struct WebTransportProof {
 
 pub(super) struct ProjectCarrier {
     pub(super) mode: ProjectCarrierMode,
-    // Exact accepted Hello for this generation. RemoteHost can survive Bridge
+    // Exact accepted Hello for this generation. HostProxy can survive Bridge
     // restarts and retains the immutable descriptor used to construct it.
     pub(super) descriptor: HostDescriptor,
 }
@@ -141,7 +144,7 @@ pub(super) struct Route<C = ()> {
     pub owner: String,
     pub socket: String,
     pub generation: u64,
-    pub remote: Arc<RemoteHost>,
+    pub remote: Arc<HostProxy>,
     pub ready: bool,
     pub carrier: C,
     // Last authenticated carrier witness; never consulted for authorization.
@@ -180,10 +183,7 @@ impl Manager {
     }
     /// Caller holds identity_gate and has established that no Project pin exists.
     /// Inspection and publication use the same legacy-history admission policy.
-    pub(super) async fn validate_unbound_project(
-        &self,
-        _owner: &str,
-        _project: &str,
+    pub(super) fn validate_unbound_project(
         registered: Option<&crate::project::ProjectRecord>,
     ) -> Result<(), WireError> {
         if registered.is_some_and(|record| record.provisional) {
@@ -317,13 +317,23 @@ impl Manager {
             web_transport,
             file_read,
         } = carrier;
-        if private_files.is_some() && mode != ProjectCarrierMode::ServerDirectGrpc {
+        if private_files.is_some()
+            && !matches!(
+                mode,
+                ProjectCarrierMode::ServerDirectGrpc | ProjectCarrierMode::ServerDirectSsh
+            )
+        {
             return Err(WireError::new(
                 "invalid_host",
                 "Private file lane requires authenticated Server-direct gRPC",
             ));
         }
-        if (glob_ignore || glob_paths) && mode != ProjectCarrierMode::ServerDirectGrpc {
+        if (glob_ignore || glob_paths)
+            && !matches!(
+                mode,
+                ProjectCarrierMode::ServerDirectGrpc | ProjectCarrierMode::ServerDirectSsh
+            )
+        {
             return Err(WireError::new(
                 "invalid_host",
                 "Glob ignore operations require authenticated Server-direct gRPC negotiation",
@@ -385,7 +395,7 @@ impl Manager {
                 "Project Host or workspace identity differs",
             ));
         }
-        let candidate = RemoteHost::new(params.descriptor.clone())
+        let candidate = HostProxy::new(params.descriptor.clone())
             .map_err(|_| WireError::new("invalid_host", "Host descriptor is invalid"))?;
         // Project registry membership owns canonicalization. Historical pins are
         // retained for Sessions, but a deleted Project cannot reserve a workspace.
@@ -437,12 +447,7 @@ impl Manager {
                 existing
             }
             None => {
-                self.validate_unbound_project(
-                    &principal.owner,
-                    &params.project_id,
-                    registered.as_ref(),
-                )
-                .await?;
+                Self::validate_unbound_project(registered.as_ref())?;
                 pin
             }
         };

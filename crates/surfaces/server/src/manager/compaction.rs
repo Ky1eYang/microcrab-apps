@@ -130,7 +130,7 @@ async fn settle(
     operation.result = Some(match result {
         Ok(mut response) => {
             response.usage.provider_details.clear();
-            json!({"usage":response.usage,"compaction_id":managed.session.compaction().map(|marker| marker.id)})
+            json!({"usage":response.usage,"compaction_id":managed.session.compaction().map(|marker| marker.id),"trigger":"user"})
         }
         Err(error) => json!({"error":safe(error)}),
     });

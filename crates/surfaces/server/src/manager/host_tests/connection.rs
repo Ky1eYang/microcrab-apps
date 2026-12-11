@@ -618,7 +618,7 @@ async fn provisional_cleanup_preserves_grants_and_refuses_pins_routes_sessions_o
         "project_not_provisional"
     );
     provisional(&manager, &owner, "routed").await;
-    let remote = microcrab_host_remote::RemoteHost::new(descriptor("host")).unwrap();
+    let remote = microcrab_host_proxy::HostProxy::new(descriptor("host")).unwrap();
     manager.routes.lock().await.insert(
         "routed".into(),
         super::super::bindings::Route {
@@ -766,7 +766,7 @@ async fn retained_session_host_waits_for_the_active_manager_reconciliation() {
         .await
         .unwrap();
     // A running Session retains its Host; creation admission is not repeated for
-    // each later tool. Synchronization therefore belongs to RemoteHost.
+    // each later tool. Synchronization therefore belongs to HostProxy.
     let retained = manager.project_host(&owner.owner, "a").await.unwrap();
     let reconcile = {
         let manager = manager.clone();

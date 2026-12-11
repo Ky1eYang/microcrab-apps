@@ -223,8 +223,9 @@ pub(in crate::manager) async fn create(
             .to_owned()
     };
     let prior_record = manager.directory.get(owner, &id).await.map_err(safe)?;
+    let mut prompt_provenance = None;
     let prompt_config = if let Some(record) = &prior_record {
-        record.prompt_config.clone().unwrap_or_default()
+        Some(record.prompt_config.clone().unwrap_or_default())
     } else if let Some(snapshot) = manager
         .configuration
         .get(owner, "session_effective", &id)
@@ -239,12 +240,17 @@ pub(in crate::manager) async fn create(
                     microcrab_protocol::diagnostic::json_reason(&error),
                 )
             })?;
-        super::super::prompt_defaults::resolve(&snapshot)
+        Some(super::super::prompt_defaults::resolve(&snapshot))
     } else {
+        // Fast syntax validation of caller overrides before Host/provider calls.
         super::super::prompt_defaults::resolve(&prompt_settings)
+            .validate()
+            .map_err(safe)?;
+        None
     };
-    // Validate every slot before pins, settings snapshots, records, tools or receipts.
-    prompt_config.validate().map_err(safe)?;
+    if let Some(config) = &prompt_config {
+        config.validate().map_err(safe)?;
+    }
     let model_selection = super::super::model::normalize(
         params
             .model_selection
@@ -285,12 +291,7 @@ pub(in crate::manager) async fn create(
         _ => return Err(invalid("Specify exactly one project_id or conversation_id")),
     };
     let discovery_started = Instant::now();
-    let project = if manager.embedded {
-        None
-    } else {
-        project_id.as_deref()
-    };
-    let catalog = super::super::assembly::component_catalog(&manager.config, host, project, false)
+    let catalog = super::super::assembly::component_catalog_for_owner(manager, owner, host, false)
         .await
         .and_then(|catalog| {
             if params.component.is_some() {
@@ -314,68 +315,32 @@ pub(in crate::manager) async fn create(
     let catalog = selected
         .map(|component| component.agents.as_slice())
         .unwrap_or_default();
-    let main_role = |agent: &&microcrab_agent_types::AgentInfo| {
-        agent.modes.iter().any(|mode| {
-            matches!(
-                mode.role,
-                microcrab_agent_types::AgentRole::MainAgent
-                    | microcrab_agent_types::AgentRole::Both
+    let (agent, selected_agent, mode) = resolve_agent_and_mode(
+        catalog,
+        selected.and_then(|component| component.name()),
+        selected.and_then(|component| component.mode()),
+        defaults.agent.as_deref(),
+        defaults.mode.as_deref(),
+        params.agent,
+        params.mode,
+    )?;
+    let prompt_config = match prompt_config {
+        Some(config) => {
+            if prior_record.is_none() {
+                prompt_provenance = Some(config.infer_provenance(selected_agent));
+            }
+            config
+        }
+        None => {
+            let (resolved, provenance) = super::super::prompt_defaults::resolve_with_agent(
+                &prompt_settings,
+                selected_agent,
             )
-        })
+            .map_err(safe)?;
+            prompt_provenance = Some(provenance);
+            resolved
+        }
     };
-    let agent = params
-        .agent
-        .or_else(|| defaults.agent.clone())
-        .or_else(|| selected.and_then(|component| component.name().map(str::to_owned)))
-        .or_else(|| {
-            catalog
-                .iter()
-                .find(main_role)
-                .map(|agent| agent.name.clone())
-        });
-    let selected_agent = match agent.as_ref() {
-        Some(name) => Some(
-            catalog
-                .iter()
-                .find(|entry| &entry.name == name)
-                .ok_or_else(|| {
-                    WireError::new("agent_unavailable", "Selected agent is unavailable")
-                })?,
-        ),
-        None => None,
-    };
-    let mode = params
-        .mode
-        .or_else(|| defaults.mode.clone())
-        .or_else(|| selected.and_then(|component| component.mode().map(str::to_owned)))
-        .or_else(|| {
-            selected_agent
-                .and_then(|agent| {
-                    agent.modes.iter().find(|mode| {
-                        matches!(
-                            mode.role,
-                            microcrab_agent_types::AgentRole::MainAgent
-                                | microcrab_agent_types::AgentRole::Both
-                        )
-                    })
-                })
-                .map(|mode| mode.name.clone())
-        });
-    if let Some(selected_agent) = selected_agent
-        && !selected_agent.modes.iter().any(|entry| {
-            Some(&entry.name) == mode.as_ref()
-                && matches!(
-                    entry.role,
-                    microcrab_agent_types::AgentRole::MainAgent
-                        | microcrab_agent_types::AgentRole::Both
-                )
-        })
-    {
-        return Err(WireError::new(
-            "agent_unavailable",
-            "Selected main agent mode is unavailable",
-        ));
-    }
     if prior_record.is_none() {
         prompt_config.render_system(selected_agent).map_err(safe)?;
     }
@@ -498,6 +463,26 @@ pub(in crate::manager) async fn create(
             manager
                 .configuration
                 .compare_exchange(owner, "session_effective", &id, 0, Some(json!(frozen)))
+                .await
+                .map_err(safe)?;
+        }
+        if let Some(provenance) = prompt_provenance.as_ref()
+            && manager
+                .configuration
+                .get(owner, "session_prompt_provenance", &id)
+                .await
+                .map_err(safe)?
+                .is_none()
+        {
+            manager
+                .configuration
+                .compare_exchange(
+                    owner,
+                    "session_prompt_provenance",
+                    &id,
+                    0,
+                    Some(json!(provenance)),
+                )
                 .await
                 .map_err(safe)?;
         }
@@ -691,4 +676,217 @@ pub(super) async fn rename_dormant(
         &manager.config.provider.model,
         "idle",
     )))
+}
+
+fn is_main_mode(entry: &microcrab_agent_types::AgentMode) -> bool {
+    matches!(
+        entry.role,
+        microcrab_agent_types::AgentRole::MainAgent | microcrab_agent_types::AgentRole::Both
+    )
+}
+
+type SelectedAgentAndMode<'a> = (
+    Option<String>,
+    Option<&'a microcrab_agent_types::AgentInfo>,
+    Option<String>,
+);
+
+fn resolve_agent_and_mode<'a>(
+    catalog: &'a [microcrab_agent_types::AgentInfo],
+    component_name: Option<&str>,
+    component_mode: Option<&str>,
+    defaults_agent: Option<&str>,
+    defaults_mode: Option<&str>,
+    requested_agent: Option<String>,
+    requested_mode: Option<String>,
+) -> Result<SelectedAgentAndMode<'a>, WireError> {
+    let agent = requested_agent
+        .or_else(|| {
+            defaults_agent
+                .filter(|name| catalog.iter().any(|entry| entry.name == *name))
+                .map(str::to_owned)
+        })
+        .or_else(|| component_name.map(str::to_owned))
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|entry| entry.modes.iter().any(is_main_mode))
+                .map(|entry| entry.name.clone())
+        });
+    let selected_agent = match agent.as_ref() {
+        Some(name) => Some(
+            catalog
+                .iter()
+                .find(|entry| &entry.name == name)
+                .ok_or_else(|| {
+                    WireError::new("agent_unavailable", "Selected agent is unavailable")
+                })?,
+        ),
+        None => None,
+    };
+    let mode_valid = |candidate: &str| {
+        selected_agent.is_none_or(|a| {
+            a.modes
+                .iter()
+                .any(|entry| entry.name == candidate && is_main_mode(entry))
+        })
+    };
+    let defaults_match_agent = defaults_agent.is_none() || defaults_agent == agent.as_deref();
+    let mode = requested_mode
+        .or_else(|| {
+            defaults_mode
+                .filter(|m| defaults_match_agent && mode_valid(m))
+                .map(str::to_owned)
+        })
+        .or_else(|| component_mode.filter(|m| mode_valid(m)).map(str::to_owned))
+        .or_else(|| {
+            selected_agent
+                .and_then(|entry| entry.modes.iter().find(|mode| is_main_mode(mode)))
+                .map(|mode| mode.name.clone())
+        });
+    if let Some(selected_agent) = selected_agent
+        && !selected_agent
+            .modes
+            .iter()
+            .any(|entry| Some(&entry.name) == mode.as_ref() && is_main_mode(entry))
+    {
+        return Err(WireError::new(
+            "agent_unavailable",
+            "Selected main agent mode is unavailable",
+        ));
+    }
+    Ok((agent, selected_agent, mode))
+}
+
+#[cfg(test)]
+mod mode_resolution_tests {
+    use super::resolve_agent_and_mode;
+    use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
+
+    fn mode(name: &str, role: AgentRole) -> AgentMode {
+        AgentMode {
+            name: name.into(),
+            description: String::new(),
+            prompt: String::new(),
+            role,
+            permissions: Vec::new(),
+        }
+    }
+
+    fn agent(name: &str, modes: Vec<AgentMode>) -> AgentInfo {
+        AgentInfo {
+            name: name.into(),
+            modes,
+            tools: Vec::new(),
+            variables: Variable::default(),
+            prompt_overrides: None,
+            lifecycle_events: vec![],
+        }
+    }
+
+    #[test]
+    fn ignores_cross_agent_default_mode_for_explicit_orchestrator() {
+        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let (ag, sel, md) = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            Some("coding"),
+            Some("build"),
+            Some("orchestrator".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ag.as_deref(), Some("orchestrator"));
+        assert_eq!(sel.unwrap().name, "orchestrator");
+        assert_eq!(md.as_deref(), Some("orchestrate"));
+    }
+
+    #[test]
+    fn filters_incompatible_agentless_default_mode() {
+        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let (_ag, _sel, md) = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            None,
+            Some("plan"),
+            Some("orchestrator".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(md.as_deref(), Some("orchestrate"));
+    }
+
+    #[test]
+    fn preserves_matching_default_agent_and_mode() {
+        let cat = vec![agent(
+            "coding",
+            vec![
+                mode("build", AgentRole::Both),
+                mode("plan", AgentRole::MainAgent),
+            ],
+        )];
+        let (ag, _sel, md) = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            Some("coding"),
+            Some("plan"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ag.as_deref(), Some("coding"));
+        assert_eq!(md.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn rejects_explicit_invalid_requested_mode() {
+        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let err = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            None,
+            None,
+            Some("orchestrator".into()),
+            Some("nonexistent".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "agent_unavailable");
+    }
+
+    #[test]
+    fn rejects_subagent_only_agent() {
+        let cat = vec![agent("helper", vec![mode("assist", AgentRole::SubAgent)])];
+        let err = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            None,
+            None,
+            Some("helper".into()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "agent_unavailable");
+    }
+
+    #[test]
+    fn ignores_default_agent_absent_from_selected_component() {
+        let cat = vec![agent("browser-use", vec![mode("browse", AgentRole::MainAgent)])];
+        let (ag, _sel, md) = resolve_agent_and_mode(
+            &cat,
+            None,
+            None,
+            Some("coding"),
+            Some("build"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ag.as_deref(), Some("browser-use"));
+        assert_eq!(md.as_deref(), Some("browse"));
+    }
 }

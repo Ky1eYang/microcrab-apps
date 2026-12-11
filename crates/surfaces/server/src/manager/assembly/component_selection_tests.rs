@@ -1,6 +1,6 @@
 use super::*;
 use microcrab_host_api::{FsApi, HostAPI, NetApi, ProcessApi, ShellApi};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use serde_json::json;
 
 const FIRST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -90,10 +90,10 @@ impl Host for RouteHost {
 async fn discover(
     config: &Config,
     host: Arc<dyn Host>,
-    project: Option<&str>,
+    _project: Option<&str>,
     restore: bool,
 ) -> Result<Vec<ComponentCatalog>, Error> {
-    component_catalog(config, host, project, restore)
+    component_catalog(config, host, restore)
         .await?
         .discovered()
 }
@@ -140,7 +140,7 @@ async fn guest_trap_is_reported_when_discovery_has_no_usable_candidate() {
     let mut config = config();
     config.agent = Some(serde_json::from_value(json!({"path": trap})).unwrap());
     let host = Arc::new(RouteHost);
-    let outcome = component_catalog(&config, host.clone(), None, false).await.unwrap();
+    let outcome = component_catalog(&config, host.clone(), false).await.unwrap();
     assert_eq!(
         selection(&outcome.components, Some(OTHER), false),
         Err("component_unavailable".into()),
@@ -173,7 +173,7 @@ async fn browser_real_component_is_cataloged_from_its_imports() {
     let mut config = config();
     config.agent = None;
     config.agents = vec![serde_json::from_value(json!({"path": path})).unwrap()];
-    let host = Arc::new(LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap());
     assert!(
         discover(&config, Arc::new(RouteHost), Some("project"), false)
             .await
@@ -198,7 +198,7 @@ async fn browser_real_component_is_cataloged_from_its_imports() {
         selection(&catalog, Some(OTHER), false),
         Err("component_unavailable".into())
     );
-    let (_loaded, digest) = load(&config.agents[0], host.clone(), Some("project")).unwrap();
+    let (_loaded, digest) = load(&config.agents[0], host.clone()).unwrap();
     assert_eq!(digest, fixture_digest);
 
     config.agents[0].restore_only = true;

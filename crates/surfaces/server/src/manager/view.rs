@@ -152,7 +152,7 @@ fn base_session(record: &SessionRecord, legacy_model: &str, status: &str) -> Val
         .as_ref()
         .map(|selection| selection.model.as_str())
         .unwrap_or(legacy_model);
-    json!({"id":record.id,"title":record.title,"project_id":record.project_id,"status":status,"agent":record.agent,"mode":null,"configured_mode":record.mode,"model":model,"model_selection":record.model_selection,"created_at_ms":record.created_at_ms,"updated_at_ms":record.updated_at_ms,"revision":record.revision,"archived":record.archived})
+    json!({"id":record.id,"title":record.title,"project_id":record.project_id,"status":status,"awaiting_interaction":false,"agent":record.agent,"mode":null,"configured_mode":record.mode,"model":model,"model_selection":record.model_selection,"created_at_ms":record.created_at_ms,"updated_at_ms":record.updated_at_ms,"revision":record.revision,"archived":record.archived})
 }
 /// Internal display evidence travels with the exact selected compaction contexts.
 /// Audit anchors never become user message fields or frozen Context content.
@@ -259,27 +259,13 @@ pub(super) fn compactions(
     };
     let message = messages.iter().find(|message| message["role"] == "user");
     let summary: String = marker.summary.chars().take(8192).collect();
-    json!([{"id":marker.id,"epoch":marker.epoch,"summary":summary,"summary_truncated":summary.len() < marker.summary.len(),"message_id":message.and_then(|message| message["id"].as_str())}])
+    let trigger = marker
+        .trigger
+        .unwrap_or(microcrab_session::CompactTrigger::User);
+    json!([{"id":marker.id,"epoch":marker.epoch,"trigger":trigger,"summary":summary,"summary_truncated":summary.len() < marker.summary.len(),"message_id":message.and_then(|message| message["id"].as_str())}])
 }
 
 pub(super) fn messages(items: Vec<ContentItem>, epoch: u64, session_id: &str) -> Vec<Value> {
-    project_messages(items, epoch, session_id, true)
-}
-
-pub(super) fn canonical_display_messages(
-    items: Vec<ContentItem>,
-    epoch: u64,
-    session_id: &str,
-) -> Vec<Value> {
-    project_messages(items, epoch, session_id, false)
-}
-
-fn project_messages(
-    items: Vec<ContentItem>,
-    epoch: u64,
-    session_id: &str,
-    _include_presentation: bool,
-) -> Vec<Value> {
     let mut calls = HashMap::<String, (String, Value)>::new();
     let mut messages: Vec<Value> = vec![];
     let mut projection = serde_json::Map::new();
@@ -583,7 +569,11 @@ pub(super) async fn snapshot(
         &managed.presentations,
     )
     .map_err(|_| Error::protocol("execution metadata serialization failed"))?;
-    let mut client_tools = serde_json::to_value(managed.client_tools.snapshot().await)
+    let client_tools_snapshot = managed.client_tools.snapshot().await;
+    projection["awaiting_interaction"] = json!(
+        managed.permission_ask.has_pending() || !client_tools_snapshot.pending.is_empty()
+    );
+    let mut client_tools = serde_json::to_value(client_tools_snapshot)
         .map_err(|_| Error::protocol("client tool snapshot serialization failed"))?;
     client_tools["selected_invocation_ids"] = json!(selected_invocation_ids);
     let mut snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":null,"travel_failure":null,"state":state,"executions":executions,"client_tools":client_tools,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":capture.journal.cursor,"usage":usage});

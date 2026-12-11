@@ -561,7 +561,6 @@ pub(super) async fn command(
                             return Err(quarantine(
                                 managed,
                                 stored.revision,
-                                &effective,
                                 "applied revision publication",
                                 error,
                             )
@@ -576,7 +575,6 @@ pub(super) async fn command(
                             return Err(quarantine(
                                 managed,
                                 stored.revision,
-                                &effective,
                                 "live application or metadata publication",
                                 failure.error,
                             )
@@ -638,6 +636,7 @@ pub(super) async fn command(
                 .unwrap_or_else(|| manager.config.auto_compaction.clone())
         );
     }
+    let mut prompt_provenance: Option<microcrab_session::PromptProvenance> = None;
     let applied = if let Some(id) = id {
         let applied = manager
             .configuration
@@ -648,6 +647,7 @@ pub(super) async fn command(
             .and_then(|v| v["revision"].as_u64())
             .unwrap_or(0);
         if let Some(managed) = active(manager, id).await {
+            prompt_provenance = Some(managed.session.prompt_provenance().clone());
             if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire) {
                 application = "deferred";
                 reason=Some("Session is quarantined after a configuration or persistence failure. These are current observations, not an applied acknowledgement. Close and reopen explicitly, inspect current and desired settings, and submit a new revisioned edit; do not replay the previous mutation.".into());
@@ -675,6 +675,24 @@ pub(super) async fn command(
             actual["review"] = json!(snapshot.config.review);
             actual["review_model"] = json!(snapshot.config.review_model);
             actual["model_selection"] = json!(managed.routing.selection());
+        } else {
+            prompt_provenance = manager
+                .configuration
+                .get(owner, "session_prompt_provenance", id)
+                .await
+                .map_err(configuration_error)?
+                .and_then(|r| r.value)
+                .and_then(|v| {
+                    serde_json::from_value::<microcrab_session::PromptProvenance>(v).ok()
+                })
+                .or_else(|| {
+                    record.as_ref().map(|rec| {
+                        rec.prompt_config
+                            .clone()
+                            .unwrap_or_default()
+                            .infer_provenance(None)
+                    })
+                });
         }
         applied
     } else {
@@ -682,9 +700,11 @@ pub(super) async fn command(
     };
     let ceilings = projected_limits(&manager.config.limit_ceilings)
         .map_err(|_| invalid("Cannot encode limit constraints"))?;
-    Ok(
-        json!({"revision":stored.as_ref().map_or(0,|r|r.revision),"overrides":overrides(stored.as_ref())?,"effective":actual,"desired_effective":desired,"sources":sources,"constraints":{"limits":ceilings},"applied_revision":applied,"application":application,"reason":reason}),
-    )
+    let mut payload = json!({"revision":stored.as_ref().map_or(0,|r|r.revision),"overrides":overrides(stored.as_ref())?,"effective":actual,"desired_effective":desired,"sources":sources,"constraints":{"limits":ceilings},"applied_revision":applied,"application":application,"reason":reason});
+    if let Some(provenance) = prompt_provenance {
+        payload["prompt_provenance"] = json!(provenance);
+    }
+    Ok(payload)
 }
 struct ApplyFailure {
     error: WireError,
@@ -712,7 +732,6 @@ fn ensure_mutable(managed: &Managed) -> Result<(), WireError> {
 async fn quarantine(
     managed: &Managed,
     desired_revision: u64,
-    _desired: &Value,
     phase: &str,
     cause: WireError,
 ) -> WireError {

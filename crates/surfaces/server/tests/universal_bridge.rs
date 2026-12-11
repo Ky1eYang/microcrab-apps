@@ -1,11 +1,11 @@
-//! End-to-end Gate 1 acceptance test: real `universal.wasm` driving `RemoteHost`
-//! over a live `microcrab-local-bridge` WebSocket connection.
+//! End-to-end Gate 1 acceptance test: real `universal.wasm` driving `HostProxy`
+//! over a live `microcrab-host` WebSocket connection.
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_host_protocol::{BindingScope, HostFrame, decode_frame, encode_frame};
-use microcrab_host_remote::RemoteHost;
+use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::{Response, ToolCall};
 use microcrab_session::{
     Client, Limits, Session,
@@ -49,7 +49,7 @@ struct LiveBridge {
     _dir: TempDir,
     _child: ChildGuard,
     tasks: Vec<JoinHandle<()>>,
-    remote: Arc<RemoteHost>,
+    remote: Arc<HostProxy>,
 }
 
 impl Drop for LiveBridge {
@@ -69,7 +69,7 @@ impl LiveBridge {
 fn bridge_bin() -> PathBuf {
     std::env::var_os("MICROCRAB_LOCAL_BRIDGE_BIN")
         .map(PathBuf::from)
-        .expect("set MICROCRAB_LOCAL_BRIDGE_BIN to built microcrab-local-bridge binary")
+        .expect("set MICROCRAB_LOCAL_BRIDGE_BIN to built microcrab-host binary")
 }
 
 fn universal_wasm_bytes() -> Vec<u8> {
@@ -98,7 +98,7 @@ async fn spawn_live_bridge(extra_args: &[&str]) -> LiveBridge {
     for arg in extra_args {
         cmd.arg(arg);
     }
-    let child = ChildGuard(Some(cmd.spawn().expect("spawn microcrab-local-bridge")));
+    let child = ChildGuard(Some(cmd.spawn().expect("spawn microcrab-host")));
     let ready_path = dir.path().join(".microcrab/ready.json");
     let ready: Value = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -156,7 +156,7 @@ async fn spawn_live_bridge(extra_args: &[&str]) -> LiveBridge {
         other => panic!("expected Hello frame, got {other:?}"),
     };
 
-    let remote = RemoteHost::new(descriptor).unwrap();
+    let remote = HostProxy::new(descriptor).unwrap();
     remote.set_scope(scope).unwrap();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<HostFrame>(64);
     remote
@@ -562,7 +562,7 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
     let reuse_json: Value = serde_json::from_str(&reuse_out).unwrap();
     assert_eq!(reuse_json["stdout"], "bridge_reused");
 
-    // Conversation Undo/Redo still works seamlessly over RemoteHost
+    // Conversation Undo/Redo still works seamlessly over HostProxy
     let snap_after_reuse = session.checkpoint_navigation().await.unwrap();
     let full_count = session.messages().len();
     session.recover(snap_after_short).await.unwrap();

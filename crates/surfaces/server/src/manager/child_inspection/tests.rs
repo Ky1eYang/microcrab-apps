@@ -491,7 +491,7 @@ async fn child_inspection_lists_and_pages_beyond_4096_children() {
         let id = format!("{i:016x}");
         let child_dir = subsessions.join(&id);
         std::fs::create_dir(&child_dir).unwrap();
-        if i < 5 || i >= 4140 {
+        if !(5..4140).contains(&i) {
             let meta = json!({"version": 1, "session_id": id, "parent_session_id": "parent", "root_session_id": "parent"});
             std::fs::write(child_dir.join("creator.json"), serde_json::to_vec(&meta).unwrap())
                 .unwrap();

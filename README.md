@@ -1,16 +1,17 @@
 # microcrab-apps
 
 Application hosts for the [microcrab core runtime](https://github.com/Ky1eYang/microcrab-core).
-The Rust workspace contains an authenticated HTTP/WebSocket server and a local
-Host bridge.
+The Rust workspace contains an authenticated HTTP/WebSocket server, Host protocol/proxy/browser carriers, and the Host daemon executable.
 
 ## Layout
 
 - [`crates/surfaces/server`](crates/surfaces/server) (`microcrab-server`):
   authentication, project/session APIs, streaming, persistence assembly, and
   static web asset serving.
-- [`crates/hosts/local-bridge`](crates/hosts/local-bridge) (`microcrab-local-bridge`):
-  local filesystem/process access over authenticated WebSocket and gRPC carriers.
+- [`crates/hosts/host`](crates/hosts/host) (`microcrab-host`):
+  native filesystem/process access over authenticated WebSocket and gRPC carriers.
+- [`crates/hosts/protocol`](crates/hosts/protocol) (`microcrab-host-protocol`), [`crates/hosts/proxy`](crates/hosts/proxy) (`microcrab-host-proxy`), [`crates/hosts/browser`](crates/hosts/browser) (`microcrab-host-browser`):
+  wire framing, Server-side `HostProxy` adapter, and browser sandbox Host assets.
 - [`crates/bootstrap`](crates/bootstrap) (`microcrab-app-bootstrap`): pure Session
   assembly helpers; see [architecture](docs/architecture.md) for what stays in Server.
 - [`dev`](dev): source-only integration and browser acceptance tooling.
@@ -46,7 +47,7 @@ provider model/credentials and prepared Agent paths before starting:
 
 ```sh
 cargo run --locked --offline -p microcrab-server
-cargo run --locked --offline -p microcrab-local-bridge -- --help
+cargo run --locked --offline -p microcrab-host -- --help
 ```
 
 The template uses external OIDC and does not require the `dev` feature. For local

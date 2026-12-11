@@ -1,4 +1,4 @@
-//! Startup policy and backend injection contracts. Injection uses no LocalHost
+//! Startup policy and backend injection contracts. Injection uses no NativeHost
 //! or interpreter; real storage exercises restoration across manager lifetimes.
 #![cfg(feature = "storage-file")]
 use super::*;
@@ -250,6 +250,8 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }];
     struct DelegateModel(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
@@ -460,7 +462,7 @@ async fn attach_fixture(
     .unwrap();
     assert_eq!(result["ready"], true);
     // Keep the paired lane alive through the caller's execution assertions.
-    // Dropping its receiver would correctly make RemoteHost disconnected.
+    // Dropping its receiver would correctly make HostProxy disconnected.
     (generation, responder)
 }
 
@@ -782,7 +784,7 @@ async fn route_loss_returns_before_contended_activation_and_never_skips_suspensi
             owner: "owner".into(),
             socket: "socket".into(),
             generation: 1,
-            remote: microcrab_host_remote::RemoteHost::new(descriptor("host")).unwrap(),
+            remote: microcrab_host_proxy::HostProxy::new(descriptor("host")).unwrap(),
             ready: true,
             carrier: super::bindings::ProjectCarrier {
                 mode: super::bindings::ProjectCarrierMode::BrowserRelay,

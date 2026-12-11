@@ -74,12 +74,12 @@ pub(super) fn remap(
     target_id: &str,
     context: &ContextSnapshot,
 ) -> Result<Value, String> {
-    let source = super::super::super::view::canonical_display_messages(
+    let source = super::super::super::view::messages(
         context.items.clone(),
         context.epoch,
         source_id,
     );
-    let target = super::super::super::view::canonical_display_messages(
+    let target = super::super::super::view::messages(
         context.items.clone(),
         context.epoch,
         target_id,

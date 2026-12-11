@@ -1,4 +1,4 @@
-//! Default server has no execution environment. Only explicit embeddings assemble LocalHost.
+//! Default server has no execution environment. Only explicit embeddings assemble NativeHost.
 use microcrab_host_api::{FsApi, Host, HostAPI, NetApi, ProcessApi, ShellApi};
 
 pub(crate) struct NoopHost;

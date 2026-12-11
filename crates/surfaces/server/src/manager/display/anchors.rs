@@ -315,7 +315,7 @@ impl Anchors {
             return Ok(());
         }
         let messages =
-            super::super::view::canonical_display_messages(items.to_vec(), epoch, &self.session_id);
+            super::super::view::messages(items.to_vec(), epoch, &self.session_id);
         for mut message in messages {
             let id = message["id"]
                 .as_str()
@@ -569,6 +569,7 @@ struct AssistantCertificate {
     calls: Arc<[String]>,
     blocks: HashSet<String>,
 }
+type ReasoningBlocksWithMessage = Vec<(microcrab_storage::display::DisplayBlock, Option<String>)>;
 impl Index {
     pub(super) fn new(source: &DisplaySource) -> Self {
         let scope = match source {
@@ -619,7 +620,7 @@ impl Index {
         messages: &[String],
         preview: Option<&str>,
         failed: Option<(&str, u64)>,
-    ) -> Result<(Vec<(microcrab_storage::display::DisplayBlock, Option<String>)>, Value), String> {
+    ) -> Result<(ReasoningBlocksWithMessage, Value), String> {
         if !self.graph.selection_known || self.graph.pending_selection.is_some() {
             return Err("The selected display branch is still being resolved".into());
         }

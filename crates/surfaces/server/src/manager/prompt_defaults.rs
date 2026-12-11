@@ -1,6 +1,6 @@
 //! Server-owned client baseline; Core only owns template engines and assets.
 use crate::config::settings::SettingsOverrides;
-use microcrab_session::context::system::PromptConfig;
+use microcrab_session::context::system::{ExplicitPromptSlots, PromptConfig, PromptProvenance};
 
 pub(super) const DEFAULT_CLIENT_PROMPT: &str = "The frontend client environment renders rich GitHub-Flavored Markdown (GFM), inline SVG graphics, code visualizers (```svg, ```mermaid, ```echarts), and KaTeX math ($...$, $$...$$). Format structured replies with appropriate headings, lists, tables, and visual code blocks. When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.\n\nWhen facing tool capability bottlenecks or when specialized integrations are requested by the user, proactively check available frontend plugins to discover relevant client tools that satisfy the user's requirements.";
 
@@ -36,6 +36,29 @@ pub(super) fn resolve(settings: &SettingsOverrides) -> PromptConfig {
         client_prompt
     );
     config.resolved()
+}
+
+pub(super) fn resolve_with_agent(
+    settings: &SettingsOverrides,
+    agent: Option<&microcrab_session::AgentInfo>,
+) -> Result<(PromptConfig, PromptProvenance), microcrab_session::Error> {
+    let mut base = PromptConfig {
+        client_prompt: DEFAULT_CLIENT_PROMPT.into(),
+        ..Default::default()
+    };
+    if let Some(value) = &settings.system_template {
+        base.system_template = value.clone();
+    }
+    if let Some(value) = &settings.client_prompt {
+        base.client_prompt = value.clone();
+    }
+    let explicit = ExplicitPromptSlots {
+        compact: settings.compact_template.as_deref(),
+        auto_compact: settings.auto_compact_template.as_deref(),
+        rename: settings.rename_template.as_deref(),
+        action_review: settings.action_review_template.as_deref(),
+    };
+    base.resolve_with_agent(explicit, agent)
 }
 
 #[cfg(test)]
@@ -131,5 +154,49 @@ mod tests {
         assert_eq!(retained(record.clone(), Some(&snapshot), Some(&fork)), fork);
         assert_eq!(retained(record.clone(), Some(&legacy), Some(&fork)), fork);
         assert_eq!(retained(record, None, Some(&fork)), fork);
+    }
+
+    #[test]
+    fn resolve_with_agent_applies_precedence_and_tracks_provenance() {
+        use microcrab_session::{AgentMode, AgentPromptOverrides, AgentRole, PromptTemplateSource};
+
+        let agent = microcrab_session::AgentInfo {
+            name: "memory-agent".into(),
+            modes: vec![AgentMode {
+                name: "work".into(),
+                description: String::new(),
+                prompt: String::new(),
+                role: AgentRole::MainAgent,
+                permissions: vec![],
+            }],
+            tools: vec![],
+            variables: Default::default(),
+            prompt_overrides: Some(AgentPromptOverrides {
+                compact: Some("AGENT COMPACT {{ user_input }}".into()),
+                auto_compact: Some("AGENT AUTO".into()),
+                rename: None,
+                action_review: Some("AGENT REVIEW {{ tool }}".into()),
+            }),
+            lifecycle_events: vec![],
+        };
+        let settings = SettingsOverrides {
+            compact_template: Some("SESSION COMPACT {{ user_input }}".into()),
+            auto_compact_template: None,
+            rename_template: None,
+            action_review_template: Some("".into()),
+            ..Default::default()
+        };
+        let (config, prov) = resolve_with_agent(&settings, Some(&agent)).unwrap();
+        assert_eq!(config.compact_template, "SESSION COMPACT {{ user_input }}");
+        assert_eq!(config.auto_compact_template, "AGENT AUTO");
+        assert_eq!(config.rename_template, microcrab_session::context::system::DEFAULT_RENAME);
+        assert_eq!(
+            config.action_review_template,
+            microcrab_session::context::system::DEFAULT_ACTION_REVIEW
+        );
+        assert_eq!(prov.compact, PromptTemplateSource::Session);
+        assert_eq!(prov.auto_compact, PromptTemplateSource::Agent);
+        assert_eq!(prov.rename, PromptTemplateSource::Default);
+        assert_eq!(prov.action_review, PromptTemplateSource::Default);
     }
 }

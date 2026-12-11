@@ -58,6 +58,8 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }];
     // The issuing parent advertises the child's effect so its independent live
     // ceiling asks rather than denying an unknown tool. Factory and parent share
@@ -275,6 +277,8 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }];
     let runtime = Runtime::new(
         vec![ToolRegistration::Builtin(BuiltinTool::Delegate)],

@@ -26,7 +26,6 @@ mod private_file;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 const HTTP2_WINDOW: u32 = 1024 * 1024;
-const MAX_EXECUTES: usize = usize::MAX;
 
 pub(super) struct Link {
     client: HostBridgeClient<tonic::transport::Channel>,
@@ -34,7 +33,7 @@ pub(super) struct Link {
     control: mpsc::Sender<microcrab_host_protocol::pb::HostFrame>,
     origin: String,
     execute_token: MetadataValue<Ascii>,
-    private_files: Option<std::sync::Arc<dyn microcrab_host_remote::PrivateFileReader>>,
+    private_files: Option<std::sync::Arc<dyn microcrab_host_proxy::PrivateFileReader>>,
     pub(super) glob_ignore: bool,
     pub(super) glob_paths: bool,
 }
@@ -42,7 +41,7 @@ pub(super) struct Link {
 impl Link {
     pub(super) fn private_files(
         &self,
-    ) -> Option<std::sync::Arc<dyn microcrab_host_remote::PrivateFileReader>> {
+    ) -> Option<std::sync::Arc<dyn microcrab_host_proxy::PrivateFileReader>> {
         self.private_files.clone()
     }
 }
@@ -55,13 +54,38 @@ fn status_error(action: &str, status: tonic::Status) -> WireError {
     ))
 }
 
+fn endpoint_for(url: &str) -> Result<tonic::transport::Endpoint, WireError> {
+    tonic::transport::Endpoint::from_shared(url.to_owned())
+        .map_err(|error| failure(format!("gRPC host address is invalid: {error}")))
+        .map(|endpoint| {
+            endpoint
+                .connect_timeout(Duration::from_secs(10))
+                .initial_stream_window_size(HTTP2_WINDOW)
+                .initial_connection_window_size(HTTP2_WINDOW)
+        })
+}
+
 pub(super) async fn connect(url: &str) -> Result<Channel, WireError> {
-    let endpoint = tonic::transport::Endpoint::from_shared(url.to_owned())
-        .map_err(|error| failure(format!("gRPC host address is invalid: {error}")))?
-        .connect_timeout(Duration::from_secs(10))
-        .initial_stream_window_size(HTTP2_WINDOW)
-        .initial_connection_window_size(HTTP2_WINDOW);
+    let endpoint = endpoint_for(url)?;
     tokio::time::timeout(Duration::from_secs(10), endpoint.connect())
+        .await
+        .map_err(|_| failure("gRPC host dial exceeded 10 seconds"))?
+        .map_err(|error| failure(format!("gRPC host connection failed: {error}")))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn connect_with_connector<C>(
+    url: &str,
+    connector: C,
+) -> Result<Channel, WireError>
+where
+    C: tower::Service<tonic::transport::Uri> + Send + 'static,
+    C::Response: hyper::rt::Read + hyper::rt::Write + Send + Unpin,
+    C::Future: Send,
+    Box<dyn std::error::Error + Send + Sync>: From<C::Error> + Send,
+{
+    let endpoint = endpoint_for(url)?;
+    tokio::time::timeout(Duration::from_secs(10), endpoint.connect_with_connector(connector))
         .await
         .map_err(|_| failure("gRPC host dial exceeded 10 seconds"))?
         .map_err(|error| failure(format!("gRPC host connection failed: {error}")))
@@ -179,7 +203,7 @@ pub(super) async fn dial(
             channel,
             origin,
             execute_token.clone(),
-        )) as std::sync::Arc<dyn microcrab_host_remote::PrivateFileReader>
+        )) as std::sync::Arc<dyn microcrab_host_proxy::PrivateFileReader>
     });
     Ok((
         Link {
@@ -205,7 +229,7 @@ struct RouteWitness {
     generation: u64,
 }
 impl RouteWitness {
-    async fn remote(&self) -> Option<std::sync::Arc<microcrab_host_remote::RemoteHost>> {
+    async fn remote(&self) -> Option<std::sync::Arc<microcrab_host_proxy::HostProxy>> {
         let manager = self.manager.upgrade()?;
         let routes = manager.routes.lock().await;
         routes
@@ -225,7 +249,7 @@ impl RouteWitness {
 }
 
 /// Only this operation's Response and declared transfer may enter its stream.
-/// RemoteHost owns sequence, digest, receipt and generation validation.
+/// HostProxy owns sequence, digest, receipt and generation validation.
 async fn execute(
     mut client: HostBridgeClient<tonic::transport::Channel>,
     call: tonic::Request<microcrab_host_protocol::pb::HostFrame>,
@@ -362,11 +386,6 @@ pub(super) fn spawn_worker(
                     frame = outgoing.recv() => {
                         let Some(frame) = frame else { return super::carrier_stop("gRPC host outgoing route closed") };
                         if let HostFrame::Request { request_id, operation_id, .. } = &frame {
-                            if tasks.len() >= MAX_EXECUTES {
-                                writer_route.fail(request_id, operation_id,
-                                    "gRPC Host Execute task capacity exhausted before dispatch".into()).await;
-                                continue;
-                            }
                             let proto = match frame_to_proto(&frame) {
                                 Ok(proto) => proto,
                                 Err(error) => {
@@ -483,4 +502,102 @@ pub(super) fn spawn_worker(
             }
         }
     }.instrument(parent).with_current_subscriber())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microcrab_host_protocol::{
+        BindingScope, ErrorCode, HostBridge, HostBridgeServer, InspectAuthentication,
+        InspectRequest, ProjectScope, WireError, pb,
+    };
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status, Streaming};
+
+    struct TestInspectBridge;
+
+    #[tonic::async_trait]
+    impl HostBridge for TestInspectBridge {
+        type ControlStream = tokio_stream::wrappers::ReceiverStream<Result<pb::HostFrame, Status>>;
+        type ExecuteStream = tokio_stream::wrappers::ReceiverStream<Result<pb::HostFrame, Status>>;
+
+        async fn inspect(
+            &self,
+            _request: Request<pb::HostFrame>,
+        ) -> Result<Response<pb::HostFrame>, Status> {
+            let reply = HostFrame::Inspected {
+                request_id: "req-connect-test".into(),
+                result: Err(WireError::new(ErrorCode::PairingDenied, "test-inspect-ok")),
+            };
+            Ok(Response::new(
+                frame_to_proto(&reply).map_err(|e| Status::internal(e.message))?,
+            ))
+        }
+
+        async fn control(
+            &self,
+            _request: Request<Streaming<pb::HostFrame>>,
+        ) -> Result<Response<Self::ControlStream>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn execute(
+            &self,
+            _request: Request<pb::HostFrame>,
+        ) -> Result<Response<Self::ExecuteStream>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_with_connector_supports_custom_transport_and_inspects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(HostBridgeServer::new(TestInspectBridge))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let connector = tower::service_fn(move |_uri: tonic::transport::Uri| async move {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+        });
+
+        let channel = connect_with_connector("http://ssh-tunnel.invalid", connector)
+            .await
+            .unwrap();
+        let reply = inspect(
+            &channel,
+            "http://localhost:8080",
+            &HostFrame::Inspect {
+                request: InspectRequest {
+                    request_id: "req-connect-test".into(),
+                    authentication: InspectAuthentication::Pair {
+                        token: "test-token".into(),
+                    },
+                    scope: BindingScope::Project(ProjectScope {
+                        binding_id: "binding-1".into(),
+                        backend_id: "backend-1".into(),
+                        project_id: "proj".into(),
+                    }),
+                    directory: None,
+                    expected_host_id: None,
+                    expected_workspace_id: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply,
+            HostFrame::Inspected {
+                request_id,
+                result: Err(err),
+            } if request_id == "req-connect-test" && err.message == "test-inspect-ok"
+        ));
+        server.abort();
+    }
 }

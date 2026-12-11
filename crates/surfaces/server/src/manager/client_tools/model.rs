@@ -284,6 +284,7 @@ pub(in crate::manager) fn validate_catalog(definitions: &[ClientToolDefinition])
             || !names.insert(&definition.name)
             || microcrab_session::runtime::BuiltinTool::from_name(&definition.name).is_some()
             || crate::manager::external_speakers::admission::reserved(&definition.name)
+            || crate::manager::teamwork::tools::reserved(&definition.name)
         {
             return Err(invalid("duplicate or reserved client tool name"));
         }

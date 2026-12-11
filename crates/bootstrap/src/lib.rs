@@ -67,6 +67,8 @@ mod tests {
                 .collect(),
             tools: vec![],
             variables: Default::default(),
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         }
     }
 

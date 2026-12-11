@@ -73,6 +73,7 @@ async fn relay_attempt(
                 token: Some("fixture-token".into()),
                 directory: None,
                 only_if_unattached: false,
+                ssh: None,
             },
             outbound,
             inbound,
@@ -354,6 +355,7 @@ async fn grpc_old_peer_unimplemented_inspection_never_receives_control() {
                 token: Some("one-use".into()),
                 directory: None,
                 only_if_unattached: false,
+                ssh: None,
             },
         )
         .await

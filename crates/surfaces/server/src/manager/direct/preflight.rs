@@ -336,18 +336,13 @@ impl Manager {
             ));
         }
         if pin.is_none() {
-            self.validate_unbound_project(
-                &principal.owner,
-                project,
-                Some(&registered),
-            )
-            .await
-            .map_err(|mut error| {
-                let details = error.details.get_or_insert_with(|| Box::new(json!({})));
-                details["phase"] = json!("pre_auth");
-                details["pairing_token_consumed"] = json!(false);
-                error
-            })?;
+            crate::manager::Manager::validate_unbound_project(Some(&registered))
+                .map_err(|mut error| {
+                    let details = error.details.get_or_insert_with(|| Box::new(json!({})));
+                    details["phase"] = json!("pre_auth");
+                    details["pairing_token_consumed"] = json!(false);
+                    error
+                })?;
         }
         Ok(None)
     }

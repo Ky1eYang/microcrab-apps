@@ -607,11 +607,11 @@ class Server(AbstractContextManager):
                 channel.command("project.create", params={"id": "synthetic",
                     "name": "Synthetic integration project", "root": str(self.project)})
         if self.bridge_child is None:
-            executable = "microcrab-local-bridge.exe" if os.name == "nt" else "microcrab-local-bridge"
-            binary = Path(os.environ.get("MICROCRAB_LOCAL_BRIDGE_BIN",
-                str(REPOSITORY / "target" / "debug" / executable))).resolve()
+            executable = "microcrab-host.exe" if os.name == "nt" else "microcrab-host"
+            binary = Path(os.environ.get("MICROCRAB_HOST_BIN") or os.environ.get("MICROCRAB_LOCAL_BRIDGE_BIN") or
+                str(REPOSITORY / "target" / "debug" / executable)).resolve()
             if not binary.is_file():
-                raise AssertionError("native Host bridge binary missing; parent must finish its native gate")
+                raise AssertionError("native Host binary missing; parent must finish its native gate")
             private = self.project / ".microcrab"
             private.mkdir(exist_ok=True)
             ready = private / ("bridge-ready-" + operation_id() + ".json")

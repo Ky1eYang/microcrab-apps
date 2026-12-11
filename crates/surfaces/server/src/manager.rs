@@ -57,6 +57,8 @@ pub(crate) mod settings;
 #[cfg(feature = "storage-sqlite")]
 mod sqlite;
 mod statistics;
+pub(crate) mod teamwork;
+pub(crate) mod user_agents;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -95,10 +97,20 @@ use tokio::{
     task::JoinSet,
 };
 
+#[derive(Clone, Debug, Default)]
+pub(in crate::manager) struct DialogueLiveness {
+    pub(in crate::manager) sse_count: usize,
+    pub(in crate::manager) internal_subscribers: usize,
+    pub(in crate::manager) disconnected_at: Option<std::time::Instant>,
+    pub(in crate::manager) closed: bool,
+}
+
 struct ExternalMessagingState {
     speaker_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     markers: Mutex<HashMap<(String, String), std::sync::Weak<()>>>,
     quarantine: Mutex<std::collections::HashSet<String>>,
+    dialogue_liveness: Mutex<HashMap<(String, String), DialogueLiveness>>,
+    dialogue_grace: std::time::Duration,
 }
 struct AdmissionPermits {
     library: Arc<Semaphore>,
@@ -171,6 +183,9 @@ pub struct Manager {
     self_ref: std::sync::Weak<Manager>,
     client_override: Option<Arc<dyn microcrab_session::Client>>,
     pub(crate) personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary>,
+    pub(crate) teamworks: Arc<dyn microcrab_storage::TeamworkStore>,
+    pub(in crate::manager) teamwork_broker: teamwork::BrokerState,
+    pub(in crate::manager) user_agents: user_agents::UserAgentsState,
     pub(crate) git_skills: git_skills::GitSkillsService,
     permits: AdmissionPermits,
     shutdown: ShutdownState,
@@ -683,6 +698,38 @@ impl Manager {
                     }
                 }
             };
+        let teamworks: Arc<dyn microcrab_storage::TeamworkStore> = match config.storage {
+            Storage::File => {
+                #[cfg(feature = "storage-file")]
+                {
+                    Arc::new(
+                        microcrab_storage::FileTeamworkStore::open(
+                            config.data_dir.join("teamworks"),
+                        )
+                        .await?,
+                    )
+                }
+                #[cfg(not(feature = "storage-file"))]
+                {
+                    return Err(Error::config("File storage support is not compiled"));
+                }
+            }
+            Storage::Sqlite => {
+                #[cfg(feature = "storage-sqlite")]
+                {
+                    Arc::new(
+                        microcrab_storage::SqliteTeamworkStore::open(
+                            config.data_dir.join("storage.sqlite"),
+                        )
+                        .await?,
+                    )
+                }
+                #[cfg(not(feature = "storage-sqlite"))]
+                {
+                    return Err(Error::config("SQLite support is not compiled"));
+                }
+            }
+        };
         config
             .session_defaults
             .validate(&config.limit_ceilings)
@@ -697,7 +744,7 @@ impl Manager {
         // Explicit embeddings report a guest execution failure when no candidate loads.
         // Native discovery runs against the selected Host at admission.
         if embedded
-            && let Err(error) = assembly::component_catalog(&config, host.clone(), None, false)
+            && let Err(error) = assembly::component_catalog(&config, host.clone(), false)
                 .await
                 .and_then(assembly::CatalogOutcome::discovered)
         {
@@ -737,6 +784,8 @@ impl Manager {
                 speaker_gates: Mutex::new(HashMap::new()),
                 markers: Mutex::new(HashMap::new()),
                 quarantine: Mutex::new(std::collections::HashSet::new()),
+                dialogue_liveness: Mutex::new(HashMap::new()),
+                dialogue_grace: std::time::Duration::from_secs(30),
             },
             deployment: Mutex::new(deployment),
             next_route: AtomicU64::new(1),
@@ -755,6 +804,9 @@ impl Manager {
             self_ref: weak.clone(),
             client_override,
             personal_library,
+            teamworks,
+            teamwork_broker: teamwork::BrokerState::default(),
+            user_agents: user_agents::UserAgentsState::default(),
             git_skills: git_skills::GitSkillsService::new(),
             permits: AdmissionPermits {
                 library: Arc::new(Semaphore::new(4)),
@@ -1491,6 +1543,7 @@ impl Manager {
     async fn shutdown_inner(&self) -> Result<(), Error> {
         self.stop_relay();
         self.stop_external_reply_reads();
+        self.teamwork_broker.stop_all();
         let _shutdown = self.shutdown.gate.lock().await;
         if let Some(result) = self
             .shutdown.result
@@ -1583,6 +1636,11 @@ impl Manager {
             failure = Some(error);
         }
         if let Err(error) = self.configuration.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.teamworks.close().await
             && failure.is_none()
         {
             failure = Some(error);

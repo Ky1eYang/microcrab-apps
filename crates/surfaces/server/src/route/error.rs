@@ -122,9 +122,13 @@ impl From<WireError> for Error {
             | "component_mismatch"
             | "binding_mismatch"
             | "project_in_use"
+            | "external_messaging_opt_in_required"
+            | "teamwork_host_in_use"
             | "project_not_provisional"
             | "component_required"
-            | "route_replaced" => StatusCode::CONFLICT,
+            | "route_replaced"
+            | "ssh_host_key_confirmation_required"
+            | "ssh_host_key_mismatch" => StatusCode::CONFLICT,
             "provider_timeout" => StatusCode::GATEWAY_TIMEOUT,
             "provider_status" | "provider" | "protocol" => StatusCode::BAD_GATEWAY,
             "transport"
@@ -133,7 +137,8 @@ impl From<WireError> for Error {
             | "host_verification_failed"
             | "outcome_unknown"
             | "configuration_unavailable"
-            | "storage_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+            | "storage_unavailable"
+            | "ssh_host_binary_missing" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         };
         Self { status, wire }

@@ -45,7 +45,7 @@ fn invalid(code: &'static str) -> ConfigError {
 }
 
 impl RelayConfig {
-    pub(crate) fn validate(&self, _config: &Config) -> Result<(), ConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if !(1..=128).contains(&self.max_concurrent)
             || !(1..=self.max_concurrent).contains(&self.max_concurrent_per_owner)
         {

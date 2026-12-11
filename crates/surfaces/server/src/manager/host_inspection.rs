@@ -9,7 +9,7 @@ use microcrab_host_protocol::{BindingScope, HostDescriptor};
 use microcrab_protocol::application::WireError;
 use serde_json::{Value, json};
 
-/// Apply the Manager's admission gate even if the RemoteHost is already ready.
+/// Apply the Manager's admission gate even if the HostProxy is already ready.
 fn project_host_view(
     project: &str,
     embedded: bool,
@@ -121,7 +121,7 @@ impl Manager {
         let route = routes
             .get(project)
             .filter(|route| !self.embedded && route.owner == principal.owner);
-        // Subscribe before sampling; RemoteHost may change independently of the Manager lock.
+        // Subscribe before sampling; HostProxy may change independently of the Manager lock.
         let receiver = route.map(|route| route.remote.watch_readiness());
         let readiness = route.map(|route| {
             let mut value = route.remote.readiness();

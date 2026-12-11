@@ -26,6 +26,7 @@ fn connect() -> Connect {
         token: Some("one-use-token".into()),
         directory: None,
         only_if_unattached: false,
+        ssh: None,
     }
 }
 fn params(start: &serde_json::Value) -> AttemptParams {

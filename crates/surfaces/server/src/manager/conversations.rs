@@ -7,7 +7,7 @@ use super::{Manager, bindings::Route, safe, unavailable};
 use crate::auth::Principal;
 use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
-use microcrab_host_remote::RemoteHost;
+use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
 use microcrab_storage::execution::{ConversationBinding, ConversationGrant};
 use serde::{Deserialize, Serialize};
@@ -287,7 +287,7 @@ impl Manager {
         }
         let scope =
             BindingScope::conversation(grant.backend_id, grant.binding_id, grant.conversation_id);
-        let candidate = RemoteHost::new(params.descriptor.clone())
+        let candidate = HostProxy::new(params.descriptor.clone())
             .map_err(|_| WireError::new("invalid_host", "Invalid browser Host descriptor"))?;
         candidate
             .set_scope(scope.clone())
@@ -405,7 +405,7 @@ impl Manager {
                     ));
                 }
             }
-            let replace = || -> Result<Arc<RemoteHost>, WireError> {
+            let replace = || -> Result<Arc<HostProxy>, WireError> {
                 // Deferred initialization releases the command lock before Session.start.
                 // Recheck its admission while holding that lock, at the replacement boundary.
                 if params.force_takeover

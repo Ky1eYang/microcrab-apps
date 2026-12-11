@@ -318,6 +318,25 @@ pub(super) async fn execute(
             .copy_session_mounts(owner, source_id, &id)
             .await
             .map_err(super::library::library_wire_error)?;
+        if manager
+            .configuration
+            .get(owner, "session_prompt_provenance", &id)
+            .await
+            .map_err(safe)?
+            .is_none()
+        {
+            manager
+                .configuration
+                .compare_exchange(
+                    owner,
+                    "session_prompt_provenance",
+                    &id,
+                    0,
+                    Some(json!(source.session.prompt_provenance())),
+                )
+                .await
+                .map_err(safe)?;
+        }
         let managed = manager
             .activate(
                 destination,

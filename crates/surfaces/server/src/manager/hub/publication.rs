@@ -339,6 +339,7 @@ impl std::io::Write for JsonBytes {
 /// Reference reducer for the incremental protocol: applies one event to a
 /// materialized view. Returns whether the event changed settled view state.
 /// The browser store implements the same rules; server tests use this one.
+#[cfg(test)]
 pub(crate) fn apply(view: &mut Value, event: &str, data: &Value) -> bool {
     if !view.is_object() {
         *view = json!({});

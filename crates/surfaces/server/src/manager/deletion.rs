@@ -587,6 +587,16 @@ pub(super) async fn delete_project(
 ) -> Result<Value, WireError> {
     let _identity = manager.identity_gate.lock().await;
     manager.editable_project(owner, project_id).await?;
+    let teamworks = manager.teamworks.list(owner).await.map_err(safe)?;
+    if teamworks
+        .iter()
+        .any(|teamwork| teamwork.host_project_id == project_id)
+    {
+        return Err(WireError::new(
+            "teamwork_host_in_use",
+            "Project is bound as the Host of an active Teamwork; delete or rebind the Teamwork first",
+        ));
+    }
     let records = manager.directory.list(owner).await.map_err(safe)?;
     let mut deleted_session_ids = Vec::new();
     for record in records
@@ -617,5 +627,6 @@ pub(super) async fn delete_project(
     manager.project_host_changed(project_id);
     manager.suspend_project(project_id).await;
     manager.retire_project(project_id);
+    manager.cleanup_deleted_project_host(project_id).await;
     Ok(json!({"deleted":true,"project_id":project_id,"deleted_session_ids":deleted_session_ids}))
 }
