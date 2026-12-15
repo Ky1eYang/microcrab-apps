@@ -172,18 +172,12 @@ async fn secondary_attach_keeps_primary_route_and_explicit_idle_takeover_fences_
 async fn takeover_rechecks_initialization_admission_before_replacing_primary() {
     let root = tempfile::tempdir().unwrap();
     let mut configuration = config(root.path());
-    let source = crate::manager::host_shell_fixture::shell_component_source(
-        false,
-        r#"[{"name":"init-race","modes":[{"name":"execute","role":"both","permissions":[]}],"variables":{},"tools":[]}]"#,
-        0,
-    );
+    let catalog = r#"[{"name":"init-race","modes":[{"name":"execute","role":"both","permissions":[]}],"variables":{},"tools":[]}]"#;
+    let source = crate::manager::host_shell_fixture::shell_component_source(false, catalog, 0);
     let component = root.path().join("init-race.wasm");
     std::fs::write(
         &component,
-        crate::manager::typed_agent_fixture::component_with_init(
-            &source,
-            crate::manager::typed_agent_fixture::READY_INIT_BODY,
-        ),
+        crate::manager::typed_agent_fixture::component(&source, catalog),
     )
     .unwrap();
     configuration.agent = Some(crate::config::Agent {
@@ -215,10 +209,8 @@ async fn takeover_rechecks_initialization_admission_before_replacing_primary() {
     )
     .await
     .unwrap();
-    let managed = manager
-        .active(manager.record(&owner.owner, &id).await.unwrap(), false)
-        .await
-        .unwrap();
+    let record = manager.record(&owner.owner, &id).await.unwrap();
+    let managed = crate::manager::agent_init::open_with_test_executor(&manager, &record).await;
     let slot = managed.slot.upgrade().unwrap();
     assert!(!slot.initializing.load(Ordering::Acquire));
     // Block route publication until takeover has passed its early check and owns commands.
@@ -373,10 +365,8 @@ async fn maintained_sandbox_host_takeover_rejects_busy_command_without_detaching
     )
     .await
     .unwrap();
-    let managed = manager
-        .active(manager.record(&owner.owner, &id).await.unwrap(), false)
-        .await
-        .unwrap();
+    let record = manager.record(&owner.owner, &id).await.unwrap();
+    let managed = crate::manager::agent_init::open_with_test_executor(&manager, &record).await;
     let guard = managed.commands.lock().await;
     let (result, _, task) = request(&manager, &owner, &id, "secondary", descriptor, true).await;
     assert_eq!(result.unwrap_err().code, "host_takeover_busy");

@@ -21,10 +21,10 @@ impl microcrab_session::Client for ChildModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         cancel: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let _cleanup = ModelCleanup(&self.cleaned);
         self.entered.add_permits(1);
-        tokio::select! {biased; _=cancel.cancelled()=>Err(microcrab_transport::Error::Cancelled),permit=self.release.acquire()=>{permit.unwrap().forget();Ok(Response{content:"actual child result".into(),tool_calls:vec![],provider_metadata:None,usage:Usage::default()})}}
+        tokio::select! {biased; _=cancel.cancelled()=>Err(microcrab_generate_transport::Error::Cancelled),permit=self.release.acquire()=>{permit.unwrap().forget();Ok(Response{content:"actual child result".into(),tool_calls:vec![],provider_metadata:None,usage:Usage::default()})}}
     }
 }
 async fn fixture() -> (

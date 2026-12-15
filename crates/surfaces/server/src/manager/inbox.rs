@@ -100,7 +100,10 @@ pub(super) async fn settle_failure(manager: &Manager, managed: &Managed) -> Resu
             .unwrap_or_else(|| String::new().into())
     };
     let error = match failure.kind {
-        InboxFailureKind::ProviderStatus { status } => Error::ProviderStatus { status },
+        InboxFailureKind::ProviderStatus { status, detail } => Error::ProviderStatus {
+            status,
+            detail: detail.clone().map(Box::new),
+        },
         InboxFailureKind::Transport => Error::Transport,
         InboxFailureKind::TransportFailure(message) => Error::TransportFailure(message.into()),
         InboxFailureKind::ProviderTimeout => Error::ProviderTimeout,
@@ -113,15 +116,15 @@ pub(super) async fn settle_failure(manager: &Manager, managed: &Managed) -> Resu
             output_limit,
         } => Error::Provider(
             match (output_limit, empty_completion, protocol_reason, failure) {
-                (Some(facts), _, _, _) => microcrab_transport::ProviderError::output_limit(facts),
+                (Some(facts), _, _, _) => microcrab_generate_transport::ProviderError::output_limit(facts),
                 (None, Some(facts), _, _) => {
-                    microcrab_transport::ProviderError::empty_completion(facts)
+                    microcrab_generate_transport::ProviderError::empty_completion(facts)
                 }
-                (None, None, Some(reason), _) => microcrab_transport::ProviderError::protocol(
-                    microcrab_transport::ProtocolError::from(reason),
+                (None, None, Some(reason), _) => microcrab_generate_transport::ProviderError::protocol(
+                    microcrab_generate_transport::ProtocolError::from(reason),
                 ),
                 (None, None, None, Some(failure)) => {
-                    microcrab_transport::ProviderError::failure(failure)
+                    microcrab_generate_transport::ProviderError::failure(failure)
                 }
                 (None, None, None, None) => reason.into(),
             },

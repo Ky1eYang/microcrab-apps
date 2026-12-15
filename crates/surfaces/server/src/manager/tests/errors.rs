@@ -5,7 +5,7 @@ use super::*;
 fn failure_receipts_retain_safe_categories_without_private_provider_details() {
     let private = "private-provider-body-secret";
     let failures = [
-        (Error::ProviderStatus { status: 503 }, "provider_status"),
+        (Error::ProviderStatus { status: 503, detail: None }, "provider_status"),
         (Error::Transport, "transport"),
         (Error::ProviderTimeout, "provider_timeout"),
         (
@@ -42,13 +42,49 @@ fn io_publication_retains_typed_causes_without_private_error_text() {
 }
 
 #[test]
+fn provider_status_projects_sanitized_details_and_status_only_fallback() {
+    use microcrab_generate_transport::ProviderStatusDetail;
+
+    let status_only = safe(Error::ProviderStatus {
+        status: 502,
+        detail: None,
+    });
+    assert_eq!(status_only.code, "provider_status");
+    assert_eq!(status_only.message, "provider HTTP status 502");
+    assert_eq!(*status_only.details.unwrap(), serde_json::json!({ "provider_status": 502 }));
+
+    let detailed = safe(Error::ProviderStatus {
+        status: 429,
+        detail: ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("Quota exceeded with Bearer sk-secret12345678901234567890")).map(Box::new),
+    });
+    assert_eq!(detailed.code, "provider_status");
+    assert_eq!(detailed.message, "provider HTTP status 429");
+    let details = detailed.details.unwrap();
+    assert_eq!(details["provider_status"], 429);
+    assert_eq!(details["provider_code"], "rate_limit_exceeded");
+    assert_eq!(details["provider_type"], "tokens");
+    let reason = details["reason"].as_str().unwrap();
+    assert!(reason.contains("Quota exceeded"));
+    assert!(!reason.contains("sk-secret"));
+
+    let empty_fields = safe(Error::ProviderStatus {
+        status: 502,
+        detail: ProviderStatusDetail::new(Some("   \x1b[31m  "), Some("\n\t"), Some(" \r\n ")).map(Box::new),
+    });
+    assert_eq!(
+        *empty_fields.details.unwrap(),
+        serde_json::json!({ "provider_status": 502 })
+    );
+}
+
+#[test]
 fn authored_protocol_cause_survives_transport_session_and_wire() {
     let transport =
-        microcrab_transport::validate_request_rewrite("private malformed authored body", "{}")
+        microcrab_generate_transport::validate_request_rewrite("private malformed authored body", "{}")
             .unwrap_err();
     assert!(matches!(
         &transport,
-        microcrab_transport::Error::Protocol(_)
+        microcrab_generate_transport::Error::Protocol(_)
     ));
     let session = Error::from(transport);
     assert_eq!(
@@ -68,8 +104,8 @@ fn authored_protocol_cause_survives_transport_session_and_wire() {
 fn nested_provider_protocol_cause_publishes_only_the_safe_reason() {
     let private = "private-call-id provider-body /private/storage";
     let transport =
-        microcrab_transport::Error::Provider(microcrab_transport::ProviderError::protocol(
-            microcrab_transport::ProtocolError::with_private_reason(
+        microcrab_generate_transport::Error::Provider(microcrab_generate_transport::ProviderError::protocol(
+            microcrab_generate_transport::ProtocolError::with_private_reason(
                 "invalid tool arguments JSON",
                 format!("invalid tool arguments JSON for call {private}"),
             ),
@@ -96,14 +132,14 @@ fn nested_provider_protocol_cause_publishes_only_the_safe_reason() {
 
 #[test]
 fn empty_completion_wire_retains_closed_facts_without_fabricating_an_answer() {
-    use microcrab_transport::{EmptyCompletionFacts, EmptyCompletionFinish, ProviderError};
+    use microcrab_generate_transport::{EmptyCompletionFacts, EmptyCompletionFinish, ProviderError};
     for (finish, expected) in [
         (EmptyCompletionFinish::Stop, "stop"),
         (EmptyCompletionFinish::Length, "length"),
         (EmptyCompletionFinish::Unknown, "unknown"),
     ] {
         for reasoning_present in [false, true] {
-            let transport = microcrab_transport::Error::Provider(ProviderError::empty_completion(
+            let transport = microcrab_generate_transport::Error::Provider(ProviderError::empty_completion(
                 EmptyCompletionFacts {
                     reasoning_present,
                     finish,
@@ -149,8 +185,8 @@ fn protocol_logs_publish_known_causes_and_suppress_private_details() {
             "private-storage-worker-panic".into(),
         ));
         safe(Error::Provider(
-            microcrab_transport::ProviderError::protocol(
-                microcrab_transport::ProtocolError::with_private_reason(
+            microcrab_generate_transport::ProviderError::protocol(
+                microcrab_generate_transport::ProtocolError::with_private_reason(
                     "invalid tool arguments JSON",
                     "private-tool-call-id".into(),
                 ),

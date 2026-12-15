@@ -33,6 +33,41 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
+/// A delivery can resume only its existing Project. It has no browser identity
+/// and cannot grant a new pairing or select a different workspace.
+#[derive(Clone, Copy)]
+pub(super) enum Authority<'a> {
+    User(&'a Principal),
+    Delivery(
+        &'a microcrab_storage::execution::ProjectBinding,
+        &'a BindingScope,
+    ),
+}
+
+impl<'a> Authority<'a> {
+    fn owner(self) -> &'a str {
+        match self {
+            Self::User(user) => &user.owner,
+            Self::Delivery(pin, _) => &pin.owner,
+        }
+    }
+
+    pub(super) fn authorize(self, project: &str) -> Result<&'a str, WireError> {
+        match self {
+            Self::User(user) if user.expires_at <= super::now() / 1000 => Err(WireError::new(
+                "unauthenticated",
+                "Authentication expired before Host admission",
+            )),
+            Self::Delivery(pin, scope)
+                if pin.project_id != project || scope.project_id() != Some(project) =>
+            {
+                Err(super::unavailable())
+            }
+            _ => Ok(self.owner()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Hosts {
     entries: Mutex<HashMap<String, Arc<AsyncMutex<Connection>>>>,
@@ -44,7 +79,7 @@ pub(super) struct Hosts {
     )]
     workspace_admission: Mutex<HashMap<(String, String), std::sync::Weak<AsyncMutex<()>>>>,
 }
-#[cfg(feature = "ssh")]
+#[derive(Clone, Serialize, Deserialize)]
 struct SshDaemonMeta {
     remote_binary: String,
     state_dir: String,
@@ -52,7 +87,7 @@ struct SshDaemonMeta {
 }
 
 #[derive(Default)]
-struct Connection {
+pub(super) struct Connection {
     pending_outbound: Option<uuid::Uuid>,
     stop: Option<CancellationToken>,
     worker: Option<tokio::task::JoinHandle<()>>,
@@ -60,8 +95,6 @@ struct Connection {
     relay: Option<RelayIdentity>,
     #[cfg(feature = "ssh")]
     ssh_session: Option<microcrab_host_ssh::SshSession>,
-    #[cfg(feature = "ssh")]
-    ssh_daemon: Option<SshDaemonMeta>,
     // Last authenticated witness survives worker retirement for diagnostics only.
     diagnostics: Option<Correlation>,
 }
@@ -91,6 +124,16 @@ pub(super) struct Credential {
     credential: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<ssh::SshSavedProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<RestartResume>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RestartResume {
+    server: String,
+    bridge_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon: Option<SshDaemonMeta>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,7 +289,7 @@ impl Hosts {
         }
         guards
     }
-    fn entry(&self, project: &str) -> Arc<AsyncMutex<Connection>> {
+    pub(super) fn entry(&self, project: &str) -> Arc<AsyncMutex<Connection>> {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -344,7 +387,6 @@ async fn retire_connection(connection: &mut Connection) {
     }
     #[cfg(feature = "ssh")]
     {
-        connection.ssh_daemon = None;
         if let Some(ssh_session) = connection.ssh_session.take() {
             ssh_session.close().await;
         }
@@ -512,7 +554,7 @@ impl Manager {
     /// when its later authenticated socket reacquires that entry.
     async fn require_unattached_route(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: &Connect,
     ) -> Result<(), WireError> {
         if !params.only_if_unattached {
@@ -530,7 +572,9 @@ impl Manager {
                 .lock()
                 .await
                 .get(&params.project_id)
-                .is_some_and(|route| route.owner == principal.owner && route.remote.is_connected())
+                .is_some_and(|route| {
+                    route.owner == authority.owner() && route.remote.is_connected()
+                })
         {
             return Err(route_observation_changed());
         }
@@ -546,18 +590,104 @@ impl Manager {
             .await?;
         let entry = self.direct_hosts.entry(&params.project_id);
         let mut connection = entry.lock().await;
-        self.connect_direct_host_locked(principal, params, &mut connection, false)
+        self.connect_direct_host_locked(Authority::User(principal), params, &mut connection, false)
             .await
+    }
+    pub(super) async fn resume_delivery_host(
+        &self,
+        record: &microcrab_storage::SessionRecord,
+        project: &str,
+    ) -> Result<(), WireError> {
+        let pin = self
+            .pins
+            .session(&record.id)
+            .await
+            .map_err(super::safe)?
+            .filter(|pin| {
+                pin.session_id == record.id
+                    && pin.project.owner == record.owner
+                    && pin.project.project_id == project
+                    && pin.project.workspace_root == record.project_root
+            })
+            .ok_or_else(super::unavailable)?;
+        self.editable_project(&record.owner, project).await?;
+        let entry = self.direct_hosts.entry(project);
+        let mut connection = entry.lock().await;
+        if self
+            .pins
+            .project(project)
+            .await
+            .map_err(super::safe)?
+            .as_ref()
+            != Some(&pin.project)
+        {
+            return Err(WireError::new(
+                "host_detached",
+                "Connect the original Project Host and workspace",
+            ));
+        }
+        if self
+            .routes
+            .lock()
+            .await
+            .get(project)
+            .is_some_and(|route| route.remote.is_connected())
+            || connection
+                .pending_outbound
+                .is_some_and(|id| self.direct_hosts.outbound.blocks_resume(id))
+        {
+            return self.project_host(&record.owner, project).await.map(|_| ());
+        }
+        let saved = self
+            .load_direct_credential(project)
+            .await?
+            .filter(|saved| saved.owner == record.owner && !saved.credential.is_empty())
+            .ok_or_else(|| {
+                WireError::new(
+                    "host_detached",
+                    "No saved direct connection for the original Project Host",
+                )
+            })?;
+        if saved
+            .restart
+            .as_ref()
+            .is_none_or(|resume| resume.server == self.instance || resume.server.is_empty())
+        {
+            return Err(WireError::new(
+                "host_detached",
+                "Connect the original Host explicitly; no previous Server connection can be resumed",
+            ));
+        }
+        let scope = self.saved_binding_scope(&record.owner, project).await?;
+        let params = Connect {
+            project_id: project.to_owned(),
+            url: saved.url,
+            token: None,
+            directory: saved.directory,
+            only_if_unattached: true,
+            ssh: None,
+        };
+        self.connect_direct_host_locked(
+            Authority::Delivery(&pin.project, &scope),
+            params,
+            &mut connection,
+            false,
+        )
+        .await?;
+        self.project_host(&record.owner, project).await.map(|_| ())
     }
     async fn connect_direct_host_locked(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: Connect,
         connection: &mut Connection,
         force: bool,
     ) -> Result<Value, WireError> {
         let carrier = classify_connect(&params)?;
-        self.require_unattached_route(principal, &params).await?;
+        if matches!(authority, Authority::Delivery(..)) && matches!(carrier, Carrier::Relay(_)) {
+            return Err(WireError::new("host_detached", "The original browser relay must reconnect"));
+        }
+        self.require_unattached_route(authority, &params).await?;
         connection.pending_outbound = None;
         match carrier {
             Carrier::Relay(_) => Err(failure(
@@ -566,12 +696,12 @@ impl Manager {
             Carrier::Grpc(url) => {
                 #[cfg(feature = "grpc")]
                 {
-                    self.connect_grpc_locked(principal, params, url, connection, force)
+                    self.connect_grpc_locked(authority, params, url, connection, force)
                         .await
                 }
                 #[cfg(not(feature = "grpc"))]
                 {
-                    let _ = (principal, params, url, connection, force);
+                    let _ = (authority, params, url, connection, force);
                     Err(failure(
                         "This server build does not include the gRPC host carrier",
                     ))
@@ -581,7 +711,7 @@ impl Manager {
                 #[cfg(feature = "ssh")]
                 {
                     self.connect_ssh_locked(
-                        principal,
+                        authority,
                         params,
                         canonical_url,
                         *ssh_params,
@@ -592,7 +722,14 @@ impl Manager {
                 }
                 #[cfg(not(feature = "ssh"))]
                 {
-                    let _ = (principal, params, canonical_url, ssh_params, connection, force);
+                    let _ = (
+                        authority,
+                        params,
+                        canonical_url,
+                        ssh_params,
+                        connection,
+                        force,
+                    );
                     Err(failure(
                         "This server build does not include the SSH host carrier",
                     ))
@@ -603,21 +740,18 @@ impl Manager {
     #[cfg(feature = "grpc")]
     async fn negotiate_grpc_channel(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: &Connect,
         channel: tonic::transport::Channel,
         origin: &str,
         mut handshake: HostFrame,
         pin: Option<&microcrab_storage::execution::ProjectBinding>,
     ) -> Result<
-        Result<
-            (
-                Vec<tokio::sync::OwnedMutexGuard<()>>,
-                grpc::Link,
-                AcceptedHello,
-            ),
-            Value,
-        >,
+        (
+            Vec<tokio::sync::OwnedMutexGuard<()>>,
+            grpc::Link,
+            AcceptedHello,
+        ),
         WireError,
     > {
         let (request_id, inspect) = preflight::inspect(&handshake)?;
@@ -625,22 +759,33 @@ impl Manager {
         let descriptor = preflight::accept(reply, &request_id, pin, &handshake)?;
         let workspace_guard = self
             .direct_hosts
-            .admit_workspace(&principal.owner, &descriptor)
+            .admit_workspace(authority.owner(), &descriptor)
             .await;
-        if let Some(existing) = self
-            .preflight_candidate(principal, params, &descriptor)
-            .await?
-        {
-            return Ok(Err(existing));
-        }
+        self.preflight_candidate(authority, params, &descriptor)
+            .await?;
         preflight::guard(&mut handshake, &descriptor)?;
         let offer = preflight::native_control_offer(&handshake);
+        // Consume before sending Resume. Only an accepted Hello can re-arm recovery.
+        self.disarm_restart(
+            &params.project_id,
+            authority,
+            Some(&descriptor.bridge_instance_id),
+        )
+        .await?;
         let (link, hello) = grpc::dial(channel, origin, &handshake, offer).await?;
         let mut accepted = accept_hello(hello, pin, &descriptor, &handshake, offer)?;
+        if matches!(authority, Authority::Delivery(..))
+            && accepted.descriptor.bridge_instance_id != descriptor.bridge_instance_id
+        {
+            return Err(WireError::new(
+                "host_detached",
+                "Workspace instance changed during resume; reconnect explicitly",
+            ));
+        }
         accepted.private_files = link.private_files();
         accepted.glob_ignore = link.glob_ignore;
         accepted.glob_paths = link.glob_paths;
-        Ok(Ok((workspace_guard, link, accepted)))
+        Ok((workspace_guard, link, accepted))
     }
     #[cfg(feature = "grpc")]
     #[expect(
@@ -649,7 +794,7 @@ impl Manager {
     )]
     async fn finalize_grpc_connection(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: Connect,
         url: String,
         ssh_profile: Option<ssh::SshSavedProfile>,
@@ -669,11 +814,19 @@ impl Manager {
             .save_direct_credential(
                 &params.project_id,
                 Some(Credential {
-                    owner: principal.owner.clone(),
+                    owner: authority.owner().to_owned(),
                     url,
                     directory: params.directory.clone(),
                     credential: accepted.credential.clone(),
                     ssh: ssh_profile,
+                    restart: Some(RestartResume {
+                        server: self.instance.clone(),
+                        bridge_instance_id: accepted.descriptor.bridge_instance_id.clone(),
+                        #[cfg(feature = "ssh")]
+                        daemon: ssh_daemon,
+                        #[cfg(not(feature = "ssh"))]
+                        daemon: None,
+                    }),
                 }),
             )
             .await
@@ -708,7 +861,6 @@ impl Manager {
         #[cfg(feature = "ssh")]
         {
             connection.ssh_session = ssh_session;
-            connection.ssh_daemon = ssh_daemon;
         }
         let stop = CancellationToken::new();
         let (outbound, outgoing) = mpsc::channel::<HostFrame>(64);
@@ -717,22 +869,14 @@ impl Manager {
             outgoing,
             stop.clone(),
             self.self_ref.clone(),
-            principal.owner.clone(),
+            authority.owner().to_owned(),
             params.project_id.clone(),
             socket_id.clone(),
             generation,
             diagnostics,
         );
         self.publish_carrier(
-            principal,
-            connection,
-            params,
-            accepted,
-            outbound,
-            stop,
-            worker,
-            generation,
-            socket_id,
+            authority, connection, params, accepted, outbound, stop, worker, generation, socket_id,
             mode,
         )
         .await
@@ -740,16 +884,19 @@ impl Manager {
     #[cfg(feature = "grpc")]
     async fn connect_grpc_locked(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: Connect,
         url: String,
         connection: &mut Connection,
         force: bool,
     ) -> Result<Value, WireError> {
-        let saved = self.matching_credential(principal, &params, &url).await?;
+        let saved = self
+            .matching_credential(authority.owner(), &params, &url)
+            .await?;
         if !force
             && params.token.as_ref().is_none_or(|token| token.is_empty())
             && saved.is_some()
+            && let Authority::User(principal) = authority
             && let Some(state) = self
                 .observe_direct_route(principal, &params.project_id)
                 .await?
@@ -759,18 +906,21 @@ impl Manager {
             }
             return Ok(state);
         }
-        let (handshake, pin) = self.handshake(principal, &params, saved.as_ref()).await?;
+        let (handshake, pin) = self.handshake(authority, &params, saved.as_ref()).await?;
         let origin = server_origin(&self.config.auth.redirect_uri)?;
         let channel = grpc::connect(&url).await?;
-        let (workspace_guard, link, accepted) = match self
-            .negotiate_grpc_channel(principal, &params, channel, &origin, handshake, pin.as_ref())
-            .await?
-        {
-            Ok(ready) => ready,
-            Err(existing) => return Ok(existing),
-        };
+        let (workspace_guard, link, accepted) = self
+            .negotiate_grpc_channel(
+                authority,
+                &params,
+                channel,
+                &origin,
+                handshake,
+                pin.as_ref(),
+            )
+            .await?;
         self.finalize_grpc_connection(
-            principal,
+            authority,
             params,
             url,
             None,
@@ -790,7 +940,7 @@ impl Manager {
     #[cfg(feature = "ssh")]
     async fn connect_ssh_locked(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         mut params: Connect,
         canonical_url: String,
         mut ssh_params: ssh::SshConnectParams,
@@ -798,11 +948,18 @@ impl Manager {
         force: bool,
     ) -> Result<Value, WireError> {
         let saved = self
-            .matching_credential(principal, &params, &canonical_url)
+            .matching_credential(authority.owner(), &params, &canonical_url)
             .await?;
+        if matches!(authority, Authority::Delivery(..)) && saved.is_none() {
+            return Err(WireError::new(
+                "host_detached",
+                "Saved SSH connection no longer matches",
+            ));
+        }
         if !force
             && params.token.as_ref().is_none_or(|token| token.is_empty())
             && saved.is_some()
+            && let Authority::User(principal) = authority
             && let Some(state) = self
                 .observe_direct_route(principal, &params.project_id)
                 .await?
@@ -820,32 +977,73 @@ impl Manager {
             ssh::merge_saved_ssh_params(&mut ssh_params, saved_ssh);
         }
         let origin = server_origin(&self.config.auth.redirect_uri)?;
-        let dirs = ssh::runtime_dirs_for_owner(&self.config, &principal.owner);
+        let dirs = ssh::runtime_dirs_for_owner(&self.config, authority.owner());
         let target_cfg = ssh::to_target_config(
             &self.config.data_dir,
-            &principal.owner,
+            authority.owner(),
             &dirs,
             &ssh_params,
             params.directory.as_deref(),
         )?;
-        let bootstrap = microcrab_host_ssh::connect_and_bootstrap(&target_cfg, &dirs, &origin)
-            .await
-            .map_err(ssh::map_ssh_error)?;
-        let ssh_daemon_meta = SshDaemonMeta {
-            remote_binary: bootstrap.remote_binary.clone(),
-            state_dir: bootstrap.state_dir.clone(),
-            is_windows: bootstrap.platform.is_windows(),
-        };
-        let mut ssh_session = Some(bootstrap.session);
-        if let Some(dir) = params.directory.as_deref() {
-            let expanded = microcrab_host_ssh::bootstrap::expand_remote_path(
-                dir,
-                &bootstrap.platform.home_dir,
-            );
-            if expanded != dir {
-                params.directory = Some(expanded);
+        let (session, connector, ssh_daemon_meta, pairing_token) = match authority {
+            Authority::Delivery(..) => {
+                let meta = saved
+                    .as_ref()
+                    .filter(|saved| saved.ssh.is_some())
+                    .and_then(|saved| saved.restart.as_ref()?.daemon.clone())
+                    .ok_or_else(|| {
+                        WireError::new(
+                            "host_detached",
+                            "Reconnect the original SSH daemon explicitly",
+                        )
+                    })?;
+                let session = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    microcrab_host_ssh::connect_session(&target_cfg, &dirs),
+                )
+                .await
+                .map_err(|_| {
+                    WireError::new(
+                        "host_detached",
+                        "SSH connection timed out before daemon verification",
+                    )
+                })?
+                .map_err(ssh::map_ssh_error)?;
+                // The existing proxy command never passes --ensure-daemon. Inspect
+                // through it before sending Resume; a stale endpoint cannot pair.
+                let connector = microcrab_host_ssh::SshExecConnector::new(
+                    session.target_handle().clone(),
+                    meta.remote_binary.clone(),
+                    meta.state_dir.clone(),
+                    meta.is_windows,
+                );
+                (session, connector, meta, None)
             }
-        }
+            Authority::User(_) => {
+                let bootstrap =
+                    microcrab_host_ssh::connect_and_bootstrap(&target_cfg, &dirs, &origin)
+                        .await
+                        .map_err(ssh::map_ssh_error)?;
+                if let Some(dir) = params.directory.as_deref() {
+                    params.directory = Some(microcrab_host_ssh::bootstrap::expand_remote_path(
+                        dir,
+                        &bootstrap.platform.home_dir,
+                    ));
+                }
+                let meta = SshDaemonMeta {
+                    remote_binary: bootstrap.remote_binary,
+                    state_dir: bootstrap.state_dir,
+                    is_windows: bootstrap.platform.is_windows(),
+                };
+                (
+                    bootstrap.session,
+                    bootstrap.connector,
+                    meta,
+                    Some(bootstrap.daemon.pairing_token),
+                )
+            }
+        };
+        let mut ssh_session = Some(session);
 
         let had_user_token = params
             .token
@@ -853,11 +1051,11 @@ impl Manager {
             .is_some_and(|token| !token.is_empty());
         let saved_for_handshake = (!had_user_token).then_some(saved.as_ref()).flatten();
         if !had_user_token && saved_for_handshake.is_none() {
-            params.token = Some(bootstrap.daemon.pairing_token.clone());
+            params.token = pairing_token.clone();
         }
 
         let (initial_handshake, pin) = match self
-            .handshake(principal, &params, saved_for_handshake)
+            .handshake(authority, &params, saved_for_handshake)
             .await
         {
             Ok(pair) => pair,
@@ -870,24 +1068,22 @@ impl Manager {
         };
         let tried_resume = matches!(initial_handshake, HostFrame::Resume { .. });
 
-        let channel = match grpc::connect_with_connector(
-            "http://microcrab-ssh.invalid",
-            bootstrap.connector.clone(),
-        )
-        .await
-        {
-            Ok(ch) => ch,
-            Err(err) => {
-                if let Some(sess) = ssh_session.take() {
-                    sess.close().await;
+        let channel =
+            match grpc::connect_with_connector("http://microcrab-ssh.invalid", connector.clone())
+                .await
+            {
+                Ok(ch) => ch,
+                Err(err) => {
+                    if let Some(sess) = ssh_session.take() {
+                        sess.close().await;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
         let negotiated = match self
             .negotiate_grpc_channel(
-                principal,
+                authority,
                 &params,
                 channel,
                 &origin,
@@ -897,11 +1093,15 @@ impl Manager {
             .await
         {
             Ok(outcome) => Ok(outcome),
-            Err(err) if tried_resume && err.code == "resume_rejected" => {
+            Err(err)
+                if tried_resume
+                    && err.code == "resume_rejected"
+                    && matches!(authority, Authority::User(_)) =>
+            {
                 // Re-pair seamlessly with the daemon's live pairing token if the saved credential expired.
-                params.token = Some(bootstrap.daemon.pairing_token.clone());
+                params.token = pairing_token;
                 let (pair_handshake, pair_pin) =
-                    match self.handshake(principal, &params, None).await {
+                    match self.handshake(authority, &params, None).await {
                         Ok(pair) => pair,
                         Err(e) => {
                             if let Some(sess) = ssh_session.take() {
@@ -910,22 +1110,20 @@ impl Manager {
                             return Err(e);
                         }
                     };
-                let retry_channel = match grpc::connect_with_connector(
-                    "http://microcrab-ssh.invalid",
-                    bootstrap.connector.clone(),
-                )
-                .await
-                {
-                    Ok(ch) => ch,
-                    Err(e) => {
-                        if let Some(sess) = ssh_session.take() {
-                            sess.close().await;
+                let retry_channel =
+                    match grpc::connect_with_connector("http://microcrab-ssh.invalid", connector)
+                        .await
+                    {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            if let Some(sess) = ssh_session.take() {
+                                sess.close().await;
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
-                    }
-                };
+                    };
                 self.negotiate_grpc_channel(
-                    principal,
+                    authority,
                     &params,
                     retry_channel,
                     &origin,
@@ -938,13 +1136,7 @@ impl Manager {
         };
 
         let (workspace_guard, link, accepted) = match negotiated {
-            Ok(Ok(ready)) => ready,
-            Ok(Err(existing)) => {
-                if let Some(sess) = ssh_session.take() {
-                    sess.close().await;
-                }
-                return Ok(existing);
-            }
+            Ok(ready) => ready,
             Err(err) => {
                 if let Some(sess) = ssh_session.take() {
                     sess.close().await;
@@ -954,7 +1146,7 @@ impl Manager {
         };
 
         self.finalize_grpc_connection(
-            principal,
+            authority,
             params,
             canonical_url,
             Some(ssh_params.to_saved_profile()),
@@ -999,10 +1191,13 @@ impl Manager {
             .await?;
         let entry = self.direct_hosts.entry(&params.project_id);
         let mut connection = entry.lock().await;
-        self.require_unattached_route(principal, &params).await?;
+        let authority = Authority::User(principal);
+        self.require_unattached_route(authority, &params).await?;
         connection.pending_outbound = None;
-        let saved = self.matching_credential(principal, &params, &url).await?;
-        let (mut handshake, pin) = self.handshake(principal, &params, saved.as_ref()).await?;
+        let saved = self
+            .matching_credential(&principal.owner, &params, &url)
+            .await?;
+        let (mut handshake, pin) = self.handshake(authority, &params, saved.as_ref()).await?;
         let (request_id, inspect) = preflight::inspect(&handshake)?;
         let (reply, _) = preflight::relay_exchange(
             &outbound_bytes,
@@ -1016,14 +1211,12 @@ impl Manager {
             .direct_hosts
             .admit_workspace(&principal.owner, &descriptor)
             .await;
-        if let Some(existing) = self
-            .preflight_candidate(principal, &params, &descriptor)
-            .await?
-        {
-            return Ok(existing);
-        }
+        self.preflight_candidate(authority, &params, &descriptor)
+            .await?;
         preflight::guard(&mut handshake, &descriptor)?;
         let offer = preflight::native_control_offer(&handshake);
+        self.disarm_restart(&params.project_id, authority, None)
+            .await?;
         let hello =
             preflight::relay_exchange(&outbound_bytes, &mut inbound_bytes, &handshake, offer)
                 .await?;
@@ -1036,6 +1229,7 @@ impl Manager {
                 directory: params.directory.clone(),
                 credential: accepted.credential.clone(),
                 ssh: None,
+                restart: None,
             }),
         )
         .await?;
@@ -1077,7 +1271,7 @@ impl Manager {
         });
         let mut published = self
             .publish_carrier(
-                principal,
+                authority,
                 &mut connection,
                 params,
                 accepted,
@@ -1089,12 +1283,10 @@ impl Manager {
                 ProjectCarrierMode::BrowserRelay,
             )
             .await?;
-        if published["status"] != "existing_project" {
-            published["relay_release"] = json!(RelayRelease {
-                relay_id,
-                relay_generation: generation.to_string(),
-            });
-        }
+        published["relay_release"] = json!(RelayRelease {
+            relay_id,
+            relay_generation: generation.to_string(),
+        });
         intake.disarm();
         Ok(published)
     }
@@ -1129,14 +1321,14 @@ impl Manager {
     }
     pub(super) async fn matching_credential(
         &self,
-        principal: &Principal,
+        owner: &str,
         params: &Connect,
         url: &str,
     ) -> Result<Option<Credential>, WireError> {
         let Some(saved) = self.load_direct_credential(&params.project_id).await? else {
             return Ok(None);
         };
-        if saved.owner != principal.owner || saved.url != url {
+        if saved.owner != owner || saved.url != url {
             return Ok(None);
         }
         if saved.directory == params.directory {
@@ -1152,8 +1344,7 @@ impl Manager {
             .await
             .map_err(super::safe)?;
         if pin.as_ref().is_some_and(|pin| {
-            pin.owner == principal.owner
-                && params.directory.as_deref() == Some(pin.workspace_root.as_str())
+            pin.owner == owner && params.directory.as_deref() == Some(pin.workspace_root.as_str())
         }) {
             Ok(Some(saved))
         } else {
@@ -1162,7 +1353,7 @@ impl Manager {
     }
     async fn handshake(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: &Connect,
         saved: Option<&Credential>,
     ) -> Result<
@@ -1172,15 +1363,25 @@ impl Manager {
         ),
         WireError,
     > {
-        let scope = self
-            .binding_scope(&principal.owner, &params.project_id)
-            .await?;
+        let owner = authority.authorize(&params.project_id)?;
+        let scope = match authority {
+            Authority::User(_) => self.binding_scope(owner, &params.project_id).await?,
+            Authority::Delivery(_, scope) => scope.clone(),
+        };
         let pin = self
             .pins
             .project(&params.project_id)
             .await
             .map_err(super::safe)?;
         let expected_host_id = pin.as_ref().map(|pin| pin.host_id.clone());
+        if let Authority::Delivery(expected, _) = authority
+            && (pin.as_ref() != Some(expected) || saved.is_none() || params.token.is_some())
+        {
+            return Err(WireError::new(
+                "host_detached",
+                "Original Host binding cannot be resumed",
+            ));
+        }
         let expected_workspace_id = pin.as_ref().map(|pin| pin.workspace_id.clone());
         let token = params.token.clone().filter(|token| !token.is_empty());
         let frame = if let Some(token) = token {
@@ -1196,6 +1397,22 @@ impl Manager {
         } else if let Some(saved) = saved {
             HostFrame::Resume {
                 credential: saved.credential.clone(),
+                expected_idle_instance: match authority {
+                    Authority::Delivery(..) => Some(
+                        saved
+                            .restart
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WireError::new(
+                                    "host_detached",
+                                    "Missing previous workspace instance",
+                                )
+                            })?
+                            .bridge_instance_id
+                            .clone(),
+                    ),
+                    Authority::User(_) => None,
+                },
                 scope,
                 directory: params.directory.clone(),
                 expected_host_id,
@@ -1222,7 +1439,7 @@ impl Manager {
     )]
     async fn publish_carrier(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         connection: &mut Connection,
         params: Connect,
         accepted: AcceptedHello,
@@ -1247,7 +1464,7 @@ impl Manager {
         connection.detach = Some((outbound.clone(), accepted.lease_generation.clone()));
         let result = self
             .attach_native_project(
-                principal,
+                authority,
                 &socket_id,
                 bindings::Attach {
                     project_id: params.project_id,
@@ -1267,7 +1484,7 @@ impl Manager {
             )
             .await;
         match result {
-            Ok(mut result) if result["status"] != "existing_project" => {
+            Ok(mut result) => {
                 result["descriptor"] = json!(accepted.descriptor);
                 result["transport"] = json!(mode.transport());
                 Ok(result)
@@ -1332,7 +1549,12 @@ impl Manager {
                 ));
             }
         }
-        connection.pending_outbound = None;
+        let disarmed = if params.relay_release.is_none() {
+            connection.pending_outbound = None;
+            self.disarm_restart(&params.project_id, Authority::User(principal), None).await
+        } else {
+            Ok(None)
+        };
         let had_connection = connection.stop.is_some() || connection.worker.is_some();
         let mut detach_sent = false;
         if params.revoke {
@@ -1353,17 +1575,7 @@ impl Manager {
                 connection.worker.take();
             }
         }
-        connection.detach = None;
-        if let Some(stop) = connection.stop.take() {
-            stop.cancel();
-        }
-        if let Some(worker) = connection.worker.take() {
-            let _ = worker.await;
-        }
-        #[cfg(feature = "ssh")]
-        if let Some(ssh_session) = connection.ssh_session.take() {
-            ssh_session.close().await;
-        }
+        retire_connection(&mut connection).await;
         tracing::info!(event = "host.disconnect", project_id = %params.project_id,
             revoke = params.revoke, had_connection, detach_sent,
             old_lease_generation = connection.diagnostics.as_ref().map(Correlation::lease),
@@ -1371,6 +1583,8 @@ impl Manager {
         if params.revoke {
             self.save_direct_credential(&params.project_id, None)
                 .await?;
+        } else {
+            disarmed?;
         }
         Ok(
             json!({"project_id":params.project_id,"connected":false,"ready":false,"disconnected":true,"detach_requested":detach_sent}),
@@ -1400,7 +1614,7 @@ impl Manager {
             )),
             Carrier::Grpc(_) => {
                 self.connect_direct_host_locked(
-                    principal,
+                    Authority::User(principal),
                     Connect {
                         project_id: project,
                         url,
@@ -1421,7 +1635,7 @@ impl Manager {
                     .map(ssh::SshSavedProfile::to_connect_params)
                     .unwrap_or_else(|| *fallback_ssh);
                 self.connect_direct_host_locked(
-                    principal,
+                    Authority::User(principal),
                     Connect {
                         project_id: project,
                         url,
@@ -1437,35 +1651,10 @@ impl Manager {
             }
         }
     }
-    pub(super) async fn cleanup_deleted_project_host(&self, project_id: &str) {
-        let entry = self.direct_hosts.entry(project_id);
-        let mut connection = entry.lock().await;
-        #[cfg(feature = "ssh")]
-        if let (Some(sess), Some(meta)) = (
-            connection.ssh_session.as_ref(),
-            connection.ssh_daemon.as_ref(),
-        ) && let Err(err) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            microcrab_host_ssh::stop_remote_daemon(
-                sess,
-                &meta.remote_binary,
-                &meta.state_dir,
-                meta.is_windows,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| Err(microcrab_host_ssh::SshError::Transport("timeout".into())))
-        {
-            tracing::warn!(
-                project_id,
-                error = %err,
-                "Failed stopping remote SSH host daemon during project deletion; state dir preserved"
-            );
-        }
-        retire_connection(&mut connection).await;
-        if let Err(err) = self.save_direct_credential(project_id, None).await {
-            tracing::warn!(project_id, code = %err.code, "Failed clearing deleted project credential");
-        }
+    pub(super) async fn cleanup_deleted_project_host(&self, connection: &mut Connection) {
+        // The daemon can serve other workspaces. Only this carrier belongs to the Project.
+        connection.pending_outbound = None;
+        retire_connection(connection).await;
     }
 
     pub(super) async fn stop_direct_hosts(&self) {
@@ -1480,19 +1669,7 @@ impl Manager {
             .collect();
         for entry in entries {
             let mut connection = entry.lock().await;
-            if let Some(stop) = connection.stop.take() {
-                stop.cancel();
-            }
-            if let Some(worker) = connection.worker.take() {
-                let _ = worker.await;
-            }
-            #[cfg(feature = "ssh")]
-            {
-                connection.ssh_daemon = None;
-                if let Some(ssh_session) = connection.ssh_session.take() {
-                    ssh_session.close().await;
-                }
-            }
+            retire_connection(&mut connection).await;
         }
     }
 }

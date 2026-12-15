@@ -14,7 +14,7 @@ mod deletion;
 mod errors;
 mod execution_history;
 mod external_speakers;
-mod fork;
+pub(super) mod fork;
 mod history;
 mod images;
 mod inbox;
@@ -43,7 +43,7 @@ mod variables;
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage, application::Command};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -60,10 +60,10 @@ impl microcrab_session::Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
-        let permit = tokio::select! {_ = token.cancelled()=>return Err(microcrab_transport::Error::Cancelled),permit=self.release.acquire()=>permit.map_err(|_|microcrab_transport::Error::Cancelled)?};
+        let permit = tokio::select! {_ = token.cancelled()=>return Err(microcrab_generate_transport::Error::Cancelled),permit=self.release.acquire()=>permit.map_err(|_|microcrab_generate_transport::Error::Cancelled)?};
         permit.forget();
         Ok(Response {
             provider_metadata: None,
@@ -87,16 +87,16 @@ impl microcrab_session::Client for ConcurrentModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         let permit = tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
-            permit = self.release[call].acquire() => permit.map_err(|_| microcrab_transport::Error::Cancelled)?,
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
+            permit = self.release[call].acquire() => permit.map_err(|_| microcrab_generate_transport::Error::Cancelled)?,
         };
         permit.forget();
         if call == 0 && self.fail_rename {
-            return Err(microcrab_transport::Error::ProviderStatus { status: 500 });
+            return Err(microcrab_generate_transport::Error::provider_status(500));
         }
         Ok(Response {
             provider_metadata: None,
@@ -156,6 +156,20 @@ async fn create_operation_lookup_observes_accepted_during_owned_activation() {
         json!({"operation_id":operation}),
     );
     let owner = Principal::for_test("owner");
+    let rejected = uuid::Uuid::new_v4().to_string();
+    let invalid_project = command(
+        commands::SESSION_CREATE,
+        None,
+        json!({"project_id":"missing","operation_id":rejected}),
+    );
+    let refusal = manager.command(&owner, &invalid_project).await.unwrap_err();
+    assert_eq!(refusal.code, "not_found");
+    let absent = command(
+        commands::SESSION_CREATE_OPERATION,
+        None,
+        json!({"operation_id":rejected}),
+    );
+    assert_eq!(manager.command(&owner, &absent).await.unwrap_err().code, "operation_not_found");
     let creating = {
         let manager = manager.clone();
         let owner = owner.clone();
@@ -176,9 +190,19 @@ async fn create_operation_lookup_observes_accepted_during_owned_activation() {
     })
     .await
     .expect("creation must publish its receipt before activation");
+    // Losing the response waiter must not cancel the Manager-owned activation.
+    creating.abort();
+    assert!(creating.await.unwrap_err().is_cancelled());
     drop(activation_gate);
-    creating.await.unwrap().unwrap();
-    let completed = manager.command(&owner, &lookup).await.unwrap();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let receipt = manager.command(&owner, &lookup).await.unwrap();
+            if receipt["status"] != "accepted" {
+                break receipt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("detached creation must publish its terminal receipt");
     assert_eq!(completed["status"], "completed");
     let mut record: OperationRecord = serde_json::from_value(completed).unwrap();
     record.revision = 0;

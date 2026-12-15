@@ -862,3 +862,152 @@ async fn owner_state_reads_all_original_values_with_metadata_separate_from_model
     }
     manager.close().await.unwrap();
 }
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
+    let blocking_model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _root) = manager(blocking_model.clone(), "file").await;
+    let owner = Principal::for_test("owner");
+
+    // Accepts 0, 1, 3 and rejects > hard ceiling (64).
+    let zero = super::super::settings::command(
+        &manager,
+        "owner",
+        &command(
+            "settings.set",
+            None,
+            json!({
+                "expected_revision": 0,
+                "overrides": { "limits": { "max_consecutive_agent_wakes": 0 } }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(zero["effective"]["limits"]["max_consecutive_agent_wakes"], 0);
+
+    let err = super::super::settings::command(
+        &manager,
+        "owner",
+        &command(
+            "settings.set",
+            None,
+            json!({
+                "expected_revision": 1,
+                "overrides": { "limits": { "max_consecutive_agent_wakes": 65 } }
+            }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_params");
+
+    let proj = super::super::settings::command(
+        &manager,
+        "owner",
+        &command(
+            "project.settings.set",
+            None,
+            json!({
+                "project_id": "project",
+                "expected_revision": 0,
+                "overrides": { "limits": { "max_consecutive_agent_wakes": 1 } }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(proj["effective"]["limits"]["max_consecutive_agent_wakes"], 1);
+
+    let created = manager
+        .command(
+            &owner,
+            &command(
+                "session.create",
+                None,
+                json!({
+                    "project_id": "project",
+                    "operation_id": uuid::Uuid::new_v4().to_string()
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let managed = manager
+        .active(manager.record("owner", id).await.unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(managed.session.state().limits.max_consecutive_agent_wakes, 1);
+
+    // Live session.settings.set propagates immediately via apply_limits.
+    let session_saved = super::super::settings::command(
+        &manager,
+        "owner",
+        &command(
+            "session.settings.set",
+            Some(id),
+            json!({
+                "expected_revision": 0,
+                "overrides": { "limits": { "max_consecutive_agent_wakes": 0 } }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        session_saved["effective"]["limits"]["max_consecutive_agent_wakes"],
+        0
+    );
+    assert_eq!(managed.session.state().limits.max_consecutive_agent_wakes, 0);
+
+    // Server-managed turn cancellation preserves interrupted/cancelled outcome cleanly.
+    let op_id = uuid::Uuid::new_v4().to_string();
+    let admitted = commands::submit(
+        &manager,
+        managed.clone(),
+        &command(
+            "turn.submit",
+            Some(id),
+            json!({
+                "operation_id": op_id,
+                "input": microcrab_session::SessionInput::text("wake settings cancel check")
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted["status"], "accepted");
+    tokio::time::timeout(std::time::Duration::from_secs(3), blocking_model.entered.notified())
+        .await
+        .unwrap();
+    manager
+        .command(&owner, &command("session.interrupt", Some(id), json!({})))
+        .await
+        .unwrap();
+    if let Some(worker) = managed.worker.lock().await.take() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let stored = manager
+        .directory
+        .get_operation("owner", &op_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "cancelled");
+    assert_eq!(managed.session.state().consecutive_agent_wakes, 0);
+    assert_eq!(
+        crate::config::settings::encoded_limits(&microcrab_session::Limits::default()).unwrap()
+            ["max_consecutive_agent_wakes"],
+        3
+    );
+    manager.close().await.unwrap();
+}

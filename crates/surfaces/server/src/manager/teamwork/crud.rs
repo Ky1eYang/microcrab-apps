@@ -3,7 +3,6 @@ use super::{
     super::{Manager, commands, now, safe, unavailable},
     check_member_shape, generate_teamwork_id, speaker_identity_for, validate_opt_in_list,
 };
-use microcrab_agent_types::AgentRole;
 use microcrab_protocol::application::{Command, VERSION, WireError};
 use microcrab_storage::{TeamworkMember, TeamworkRecord, teamwork::TEAMWORK_RECORD_VERSION};
 use serde::{Deserialize, Serialize};
@@ -69,6 +68,8 @@ pub(crate) struct OpenDialogueSummary {
     pub(crate) dialogue_id: String,
     pub(crate) admitted_turn: Option<u64>,
     pub(crate) chunks_received: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) forwarding_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,95 +175,81 @@ async fn refresh_live_coordinator_state(manager: &Manager, owner: &str, session_
     }
 }
 
+fn static_member_mode<'a>(
+    components: &'a [super::super::assembly::MainComponent],
+    digest: Option<&str>,
+    name: &str,
+    mode: &str,
+) -> Option<&'a str> {
+    let mut matches = components
+        .iter()
+        .filter(|component| digest.is_none_or(|pin| component.digest == pin))
+        .filter_map(|component| component.main_agent(name));
+    let agent = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    agent.modes.iter().find(|entry| entry.name == mode && entry.role.allows_main())
+        .map(|entry| entry.description.as_str())
+}
+
 async fn resolve_member_agent_descriptions(
     manager: &Manager,
     owner: &str,
-    members: &[TeamworkMember],
     sessions: &[Option<microcrab_storage::SessionRecord>],
 ) -> Vec<(String, String)> {
-    let mut catalogs_by_project: BTreeMap<
-        String,
-        Vec<super::super::assembly::ComponentCatalog>,
-    > = BTreeMap::new();
-    for (member, session) in members.iter().zip(sessions.iter()) {
-        if session.as_ref().and_then(|s| s.agent.as_ref()).is_none() {
+    let mut descriptions = vec![Default::default(); sessions.len()];
+    let mut missing = Vec::new();
+    let root = manager.config.data_dir.join("sessions");
+    for (index, session) in sessions.iter().enumerate() {
+        let Some(record) = session else { continue };
+        let Some(name) = record.agent.as_deref() else { continue };
+        let Ok(point) = manager.child_checkpoint(&root.join(&record.id), &record.id).await else {
+            tracing::warn!("Cannot inspect Teamwork member checkpoint for display");
+            continue;
+        };
+        let recover = point.as_ref().map(|point| &point.checkpoint.recover);
+        let history = recover.and_then(|recover| recover.agent.as_ref());
+        if history.is_some_and(|agent| agent.name() != Some(name)) {
             continue;
         }
-        if catalogs_by_project.contains_key(&member.project_id) {
+        let description = history.and_then(|agent| agent.description()).unwrap_or_default();
+        descriptions[index] = (description.to_owned(), String::new());
+        let Some(mode) = record.mode.as_deref() else { continue };
+        if let Some(text) = history.and_then(|agent| agent.mode_description(mode)) {
+            descriptions[index].1 = text.to_owned();
             continue;
         }
-        let host = match manager.project_host(owner, &member.project_id).await {
-            Ok(host) => host,
-            Err(_) => std::sync::Arc::new(super::super::user_agents::ReadOnlyProbeHost),
+        // A failed pin lookup is not evidence of an unpinned Session.
+        let Ok(pin) = manager.pins.session(&record.id).await else {
+            tracing::warn!("Cannot inspect Teamwork member pin for display");
+            continue;
         };
-        let loaded = super::super::assembly::component_catalog_for_owner(
-            manager, owner, host, false,
-        )
-        .await
-        .map(|outcome| outcome.components)
-        .unwrap_or_default();
-        catalogs_by_project.insert(member.project_id.clone(), loaded);
+        let recorded = recover.and_then(|recover| recover.state.agent_component());
+        let pinned = pin.and_then(|pin| pin.component_digest);
+        if let (Some(a), Some(b)) = (recorded, pinned.as_deref()) && a != b {
+            continue;
+        }
+        missing.push((index, recorded.map(str::to_owned).or(pinned), name, mode));
     }
-
-    let mut resolved = Vec::with_capacity(members.len());
-    for (member, session) in members.iter().zip(sessions.iter()) {
-        let Some(rec) = session.as_ref() else {
-            resolved.push((String::new(), String::new()));
-            continue;
+    if !missing.is_empty() {
+        let sources = manager.resolve_owner_agent_sources(owner, false).await;
+        let Ok((components, unavailable)) = tokio::task::spawn_blocking(move || {
+            super::super::assembly::main_components(sources)
+        }).await else {
+            tracing::warn!("Teamwork member catalog worker failed");
+            return descriptions;
         };
-        let Some(agent_name) = rec.agent.as_deref() else {
-            resolved.push((String::new(), String::new()));
-            continue;
-        };
-        let catalogs = catalogs_by_project
-            .get(&member.project_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let pinned_digest = manager
-            .pins
-            .session(&rec.id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|pin| pin.component_digest);
-        let matched = pinned_digest
-            .as_deref()
-            .and_then(|digest| {
-                catalogs
-                    .iter()
-                    .find(|comp| comp.digest == digest)
-                    .and_then(|comp| comp.agents.iter().find(|agent| agent.name == agent_name))
-            })
-            .or_else(|| {
-                catalogs
-                    .iter()
-                    .flat_map(|comp| comp.agents.iter())
-                    .find(|agent| agent.name == agent_name)
-            });
-        let Some(agent_info) = matched else {
-            resolved.push((String::new(), String::new()));
-            continue;
-        };
-        let agent_description = agent_info
-            .variables
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let mode_description = rec
-            .mode
-            .as_deref()
-            .and_then(|mode_name| {
-                agent_info
-                    .modes
-                    .iter()
-                    .find(|mode| mode.name == mode_name)
-                    .map(|mode| mode.description.clone())
-            })
-            .unwrap_or_default();
-        resolved.push((agent_description, mode_description));
+        for (index, digest, name, mode) in missing {
+            if digest.is_none() && unavailable != 0 {
+                continue;
+            }
+            if let Some(text) = static_member_mode(&components, digest.as_deref(), name, mode) {
+                descriptions[index].1 = text.to_owned();
+            }
+        }
     }
-    resolved
+    descriptions
 }
 
 pub(crate) async fn project_teamwork_view(
@@ -324,7 +311,7 @@ async fn project_teamwork_view_inner(
         sessions.push(session);
     }
     let descriptions =
-        resolve_member_agent_descriptions(manager, owner, &record.members, &sessions).await;
+        resolve_member_agent_descriptions(manager, owner, &sessions).await;
 
     let mut members = Vec::with_capacity(record.members.len());
     for ((member, session), (agent_description, mode_description)) in record
@@ -358,6 +345,7 @@ async fn project_teamwork_view_inner(
                 dialogue_id: entry.dialogue_id.clone(),
                 admitted_turn: entry.admitted_turn,
                 chunks_received: entry.chunks_received,
+                forwarding_error: entry.forwarding_error.clone(),
             })
             .collect();
         members.push(TeamworkMemberView {
@@ -430,42 +418,66 @@ async fn resolve_default_coordinator_agent(
     if let Some(component) = requested_component {
         return Ok((requested_agent, Some(component)));
     }
-    let host = manager.project_host(owner, host_project_id).await?;
-    let Ok(outcome) =
-        super::super::assembly::component_catalog_for_owner(manager, owner, host, false)
-            .await
-    else {
-        return Ok((requested_agent, None));
+    manager.project_host(owner, host_project_id).await?;
+    let sources = manager.resolve_owner_agent_sources(owner, false).await;
+    tokio::task::spawn_blocking(move || coordinator_candidate(sources, requested_agent))
+        .await
+        .map_err(|_| WireError::new("operation_failed", "Coordinator catalog worker failed"))
+}
+
+fn coordinator_candidate(
+    sources: Vec<crate::config::Agent>,
+    requested: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let (components, _) = super::super::assembly::main_components(sources);
+    let name = requested.as_deref().unwrap_or("orchestrator");
+    let mut matches = components.iter().filter(|component| component.main_agent(name).is_some());
+    if let (Some(component), None) = (matches.next(), matches.next()) {
+        return (Some(name.to_owned()), Some(component.digest.clone()));
+    }
+    if requested.is_none() && let [only] = components.as_slice() {
+        return (None, Some(only.digest.clone()));
+    }
+    (requested, None)
+}
+
+#[test]
+fn coordinator_selection_reads_static_main_modes_without_executing_candidates() {
+    use microcrab_agent_types::catalog::StaticCatalog;
+    let dir = tempfile::tempdir().unwrap();
+    let candidate = |file: &str, name: &str, role: &str| {
+        let path = dir.path().join(file);
+        let mut bytes = wat::parse_str("(component)").unwrap();
+        let metadata = json!([{"name":name,"modes":[{
+            "name":"execute", "role":role, "description":file, "prompt":""
+        }]}]);
+        StaticCatalog::from_json(metadata.to_string().as_bytes()).unwrap()
+            .append_to(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let source: crate::config::Agent = serde_json::from_value(json!({"path":path})).unwrap();
+        (source, microcrab_host_protocol::sha256(&bytes))
     };
-    if let Some(agent_name) = requested_agent {
-        let mut matches = outcome
-            .components
-            .iter()
-            .filter(|comp| comp.agents.iter().any(|agent| agent.name == agent_name));
-        let first = matches.next();
-        let second = matches.next();
-        let resolved_component = match (first, second) {
-            (Some(comp), None) => Some(comp.digest.clone()),
-            _ => None,
-        };
-        return Ok((Some(agent_name), resolved_component));
-    }
-    let mut orchestrators = outcome.components.iter().filter(|comp| {
-        comp.agents.iter().any(|agent| {
-            agent.name == "orchestrator"
-                && agent
-                    .modes
-                    .iter()
-                    .any(|m| matches!(m.role, AgentRole::MainAgent | AgentRole::Both))
-        })
-    });
-    if let (Some(comp), None) = (orchestrators.next(), orchestrators.next()) {
-        return Ok((Some("orchestrator".to_owned()), Some(comp.digest.clone())));
-    }
-    if outcome.components.len() == 1 {
-        return Ok((None, Some(outcome.components[0].digest.clone())));
-    }
-    Ok((None, None))
+    let (child, _) = candidate("child.wasm", "orchestrator", "sub_agent");
+    let (main, digest) = candidate("main.wasm", "orchestrator", "main_agent");
+    let (other, other_digest) = candidate("other.wasm", "other", "both");
+    let (duplicate, _) = candidate("second.wasm", "orchestrator", "both");
+    let sources = vec![child.clone(), main.clone(), other.clone()];
+    let (catalog, _) = super::super::assembly::main_components(sources.clone());
+    let lookup = |pin: Option<&str>| static_member_mode(&catalog, pin, "orchestrator", "execute");
+    assert_eq!(lookup(None), Some("main.wasm"));
+    assert_eq!(lookup(Some(&digest)), Some("main.wasm"));
+    assert_eq!(lookup(Some(&other_digest)), None);
+    assert_eq!(lookup(Some(&"0".repeat(64))), None);
+    let (ambiguous, _) = super::super::assembly::main_components(vec![main.clone(), duplicate.clone()]);
+    assert_eq!(static_member_mode(&ambiguous, None, "orchestrator", "execute"), None);
+    assert_eq!(static_member_mode(&ambiguous, Some(&digest), "orchestrator", "execute"), Some("main.wasm"));
+    assert_eq!(coordinator_candidate(sources.clone(), None),
+        (Some("orchestrator".into()), Some(digest)));
+    assert_eq!(coordinator_candidate(sources, Some("other".into())),
+        (Some("other".into()), Some(other_digest.clone())));
+    assert_eq!(coordinator_candidate(vec![child, other], None), (None, Some(other_digest)));
+    assert_eq!(coordinator_candidate(vec![main, duplicate], Some("orchestrator".into())),
+        (Some("orchestrator".into()), None));
 }
 
 pub(crate) async fn create_teamwork(

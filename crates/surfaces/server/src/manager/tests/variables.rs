@@ -226,6 +226,13 @@ async fn client_checked_and_legacy_patches_cannot_override_persisted_agent_owner
     microcrab_session::Journal::close(&journal).await.unwrap();
     let manager = Manager::with_client(configuration, model()).await.unwrap();
     let owner = Principal::for_test("owner");
+    let saved = manager
+        .command(&owner, &command("state.inspection", Some(&id), json!({})))
+        .await
+        .unwrap();
+    assert_eq!(saved["values"]["agent_owned"], 1);
+    assert!(saved["witness"]["checkpoint_id"].is_string());
+    manager.command(&owner, &command("session.open", Some(&id), json!({}))).await.unwrap();
     let inspection = manager
         .command(&owner, &command("state.inspection", Some(&id), json!({})))
         .await

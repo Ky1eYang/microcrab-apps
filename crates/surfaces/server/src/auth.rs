@@ -39,6 +39,7 @@ pub struct Auth {
 }
 struct Inner {
     config: AuthConfig,
+    server_origin: String,
     endpoints: discovery::Endpoints,
     http: reqwest::Client,
     /// jti -> (ID Token, expiry). Retained server-side until logout, then sent
@@ -54,6 +55,7 @@ struct PendingLogin {
     verifier: String,
     nonce: String,
     binding: String,
+    return_origin: Option<String>,
     expires: u64,
 }
 #[derive(Default)]
@@ -169,9 +171,11 @@ impl Auth {
         endpoints: discovery::Endpoints,
         http: reqwest::Client,
     ) -> Result<Self, AuthError> {
+        let server_origin = config.server_origin().ok_or(AuthError::Configuration)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
+                server_origin,
                 endpoints,
                 http,
                 id_tokens: Mutex::new(HashMap::new()),
@@ -184,6 +188,26 @@ impl Auth {
         })
     }
 
+    pub(crate) fn server_origin(&self) -> &str {
+        &self.inner.server_origin
+    }
+
+    pub(crate) fn is_origin_allowed(&self, origin: &str) -> bool {
+        self.inner
+            .config
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == origin)
+    }
+
+    pub(crate) fn has_cross_origin_allowed_origin(&self) -> bool {
+        self.inner.config.has_cross_origin_allowed_origin()
+    }
+
+    pub(crate) fn is_cross_origin_allowed(&self, origin: &str) -> bool {
+        self.is_origin_allowed(origin) && origin != self.server_origin()
+    }
+
     /// Browser WebSocket and mutating auth routes require an exact configured Origin.
     /// Missing Origin is deliberately rejected; no implicit native-client bypass.
     pub fn check_origin(&self, headers: &HeaderMap) -> Result<(), AuthError> {
@@ -193,21 +217,14 @@ impl Auth {
             .ok_or(AuthError::Forbidden)?
             .to_str()
             .map_err(|_| AuthError::Forbidden)?;
-        if values.next().is_some()
-            || !self
-                .inner
-                .config
-                .allowed_origins
-                .iter()
-                .any(|allowed| allowed == origin)
-        {
+        if values.next().is_some() || !self.is_origin_allowed(origin) {
             return Err(AuthError::Forbidden);
         }
         Ok(())
     }
 }
 fn http_client() -> Result<reqwest::Client, AuthError> {
-    microcrab_transport::http::client_builder()
+    microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .build()

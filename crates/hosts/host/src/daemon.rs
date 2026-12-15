@@ -1,8 +1,12 @@
 //! Detached gRPC host daemon (UDS/loopback) and thin SSH stdio proxy forwarder.
 use crate::{BridgePolicy, BridgeService};
 use microcrab_app_bootstrap::logging::{ConsoleSink, FlushGuard, LogConfig, PersistentWriter};
+#[cfg(windows)]
+use microcrab_host_native::DetachedChild;
 use microcrab_host_native::ResourceLimits;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::process::Child as DetachedChild;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -57,6 +61,8 @@ async fn terminate_stale_daemon(pid: u32, transport: &DaemonTransport, wait_budg
     {
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/F"])
+            // The caller consumes a single JSON record from daemon stop or detach.
+            .stdout(Stdio::null())
             .status();
     }
     let deadline = Instant::now() + wait_budget;
@@ -412,7 +418,7 @@ fn read_stderr_tail(path: &Path, offset: u64, max_bytes: usize) -> String {
 
 fn spawn_detached_child(
     opts: &CommonDaemonOpts,
-) -> Result<(std::process::Child, PathBuf, u64), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(DetachedChild, PathBuf, u64), Box<dyn std::error::Error + Send + Sync>> {
     ensure_private_dir(&opts.state_dir)?;
     let root = opts.root.as_ref().ok_or("--root is required")?;
     let origin = opts.origin.as_ref().ok_or("--origin is required")?;
@@ -469,24 +475,17 @@ fn spawn_detached_child(
         cmd.arg("--allow-net").arg(rule);
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_log));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
-    }
-
-    let child = cmd.spawn()?;
+    let child = DetachedChild::spawn(Path::new(cmd.get_program()), cmd.get_args(), &stderr_log)?;
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_log))
+            .process_group(0)
+            .spawn()?
+    };
     Ok((child, stderr_path, stderr_offset))
 }
 

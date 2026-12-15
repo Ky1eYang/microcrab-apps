@@ -1247,3 +1247,166 @@ async fn deletion_receipt_scan_reports_non_directory_instead_of_empty_recovery()
     assert!(error.message.contains("OS code"));
     manager.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn force_delete_bypasses_revision_conflict_and_preserves_owner_boundary() {
+    let model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _) = manager(model, "file").await;
+    let owner = Principal::for_test("owner");
+    let other = Principal::for_test("other-owner");
+    let created = commands::create(
+        &manager,
+        "owner",
+        &command(
+            "session.create",
+            None,
+            serde_json::json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let rev = manager.record("owner", &id).await.unwrap().revision;
+
+    let missing_rev = Box::pin(commands::execute(
+        &manager,
+        &owner,
+        &command("session.delete", Some(&id), serde_json::json!({})),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(missing_rev.code, "invalid_request");
+
+    let stale = Box::pin(commands::execute(
+        &manager,
+        &owner,
+        &command(
+            "session.delete",
+            Some(&id),
+            serde_json::json!({"expected_revision": rev + 5}),
+        ),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code, "revision_conflict");
+
+    let wrong_owner = Box::pin(commands::execute(
+        &manager,
+        &other,
+        &command("session.delete", Some(&id), serde_json::json!({"force": true})),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_owner.code, "not_found");
+    assert!(manager.directory.get("owner", &id).await.unwrap().is_some());
+
+    let forced = Box::pin(commands::execute(
+        &manager,
+        &owner,
+        &command(
+            "session.delete",
+            Some(&id),
+            serde_json::json!({"expected_revision": rev + 5, "force": true}),
+        ),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(forced["deleted"], true);
+    assert!(manager.directory.get("owner", &id).await.unwrap().is_none());
+    assert!(super::super::deletion::cleanup_settled(&manager, &id).await);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_session_and_project_do_not_deadlock_on_stuck_journal_gate() {
+    let model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _) = manager(model, "file").await;
+    let owner = Principal::for_test("owner");
+    let first = commands::create(
+        &manager,
+        "owner",
+        &command(
+            "session.create",
+            None,
+            serde_json::json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = commands::create(
+        &manager,
+        "owner",
+        &command(
+            "session.create",
+            None,
+            serde_json::json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let stuck_first = manager.journal_open_gate(&first).lock_owned().await;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            super::super::deletion::delete_session(&manager, "owner", &first, None),
+        )
+        .await
+        .is_err()
+    );
+    let ack = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        commands::execute(
+            &manager,
+            &owner,
+            &command("session.delete", Some(&first), serde_json::json!({"force": true})),
+        ),
+    )
+    .await
+    .expect("force delete session must not deadlock on journal_open_gate")
+    .unwrap();
+    assert_eq!(ack["deleted"], true);
+    assert!(manager.directory.get("owner", &first).await.unwrap().is_none());
+    drop(stuck_first);
+
+    let stuck_second = manager.journal_open_gate(&second).lock_owned().await;
+    let project_ack = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        commands::execute(
+            &manager,
+            &owner,
+            &command("project.delete", None, serde_json::json!({"project_id": "project", "force": true})),
+        ),
+    )
+    .await
+    .expect("force delete project must not deadlock on stuck session")
+    .unwrap();
+    assert_eq!(project_ack["deleted"], true);
+    assert!(manager.directory.get("owner", &second).await.unwrap().is_none());
+    assert!(
+        !manager
+            .projects
+            .find("project")
+            .await
+            .is_some_and(|record| record.allows("owner"))
+    );
+    drop(stuck_second);
+
+    assert!(super::super::deletion::cleanup_settled(&manager, &first).await);
+    assert!(super::super::deletion::cleanup_settled(&manager, &second).await);
+    manager.close().await.unwrap();
+}

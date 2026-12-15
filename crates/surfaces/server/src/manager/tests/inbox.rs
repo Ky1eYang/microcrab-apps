@@ -20,7 +20,7 @@ impl microcrab_session::Client for InboxModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen
             .lock()
@@ -28,45 +28,49 @@ impl microcrab_session::Client for InboxModel {
             .push(serde_json::to_value(content).unwrap());
         self.entered.add_permits(1);
         tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         if (call == 0 || self.failure_kind == Some("empty_completion"))
             && let Some(kind) = self.failure_kind
         {
             return Err(match kind {
-                "protocol" => microcrab_transport::Error::Protocol(
+                "protocol" => microcrab_generate_transport::Error::Protocol(
                     "provider schema mismatch; token=private invalid response".into(),
                 ),
-                "known_protocol" => microcrab_transport::Error::Protocol(
-                    microcrab_transport::ProtocolError::with_private_reason(
+                "known_protocol" => microcrab_generate_transport::Error::Protocol(
+                    microcrab_generate_transport::ProtocolError::with_private_reason(
                         "invalid tool arguments JSON",
                         "invalid tool arguments JSON for private_call_id".into(),
                     ),
                 ),
-                "known_provider_protocol" => microcrab_transport::Error::Provider(
-                    microcrab_transport::ProviderError::protocol(
-                        microcrab_transport::ProtocolError::with_private_reason(
+                "known_provider_protocol" => microcrab_generate_transport::Error::Provider(
+                    microcrab_generate_transport::ProviderError::protocol(
+                        microcrab_generate_transport::ProtocolError::with_private_reason(
                             "invalid tool arguments JSON",
                             "invalid tool arguments JSON for private_call_id".into(),
                         ),
                     ),
                 ),
-                "empty_completion" => microcrab_transport::Error::Provider(
-                    microcrab_transport::ProviderError::empty_completion(
-                        microcrab_transport::EmptyCompletionFacts {
+                "empty_completion" => microcrab_generate_transport::Error::Provider(
+                    microcrab_generate_transport::ProviderError::empty_completion(
+                        microcrab_generate_transport::EmptyCompletionFacts {
                             reasoning_present: true,
-                            finish: microcrab_transport::EmptyCompletionFinish::Stop,
+                            finish: microcrab_generate_transport::EmptyCompletionFinish::Stop,
                         },
                     ),
                 ),
-                "limit" => microcrab_transport::Error::Limit("private limit details".into()),
-                "cancelled" => microcrab_transport::Error::Cancelled,
+                "provider_status" => microcrab_generate_transport::Error::provider_status_with_detail(
+                    429,
+                    microcrab_generate_transport::ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("Quota exceeded; Bearer sk-secret12345678901234567890")),
+                ),
+                "limit" => microcrab_generate_transport::Error::Limit("private limit details".into()),
+                "cancelled" => microcrab_generate_transport::Error::Cancelled,
                 _ => unreachable!(),
             });
         }
         if call == 0 && self.fail_first {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         Ok(Response {
             provider_metadata: None,
@@ -247,6 +251,52 @@ async fn autonomous_known_protocol_causes_survive_queue_publication_without_priv
         assert_eq!(model.calls.load(Ordering::SeqCst), expected_calls, "{kind}");
         manager.close().await.unwrap();
     }
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn autonomous_provider_status_detail_survives_inbox_settlement_sanitized() {
+    let mut model = model(false);
+    Arc::get_mut(&mut model).unwrap().failure_kind = Some("provider_status");
+    let (manager, _) = manager(model.clone(), "file").await;
+    let id = create(&manager).await;
+    let owner = Principal::for_test("owner");
+    manager
+        .command(
+            &owner,
+            &insertion("turn.queue", &id, "queued 429 failure"),
+        )
+        .await
+        .unwrap();
+    entered(&model).await;
+    let managed = manager
+        .active(manager.record("owner", &id).await.unwrap(), true)
+        .await
+        .unwrap();
+    model.release.add_permits(1);
+    let snapshot = published(&managed, |snapshot| {
+        snapshot["operations"]
+            .as_array()
+            .is_some_and(|operations| {
+                operations
+                    .iter()
+                    .any(|operation| operation["method"] == "turn.inbox")
+            })
+    })
+    .await;
+    let ops = manager.directory.list_operations("owner", &id).await.unwrap();
+    let inbox_op = ops.iter().find(|op| op.method == "turn.inbox").unwrap();
+    let persisted_err = &inbox_op.result.as_ref().unwrap()["error"];
+    assert_eq!(persisted_err["code"], "provider_status");
+    assert_eq!(persisted_err["message"], "provider HTTP status 429");
+    assert_eq!(persisted_err["details"]["provider_status"], 429);
+    assert_eq!(persisted_err["details"]["provider_code"], "rate_limit_exceeded");
+    assert_eq!(persisted_err["details"]["provider_type"], "tokens");
+    let reason = persisted_err["details"]["reason"].as_str().unwrap();
+    assert!(reason.contains("Quota exceeded"), "{reason}");
+    assert!(!snapshot.to_string().contains("sk-secret"));
+    assert!(!serde_json::to_string(inbox_op).unwrap().contains("sk-secret"));
+    manager.close().await.unwrap();
 }
 
 #[cfg(feature = "storage-file")]
@@ -536,12 +586,12 @@ async fn busy_queue_and_steer_use_actual_lanes_and_replays_never_duplicate() {
     entered(&model).await;
     {
         let seen = model.seen.lock().unwrap();
-        let items: Vec<microcrab_transport::ContentItem> =
+        let items: Vec<microcrab_generate_transport::ContentItem> =
             serde_json::from_value(seen[1]["items"].clone()).unwrap();
         let inputs: Vec<_> = items
             .into_iter()
             .filter_map(|item| match item {
-                microcrab_transport::ContentItem::User {
+                microcrab_generate_transport::ContentItem::User {
                     parts,
                     source: None,
                     ..
@@ -609,12 +659,12 @@ async fn busy_queue_and_steer_use_actual_lanes_and_replays_never_duplicate() {
     entered(&model).await;
     {
         let seen = model.seen.lock().unwrap();
-        let items: Vec<microcrab_transport::ContentItem> =
+        let items: Vec<microcrab_generate_transport::ContentItem> =
             serde_json::from_value(seen[2]["items"].clone()).unwrap();
         let inputs: Vec<_> = items
             .into_iter()
             .filter_map(|item| match item {
-                microcrab_transport::ContentItem::User {
+                microcrab_generate_transport::ContentItem::User {
                     parts,
                     source: None,
                     ..

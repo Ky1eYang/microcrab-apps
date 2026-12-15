@@ -10,9 +10,9 @@ impl microcrab_session::Client for FailedModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Err(microcrab_transport::Error::Transport)
+        Err(microcrab_generate_transport::Error::Transport)
     }
 }
 

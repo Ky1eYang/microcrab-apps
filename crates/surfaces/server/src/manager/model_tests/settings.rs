@@ -237,9 +237,10 @@ pub(super) async fn mode_manager(
     let path = root.join("mode-fixture.wasm");
     std::fs::write(
         &path,
-        typed_agent_fixture::component(&host_shell_fixture::shell_component_source(
-            false, catalog, 0,
-        )),
+        typed_agent_fixture::component(
+            &host_shell_fixture::shell_component_source(false, catalog, 0),
+            catalog,
+        ),
     )
     .unwrap();
     let mut configuration = config(root, a, b);
@@ -263,16 +264,9 @@ pub(super) async fn create_mode(manager: &Arc<Manager>) -> Arc<Managed> {
     )
     .await
     .unwrap();
-    manager
-        .active(
-            manager
-                .record("owner", created["id"].as_str().unwrap())
-                .await
-                .unwrap(),
-            true,
-        )
-        .await
-        .unwrap()
+    assert_eq!(created["agent_initialization_deferred"], true);
+    let record = manager.record("owner", created["id"].as_str().unwrap()).await.unwrap();
+    crate::manager::agent_init::open_with_test_executor(manager, &record).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -325,7 +319,7 @@ async fn mode_restore_retains_selected_history_over_mutable_creator_settings() {
     let restored = Manager::with_host(config, host).await.unwrap();
     let record = restored.record("owner", &id).await.unwrap();
     assert_eq!(record.mode.as_deref(), Some("a"));
-    let managed = restored.active(record, true).await.unwrap();
+    let managed = crate::manager::agent_init::open_with_test_executor(&restored, &record).await;
     assert_eq!(managed.session.state().selected_mode.as_deref(), Some("b"));
     assert_eq!(
         serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(),

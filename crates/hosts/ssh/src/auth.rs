@@ -169,8 +169,9 @@ async fn connect_dynamic_agent(
     }
     #[cfg(windows)]
     {
-        if std::env::var_os("SSH_AUTH_SOCK").is_some()
-            && let Ok(client) = AgentClient::connect_env().await
+        if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK")
+            && !sock.is_empty()
+            && let Ok(client) = AgentClient::connect_named_pipe(sock).await
         {
             return Ok(client.dynamic());
         }

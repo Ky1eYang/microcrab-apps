@@ -94,7 +94,7 @@ async fn process_start_waits_outside_inventory_mutex_then_admits_once() {
         },
     )
     .unwrap();
-    assert_eq!(start.await.unwrap().unwrap(), handle);
+    assert_eq!(host.check_process(start.await.unwrap().unwrap()).unwrap(), handle);
     assert_eq!(host.processes.entries.lock().unwrap().len(), 1);
     assert!(host.unresolved_operations().is_empty());
     assert!(receiver.try_recv().is_err());

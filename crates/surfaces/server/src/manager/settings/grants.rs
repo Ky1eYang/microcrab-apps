@@ -68,7 +68,6 @@ impl FutureGrantPersistence for Grants {
             .map_err(failure)?
         {
             if record.permissions != expected.config.overrides
-                || record.initialization != expected.config.initialization
                 || record.review != expected.config.review
                 || record.review_model != expected.config.review_model
             {

@@ -66,13 +66,32 @@ impl Provider {
             || config.cookie_secure
             || !config.allow_http_loopback
         {
-            eprintln!("DEV_AUTH_FAIL at {}:{}", file!(), line!());
             return Err(AuthError::Configuration);
         }
         let origin = format!("http://{address}");
+        // Keep the server's own listener origin first (dev/http.rs rotation checks
+        // index 0) while preserving any configured standalone HTTP loopback origins.
+        let mut allowed_origins = vec![origin.clone()];
+        for configured_origin in &config.allowed_origins {
+            if configured_origin != &origin
+                && let Ok(parsed) = url::Url::parse(configured_origin)
+                && parsed.scheme() == "http"
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.origin().ascii_serialization() == *configured_origin
+                && super::config::loopback_url(&parsed)
+                && !allowed_origins.contains(configured_origin)
+                && allowed_origins.len() < 16
+            {
+                allowed_origins.push(configured_origin.clone());
+            }
+        }
         config.issuer = format!("{origin}{PREFIX}");
         config.redirect_uri = format!("{origin}/api/auth/callback");
-        config.allowed_origins = vec![origin.clone()];
+        config.allowed_origins = allowed_origins;
         config.post_logout_redirect_uri = Some(format!("{origin}/login"));
         config.discovery = true;
         config.authorization_endpoint = None;
@@ -80,10 +99,7 @@ impl Provider {
         config.jwks_uri = None;
         config.end_session_endpoint = None;
         config.require_callback_iss = Some(true);
-        if let Err(e) = config.validate() {
-            eprintln!("CONFIG_VALIDATE_ERR: {e:?}");
-            return Err(e);
-        }
+        config.validate()?;
         let ring = tokio::task::spawn_blocking(keys::KeyRing::new)
             .await
             .map_err(|_| AuthError::Unavailable)??;
@@ -97,13 +113,7 @@ impl Provider {
         // resolver. Never perform self-discovery before axum starts serving.
         let document: discovery::Document =
             serde_json::from_value(provider.metadata()).map_err(|_| AuthError::Configuration)?;
-        let endpoints = match discovery::resolve(&config, Some(&document)) {
-            Ok(ep) => ep,
-            Err(e) => {
-                eprintln!("DISCOVERY_RESOLVE_ERR: {e:?}");
-                return Err(e);
-            }
-        };
+        let endpoints = discovery::resolve(&config, Some(&document))?;
         let mut auth = Auth::assemble(config, endpoints, super::http_client()?)?;
         Arc::get_mut(&mut auth.inner)
             .ok_or(AuthError::Unavailable)?
@@ -251,7 +261,19 @@ impl Provider {
         let Some(target) = query.post_logout_redirect_uri else {
             return Ok(None);
         };
-        if Some(&target) != config.post_logout_redirect_uri.as_ref() {
+        let allowed_target = Some(&target) == config.post_logout_redirect_uri.as_ref()
+            || url::Url::parse(&target).ok().is_some_and(|parsed| {
+                parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.path() == "/login"
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none()
+                    && config
+                        .allowed_origins
+                        .iter()
+                        .any(|allowed| *allowed == parsed.origin().ascii_serialization())
+            });
+        if !allowed_target {
             return Err(AuthError::InvalidRequest);
         }
         let mut target = url::Url::parse(&target).map_err(|_| AuthError::Configuration)?;

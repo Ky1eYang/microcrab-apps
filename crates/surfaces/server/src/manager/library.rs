@@ -109,7 +109,7 @@ impl DirectoryUrlMarkdownCollection {
                 "directory_url must be HTTPS and end with /",
             ));
         }
-        let client = microcrab_transport::http::client_builder()
+        let client = microcrab_generate_transport::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -260,7 +260,7 @@ pub(crate) async fn resolve_shortcut_content(
             }
         }
         ShortcutTarget::PublicHttps { url } => {
-            let parsed = microcrab_transport::public_https::PublicHttpsUrl::parse(url)
+            let parsed = microcrab_generate_transport::public_https::PublicHttpsUrl::parse(url)
                 .map_err(|error| Error::tool_dynamic(error.to_string()))?;
             let target = parsed.admit(cancel).await.map_err(|error| {
                 if cancel.is_cancelled() {
@@ -606,6 +606,7 @@ impl SessionLibraryBacking {
 
     fn write_to_create_request(&self, input: ReferenceWrite) -> Result<CreateLibraryObject, Error> {
         let title = input.title.unwrap_or_default();
+        let preferred_id = input.id;
         if let Some(hint) = input.locator_hint.as_deref() {
             if let Some(exec_id) = hint.strip_prefix("job_redirect:") {
                 let data = match input.payload {
@@ -613,7 +614,7 @@ impl SessionLibraryBacking {
                     ReferencePayload::Binary { data, .. } => data,
                 };
                 return Ok(CreateLibraryObject::LocalBlob {
-                    id: None,
+                    id: preferred_id,
                     title,
                     media_type: input.media_type,
                     data,
@@ -627,7 +628,7 @@ impl SessionLibraryBacking {
                     ReferencePayload::Binary { data, .. } => data,
                 };
                 return Ok(CreateLibraryObject::LocalBlob {
-                    id: None,
+                    id: preferred_id,
                     title,
                     media_type: input.media_type,
                     data,
@@ -636,12 +637,22 @@ impl SessionLibraryBacking {
                 });
             }
             if hint.starts_with("https://") {
+                if preferred_id.is_some() {
+                    return Err(Error::config(
+                        "shortcut references do not support caller-supplied ids",
+                    ));
+                }
                 let target = ShortcutTarget::PublicHttps {
                     url: hint.to_owned(),
                 };
                 return Ok(CreateLibraryObject::Shortcut { title, target });
             }
             if let Some(path) = hint.strip_prefix("host:") {
+                if preferred_id.is_some() {
+                    return Err(Error::config(
+                        "shortcut references do not support caller-supplied ids",
+                    ));
+                }
                 let target = ShortcutTarget::HostPath {
                     path: path.to_owned(),
                     project_id: self.project_id.clone(),
@@ -658,7 +669,7 @@ impl SessionLibraryBacking {
             ReferencePayload::Binary { data, .. } => data,
         };
         Ok(CreateLibraryObject::LocalBlob {
-            id: None,
+            id: preferred_id,
             title: if title.is_empty() {
                 format!("literal ({})", input.media_type)
             } else {
@@ -1428,5 +1439,111 @@ impl Manager {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microcrab_session::{
+        Reference,
+        state::reference::ReferenceError,
+    };
+
+    fn test_png_bytes() -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        data
+    }
+
+    async fn exercise_preferred_id(store: Arc<dyn PersonalLibrary>) {
+        let dir = tempfile::tempdir().unwrap();
+        let host: Arc<dyn Host> = Arc::new(
+            microcrab_host_native::NativeHost::new(dir.path(), Default::default()).unwrap(),
+        );
+        let backing = Arc::new(SessionLibraryBacking::new(
+            Weak::new(),
+            "alice".into(),
+            "sess-1".into(),
+            None,
+            host,
+            store.clone(),
+            LibraryLimits::default(),
+        ));
+        let media = MediaReference::new(backing);
+        let preferred = "ref_0123456789abcdef01234567".to_owned();
+        let png = test_png_bytes();
+        let entry = media
+            .add(
+                ReferenceWrite {
+                    id: Some(preferred.clone()),
+                    title: Some("browser screenshot".into()),
+                    media_type: "image/png".into(),
+                    payload: ReferencePayload::Binary {
+                        data: png.clone(),
+                        width: Some(1),
+                        height: Some(1),
+                    },
+                    locator_hint: Some("tool_capture:1".into()),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry.id, preferred);
+
+        let expanded = media
+            .expand(&preferred, CancellationToken::new())
+            .await
+            .unwrap()
+            .expect("media reference should expand under preferred id");
+        assert_eq!(expanded.id, preferred);
+        assert_eq!(expanded.as_bytes(), png.as_slice());
+
+        let dup = media
+            .add(
+                ReferenceWrite {
+                    id: Some(preferred),
+                    title: Some("duplicate".into()),
+                    media_type: "image/png".into(),
+                    payload: ReferencePayload::Binary {
+                        data: png,
+                        width: Some(1),
+                        height: Some(1),
+                    },
+                    locator_hint: Some("tool_capture:2".into()),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(dup.kind, microcrab_session::state::reference::ReferenceErrorKind::Config), "unexpected duplicate error: {dup:?}");
+        let _ = ReferenceError::not_found("");
+    }
+
+    #[cfg(feature = "storage-file")]
+    #[tokio::test]
+    async fn media_reference_preserves_preferred_id_on_file_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn PersonalLibrary> = Arc::new(
+            microcrab_storage::library::FilePersonalLibrary::open(dir.path())
+                .await
+                .unwrap(),
+        );
+        exercise_preferred_id(store).await;
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    async fn media_reference_preserves_preferred_id_on_sqlite_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn PersonalLibrary> = Arc::new(
+            microcrab_storage::library::SqlitePersonalLibrary::open(&dir.path().join("lib.sqlite"))
+                .await
+                .unwrap(),
+        );
+        exercise_preferred_id(store).await;
     }
 }

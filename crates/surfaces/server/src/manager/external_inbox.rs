@@ -205,7 +205,7 @@ impl Manager {
         };
         // Never nest the speaker gate into active() or a Core restore. A project
         // marker spans this interval, and keys/deletion are revalidated after it.
-        let managed = self.active(record.clone(), true).await?;
+        let managed = self.activate_delivery(record.clone()).await?;
         let _lifecycle = self.journal_open_gate(id).lock_owned().await;
         let (current, _owner) = self
             .lock_external_speaker_session(id)
@@ -237,6 +237,7 @@ impl Manager {
             &managed.session,
         )
         .await?;
+        self.validate_delivery(&current, &managed).await?;
         // The tracked operation owns the authority fence through Core's durable
         // enqueue ACK. Only the autonomous dispatcher (on its own task) claims it.
         managed

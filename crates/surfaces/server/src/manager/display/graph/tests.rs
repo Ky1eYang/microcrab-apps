@@ -2,7 +2,7 @@
 use super::*;
 use microcrab_creator::display::DisplayRecorder;
 use microcrab_storage::display::DisplayScope;
-use microcrab_transport::{ModelObservation, ModelRecording, ObservationState};
+use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 use std::sync::{Arc, Mutex};
 
 async fn produced_graph(source: DisplaySource) {

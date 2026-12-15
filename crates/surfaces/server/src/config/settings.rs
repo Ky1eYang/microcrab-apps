@@ -1,5 +1,5 @@
 //! Serializable ordinary Session defaults; deployment handles are never writable.
-use microcrab_permission::{Action, Permission, ReviewModelSelection};
+use microcrab_permission::{Permission, ReviewModelSelection};
 use microcrab_session::{Limits, context::AutoCompactionPolicy};
 use microcrab_storage::ModelSelection;
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub(crate) const OWNER_LIMIT_FIELDS: &[&str] = &[
     "max_rounds",
+    "max_consecutive_agent_wakes",
     "max_output_tokens",
     "interaction_timeout_ms",
     "max_pending_executions",
@@ -56,18 +57,24 @@ pub(super) fn deserialize_limit_ceilings<'de, D: serde::Deserializer<'de>>(
             fields.insert((*key).into(), value);
         }
     }
+    if let Some(value) = defaults["max_consecutive_agent_wakes"].as_u64() {
+        fields
+            .entry("max_consecutive_agent_wakes".into())
+            .or_insert(value);
+    }
     let ceilings = serde_json::to_value(fields).map_err(serde::de::Error::custom)?;
     serde_json::from_value(ceilings).map_err(serde::de::Error::custom)
 }
 
-fn encoded_limits(limits: &Limits) -> serde_json::Result<serde_json::Value> {
+pub(crate) fn encoded_limits(limits: &Limits) -> serde_json::Result<serde_json::Value> {
     let mut value = serde_json::to_value(limits)?;
     value["max_tool_image_bytes"] = limits.max_tool_image_bytes.into();
+    value["max_consecutive_agent_wakes"] = limits.max_consecutive_agent_wakes.into();
     Ok(value)
 }
 
 pub(crate) fn projected_limits(limits: &Limits) -> serde_json::Result<serde_json::Value> {
-    let mut value = serde_json::to_value(limits)?;
+    let mut value = encoded_limits(limits)?;
     value
         .as_object_mut()
         .expect("Limits serializes as an object")
@@ -88,8 +95,6 @@ pub struct SettingsOverrides {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<Permission>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub initialization: Option<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<bool>,
     #[serde(
@@ -127,6 +132,7 @@ pub fn default_limits() -> Limits {
 pub fn hard_limits() -> Limits {
     Limits {
         max_rounds: 4096,
+        max_consecutive_agent_wakes: 64,
         max_tool_calls_per_round: 1024,
         max_context_bytes: 1024 * 1024 * 1024,
         max_tool_output_bytes: 16 * 1024 * 1024,
@@ -154,7 +160,11 @@ pub fn limits(merged: &BTreeMap<String, u64>, ceilings: &Limits) -> Result<Limit
         let max = ceiling[key]
             .as_u64()
             .ok_or("invalid administrator limit ceiling")?;
-        if (*value == 0 && key != "max_retained_processes")
+        let allows_zero = matches!(
+            key.as_str(),
+            "max_retained_processes" | "max_consecutive_agent_wakes"
+        );
+        if (*value == 0 && !allows_zero)
             || *value > max
             || (key == "sleep_max_ms" && *value > 3_600_000)
         {
@@ -174,7 +184,11 @@ pub fn limits(merged: &BTreeMap<String, u64>, ceilings: &Limits) -> Result<Limit
         let max = ceiling[key]
             .as_u64()
             .ok_or("invalid administrator limit ceiling")?;
-        if max == 0 && key != "max_retained_processes" {
+        let allows_zero = matches!(
+            key.as_str(),
+            "max_retained_processes" | "max_consecutive_agent_wakes"
+        );
+        if max == 0 && !allows_zero {
             return Err(format!("administrator ceiling {key} must be positive"));
         }
         if value.as_u64().is_some_and(|value| value > max) {
@@ -223,7 +237,6 @@ impl SettingsOverrides {
         }
         microcrab_permission::validate(&microcrab_permission::PermissionConfig {
             overrides: self.permissions.clone().unwrap_or_default(),
-            initialization: self.initialization.unwrap_or(Action::Allow),
             review: self.review.unwrap_or(true),
             review_model: self.review_model.clone().flatten(),
             ..Default::default()
@@ -259,7 +272,6 @@ impl SettingsOverrides {
             agent,
             mode,
             permissions,
-            initialization,
             review,
             review_model,
             auto_compaction,

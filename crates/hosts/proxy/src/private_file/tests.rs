@@ -5,6 +5,7 @@ fn transfer(max_bytes: usize) -> PrivateFileTransfer {
     PrivateFileTransfer {
         request: pb::PrivateFileRequest {
             operation_id: "exact".into(),
+            max_bytes: max_bytes as u32,
             ..Default::default()
         },
         buffer: PrivateFileBuffer::new(max_bytes, ()),
@@ -80,8 +81,7 @@ impl PrivateFileReader for HangingReader {
     }
 }
 
-#[tokio::test]
-async fn private_file_read_cancellation_and_replacement_drop_only_the_original_read() {
+fn ready_host(reader: Arc<dyn PrivateFileReader>, tx: mpsc::Sender<HostFrame>) -> Arc<HostProxy> {
     let host = HostProxy::new(crate::tests::descriptor()).unwrap();
     host.set_scope(BindingScope::project(
         "backend".into(),
@@ -89,19 +89,68 @@ async fn private_file_read_cancellation_and_replacement_drop_only_the_original_r
         "project".into(),
     ))
     .unwrap();
-    let (tx, _rx) = mpsc::channel(32);
-    let reader = Arc::new(HangingReader(tokio::sync::Notify::new()));
-    host.attach_route(
-        tx.clone(),
-        1,
-        "lease-1".into(),
-        "instance".into(),
-        Some(reader.clone()),
-    )
-    .unwrap();
+    host.attach_route(tx, 1, "lease-1".into(), "instance".into(), Some(reader))
+        .unwrap();
     let (pass, revision) = host.begin_reconciliation(1).unwrap();
     assert!(host.finish_reconciliation(1, pass, revision, &Ok(())));
     assert!(host.supports_private_file_read());
+    host
+}
+
+struct SmallFile;
+
+#[async_trait::async_trait]
+impl PrivateFileReader for SmallFile {
+    async fn read(
+        &self,
+        mut transfer: PrivateFileTransfer,
+    ) -> Result<PrivateFileBuffer, ToolError> {
+        let limit = transfer.buffer.max_bytes().min(MAX_PRIVATE_FILE_BYTES);
+        assert_ne!(limit, 0);
+        assert_eq!(transfer.request().max_bytes as usize, limit);
+        let id = transfer.request().operation_id.clone();
+        transfer.receive(header(&id, b"abc"))?;
+        transfer.receive(chunk(&id, 0, b"abc", true))?;
+        transfer.finish()
+    }
+}
+
+#[tokio::test]
+async fn private_file_reads_intersect_the_caller_budget_with_the_wire_limit() {
+    let (tx, _rx) = mpsc::channel(1);
+    let host = ready_host(Arc::new(SmallFile), tx);
+    let read = async |limit| {
+        host.read_private_file(
+            "sample".into(),
+            PrivateFileBuffer::new(limit, ()),
+            &OpContext::default(),
+        )
+        .await
+    };
+    for limit in [0, 2] {
+        assert!(matches!(read(limit).await, Err(ToolError::FileLimit)));
+    }
+    for limit in [3, MAX_PRIVATE_FILE_BYTES, 32 * 1024 * 1024, usize::MAX] {
+        assert_eq!(read(limit).await.unwrap().as_bytes(), b"abc");
+    }
+}
+
+#[test]
+fn private_file_declaration_cannot_exceed_the_request_even_if_the_buffer_is_larger() {
+    let mut transfer = transfer(3);
+    transfer.request.max_bytes = 2;
+    assert!(matches!(
+        transfer.receive(header("exact", b"abc")),
+        Err(ToolError::FileLimit)
+    ));
+    assert!(transfer.buffer.as_bytes().is_empty());
+}
+
+#[tokio::test]
+async fn private_file_read_cancellation_and_replacement_drop_only_the_original_read() {
+    let (tx, _rx) = mpsc::channel(32);
+    let reader = Arc::new(HangingReader(tokio::sync::Notify::new()));
+    let host = ready_host(reader.clone(), tx.clone());
     for replace in [false, true] {
         let context = OpContext::default();
         let cancel = context.cancel.clone();

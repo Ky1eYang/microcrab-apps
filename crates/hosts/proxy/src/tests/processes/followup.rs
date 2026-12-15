@@ -32,7 +32,7 @@ async fn virtual_process_has_no_os_pid_and_rejects_fabricated_pid_changes() {
         else {
             panic!("virtual status request")
         };
-        assert_eq!(actual, handle);
+        assert_eq!(actual, relay_handle(2001));
         let mut reply = json!({"state":"running", "elapsed_s":1});
         if fabricated {
             reply["pid"] = json!(1234);
@@ -100,7 +100,7 @@ async fn native_pid_rpc_retains_the_receipted_identity() {
         else {
             panic!("native PID request")
         };
-        assert_eq!(actual, handle);
+        assert_eq!(actual, relay_handle(2002));
         host.receive(
             1,
             HostFrame::Response {
@@ -211,7 +211,7 @@ async fn inventory_waits_for_delivered_start_handle_installation() {
         1,
         &mut receiver,
         vec![ProcessStarted {
-            handle,
+            handle: relay_handle(1401),
             pid: stored_pid(&host, handle),
             revision: 0,
         }],
@@ -250,7 +250,7 @@ async fn confirmed_release_waits_for_real_ack_and_clears_cleanup_state() {
     else {
         panic!("release")
     };
-    assert_eq!(handle_id, handle);
+    assert_eq!(handle_id, relay_handle(1201));
     assert!(!release.is_finished());
     assert!(host.has_unresolved_cleanup());
     host.receive(
@@ -266,6 +266,317 @@ async fn confirmed_release_waits_for_real_ack_and_clears_cleanup_state() {
     assert!(!host.has_unresolved_cleanup());
     assert!(!host.has_running_processes());
     assert!(host.processes.entries.lock().unwrap().is_empty());
+    host.detach(1);
+}
+
+#[tokio::test]
+async fn recovery_snapshot_joins_a_release_admitted_during_the_pass() {
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let local = admit(&host, &mut receiver, 1399, 6999).await;
+    let reconcile = {
+        let host = host.clone();
+        tokio::spawn(async move { host.reconcile().await })
+    };
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::Recovery,
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("recovery")
+    };
+    let release = {
+        let host = host.clone();
+        tokio::spawn(async move { host.release(&OpContext::default(), local).await })
+    };
+    let HostFrame::Request {
+        request_id: release_id,
+        operation_id: original,
+        method: method @ HostRequest::ProcessRelease { .. },
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("release")
+    };
+    let active = OperationReceipt {
+        operation_id: original.clone(),
+        scope: scope(),
+        payload_digest: payload_digest(&method).unwrap(),
+        state: ReceiptState::Intent,
+    };
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(json!([active])),
+        },
+    )
+    .unwrap();
+    answer_inventory(&host, 1, &mut receiver, vec![]).await;
+    assert!(!reconcile.is_finished());
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id: release_id,
+            operation_id: original,
+            result: Ok(json!(null)),
+        },
+    )
+    .unwrap();
+    release.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), reconcile)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(host.is_ready());
+    assert!(!host.has_unresolved_cleanup());
+    host.detach(1);
+}
+
+#[tokio::test]
+async fn explicit_reconciliation_cannot_settle_a_live_release() {
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let local = admit(&host, &mut receiver, 1300, 6660).await;
+    let release = {
+        let host = host.clone();
+        tokio::spawn(async move { host.release(&OpContext::default(), local).await })
+    };
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::ProcessRelease { .. },
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("release")
+    };
+    tokio::select! {
+        result = host.reconcile() => assert!(result.is_err()),
+        frame = next_rpc(&mut receiver) => panic!("queried active operation: {frame:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("reconciliation stalled"),
+    }
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(json!(null)),
+        },
+    )
+    .unwrap();
+    release.await.unwrap().unwrap();
+    assert!(host.is_ready());
+    assert!(!host.has_unresolved_cleanup());
+    host.detach(1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sibling_releases_are_not_unknown_mutations() {
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(12));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..12 {
+        let local = admit(&host, &mut receiver, 1400 + i, 7000 + i as u32).await;
+        let host = host.clone();
+        let barrier = barrier.clone();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            host.release(&OpContext::default(), local).await
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !tasks.is_empty() {
+            tokio::select! {
+                result = tasks.join_next() => result.unwrap().unwrap().unwrap(),
+                frame = next_rpc(&mut receiver) => {
+                    let HostFrame::Request { request_id, operation_id, method: HostRequest::ProcessRelease { handle }, .. } = frame else { panic!("release") };
+                    assert!(seen.insert(handle));
+                    host.receive(1, HostFrame::Response { request_id, operation_id, result: Ok(json!(null)) }).unwrap();
+                }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(seen.len(), 12);
+    assert!(!host.has_unresolved_cleanup());
+    host.detach(1);
+}
+
+#[tokio::test]
+async fn pending_release_does_not_block_an_independent_ack() {
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let a = admit(&host, &mut receiver, 1301, 6661).await;
+    let b = admit(&host, &mut receiver, 1302, 6662).await;
+    let release = |handle| {
+        let host = host.clone();
+        tokio::spawn(async move { host.release(&OpContext::default(), handle).await })
+    };
+    let first = release(a);
+    let HostFrame::Request {
+        request_id: first_id,
+        operation_id: first_operation,
+        method: HostRequest::ProcessRelease { handle },
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("first release")
+    };
+    assert_eq!(handle, relay_handle(1301));
+    let second = release(b);
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::ProcessRelease { handle },
+        ..
+    } = tokio::time::timeout(Duration::from_secs(1), next_rpc(&mut receiver))
+        .await
+        .expect("sibling queued behind unrelated release")
+    else {
+        panic!("second release")
+    };
+    assert_eq!(handle, relay_handle(1302));
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(json!(null)),
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!first.is_finished());
+    assert!(host.has_unresolved_cleanup());
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id: first_id,
+            operation_id: first_operation,
+            result: Ok(json!(null)),
+        },
+    )
+    .unwrap();
+    first.await.unwrap().unwrap();
+    assert!(!host.has_unresolved_cleanup());
+    host.detach(1);
+}
+
+#[tokio::test]
+async fn recovered_release_ack_retires_only_the_original_cleanup_without_replay() {
+    recover_release(true).await;
+}
+
+#[tokio::test]
+async fn unresolved_release_is_neither_acknowledged_nor_replayed() {
+    recover_release(false).await;
+}
+
+async fn recover_release(confirmed: bool) {
+    use microcrab_host_protocol::{ErrorCode, WireError};
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let local = admit(&host, &mut receiver, 1203, 3212).await;
+    let release = {
+        let host = host.clone();
+        tokio::spawn(async move { host.release(&OpContext::default(), local).await })
+    };
+    let HostFrame::Request {
+        request_id,
+        operation_id: original,
+        method: method @ HostRequest::ProcessRelease { .. },
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("release")
+    };
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id: original.clone(),
+            result: Err(WireError::new(
+                ErrorCode::OutcomeUnknown,
+                "release response lost",
+            )),
+        },
+    )
+    .unwrap();
+    assert!(release.await.unwrap().is_err());
+    assert!(host.has_unresolved_cleanup());
+    let reconcile = {
+        let host = host.clone();
+        tokio::spawn(async move { host.reconcile().await })
+    };
+    let HostFrame::Status {
+        request_id,
+        operation_id,
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("original release status")
+    };
+    assert_eq!(operation_id, original);
+    host.receive(
+        1,
+        HostFrame::Receipt {
+            request_id,
+            receipt: Some(OperationReceipt {
+                operation_id,
+                scope: scope(),
+                payload_digest: payload_digest(&method).unwrap(),
+                state: if confirmed {
+                    ReceiptState::Completed(Ok(json!(null)))
+                } else {
+                    ReceiptState::FailedUnknown {
+                        reason: WireError::new(
+                            ErrorCode::OutcomeUnknown,
+                            "no release acknowledgement",
+                        ),
+                        effects_may_have_occurred: true,
+                    }
+                },
+            }),
+        },
+    )
+    .unwrap();
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::Recovery,
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("recovery")
+    };
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(json!([])),
+        },
+    )
+    .unwrap();
+    answer_inventory(&host, 1, &mut receiver, vec![]).await;
+    tokio::select! {
+        result = reconcile => assert_eq!(result.unwrap().is_ok(), confirmed),
+        frame = next_rpc(&mut receiver) => panic!("unexpected request after release observation: {frame:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("recovery did not complete"),
+    }
+    assert_eq!(host.is_ready(), confirmed);
+    assert_eq!(host.has_unresolved_cleanup(), !confirmed);
+    assert_eq!(host.processes.entries.lock().unwrap().is_empty(), confirmed);
     host.detach(1);
 }
 
@@ -307,17 +618,16 @@ async fn dropped_confirmed_release_waiter_keeps_its_cleanup_owner() {
 }
 
 #[tokio::test]
-async fn recreated_backend_discovers_orphan_and_requires_release_before_ready() {
+async fn recreated_backend_cannot_claim_handles_from_inventory() {
     let descriptor = process_descriptor();
     let previous = HostProxy::new(descriptor.clone()).unwrap();
     let mut old_route = ready(&previous, 1).await;
     let handle = admit(&previous, &mut old_route, 9_007_199_254_740_991, 6543).await;
-    let id = handle;
+    let id = previous.check_process(handle).unwrap();
     let pid = stored_pid(&previous, handle);
     previous.detach(1);
     drop(previous);
-    // A bridge survives the backend, including its Completed start receipt and
-    // live handle. Recovery excludes Completed starts, so inventory is required.
+    // A stale inventory cannot grant cleanup authority to a replacement.
     let replacement = HostProxy::new(descriptor).unwrap();
     replacement.set_scope(scope()).unwrap();
     let (outbound, mut receiver) = mpsc::channel(32);
@@ -359,36 +669,16 @@ async fn recreated_backend_discovers_orphan_and_requires_release_before_ready() 
         }],
     )
     .await;
-    let HostFrame::Request {
-        request_id,
-        operation_id,
-        method: HostRequest::ProcessRelease { handle: handle_id },
-        ..
-    } = next_rpc(&mut receiver).await
-    else {
-        panic!("orphan release, never repeated start")
-    };
-    assert_eq!(handle_id, id);
-    assert!(!replacement.is_ready());
-    assert!(replacement.has_unresolved_cleanup());
-    assert!(
-        replacement
-            .operations(100)
-            .iter()
-            .any(|item| item["state"] == "cleanup_pending"
-                && item["pid"] == serde_json::to_value(pid).unwrap())
-    );
-    replacement
-        .receive(
-            2,
-            HostFrame::Response {
-                request_id,
-                operation_id,
-                result: Ok(serde_json::Value::Null),
-            },
-        )
+    tokio::time::timeout(Duration::from_secs(2), reconcile)
+        .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    reconcile.await.unwrap().unwrap();
+    assert!(!matches!(
+        receiver.try_recv(),
+        Ok(HostFrame::Request { .. })
+    ));
+    assert!(replacement.check_process(id).is_err());
     assert!(replacement.is_ready());
     assert!(!replacement.has_unresolved_cleanup());
     assert!(!replacement.has_running_processes());
@@ -396,7 +686,7 @@ async fn recreated_backend_discovers_orphan_and_requires_release_before_ready() 
 }
 
 #[tokio::test]
-async fn unknown_inventory_release_failure_retains_orphan_and_blocks_readiness() {
+async fn unowned_inventory_entry_is_not_a_release_grant() {
     let host = HostProxy::new(process_descriptor()).unwrap();
     host.set_scope(scope()).unwrap();
     let (outbound, mut receiver) = mpsc::channel(32);
@@ -435,39 +725,17 @@ async fn unknown_inventory_release_failure_retains_orphan_and_blocks_readiness()
         }],
     )
     .await;
-    let HostFrame::Request {
-        request_id,
-        operation_id,
-        method: HostRequest::ProcessRelease { .. },
-        ..
-    } = next_rpc(&mut receiver).await
-    else {
-        panic!("release")
-    };
-    host.receive(
-        1,
-        HostFrame::Response {
-            request_id,
-            operation_id,
-            result: Err(microcrab_host_protocol::WireError::new(
-                microcrab_host_protocol::ErrorCode::OutcomeUnknown,
-                "release receipt unavailable",
-            )),
-        },
-    )
-    .unwrap();
-    assert!(reconcile.await.unwrap().is_err());
-    assert!(!host.is_ready());
-    assert!(host.has_unresolved_cleanup());
-    assert!(host.has_running_processes());
-    assert!(
-        host.processes
-            .entries
-            .lock()
-            .unwrap()
-            .get(&relay_handle(1203))
-            .unwrap()
-            .release_pending
-    );
+    tokio::time::timeout(Duration::from_secs(2), reconcile)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!matches!(
+        receiver.try_recv(),
+        Ok(HostFrame::Request { .. })
+    ));
+    assert!(host.is_ready());
+    assert!(!host.has_unresolved_cleanup());
+    assert!(host.check_process(relay_handle(1203)).is_err());
     host.detach(1);
 }

@@ -1,4 +1,4 @@
-//! Typed 0.10 fixture ABI for Final-only handwritten components.
+//! Typed 0.13 fixture ABI for Final-only handwritten components.
 //!
 //! Older fixture bodies deliberately exercise small core functions. This adapter
 //! preserves their content/trap/import behavior while lifting the actual typed
@@ -41,7 +41,6 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
         mut context: microcrab_session::runtime::tool::ToolContext,
     ) -> Result<microcrab_session::runtime::tool::ToolContext, microcrab_session::Error> {
         use microcrab_session::{
-            policy::Action,
             runtime::{Runtime, ToolRegistration, tool::AllowTools},
         };
         static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -50,10 +49,13 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
             vec![ToolRegistration::Wasm(self.clone())],
             std::sync::Arc::new(AllowTools::new([self.definition().name])),
         )?;
+        let runtime = match self.wasm_lifecycle() {
+            Some(binding) => runtime.with_agent_binding(binding)?,
+            None => runtime,
+        };
         let controller = runtime.permission_controller();
         let snapshot = controller.snapshot().map_err(admission_error)?;
-        let mut config = snapshot.config;
-        config.initialization = Action::Allow;
+        let config = snapshot.config;
         runtime
             .replace_permissions(snapshot.revision, config)
             .map_err(admission_error)?;
@@ -91,8 +93,7 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
             init.admission = None;
             init.ensure_detached_execution()?;
             runtime
-                .admit_initialization(&lifecycle, &mut init, &issuer)
-                .await
+                .admit_initialization(&lifecycle, &mut init)
                 .map_err(admission_error)?;
             match lifecycle.initialize(init.clone()).await {
                 Ok(_) => {
@@ -159,18 +160,113 @@ pub const READY_INIT_BODY: &str = r#"
   local.get $result
 "#;
 
-pub fn component(text: &str) -> Vec<u8> {
-    component_with_init(text, READY_INIT_BODY)
+pub fn component(text: &str, json: &str) -> Vec<u8> {
+    component_with_init(text, READY_INIT_BODY, json)
 }
 
-/// The supplied core body must return a canonical init-result pointer. It may
-/// call $invoke (the original fixture entry) to exercise imported operations.
-pub fn component_with_init(text: &str, init_body: &str) -> Vec<u8> {
-    wat::parse_str(component_text_with_init(text, init_body))
-        .expect("valid typed 0.10 fixture component")
+pub fn component_with_init(text: &str, init_body: &str, json: &str) -> Vec<u8> {
+    use microcrab_agent_types::catalog::{AgentIdentity, StaticCatalog};
+    let agents: Vec<microcrab_agent_types::AgentInfo> = serde_json::from_str(json).unwrap();
+    let identities: Vec<_> = agents.iter().map(AgentIdentity::from).collect();
+    let catalog = StaticCatalog::from_json(&serde_json::to_vec(&identities).unwrap()).unwrap();
+    let exports = preparation_exports(&catalog, &agents);
+    let mut bytes = wat::parse_str(component_text_with_init(text, init_body, &exports))
+        .expect("valid typed Agent fixture");
+    catalog.append_to(&mut bytes).unwrap();
+    bytes
 }
 
-pub fn component_text_with_init(text: &str, init_body: &str) -> String {
+// Keep the original Host probe, but bind both payloads to the selected pair.
+fn preparation_exports(
+    catalog: &microcrab_agent_types::catalog::StaticCatalog,
+    agents: &[microcrab_agent_types::AgentInfo],
+) -> String {
+    use microcrab_agent_types::resolution::Resolution;
+    use std::fmt::Write;
+    let mut payload = String::new();
+    let mut offset = 16;
+    let mut store = |bytes: &[u8]| {
+        let start = offset;
+        for byte in bytes {
+            write!(payload, "\\{byte:02x}").unwrap();
+        }
+        offset += bytes.len();
+        start
+    };
+    let mut choices = String::new();
+    for agent in agents {
+        let name_at = store(agent.name.as_bytes());
+        for mode in &agent.modes {
+            let (resolved, projection) = catalog.resolve(&agent.name, &mode.name, |_| {
+                Resolution::Ready(agent.clone())
+            }).unwrap();
+            let metadata = serde_json::to_vec(&resolved).unwrap();
+            let tools = serde_json::to_vec(&projection).unwrap();
+            let mode_at = store(mode.name.as_bytes());
+            let resolved_at = store(&metadata);
+            let tools_at = store(&tools);
+            writeln!(choices, r#"
+              local.get 0 local.get 1 i32.const {name_at} i32.const {name_len} call $matches
+              local.get 2 local.get 3 i32.const {mode_at} i32.const {mode_len} call $matches
+              i32.and if
+                i32.const 4 i32.const {tools_at} i32.store
+                i32.const 8 i32.const {tools_len} i32.store
+                i32.const 0 i32.const {resolved_at} i32.const {metadata_len} call $return return
+              end"#, name_len = agent.name.len(), mode_len = mode.name.len(),
+                tools_len = tools.len(), metadata_len = metadata.len()).unwrap();
+        }
+    }
+    format!(r#"
+      (type $resolution_result (result string (error string)))
+      (core module $payload_module
+        (memory (export "memory") {pages})
+        (global $next (mut i32) (i32.const {offset}))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          global.get $next global.get $next local.get 3 i32.add global.set $next)
+        (data (i32.const 16) "{payload}"))
+      (core instance $payload (instantiate $payload_module))
+      (core func $resolution_return (canon task.return (result $resolution_result)
+        (memory (core memory $payload "memory")) string-encoding=utf8))
+      (core module $prepare_module
+        (import "env" "memory" (memory 1))
+        (import "env" "source" (memory 0))
+        (import "env" "probe" (func $probe (result i32)))
+        (import "env" "return" (func $return (param i32 i32 i32)))
+        (func $matches (param i32 i32 i32 i32) (result i32)
+          local.get 1 local.get 3 i32.ne if i32.const 0 return end
+          loop $next
+            local.get 1 i32.eqz if i32.const 1 return end
+            local.get 1 i32.const 1 i32.sub local.set 1
+            local.get 0 local.get 1 i32.add i32.load8_u
+            local.get 2 local.get 1 i32.add i32.load8_u i32.eq br_if $next
+          end i32.const 0)
+        (func (export "resolve") (param i32 i32 i32 i32 i32 i32)
+          (local $result i32) (local $len i32)
+          call $probe local.tee $result i32.load8_u 1
+          if
+            local.get $result i32.load 1 offset=8 local.set $len
+            i32.const 16 local.get $result i32.load 1 offset=4 local.get $len memory.copy 0 1
+            i32.const 1 i32.const 16 local.get $len call $return return
+          end
+          {choices}
+          unreachable)
+        (func (export "project") (result i32) i32.const 0))
+      (core instance $prepare (instantiate $prepare_module (with "env" (instance
+        (export "memory" (memory $payload "memory"))
+        (export "source" (memory $fixture_source_memory))
+        (export "probe" (func $fixture_adapter "describe"))
+        (export "return" (func $resolution_return))))))
+      (type $resolve_ty (func async (param "agent" string) (param "mode" string)
+        (param "bootstrap" string) (result $resolution_result)))
+      (func (export "resolve") (type $resolve_ty)
+        (canon lift (core func $prepare "resolve") (memory (core memory $payload "memory"))
+          (realloc (core func $payload "realloc")) string-encoding=utf8 async))
+      (func (export "project-tools") (result $resolution_result)
+        (canon lift (core func $prepare "project") (memory (core memory $payload "memory"))))
+    "#, pages = offset.div_ceil(65536) + 1)
+}
+
+fn component_text_with_init(text: &str, init_body: &str, exports: &str) -> String {
     let desc_start = text
         .find("(func (export \"describe\") (param \"host-info\"")
         .expect("fixture exports describe");
@@ -255,6 +351,8 @@ pub fn component_text_with_init(text: &str, init_body: &str) -> String {
       (import "init-error" (type $fixture_init_error (eq $fixture_init_error_raw)))
       (type $fixture_init_result_raw (variant (case "ready") (case "failed" $fixture_init_error)))
       (import "init-result" (type $fixture_init_result (eq $fixture_init_result_raw)))
+      (type $origin_raw (enum "new" "fork" "delegate"))
+      (import "creation-origin" (type $origin (eq $origin_raw)))
 "#
     );
     let host_info_alias = if text.contains("\"microcrab:host/host-info@0.2.0\"") {
@@ -311,10 +409,10 @@ pub fn component_text_with_init(text: &str, init_body: &str) -> String {
           local.get $hp i32.const 4 i32.add i32.load
           local.get $hp i32.const 8 i32.add i32.load
           call $describe)
-        (func $inner_init (result i32) {init_body})
-        (func (export "init")
+        (func $inner_init (param $origin i32) (result i32) {init_body})
+        (func (export "on-session-created") (param $origin i32)
           (local $old i32)
-          call $inner_init local.set $old
+          local.get $origin call $inner_init local.set $old
           local.get $old i32.load8_u
           local.get $old i32.const 4 i32.add i32.load
           local.get $old i32.const 8 i32.add i32.load
@@ -368,24 +466,13 @@ pub fn component_text_with_init(text: &str, init_body: &str) -> String {
           (export "invoke" (func $fixture_source_invoke))
           (export "realloc" (func $fixture_source_realloc))
           (export "post_return" (func $fixture_source_post_return))))))
-      (type $fixture_init_ty (func async (result $fixture_init_result)))
-      (func (export "init") (type $fixture_init_ty)
-        (canon lift (core func $fixture_adapter "init")
+      (type $fixture_init_ty (func async (param "origin" $origin) (result $fixture_init_result)))
+      (func (export "on-session-created") (type $fixture_init_ty)
+        (canon lift (core func $fixture_adapter "on-session-created")
           (memory (core memory {memory_instance} "memory"))
           string-encoding=utf8 async))
 "#
     );
-    let middle = text[desc_start..invoke_start]
-        .replacen(
-            "(func (export \"describe\") (param \"host-info\" string)",
-            "(func (export \"describe\")",
-            1,
-        )
-        .replacen(
-            &format!("(canon lift (core func {source_instance} \"describe\")"),
-            "(canon lift (core func $fixture_adapter \"describe\")",
-            1,
-        );
     let invoke = if let Some(pr_start) = invoke.find("(post-return (core func ") {
         let bytes = invoke.as_bytes();
         let mut depth = 0usize;
@@ -452,7 +539,7 @@ pub fn component_text_with_init(text: &str, init_body: &str) -> String {
     let mut typed = String::with_capacity(text.len() + types.len() + adapter.len());
     typed.push_str(&text[..desc_start]);
     typed.push_str(&adapter);
-    typed.push_str(&middle);
+    typed.push_str(exports);
     typed.push_str(&invoke);
     typed.replacen("(component", &format!("(component{types}"), 1)
 }

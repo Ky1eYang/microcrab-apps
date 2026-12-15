@@ -381,6 +381,14 @@ impl HostProxy {
         {
             return Err(unavailable("Host route changed before reconciliation"));
         }
+        // An active release still has a caller awaiting its ACK. Do not
+        // attempt to settle it or demote a healthy controller to unready.
+        {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.processes.has_active_release(&pending, None) {
+                return Err(unavailable("Host process release is still in flight"));
+            }
+        }
         let mut state = self.readiness.lock().unwrap_or_else(|e| e.into_inner());
         state.ready = false;
         state.recovery_requested = false;

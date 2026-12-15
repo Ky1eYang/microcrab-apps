@@ -2,9 +2,9 @@
 //! Routing fields and chunk bytes are protobuf. Nested contracts that already
 //! have one serde schema travel as that JSON, unchanged between carriers.
 use crate::{
-    BindingScope, BridgeDiagnostic, ErrorCode, HostCause, HostDescriptor, HostRequest,
-    MAX_CHUNK_BYTES, MAX_FRAME_BYTES, NativeControlFeatures, OperationReceipt, WebTransportFeatures,
-    WireError, HostFrame,
+    BindingScope, BridgeDiagnostic, ErrorCode, HostCause, HostDescriptor, HostFrame, HostRequest,
+    MAX_CHUNK_BYTES, MAX_FRAME_BYTES, NativeControlFeatures, OperationReceipt,
+    WebTransportFeatures, WireError,
 };
 mod file_read;
 use microcrab_host_api::{HandleId, process::ProcessHandle};
@@ -159,7 +159,13 @@ pub fn encode_frame_with_web_transport_version(
     frame: &HostFrame,
     version: Option<u32>,
 ) -> Result<Vec<u8>, WireError> {
-    encode_frame_with_web_transport_features(frame, WebTransportFeatures { version, ws_pull: false })
+    encode_frame_with_web_transport_features(
+        frame,
+        WebTransportFeatures {
+            version,
+            ws_pull: false,
+        },
+    )
 }
 
 pub fn encode_frame_with_web_transport_features(
@@ -173,14 +179,22 @@ pub fn encode_frame_with_native_control_features(
     frame: &HostFrame,
     features: NativeControlFeatures,
 ) -> Result<Vec<u8>, WireError> {
-    encode_message(frame_to_proto_with_native_control_features(frame, features)?)
+    encode_message(frame_to_proto_with_native_control_features(
+        frame, features,
+    )?)
 }
 
 pub fn frame_to_proto_with_web_transport_version(
     frame: &HostFrame,
     version: Option<u32>,
 ) -> Result<pb::HostFrame, WireError> {
-    frame_to_proto_with_web_transport_features(frame, WebTransportFeatures { version, ws_pull: false })
+    frame_to_proto_with_web_transport_features(
+        frame,
+        WebTransportFeatures {
+            version,
+            ws_pull: false,
+        },
+    )
 }
 
 pub fn frame_to_proto_with_web_transport_features(
@@ -202,7 +216,10 @@ pub fn frame_to_proto_with_native_control_features(
 ) -> Result<pb::HostFrame, WireError> {
     use pb::host_frame::Body;
     if features != NativeControlFeatures::default()
-        && !matches!(frame, HostFrame::Pair { .. } | HostFrame::Resume { .. } | HostFrame::Hello { .. })
+        && !matches!(
+            frame,
+            HostFrame::Pair { .. } | HostFrame::Resume { .. } | HostFrame::Hello { .. }
+        )
     {
         return Err(invalid("native features require a Control handshake frame"));
     }
@@ -214,6 +231,7 @@ pub fn frame_to_proto_with_native_control_features(
             let authentication = match frame_to_proto(&request.handshake())?.body {
                 Some(Body::Pair(pair)) => pb::inspect::Authentication::Pair(pair),
                 Some(Body::Resume(resume)) => pb::inspect::Authentication::Resume(resume),
+                Some(Body::IdleResume(resume)) => pb::inspect::Authentication::IdleResume(resume),
                 _ => return Err(invalid("inspection requires authentication")),
             };
             Body::Inspect(pb::Inspect {
@@ -253,24 +271,34 @@ pub fn frame_to_proto_with_native_control_features(
         }),
         HostFrame::Resume {
             credential,
+            expected_idle_instance,
             scope,
             directory,
             expected_host_id,
             expected_workspace_id,
             expected_descriptor_digest,
             expected_workspace_root,
-        } => Body::Resume(pb::Resume {
-            credential: credential.clone(),
-            scope_json: json_bytes(scope)?,
-            directory: directory.clone(),
-            expected_host_id: expected_host_id.clone(),
-            expected_workspace_id: expected_workspace_id.clone(),
-            expected_descriptor_digest: expected_descriptor_digest.clone(),
-            expected_workspace_root: expected_workspace_root.clone(),
-            web_transport_version: version,
-            web_transport_ws_pull: ws_pull.then_some(true),
-            file_read_version,
-        }),
+        } => {
+            let resume = pb::Resume {
+                credential: credential.clone(),
+                scope_json: json_bytes(scope)?,
+                directory: directory.clone(),
+                expected_host_id: expected_host_id.clone(),
+                expected_workspace_id: expected_workspace_id.clone(),
+                expected_descriptor_digest: expected_descriptor_digest.clone(),
+                expected_workspace_root: expected_workspace_root.clone(),
+                web_transport_version: version,
+                web_transport_ws_pull: ws_pull.then_some(true),
+                file_read_version,
+            };
+            match expected_idle_instance {
+                Some(instance) => Body::IdleResume(pb::IdleResume {
+                    resume: Some(resume),
+                    bridge_instance_id: instance.clone(),
+                }),
+                None => Body::Resume(resume),
+            }
+        }
         HostFrame::WorkspaceBound {
             descriptor,
             project_id,
@@ -310,7 +338,11 @@ pub fn frame_to_proto_with_native_control_features(
             read_id,
             lease_generation,
             request,
-        } => Body::FileReadRequest(file_read::encode_request(read_id, lease_generation, request)?),
+        } => Body::FileReadRequest(file_read::encode_request(
+            read_id,
+            lease_generation,
+            request,
+        )?),
         HostFrame::FileReadReply {
             read_id,
             lease_generation,
@@ -426,6 +458,22 @@ pub fn decode_frame_with_native_control_features(
     decode_proto(frame)
 }
 
+fn decode_resume(
+    frame: pb::Resume,
+    expected_idle_instance: Option<String>,
+) -> Result<HostFrame, WireError> {
+    Ok(HostFrame::Resume {
+        credential: frame.credential,
+        expected_idle_instance,
+        scope: json_from_slice::<BindingScope>(&frame.scope_json)?,
+        directory: frame.directory,
+        expected_host_id: frame.expected_host_id,
+        expected_workspace_id: frame.expected_workspace_id,
+        expected_descriptor_digest: frame.expected_descriptor_digest,
+        expected_workspace_root: frame.expected_workspace_root,
+    })
+}
+
 fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeatures), WireError> {
     let Some(body) = frame.body else {
         return Err(invalid("Host frame has no body"));
@@ -437,7 +485,11 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeature
             frame.web_transport_ws_pull,
             frame.file_read_version,
         ),
-        Body::Resume(frame) => (
+        Body::Resume(frame)
+        | Body::IdleResume(pb::IdleResume {
+            resume: Some(frame),
+            ..
+        }) => (
             frame.web_transport_version,
             frame.web_transport_ws_pull,
             frame.file_read_version,
@@ -461,6 +513,7 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeature
             let body = match frame.authentication {
                 Some(pb::inspect::Authentication::Pair(pair)) => Body::Pair(pair),
                 Some(pb::inspect::Authentication::Resume(resume)) => Body::Resume(resume),
+                Some(pb::inspect::Authentication::IdleResume(resume)) => Body::IdleResume(resume),
                 None => return Err(invalid("inspection has no authentication")),
             };
             let handshake = frame_from_proto(pb::HostFrame { body: Some(body) })?;
@@ -494,15 +547,20 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeature
             expected_descriptor_digest: frame.expected_descriptor_digest,
             expected_workspace_root: frame.expected_workspace_root,
         },
-        Body::Resume(frame) => HostFrame::Resume {
-            credential: frame.credential,
-            scope: json_from_slice::<BindingScope>(&frame.scope_json)?,
-            directory: frame.directory,
-            expected_host_id: frame.expected_host_id,
-            expected_workspace_id: frame.expected_workspace_id,
-            expected_descriptor_digest: frame.expected_descriptor_digest,
-            expected_workspace_root: frame.expected_workspace_root,
-        },
+        Body::IdleResume(guard) => {
+            if guard.bridge_instance_id.is_empty() {
+                return Err(invalid(
+                    "idle resume requires the original workspace instance",
+                ));
+            }
+            decode_resume(
+                guard
+                    .resume
+                    .ok_or_else(|| invalid("idle resume has no intent"))?,
+                Some(guard.bridge_instance_id),
+            )?
+        }
+        Body::Resume(frame) => decode_resume(frame, None)?,
         Body::WorkspaceBound(frame) => HostFrame::WorkspaceBound {
             descriptor: json_from_slice::<HostDescriptor>(&frame.descriptor_json)?,
             project_id: frame.project_id,
@@ -586,6 +644,30 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeature
 mod tests {
     use super::*;
     use crate::MAX_CHUNK_BYTES;
+
+    #[test]
+    fn idle_resume_rejects_missing_intent_or_instance() {
+        for guard in [
+            pb::IdleResume {
+                resume: None,
+                bridge_instance_id: "instance".into(),
+            },
+            pb::IdleResume {
+                resume: Some(pb::Resume::default()),
+                bridge_instance_id: String::new(),
+            },
+        ] {
+            let frame = pb::HostFrame {
+                body: Some(pb::host_frame::Body::IdleResume(guard)),
+            };
+            assert!(
+                frame_from_proto(frame)
+                    .unwrap_err()
+                    .message
+                    .contains("idle resume")
+            );
+        }
+    }
 
     #[test]
     fn ping_request_and_chunk_round_trip() {
@@ -817,31 +899,87 @@ mod tests {
             expected_workspace_root: None,
         };
         let legacy = encode_frame(&pair).unwrap();
-        assert_eq!(decode_frame_with_web_transport_version(&legacy).unwrap().1, None);
-        let offered = encode_frame_with_web_transport_version(&pair, Some(WEB_TRANSPORT_V1)).unwrap();
+        assert_eq!(
+            decode_frame_with_web_transport_version(&legacy).unwrap().1,
+            None
+        );
+        let offered =
+            encode_frame_with_web_transport_version(&pair, Some(WEB_TRANSPORT_V1)).unwrap();
         assert_ne!(offered, legacy);
-        assert_eq!(encode_frame(&decode_frame(&offered).unwrap()).unwrap(), legacy);
-        assert_eq!(decode_frame_with_web_transport_version(&offered).unwrap().1, Some(WEB_TRANSPORT_V1));
-        let v1_only = WebTransportFeatures { version: Some(WEB_TRANSPORT_V1), ws_pull: false };
-        assert_eq!(decode_frame_with_web_transport_features(&offered).unwrap().1, v1_only);
-        assert_eq!(encode_frame_with_web_transport_features(&pair, v1_only).unwrap(), offered);
-        let pull_offer = encode_frame_with_web_transport_features(&pair, WebTransportFeatures::V1).unwrap();
-        assert_eq!(decode_frame_with_web_transport_features(&pull_offer).unwrap().1, WebTransportFeatures::V1);
-        assert_eq!(decode_frame_with_web_transport_version(&pull_offer).unwrap().1, Some(WEB_TRANSPORT_V1));
-        assert_eq!(encode_frame(&decode_frame(&pull_offer).unwrap()).unwrap(), legacy);
-        let inspect = HostFrame::Inspect { request: crate::InspectRequest::new("inspect-1".into(), &pair).unwrap() };
-        assert!(frame_to_proto_with_web_transport_version(&inspect, Some(WEB_TRANSPORT_V1)).is_err());
-        assert!(frame_to_proto_with_web_transport_features(&inspect, WebTransportFeatures::V1).is_err());
+        assert_eq!(
+            encode_frame(&decode_frame(&offered).unwrap()).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            decode_frame_with_web_transport_version(&offered).unwrap().1,
+            Some(WEB_TRANSPORT_V1)
+        );
+        let v1_only = WebTransportFeatures {
+            version: Some(WEB_TRANSPORT_V1),
+            ws_pull: false,
+        };
+        assert_eq!(
+            decode_frame_with_web_transport_features(&offered)
+                .unwrap()
+                .1,
+            v1_only
+        );
+        assert_eq!(
+            encode_frame_with_web_transport_features(&pair, v1_only).unwrap(),
+            offered
+        );
+        let pull_offer =
+            encode_frame_with_web_transport_features(&pair, WebTransportFeatures::V1).unwrap();
+        assert_eq!(
+            decode_frame_with_web_transport_features(&pull_offer)
+                .unwrap()
+                .1,
+            WebTransportFeatures::V1
+        );
+        assert_eq!(
+            decode_frame_with_web_transport_version(&pull_offer)
+                .unwrap()
+                .1,
+            Some(WEB_TRANSPORT_V1)
+        );
+        assert_eq!(
+            encode_frame(&decode_frame(&pull_offer).unwrap()).unwrap(),
+            legacy
+        );
+        let inspect = HostFrame::Inspect {
+            request: crate::InspectRequest::new("inspect-1".into(), &pair).unwrap(),
+        };
+        assert!(
+            frame_to_proto_with_web_transport_version(&inspect, Some(WEB_TRANSPORT_V1)).is_err()
+        );
+        assert!(
+            frame_to_proto_with_web_transport_features(&inspect, WebTransportFeatures::V1).is_err()
+        );
         let mut proto = frame_to_proto(&inspect).unwrap();
-        let Some(pb::host_frame::Body::Inspect(inspect)) = &mut proto.body else { unreachable!() };
-        let Some(pb::inspect::Authentication::Pair(pair)) = &mut inspect.authentication else { unreachable!() };
+        let Some(pb::host_frame::Body::Inspect(inspect)) = &mut proto.body else {
+            unreachable!()
+        };
+        let Some(pb::inspect::Authentication::Pair(pair)) = &mut inspect.authentication else {
+            unreachable!()
+        };
         pair.web_transport_version = Some(WEB_TRANSPORT_V1);
         pair.web_transport_ws_pull = Some(true);
-        assert_eq!(frame_from_proto_with_web_transport_features(proto).unwrap().1, WebTransportFeatures::default());
-        assert!(web_transport_v1_negotiated(Some(WEB_TRANSPORT_V1), Some(WEB_TRANSPORT_V1)));
+        assert_eq!(
+            frame_from_proto_with_web_transport_features(proto)
+                .unwrap()
+                .1,
+            WebTransportFeatures::default()
+        );
+        assert!(web_transport_v1_negotiated(
+            Some(WEB_TRANSPORT_V1),
+            Some(WEB_TRANSPORT_V1)
+        ));
         assert!(!web_transport_v1_negotiated(Some(WEB_TRANSPORT_V1), None));
         assert!(!web_transport_v1_negotiated(None, Some(WEB_TRANSPORT_V1)));
-        assert!(!web_transport_v1_negotiated(Some(WEB_TRANSPORT_V1 + 1), Some(WEB_TRANSPORT_V1 + 1)));
+        assert!(!web_transport_v1_negotiated(
+            Some(WEB_TRANSPORT_V1 + 1),
+            Some(WEB_TRANSPORT_V1 + 1)
+        ));
     }
 
     #[test]

@@ -6,11 +6,11 @@ struct ImageClient;
 impl microcrab_session::Client for ImageClient {
     async fn complete(
         &self,
-        _: &microcrab_transport::Content,
+        _: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         Ok(microcrab_protocol::Response {
             provider_metadata: None,
             content: "image fixture completed".into(),

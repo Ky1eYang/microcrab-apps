@@ -4,6 +4,7 @@ use super::{Managed, Manager, hub::Hub, view};
 use crate::config::{Agent, Config, Storage};
 use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentRole};
+use microcrab_agent_types::catalog::AgentIdentity;
 use microcrab_auditor::Auditor;
 use microcrab_creator::{
     Children, UsageAuditor, UsageLedger,
@@ -16,7 +17,7 @@ use microcrab_host_api::Host;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{
     Error, Session,
-    runtime::{BuiltinTool, Runtime, ToolRegistration, wasm::WasmAgent},
+    runtime::{BuiltinTool, Runtime, ToolRegistration, wasm::{ResolveBootstrap, WasmAgent}},
 };
 use microcrab_storage::{CreatorJournal, SessionRecord, history::JournalOptions};
 #[cfg(feature = "storage-sqlite")]
@@ -33,6 +34,7 @@ use tokio::sync::Mutex;
 #[cfg(test)]
 mod component_selection_tests;
 mod projection_retry;
+pub(super) mod resolution;
 use projection_retry::ProjectionRetry;
 
 #[derive(Clone)]
@@ -59,20 +61,115 @@ impl CatalogOutcome {
 }
 
 impl ComponentCatalog {
-    pub(super) fn name(&self) -> Option<&str> {
-        self.source.name.as_deref()
-    }
-
     pub(super) fn mode(&self) -> Option<&str> {
         self.source.mode.as_deref()
     }
 }
 
+pub(super) struct MainComponent {
+    pub digest: String,
+    pub source: Agent,
+    pub catalog: microcrab_agent_types::catalog::StaticCatalog,
+}
+
+impl MainComponent {
+    /// Pin the complete declaration before narrowing the selection to main modes.
+    pub(super) fn discovery_digest(&self) -> Result<String, Error> {
+        microcrab_storage::history::content_hash(&self.catalog.agents())
+    }
+
+    pub(super) fn main_agent(&self, name: &str) -> Option<&AgentIdentity> {
+        self.catalog.agents().iter().find(|agent| {
+            agent.name == name && agent.modes.iter().any(|mode| mode.role.allows_main())
+        })
+    }
+}
+
+/// One request owns the Guest from prompt validation through activation.
+pub(super) struct PreparedAgent {
+    component: ComponentCatalog,
+    guest: WasmAgent,
+    host: Arc<dyn Host>,
+    agent: String,
+    mode: String,
+}
+
+impl PreparedAgent {
+    #[cfg(test)]
+    pub(super) fn load(
+        source: Agent,
+        digest: &str,
+        host: Arc<dyn Host>,
+        agent: String,
+        mode: String,
+    ) -> Result<Self, Error> {
+        let (component, guest) = load_pinned(vec![source], digest, host.clone(), Some((&agent, &mode)), None)?;
+        if !guest.agents().iter().any(|entry| {
+            entry.name == agent && entry.modes.iter().any(|m| m.name == mode && m.role.allows_main())
+        }) {
+            return Err(Error::config("Selected main Agent mode is unavailable"));
+        }
+        Ok(Self { component, guest, host, agent, mode })
+    }
+
+    pub(super) fn agents(&self) -> &[AgentInfo] {
+        &self.component.agents
+    }
+
+    fn admit(
+        self,
+        candidates: &[Agent],
+        digest: &str,
+        host: &Arc<dyn Host>,
+        agent: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<(ComponentCatalog, WasmAgent), Error> {
+        if !Arc::ptr_eq(&self.host, host) {
+            return Err(Error::config("Session Host changed during Agent preparation"));
+        }
+        if Some(self.agent.as_str()) != agent || Some(self.mode.as_str()) != mode {
+            return Err(Error::config("Session Agent or mode changed during preparation"));
+        }
+        if self.component.digest != digest || !candidates.contains(&self.component.source) {
+            return Err(pinned_component_unavailable(digest));
+        }
+        let (_, current) = microcrab_app_bootstrap::agent::catalog(&self.component.source.path)?;
+        if current != digest {
+            return Err(pinned_component_unavailable(digest));
+        }
+        Ok((self.component, self.guest))
+    }
+}
+
+/// The visible list and create admission must agree on which components can
+/// supply a main Agent. This scan never instantiates a Guest or needs a Host.
+pub(super) fn main_components(sources: Vec<Agent>) -> (Vec<MainComponent>, usize) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut components = Vec::new();
+    let mut unavailable = 0;
+    for source in sources {
+        let (catalog, digest) = match microcrab_app_bootstrap::agent::catalog(&source.path) {
+            Ok(result) => result,
+            Err(error) => {
+                unavailable += 1;
+                tracing::warn!(reason = %error.diagnostic_reason(), "Agent catalog entry unavailable");
+                continue;
+            }
+        };
+        if seen.insert(digest.clone())
+            && catalog.agents().iter().any(|agent| agent.modes.iter().any(|mode| mode.role.allows_main()))
+        {
+            components.push(MainComponent { digest, source, catalog });
+        }
+    }
+    (components, unavailable)
+}
+
 pub(super) fn select_component<'a>(
-    components: &'a [ComponentCatalog],
+    components: &'a [MainComponent],
     requested: Option<&str>,
     embedded: bool,
-) -> Result<Option<&'a ComponentCatalog>, WireError> {
+) -> Result<Option<&'a MainComponent>, WireError> {
     if let Some(digest) = requested {
         return components
             .iter()
@@ -106,16 +203,6 @@ pub(super) async fn component_catalog(
         .filter(|source| restore || !source.restore_only)
         .cloned()
         .collect();
-    component_catalog_for_candidates(candidates, host).await
-}
-
-pub(super) async fn component_catalog_for_owner(
-    manager: &Manager,
-    owner: &str,
-    host: Arc<dyn Host>,
-    restore: bool,
-) -> Result<CatalogOutcome, Error> {
-    let candidates = manager.resolve_owner_agent_sources(owner, restore).await;
     component_catalog_for_candidates(candidates, host).await
 }
 
@@ -166,6 +253,11 @@ async fn component_catalog_for_candidates(
 
 fn load(source: &Agent, host: Arc<dyn Host>) -> Result<(WasmAgent, String), Error> {
     let (agent, digest) = microcrab_app_bootstrap::agent::load(&source.path, host)?;
+    validate_server_tools(&agent)?;
+    Ok((agent, digest))
+}
+
+fn validate_server_tools(agent: &WasmAgent) -> Result<(), Error> {
     if agent
         .tools()
         .iter()
@@ -175,7 +267,57 @@ fn load(source: &Agent, host: Arc<dyn Host>) -> Result<(WasmAgent, String), Erro
             "Agent tool name is reserved by the Server external messaging catalog",
         ));
     }
-    Ok((agent, digest))
+    Ok(())
+}
+
+/// Pin all Agent and Mode identities, never a Host-dependent tool projection.
+pub(super) fn identity_digest(agents: &[AgentInfo]) -> Result<String, Error> {
+    let identities: Vec<_> = agents.iter()
+        .map(microcrab_agent_types::catalog::AgentIdentity::from)
+        .collect();
+    microcrab_storage::history::content_hash(&identities)
+}
+
+pub(super) fn load_pinned(
+    candidates: Vec<Agent>,
+    digest: &str,
+    host: Arc<dyn Host>,
+    selection: Option<(&str, &str)>,
+    bootstrap: Option<&ResolveBootstrap>,
+) -> Result<(ComponentCatalog, WasmAgent), Error> {
+    for source in candidates {
+        let guest = match microcrab_app_bootstrap::agent::load_if_pinned(
+            &source.path, digest, host.clone(), selection, bootstrap,
+        ) {
+            Ok(Some(guest)) => guest,
+            Ok(None) => continue,
+            Err(Error::Io(error)) => {
+                tracing::warn!(kind = ?error.kind(), "Cannot read registered Agent candidate");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        validate_server_tools(&guest)?;
+        let component = ComponentCatalog {
+            digest: digest.to_owned(),
+            source,
+            agents: guest.selection_catalog(),
+        };
+        return Ok((component, guest));
+    }
+    Err(pinned_component_unavailable(digest))
+}
+
+fn pinned_selection<'a>(
+    agent: Option<&'a str>,
+    mode: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, Error> {
+    match (agent, mode) {
+        (Some(agent), Some(mode)) => Ok(Some((agent, mode))),
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(Error::config("Pinned Agent is missing its Session mode")),
+        (None, Some(_)) => Err(Error::config("Pinned Session mode is missing its Agent")),
+    }
 }
 
 fn default_mode(
@@ -233,18 +375,67 @@ fn pinned_component_unavailable(digest: &str) -> Error {
     ))
 }
 
+#[cfg(test)]
 pub(super) async fn create(
     manager: &Manager,
     record: SessionRecord,
     restore: bool,
 ) -> Result<Arc<Managed>, Error> {
-    create_from(manager, record, restore, None).await
+    create_from(manager, record, restore, None, None).await
 }
+pub(super) async fn open_session_journal(
+    manager: &Manager,
+    record: &SessionRecord,
+    directory: &Path,
+    restore: bool,
+) -> Result<(CreatorJournal, Option<microcrab_session::runtime::journal::Recover>), Error> {
+    let options = JournalOptions { max_frame_bytes: manager.config.max_frame_bytes };
+    match manager.config.storage {
+        #[cfg(feature = "storage-file")]
+        Storage::File => CreatorJournal::open_with_options(
+            directory.to_str().ok_or_else(|| Error::config("storage path is not UTF8"))?,
+            record.id.clone(), true, restore, options,
+        ).await,
+        #[cfg(not(feature = "storage-file"))]
+        Storage::File => Err(Error::config("File storage support is not compiled")),
+        #[cfg(feature = "storage-sqlite")]
+        Storage::Sqlite => CreatorJournal::open_sqlite_with_options(
+            manager.config.data_dir.join("storage.sqlite"), record.id.clone(), restore, options,
+        ).await,
+        #[cfg(not(feature = "storage-sqlite"))]
+        Storage::Sqlite => Err(Error::config("SQLite support is not compiled")),
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn create_from(
     manager: &Manager,
     record: SessionRecord,
     restore: bool,
     fork_source: Option<&super::fork::Source>,
+    prepared: Option<PreparedAgent>,
+) -> Result<Arc<Managed>, Error> {
+    create_admitted(manager, record, restore, fork_source, prepared, None).await
+}
+
+fn check_retained_limits(manager: &Manager, limits: &microcrab_session::Limits) -> Result<(), Error> {
+    let saved = crate::config::settings::encoded_limits(limits)?;
+    let ceilings = crate::config::settings::encoded_limits(&manager.config.limit_ceilings)?;
+    for (field, value) in saved.as_object().expect("Limits serialize as object") {
+        if value.as_u64().zip(ceilings[field].as_u64()).is_some_and(|(value, ceiling)| value > ceiling) {
+            return Err(Error::Config(format!("Frozen Session limits.{field} exceeds the administrator hard ceiling; explicit configuration reconciliation is required").into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn create_admitted(
+    manager: &Manager,
+    record: SessionRecord,
+    restore: bool,
+    fork_source: Option<&super::fork::Source>,
+    prepared: Option<PreparedAgent>,
+    cold_route: Option<(&str, &super::agent_init::ExecutionRoute)>,
 ) -> Result<Arc<Managed>, Error> {
     let directory = manager.config.data_dir.join("sessions").join(&record.id);
     let host = manager.session_host(&record).await?;
@@ -268,39 +459,106 @@ pub(super) async fn create_from(
                 .as_ref()
                 .map(|pin| (&pin.component_digest, &pin.discovery_digest))
         });
-    let catalog = component_catalog_for_owner(
-        manager,
-        &record.owner,
-        host.clone(),
-        restore && component_identity.is_some(),
-    )
-    .await?;
-    let catalogs = if component_identity.is_some() {
-        // A failed candidate has no verified digest in the catalog.
-        catalog.components
+    if prepared.is_some() && (fork_source.is_some() || !matches!(component_identity, Some((Some(_), _)))) {
+        return Err(Error::config("Prepared Agent requires a new pinned Session"));
+    }
+    // Read the recovery head once, before Resolve. Fresh assembly must still
+    // validate the component before creating a destination Journal.
+    let retained = if restore {
+        Some(open_session_journal(manager, &record, &directory, true).await?)
     } else {
-        catalog.discovered()?
+        None
     };
-    let component = if let Some((digest, _)) = component_identity {
-        match digest {
-            Some(digest) => Some(
-                catalogs
-                    .iter()
-                    .find(|component| &component.digest == digest)
-                    .ok_or_else(|| pinned_component_unavailable(digest))?,
-            ),
-            None => None,
+    // A crash may leave just the pre-start checkpoint before directory CAS.
+    // Rebuilding it must never repeat an admitted creation or replace history.
+    let unpublished = prepared.is_some() && restore;
+    if unpublished && !retained.as_ref().and_then(|(_, point)| point.as_ref()).is_some_and(|point| {
+        point.state.agent_startup() == microcrab_session::state::AgentStartup::PendingCreate
+            && point.context.items.is_empty() && point.prompt_config == record.prompt_config
+    }) {
+        return Err(Error::lifecycle("Agent rebuild requires an unstarted initial checkpoint"));
+    }
+    let fork_capture = match fork_source {
+        Some(source) => Some(Box::new(source.session.prepare_fork(source.selected_mode.as_deref()).await?)),
+        None => None,
+    };
+    let selected = match component_identity {
+        Some((Some(digest), discovery)) => {
+            let mut bootstrap = if record.agent.is_none() {
+                None
+            } else if let Some(capture) = &fork_capture {
+                Some(capture.resolve_bootstrap()?)
+            } else {
+                retained.as_ref().and_then(|(_, head)| head.as_ref())
+                    .map(ResolveBootstrap::from_recover).transpose()?
+            };
+            let candidates = manager.resolve_owner_agent_sources(&record.owner, restore).await;
+            let digest = digest.clone();
+            let host = host.clone();
+            let agent = record.agent.clone();
+            // The configured preference can differ from the mode selected by
+            // the retained Journal. Forks use their selected source checkpoint.
+            let mode = retained.as_ref()
+                .and_then(|(_, head)| head.as_ref())
+                .and_then(|head| head.state.selected_mode.clone())
+                .or_else(|| fork_source.and_then(|source| source.selected_mode.clone()))
+                .or_else(|| record.mode.clone());
+            let prepared = if let Some((operation, route)) = cold_route {
+                let head = retained.as_ref().and_then(|(_, point)| point.as_ref())
+                    .ok_or_else(|| Error::lifecycle("Cold Resolve requires selected Session history"))?;
+                check_retained_limits(manager, &head.state.limits)?;
+                let sources = candidates.clone();
+                let expected = digest.clone();
+                let component = tokio::task::spawn_blocking(move || {
+                    main_components(sources).0.into_iter().find(|entry| entry.digest == expected)
+                        .ok_or_else(|| pinned_component_unavailable(&expected))
+                }).await.map_err(|_| Error::protocol("Agent catalog worker failed"))??;
+                if component.discovery_digest()? != *discovery {
+                    return Err(Error::config("pinned agent discovery differs from session identity"));
+                }
+                let mut selected = record.clone();
+                selected.mode = mode.clone();
+                Some(Box::pin(PreparedAgent::resolve_fresh(
+                    manager, &selected, &component, host.clone(), head.state.limits.clone(),
+                    operation, bootstrap.take(), route,
+                )).await?)
+            } else { prepared };
+            Some(tokio::task::spawn_blocking(move || match prepared {
+                Some(prepared) => prepared.admit(&candidates, &digest, &host, agent.as_deref(), mode.as_deref()),
+                None => load_pinned(
+                    candidates, &digest, host, pinned_selection(agent.as_deref(), mode.as_deref())?,
+                    bootstrap.as_ref(),
+                ),
+            }).await.map_err(|_| Error::protocol("Agent selection worker failed"))??)
         }
-    } else if manager.embedded {
-        catalogs.first()
-    } else {
-        return Err(Error::config("session execution identity is missing"));
+        Some((None, _)) => None,
+        None if manager.embedded => {
+            let candidates = manager.resolve_owner_agent_sources(&record.owner, false).await;
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut failure = None;
+                for source in candidates {
+                    match load(&source, host.clone()) {
+                        Ok((guest, digest)) => {
+                            let component = ComponentCatalog {
+                                digest, source, agents: guest.selection_catalog(),
+                            };
+                            return Ok(Some((component, guest)));
+                        }
+                        Err(error @ Error::Diagnostic(_)) if failure.is_none() => failure = Some(error),
+                        Err(_) => continue,
+                    }
+                }
+                failure.map_or(Ok(None), Err)
+            }).await.map_err(|_| Error::protocol("Agent selection worker failed"))??
+        }
+        None => return Err(Error::config("session execution identity is missing")),
     };
+    let (component, loaded) = selected.unzip();
+    let component = component.as_ref();
     if let Some((_, discovery_digest)) = component_identity {
-        let discovered = component
-            .map(|component| component.agents.clone())
-            .unwrap_or_default();
-        if microcrab_storage::history::content_hash(&discovered)? != *discovery_digest {
+        let discovered = component.map_or(&[][..], |component| component.agents.as_slice());
+        if identity_digest(discovered)? != *discovery_digest {
             return Err(Error::config(
                 "pinned agent discovery differs from session identity",
             ));
@@ -315,33 +573,14 @@ pub(super) async fn create_from(
         });
         prompt_config.render_system(selected_agent)?;
     }
-    let source = component.map(|component| component.source.clone());
-    let expected_digest = component.map(|component| component.digest.clone());
-    let component_digest = expected_digest.clone();
-    let expected_discovery = component_identity.map(|(_, digest)| digest.clone());
+    let component_digest = component.map(|component| component.digest.clone());
     let storage = directory.clone();
     let usage_config = manager.config.clone();
     #[cfg(feature = "storage-sqlite")]
     let usage_scope =
         microcrab_storage::audit::AuditScope::new(&record.owner, &record.id, &record.id);
-    let (host, loaded, ledger, aggregate) = tokio::task::spawn_blocking(move || {
+    let (ledger, aggregate) = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&storage)?;
-        let loaded = source
-            .as_ref()
-            .map(|source| load(source, host.clone()))
-            .transpose()?;
-        if loaded.as_ref().map(|(_, digest)| digest) != expected_digest.as_ref() {
-            return Err(Error::config("agent component changed during assembly"));
-        }
-        let loaded = loaded.map(|(agent, _)| agent);
-        let discovered = loaded.as_ref().map_or(&[][..], WasmAgent::agents);
-        if let Some(discovery_digest) = expected_discovery
-            && microcrab_storage::history::content_hash(&discovered)? != discovery_digest
-        {
-            return Err(Error::config(
-                "pinned agent discovery differs from session identity",
-            ));
-        }
         let max_frame_bytes = usage_config.max_frame_bytes;
         let (ledger, aggregate) = match usage_config.storage {
             Storage::File => (
@@ -363,17 +602,16 @@ pub(super) async fn create_from(
                 }
             }
         };
-        Ok::<_, Error>((host, loaded, ledger, aggregate))
+        Ok::<_, Error>((ledger, aggregate))
     })
     .await
     .map_err(|_| Error::protocol("Session assembly worker failed"))??;
-    let catalog = loaded
-        .as_ref()
-        .map(|loaded| loaded.agents().to_vec())
+    let catalog = component
+        .map(|component| component.agents.clone())
         .unwrap_or_default();
     let agent = if let Some(name) = record.agent.as_ref() {
         Some(
-            catalog
+            loaded.as_ref().map_or(&[][..], WasmAgent::agents)
                 .iter()
                 .find(|agent| {
                     &agent.name == name
@@ -393,43 +631,9 @@ pub(super) async fn create_from(
         .map(|loaded| loaded.tools())
         .unwrap_or_default();
     let model_admission = super::external_speakers::admission::Admission::new(manager, &record);
-    let journal_options = JournalOptions { max_frame_bytes: manager.config.max_frame_bytes };
-    let (journal, mut recover) = match manager.config.storage {
-        Storage::File => {
-            #[cfg(feature = "storage-file")]
-            {
-                CreatorJournal::open_with_options(
-                    directory
-                        .to_str()
-                        .ok_or_else(|| Error::config("storage path is not UTF8"))?,
-                    record.id.clone(),
-                    true,
-                    restore,
-                    journal_options,
-                )
-                .await?
-            }
-            #[cfg(not(feature = "storage-file"))]
-            {
-                return Err(Error::config("File storage support is not compiled"));
-            }
-        }
-        Storage::Sqlite => {
-            #[cfg(feature = "storage-sqlite")]
-            {
-                CreatorJournal::open_sqlite_with_options(
-                    manager.config.data_dir.join("storage.sqlite"),
-                    record.id.clone(),
-                    restore,
-                    journal_options,
-                )
-                .await?
-            }
-            #[cfg(not(feature = "storage-sqlite"))]
-            {
-                return Err(Error::config("SQLite support is not compiled"));
-            }
-        }
+    let (journal, mut recover) = match retained {
+        Some(opened) => opened,
+        None => open_session_journal(manager, &record, &directory, false).await?,
     };
     // Runtime history witnesses a legacy Session's first resolved configuration.
     // Child factories must use the same snapshot as restore/fork, even when the
@@ -453,7 +657,7 @@ pub(super) async fn create_from(
             .await?;
     }
     let external = client_tools.registrations().await;
-    let mut tools: Vec<_> = wasm.iter().cloned().map(ToolRegistration::Wasm).collect();
+    let mut tools: Vec<_> = wasm.into_iter().map(ToolRegistration::Wasm).collect();
     tools.extend(external.iter().cloned());
     let mut teamwork_tools = Vec::new();
     super::teamwork::extend_external_tools_for_session(
@@ -482,8 +686,8 @@ pub(super) async fn create_from(
         .read_hubs
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .remove(&record.id)
-        .and_then(|hub| hub.upgrade())
+        .get(&record.id)
+        .and_then(std::sync::Weak::upgrade)
         .unwrap_or_else(|| Arc::new(Hub::new()));
     // Runtime status changes (idle/running/closed) reach the owner's list.
     manager.watch_hub(&hub, &record.owner, &record.id);
@@ -502,8 +706,12 @@ pub(super) async fn create_from(
         manager.config.max_frame_bytes,
     );
     let runtime = Runtime::new(tools, permission_ask.clone())?;
+    let runtime = match &loaded {
+        Some(guest) => runtime.with_agent_binding(guest.lifecycle())?,
+        None => runtime,
+    };
     let permissions = runtime.permission_controller();
-    let tool_hub = hub.clone();
+    let tool_hub = Arc::downgrade(&hub);
     let client_tool_changes = Arc::new(tokio::sync::Notify::new());
     permission_ask.set_change_notifier(client_tool_changes.clone());
     let tool_change = client_tool_changes.clone();
@@ -526,7 +734,9 @@ pub(super) async fn create_from(
                 super::SessionRuntimeEvent::ClientToolCancelRequested(payload)
             }
         };
-        tool_hub.publish(published);
+        if let Some(hub) = tool_hub.upgrade() {
+            hub.publish(published);
+        }
         tool_change.notify_one();
     }));
     let selection = record
@@ -703,17 +913,7 @@ pub(super) async fn create_from(
     // All remaining frozen custom values retain authority, constrained by the
     // administrator ceiling without silently clipping historical configuration.
     if let Some(recover) = recover.as_ref() {
-        let saved = serde_json::to_value(&recover.state.limits)?;
-        let ceilings = serde_json::to_value(&manager.config.limit_ceilings)?;
-        for (field, value) in saved.as_object().expect("Limits serialize as object") {
-            if value
-                .as_u64()
-                .zip(ceilings[field].as_u64())
-                .is_some_and(|(value, ceiling)| value > ceiling)
-            {
-                return Err(Error::Config(format!("Frozen Session limits.{field} exceeds the administrator hard ceiling; explicit configuration reconciliation is required").into()));
-            }
-        }
+        check_retained_limits(manager, &recover.state.limits)?;
     }
     let child_client = routing.client(false);
     let live_child_controllers: Arc<
@@ -730,7 +930,8 @@ pub(super) async fn create_from(
             aggregate: aggregate.clone(),
             client: child_client,
             host: host.clone(),
-            wasm,
+            agent_binding: loaded.as_ref().map(WasmAgent::lifecycle),
+            wasm: vec![],
             external: external
                 .into_iter()
                 .filter_map(|registration| match registration {
@@ -783,6 +984,7 @@ pub(super) async fn create_from(
         .with_round_limit_callback(round_limit.clone())
         .with_attachment_resolver(attachments.clone())
         .with_display_factory(Arc::new(super::display::ChildDisplay::new(
+            manager.self_ref.clone(),
             manager.config.clone(),
             record.owner.clone(),
             record.id.clone(),
@@ -824,7 +1026,6 @@ pub(super) async fn create_from(
         .attachment_resolver(attachments)
         .permissions(microcrab_permission::PermissionConfig {
             overrides: record.permissions.clone(),
-            initialization: record.initialization,
             review: record.review,
             review_model: record.review_model.clone(),
             ..Default::default()
@@ -855,7 +1056,6 @@ pub(super) async fn create_from(
     // Publish Managed before Session.start: effectful init may ask the existing
     // socket executor for permission. Slot owns startup admission, cancellation
     // and failure publication after this pure build/restore phase returns.
-    let new_invocation_owner = fork_source.is_some() || recover.is_none();
     let initial_mode = match fork_source {
         Some(source) => source.selected_mode.as_deref(),
         None if recover.is_none() => record.mode.as_deref(),
@@ -876,9 +1076,9 @@ pub(super) async fn create_from(
         .default_writable_reference("references");
 
     let initialized = async {
-        let preparation = match (fork_source, recover) {
-            (Some(source), _) => {
-                microcrab_app_bootstrap::session::Preparation::Fork(&source.session)
+        let preparation = match (fork_capture, recover) {
+            (Some(capture), _) => {
+                microcrab_app_bootstrap::session::Preparation::PreparedFork(capture)
             }
             (None, Some(recover)) => {
                 microcrab_app_bootstrap::session::Preparation::Restore(Box::new(recover))
@@ -953,17 +1153,15 @@ pub(super) async fn create_from(
         .unwrap_or_else(|error| error.into_inner())
         .get(&record.id)
         .cloned();
-    if new_invocation_owner
-        && session.state().agent_initialization_pending
-        && super::agent_init::requires_deferred_start(
-            record.project_id.is_none()
-                && manager.conversation_flavors.get(&record.owner, &record.id)
-                    == Some(super::conversation_flavors::HostFlavor::ChatOnly),
-            record.initialization,
-        )
-        && let Some(slot) = &slot
-    {
-        slot.initialization_deferred.store(true, Ordering::Release);
+    // A Chat Only fork still waits for explicit open, without a browser executor.
+    if let Some(slot) = &slot {
+        let state = session.state();
+        if state.unstarted_agent_fork()
+            || ((fresh_session || unpublished) && state.agent_startup() == microcrab_session::state::AgentStartup::PendingCreate
+                && super::agent_init::defer_for_record(manager, &record))
+        {
+            slot.initialization_deferred.store(true, Ordering::Release);
+        }
     }
     let default_mode = default_mode(component, &record, &session);
     let managed = Arc::new(Managed {
@@ -1007,6 +1205,7 @@ pub(super) async fn create_from(
                     .and_then(|settings| settings.auto_naming)
                     .unwrap_or(manager.config.auto_rename),
             ),
+            guest_rename_active: AtomicBool::new(false),
             admission: naming_admission.clone(),
             token: tokio_util::sync::CancellationToken::new(),
         },
@@ -1143,7 +1342,13 @@ pub(super) async fn create_from(
                 }
                 turn = completed_turns.recv() => {
                     match turn {
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let (Some(managed), Some(manager)) = (task_owner.upgrade(), task_manager.upgrade())
+                                && managed.session.take_pending_rename()
+                            {
+                                super::naming::start_guest_rename(managed, manager);
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1274,11 +1479,10 @@ pub(super) async fn create_from(
     // reconcile it visibly; never rerun an external effect on restoration.
     let initialized=async {
     for mut operation in manager.directory.list_operations(&record.owner,&record.id).await? {
-        if operation.result.as_ref().and_then(|value|value.get("server_instance")).and_then(serde_json::Value::as_str)!=Some(manager.instance.as_str()) && matches!(operation.status.as_str(),"accepted"|"running") {
-            let revision=operation.revision;operation.revision+=1;operation.updated_at_ms=super::now().max(operation.updated_at_ms);operation.status="interrupted".into();
-            let mut result=serde_json::json!({"error":{"code":"process_restarted","message":"Operation interrupted by server restart"}});
-            if let Some(previous)=&operation.result { super::commands::copy_retry_link(previous,&mut result); }
-            operation.result=Some(result);
+        if super::commands::project_restart_interruption(&manager.instance, &mut operation) {
+            let revision = operation.revision;
+            operation.revision += 1;
+            operation.updated_at_ms = super::now().max(operation.updated_at_ms);
             manager.directory.replace_operation(&record.owner,revision,operation).await?;
         }
     }
@@ -1325,6 +1529,10 @@ struct InteractionChildConfiguration {
 }
 #[async_trait::async_trait]
 impl microcrab_creator::delegate::ChildConfiguration for InteractionChildConfiguration {
+    fn validate_guest(&self, guest: &WasmAgent) -> Result<(), Error> {
+        validate_server_tools(guest)
+    }
+
     async fn apply(&self, child: &Session) -> Result<(), Error> {
         self.grants.restore(child).await?;
         self.tools.install_secret_state(child).await?;
@@ -1345,6 +1553,11 @@ impl microcrab_creator::delegate::ChildConfiguration for InteractionChildConfigu
                 child.process_control().session_id().to_owned(),
                 Arc::downgrade(&child.permission_controller()),
             );
+        super::naming::spawn_child_rename_watcher(
+            child.clone(),
+            self.owner.clone(),
+            self.configuration.clone(),
+        );
         Ok(())
     }
 }

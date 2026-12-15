@@ -1,6 +1,5 @@
 //! Tool policy commands retain durable settings and isolate incompatible records.
 use super::*;
-use microcrab_permission::Action;
 use microcrab_storage::{
     Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
 };
@@ -40,7 +39,7 @@ impl Directory for RebaseDirectory {
         if let Some(session) = advance {
             let current = session.permission_controller().snapshot().unwrap();
             let mut config = current.config;
-            config.initialization = Action::Allow;
+            config.review = true;
             session
                 .replace_permissions(current.revision, config)
                 .unwrap();
@@ -81,7 +80,7 @@ impl Directory for RebaseDirectory {
 
 #[cfg(feature = "storage-file")]
 #[tokio::test]
-async fn initialization_setting_is_rebased_after_native_policy_advances_during_persistence() {
+async fn review_setting_is_rebased_after_native_policy_advances_during_persistence() {
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),
         entered: Notify::new(),
@@ -141,7 +140,7 @@ async fn initialization_setting_is_rebased_after_native_policy_advances_during_p
             Some(id),
             json!({
                 "expected_revision":before.revision, "overrides":[],
-                "initialization":"deny", "review":false
+                "review":false
             }),
         ),
     )
@@ -149,12 +148,9 @@ async fn initialization_setting_is_rebased_after_native_policy_advances_during_p
     .unwrap();
     let after = managed.session.permission_controller().snapshot().unwrap();
     assert_eq!(after.revision, before.revision + 2);
-    assert_eq!(after.config.initialization, Action::Deny);
-    assert_eq!(result["config"]["initialization"], "deny");
-    assert_eq!(
-        manager.record("owner", id).await.unwrap().initialization,
-        Action::Deny
-    );
+    assert!(!after.config.review);
+    assert!(!manager.record("owner", id).await.unwrap().review);
+    assert!(result["config"].get("initialization").is_none());
     assert_eq!(
         after.config.provider_defaults,
         before.config.provider_defaults

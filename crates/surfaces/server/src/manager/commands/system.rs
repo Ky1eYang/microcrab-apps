@@ -11,6 +11,47 @@ use crate::auth::Principal;
 use microcrab_protocol::application::{Command, WireError};
 use serde_json::{Value, json};
 
+fn static_agent_catalog(sources: Vec<crate::config::Agent>) -> Value {
+    let (components, unavailable) = super::super::assembly::main_components(sources);
+    let mut items = Vec::new();
+    for component in components {
+        for agent in component.catalog.into_main_agents() {
+            items.push(json!({"component":component.digest,"name":agent.name,"modes":agent.modes}));
+        }
+    }
+    json!({"items":items, "unavailable":unavailable})
+}
+
+#[test]
+fn static_catalog_keeps_healthy_unique_main_modes_without_guest_exports() {
+    use microcrab_agent_types::catalog::StaticCatalog;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = dir.path().join("mixed.wasm");
+    let invalid = dir.path().join("broken.wasm");
+    let mut bytes = wat::parse_str("(component)").unwrap();
+    let metadata = json!([{"name":"mixed","modes":[
+        {"name":"chat","description":"","prompt":"","role":"both"},
+        {"name":"child","description":"","prompt":"","role":"sub_agent"}
+    ]}]);
+    StaticCatalog::from_json(metadata.to_string().as_bytes())
+        .unwrap()
+        .append_to(&mut bytes)
+        .unwrap();
+    std::fs::write(&valid, &bytes).unwrap();
+    std::fs::write(&invalid, b"broken").unwrap();
+    let sources = [&invalid, &valid, &valid]
+        .into_iter()
+        .map(|path| serde_json::from_value(json!({"path":path})).unwrap())
+        .collect();
+    assert_eq!(static_agent_catalog(sources), json!({
+        "items":[{"component":format!("{:x}", Sha256::digest(&bytes)),
+                  "name":"mixed","modes":[metadata[0]["modes"][0]]}],
+        "unavailable":1
+    }));
+}
+
 pub(super) async fn try_dispatch(
     manager: &Manager,
     principal: &Principal,
@@ -236,7 +277,7 @@ async fn dispatch_inner(
         }
         "project.delete" => {
             let params: DeleteProject = parse(command)?;
-            return Ok(Some(super::super::deletion::delete_project(manager, owner, &params.project_id).await?));
+            return Ok(Some(super::super::deletion::delete_project_with_policy(manager, owner, &params.project_id, params.force).await?));
         }
         "model.list" => {
             let _: Empty = parse(command)?;
@@ -377,9 +418,7 @@ async fn dispatch_inner(
         }
         "agent.catalog" => {
             let params: CatalogParams = parse(command)?;
-            let host = if manager.embedded {
-                manager.host.clone()
-            } else {
+            if !manager.embedded {
                 match (
                     params.project_id.as_deref(),
                     params.conversation_id.as_deref(),
@@ -387,25 +426,13 @@ async fn dispatch_inner(
                     (Some(project), None) => manager.project_host(owner, project).await?,
                     (None, Some(id)) => manager.conversation_host(owner, id).await?,
                     _ => return Err(invalid("Specify exactly one project_id or conversation_id")),
-                }
-            };
-            let items: Vec<_> = super::super::assembly::component_catalog_for_owner(
-                manager, owner, host, false,
-            )
+                };
+            }
+            let sources = manager.resolve_owner_agent_sources(owner, false).await;
+            let result = tokio::task::spawn_blocking(move || static_agent_catalog(sources))
                 .await
-                .and_then(super::super::assembly::CatalogOutcome::discovered)
-                .map_err(safe)?
-                .into_iter()
-                .flat_map(|component| {
-                    component.agents.into_iter().map(move |agent| {
-                        let mut value =
-                            serde_json::to_value(agent).expect("AgentInfo is JSON-compatible");
-                        value["component"] = json!(component.digest);
-                        value
-                    })
-                })
-                .collect();
-            return Ok(Some(json!({"items":items})));
+                .map_err(|_| WireError::new("operation_failed", "Agent catalog worker failed"))?;
+            return Ok(Some(result));
         }
         SESSION_LIST => {
             let _: Empty = parse(command)?;

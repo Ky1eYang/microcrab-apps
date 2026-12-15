@@ -56,7 +56,7 @@ impl Drop for ReceiptOwner {
 pub(super) fn pending_error() -> WireError {
     WireError::new(
         "agent_init_pending",
-        "Agent initialization is running; inspect or answer its permission request",
+        "Agent initialization is running; inspect its execution status",
     )
 }
 pub(super) fn running(manager: &Manager, id: &str) -> bool {
@@ -87,25 +87,188 @@ pub(super) fn deferred(managed: &super::Managed) -> bool {
         .upgrade()
         .is_some_and(|slot| slot.initialization_deferred.load(Ordering::Acquire))
 }
-/// A capability-empty Server Host needs no browser compute route to initialize.
-/// This controls startup scheduling only; Session.start still enforces actual policy.
-pub(super) fn requires_deferred_start(
-    chat_only: bool,
-    initialization: microcrab_permission::Action,
-) -> bool {
-    !(chat_only && initialization == microcrab_permission::Action::Allow)
+/// Only the execution route determines whether startup needs a bound executor.
+pub(super) fn defer_for_record(manager: &Manager, record: &SessionRecord) -> bool {
+    record.project_id.is_some()
+        || manager.conversation_flavors.get(&record.owner, &record.id)
+            != Some(super::conversation_flavors::HostFlavor::ChatOnly)
 }
 
 pub(super) fn deferred_error() -> WireError {
     WireError::new(
         "agent_init_deferred",
-        "Bind an owner interaction client, then explicitly open the session to initialize its Agent; execution Hosts also require their executor",
+        "Explicitly open the session to initialize its Agent. Project and Sandbox Hosts require a bound session executor first.",
     )
 }
+
+pub(super) enum Activation {
+    Ordinary,
+    Open,
+    Delivery,
+    Rebuild {
+        operation_id: String,
+        revision: u64,
+        route: ExecutionRoute,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    },
+}
+
+pub(super) enum ExecutionRoute {
+    ServerOwned,
+    Project(Arc<microcrab_host_proxy::HostProxy>, u64),
+    Bound(tokio::sync::watch::Receiver<Option<(String, String)>>),
+}
+
+impl ExecutionRoute {
+    pub(super) async fn delivery(manager: &Manager, record: &SessionRecord) -> Result<Self, WireError> {
+        let Some(project) = record.project_id.as_deref() else {
+            return Self::capture(manager, record).await;
+        };
+        if manager.embedded {
+            return Ok(Self::ServerOwned);
+        }
+        manager.resume_delivery_host(record, project).await?;
+        manager.session_host(record).await.map_err(safe)?;
+        let routes = manager.routes.lock().await;
+        let route = routes.get(project)
+            .filter(|route| route.owner == record.owner && route.ready && route.remote.is_ready())
+            .ok_or_else(|| WireError::new("host_detached", "The original Project Host is not ready"))?;
+        Ok(Self::Project(route.remote.clone(), route.generation))
+    }
+
+    pub(super) async fn capture(manager: &Manager, record: &SessionRecord) -> Result<Self, WireError> {
+        if !defer_for_record(manager, record) {
+            return Ok(Self::ServerOwned);
+        }
+        if !manager.embedded
+            && let Some(project) = record.project_id.as_deref()
+        {
+            let routes = manager.routes.lock().await;
+            let route = routes
+                .get(project)
+                .filter(|route| route.owner == record.owner && route.ready && route.remote.is_ready())
+                .ok_or_else(|| WireError::new("host_detached", "The original Project Host is not ready"))?;
+            return Ok(Self::Project(route.remote.clone(), route.generation));
+        }
+        let tools = manager.client_tools(&record.id).await.map_err(safe)?;
+        let lease = tools.executor_changes();
+        if lease.borrow().is_none() {
+            return Err(executor_required());
+        }
+        Ok(Self::Bound(lease))
+    }
+
+    pub(super) fn current(&self) -> bool {
+        match self {
+            Self::ServerOwned => true,
+            Self::Project(host, generation) => {
+                let state = host.readiness();
+                state["ready"] == true && state["connection_generation"] == generation.to_string()
+            }
+            Self::Bound(lease) => matches!(lease.has_changed(), Ok(false)),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), WireError> {
+        if self.current() { return Ok(()); }
+        match self {
+            Self::Project(..) => Err(WireError::new("host_detached", "Project Host changed during Agent admission")),
+            _ => Err(executor_required()),
+        }
+    }
+}
+
+pub(super) fn rebuild_required() -> WireError {
+    let mut error = WireError::new(
+        "agent_init_failed",
+        "The Agent instance was lost before publication. Inspect history and explicitly retry initialization to rebuild it.",
+    );
+    error.details = Some(Box::new(json!({"retry_required":true,"reason":"guest_rebuild_required"})));
+    error
+}
+
+/// Preserve the activation diagnostic. Only a durable, unpublished attempt
+/// allows the client to offer recovery of this particular Session.
+pub(super) async fn mark_interrupted(
+    manager: &Manager,
+    owner: &str,
+    id: &str,
+    error: &mut WireError,
+) {
+    let evidence = async {
+        let record = manager.record(owner, id).await?;
+        let interrupted = super::assembly::resolution::interrupted(manager, &record).await?;
+        if interrupted {
+            manager.publish_pending_failure(&record).await;
+        }
+        Ok::<_, WireError>(interrupted)
+    }.await;
+    match evidence {
+        Ok(true) => {
+            let details = error.details.get_or_insert_with(|| Box::new(json!({})));
+            if let Some(fields) = details.as_object_mut() {
+                fields.insert("guest_rebuild_session_id".into(), json!(id));
+            }
+        }
+        Ok(false) => {}
+        Err(cause) => tracing::warn!(code = %cause.code, "Could not verify interrupted Guest admission"),
+    }
+}
+#[cfg(test)]
+pub(super) async fn open_with_test_executor(
+    manager: &Manager,
+    record: &SessionRecord,
+) -> Arc<super::Managed> {
+    let tools = manager.client_tools(&record.id).await.unwrap();
+    let request = super::client_tools::BindRequest {
+        client_id: "startup-client".into(),
+        catalog_digest: tools.snapshot().await.catalog_digest,
+    };
+    tools.bind("startup-socket", &request).await.unwrap();
+    let open = serde_json::from_value(json!({
+        "v": 1, "type": "command", "request_id": uuid::Uuid::new_v4().to_string(),
+        "method": commands::SESSION_OPEN, "session_id": record.id, "params": {},
+    })).unwrap();
+    let owner = crate::auth::Principal::for_test(&record.owner);
+    Box::pin(commands::execute(manager, &owner, &open)).await.unwrap();
+    let managed = manager.active(record.clone(), true).await.unwrap();
+    assert!(managed.session.agent_initialization_complete());
+    tools.detach("startup-socket").await.unwrap();
+    managed
+}
+
+// A dropped open may have stopped before the first durable intent. Only that
+// case can return to the ordinary binding gate instead of explicit retry.
+struct DeferredStart<'a> {
+    slot: &'a super::Slot,
+    session: &'a Session,
+}
+impl Drop for DeferredStart<'_> {
+    fn drop(&mut self) {
+        if !self.session.is_faulted() && !self.session.agent_initialization_complete()
+            && self.session.state().agent_startup().unstarted()
+        {
+            self.slot.initialization_deferred.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(super) async fn open_deferred(
     manager: &Manager,
     record: &SessionRecord,
 ) -> Result<Option<Arc<super::Managed>>, WireError> {
+    if record.pending_resolution.is_some() {
+        let activation = Box::pin(manager.activate_with_agent(
+            record.clone(), true, None, true, None, Activation::Open,
+        )).await;
+        let managed = activation?;
+        if !deferred(&managed) {
+            if let Some(error) = failure(&managed.session) {
+                return Err(error);
+            }
+            return Ok(Some(managed));
+        }
+    }
     let slot = manager
         .registry
         .lock()
@@ -125,6 +288,7 @@ pub(super) async fn open_deferred(
     if !slot.initialization_deferred.load(Ordering::Acquire) {
         return Ok(None);
     }
+    let record = managed.record.lock().await.clone();
     if record.archived
         || managed.flags.closing.load(Ordering::Acquire)
         || managed.flags.faulted.load(Ordering::Acquire)
@@ -136,42 +300,40 @@ pub(super) async fn open_deferred(
         ));
     }
     if !manager.embedded {
-        manager.record_host(record).await?;
+        manager.record_host(&record).await?;
     }
-    let chat_only = managed.host_flavor == Some(super::conversation_flavors::HostFlavor::ChatOnly);
-    let interactive = if chat_only {
-        managed
-            .client_tools
-            .with_interaction_audience(|present| present)
-            .await
-    } else {
-        managed
-            .client_tools
-            .with_executor(|executor| executor.is_some())
-            .await
-    };
-    if !interactive {
-        return Err(if chat_only {
-            WireError::new(
-                "participant_required",
-                "Bind an owner participant before initializing this Chat Only Agent",
-            )
-        } else {
-            WireError::new(
-                "executor_required",
-                "Bind the session executor before initializing its Agent",
-            )
-        });
-    }
+    require_execution_route(manager, &record, &managed).await?;
     let admission = Admission::acquire(slot.clone())?;
     slot.initialization_deferred.store(false, Ordering::Release);
+    let gate = DeferredStart { slot: &slot, session: &managed.session };
     drop(command);
     let result = start(&managed.session, "deferred_open").await;
+    drop(gate);
     drop(admission);
     match result {
         Ok(()) => Ok(Some(managed)),
+        Err(error) if deferred(&managed) => Err(safe(error)),
         Err(error) => Err(failure(&managed.session).unwrap_or_else(|| safe(error))),
     }
+}
+
+async fn require_execution_route(
+    manager: &Manager,
+    record: &SessionRecord,
+    managed: &super::Managed,
+) -> Result<(), WireError> {
+    if !manager.embedded && record.project_id.is_some() {
+        return Ok(());
+    }
+    if managed.host_flavor != Some(super::conversation_flavors::HostFlavor::ChatOnly)
+        && !managed.client_tools.with_executor(|executor| executor.is_some()).await
+    {
+        return Err(executor_required());
+    }
+    Ok(())
+}
+pub(super) fn executor_required() -> WireError {
+    WireError::new("executor_required", "Bind the session executor before initializing its Agent")
 }
 pub(super) fn failure(session: &Session) -> Option<WireError> {
     if session.agent_initialization_complete() {
@@ -254,6 +416,26 @@ async fn receipt(
         )),
     }
 }
+pub(super) fn saved_failure(state: &microcrab_session::SessionState) -> Option<WireError> {
+    use microcrab_session::state::AgentStartup;
+    match state.agent_startup() {
+        AgentStartup::Published | AgentStartup::PendingFork => None,
+        AgentStartup::PendingCreate | AgentStartup::Interrupted { .. } => {
+            failure_evidence(&state.agent_init, state.agent_initialization_pending)
+        }
+    }
+}
+
+pub(super) async fn needs_rebuild(manager: &Manager, record: &SessionRecord) -> Result<bool, WireError> {
+    if super::assembly::resolution::interrupted(manager, record).await? { return Ok(true); }
+    if record.agent.is_none() || record.pending_resolution.is_some()
+        || super::settings::active(manager, &record.id).await.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(manager.check_retired_checkpoint(&record.id).await?.as_deref().and_then(saved_failure).is_some())
+}
+
 pub(super) async fn retry(
     manager: &Manager,
     owner: &str,
@@ -266,6 +448,9 @@ pub(super) async fn retry(
     let digest = commands::hash(command)?;
     if receipt(manager, owner, &record, &params, &digest).await? {
         return manager.inspect(&record).await;
+    }
+    if record.pending_resolution.is_some() || needs_rebuild(manager, &record).await? {
+        return Box::pin(rebuild(manager, record, params, digest)).await;
     }
     let managed = Box::pin(manager.activate(record, true, None, true)).await?;
     let _command = managed.commands.lock().await;
@@ -305,6 +490,7 @@ pub(super) async fn retry(
         ));
     }
     manager.record_host(&record).await?;
+    let route = ExecutionRoute::capture(manager, &record).await?;
     let slot = manager
         .registry
         .lock()
@@ -313,28 +499,19 @@ pub(super) async fn retry(
         .cloned()
         .ok_or_else(|| WireError::new("closed", "Session is unavailable"))?;
     let initialization = Admission::acquire(slot)?;
-    let timestamp = now();
-    let mut operation = manager
-        .directory
-        .create_operation(OperationRecord {
-            version: RECORD_VERSION,
-            id: params.operation_id,
-            session_id: record.id.clone(),
-            owner: owner.into(),
-            method: commands::SESSION_RETRY_AGENT_INIT.into(),
-            payload_hash: digest,
-            status: "accepted".into(),
-            result: Some(json!({"server_instance":manager.instance})),
-            revision: 0,
-            created_at_ms: timestamp,
-            updated_at_ms: timestamp,
-        })
-        .await
-        .map_err(safe)?;
+    let operation = reserve_retry(manager, &record, params.operation_id, digest).await?;
+    match consume_revision(manager, record).await {
+        Ok(next) => *managed.record.lock().await = next,
+        Err(error) => {
+            settle_retry(manager, operation, &Err(error.clone())).await?;
+            return Err(error);
+        }
+    }
     managed.hub.set_operation(Some(operation.id.clone()));
     let operation_owner = ReceiptOwner(managed.hub.clone());
     drop(_command);
     let result = async {
+        route.validate()?;
         Box::pin(managed.session.retry_agent_init())
             .await
             .map_err(|error| failure(&managed.session).unwrap_or_else(|| safe(error)))?;
@@ -344,23 +521,7 @@ pub(super) async fn retry(
         Ok::<(), WireError>(())
     }
     .await;
-    operation.revision = 1;
-    operation.updated_at_ms = now().max(timestamp);
-    operation.status = if result.is_ok() {
-        "completed"
-    } else {
-        "failed"
-    }
-    .into();
-    operation.result = Some(match &result {
-        Ok(()) => json!({"ready":true}),
-        Err(error) => json!({"error":error}),
-    });
-    manager
-        .directory
-        .replace_operation(owner, 0, operation)
-        .await
-        .map_err(safe)?;
+    settle_retry(manager, operation, &result).await?;
     // Refresh publishes settled failure details too. No automatic retry path is
     // attached to socket reconnect or failed ordinary activation.
     drop(operation_owner);
@@ -370,17 +531,106 @@ pub(super) async fn retry(
     Ok(snapshot)
 }
 
-#[cfg(test)]
-mod startup_policy_tests {
-    use super::*;
-    #[test]
-    fn only_chat_only_allow_starts_without_a_bound_browser_client() {
-        use microcrab_permission::Action;
-        assert!(!requires_deferred_start(true, Action::Allow));
-        assert!(requires_deferred_start(true, Action::Ask));
-        assert!(requires_deferred_start(true, Action::Deny));
-        for policy in [Action::Allow, Action::Ask, Action::Deny] {
-            assert!(requires_deferred_start(false, policy));
-        }
+pub(super) async fn consume_revision(manager: &Manager, mut record: SessionRecord) -> Result<SessionRecord, WireError> {
+    let revision = record.revision;
+    let owner = record.owner.clone();
+    record.revision = revision.checked_add(1)
+        .ok_or_else(|| WireError::new("revision_conflict", "Session revision exhausted"))?;
+    record.updated_at_ms = now().max(record.updated_at_ms);
+    manager.directory.replace(&owner, revision, record).await.map_err(safe)
+}
+
+async fn reserve_retry(manager: &Manager, record: &SessionRecord, id: String, digest: String) -> Result<OperationRecord, WireError> {
+    let timestamp = now();
+    manager.directory.create_operation(OperationRecord {
+        version: RECORD_VERSION,
+        id,
+        session_id: record.id.clone(),
+        owner: record.owner.clone(),
+        method: commands::SESSION_RETRY_AGENT_INIT.into(),
+        payload_hash: digest,
+        status: "accepted".into(),
+        result: Some(json!({"server_instance":manager.instance})),
+        revision: 0,
+        created_at_ms: timestamp,
+        updated_at_ms: timestamp,
+    }).await.map_err(safe)
+}
+
+async fn settle_retry(manager: &Manager, mut operation: OperationRecord, result: &Result<(), WireError>) -> Result<(), WireError> {
+    operation.revision = 1;
+    operation.updated_at_ms = now().max(operation.created_at_ms);
+    operation.status = if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
     }
+    .into();
+    operation.result = Some(match result {
+        Ok(()) => json!({"ready":true}),
+        Err(error) => json!({"error":error}),
+    });
+    let owner = operation.owner.clone();
+    manager
+        .directory
+        .replace_operation(&owner, 0, operation)
+        .await
+        .map_err(safe)?;
+    Ok(())
+}
+
+async fn rebuild(manager: &Manager, record: SessionRecord, params: Retry, digest: String) -> Result<Value, WireError> {
+    let gate = manager.journal_open_gate(&record.id).lock_owned().await;
+    let record = manager.record(&record.owner, &record.id).await?;
+    if receipt(manager, &record.owner, &record, &params, &digest).await? {
+        drop(gate);
+        return manager.inspect(&record).await;
+    }
+    if record.archived || record.revision != params.expected_revision {
+        return Err(WireError::new("revision_conflict", "Session changed before Agent rebuild"));
+    }
+    if running(manager, &record.id) {
+        return Err(pending_error());
+    }
+    if !needs_rebuild(manager, &record).await? {
+        return Err(deferred_error());
+    }
+    if !manager.record_allowed(&record) {
+        return Err(super::unavailable());
+    }
+    if manager.shutdown.closed.load(Ordering::Acquire) {
+        return Err(WireError::new("closed", "Server is shutting down"));
+    }
+    if !manager.embedded {
+        manager.record_host(&record).await?;
+    }
+    let route = ExecutionRoute::capture(manager, &record).await?;
+    let operation = reserve_retry(manager, &record, params.operation_id, digest).await?;
+    let record = match consume_revision(manager, record).await {
+        Ok(next) => next,
+        Err(error) => {
+            drop(gate);
+            settle_retry(manager, operation, &Err(error.clone())).await?;
+            return Err(error);
+        }
+    };
+    let activation = Activation::Rebuild {
+        operation_id: operation.id.clone(),
+        revision: record.revision,
+        route,
+        gate: Some(gate),
+    };
+    let result = async {
+        let managed = Box::pin(manager.activate_with_agent(record.clone(), true, None, true, None, activation)).await?;
+        if let Some(error) = failure(&managed.session) {
+            return Err(error);
+        }
+        Ok(())
+    }.await;
+    settle_retry(manager, operation, &result).await?;
+    if result.is_err() {
+        manager.publish_pending_failure(&record).await;
+    }
+    result?;
+    manager.inspect(&record).await
 }

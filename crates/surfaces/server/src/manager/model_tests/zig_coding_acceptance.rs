@@ -784,6 +784,7 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
         .await
         .unwrap_err();
     assert_eq!(rejected.code, "component_unavailable");
+    let lease = bind_ask(&manager, &owner, &old_id).await;
     let open = command("session.open", Some(&old_id), json!({}));
     let reopened = manager.command(&owner, &open).await.unwrap();
     assert_eq!(reopened["session"]["mode"], "plan");
@@ -798,7 +799,6 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
     let restored = old.session.context_snapshot().unwrap();
     assert_eq!(restored.epoch, frozen.epoch);
     assert_eq!(restored.tools, frozen.tools);
-    let lease = bind_ask(&manager, &owner, &old_id).await;
     let mut events = old.hub.subscribe();
     let operation = submit_scripted_turn(&manager, &owner, &old_id, "restored-shell-denied").await;
     let request = pending_ask(&mut events, "restored-shell-denied", shell, "plan").await;
@@ -845,8 +845,10 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
         }
     }
 
-    assert_eq!(universal_entry["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(universal_entry["tools"][0]["name"], shell);
+    assert!(
+        universal_entry.get("tools").is_none(),
+        "v0.6.8 catalog discovery omits pre-open Host tools: {universal_entry}"
+    );
     let (control_id, control, lease) =
         create_selected(&manager, &owner, universal_entry, "execute").await;
     let unbound = manager
@@ -958,6 +960,7 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
         let manager = Manager::with_host(config.clone(), host.clone())
             .await
             .unwrap();
+        let _ = bind_ask(&manager, &owner, &old_id).await;
         let error = manager.command(&owner, &open).await.unwrap_err();
         let short_digest = &predecessor_digest[..16];
         assert_eq!(error.code, "invalid_request");

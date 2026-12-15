@@ -122,6 +122,7 @@ async fn relayed_inspect_stays_legacy_and_authenticated_resume_drops_old_socket(
     let mut upstream = upstream.await.unwrap();
     let mut replacement = connect().await;
     let resume = HostFrame::Resume {
+        expected_idle_instance: None,
         credential,
         scope: binding,
         directory: None,

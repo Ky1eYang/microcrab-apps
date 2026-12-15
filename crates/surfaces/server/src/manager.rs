@@ -129,6 +129,7 @@ struct ShutdownState {
 struct NamingState {
     task: AsyncMutex<Option<naming::Task>>,
     auto: AtomicBool,
+    guest_rename_active: AtomicBool,
     admission: Arc<naming::Admission>,
     token: tokio_util::sync::CancellationToken,
 }
@@ -162,6 +163,7 @@ pub struct Manager {
     directory: Arc<dyn Directory>,
     pub(crate) configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
     registry: Mutex<HashMap<String, Arc<Slot>>>,
+    resolution_cleanup: Mutex<HashMap<(String, String), Arc<assembly::resolution::PendingCleanup>>>,
     journal_open_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     read_hubs: Mutex<HashMap<String, std::sync::Weak<hub::Hub>>>,
     /// Runtime-only child selection authority, isolated by owner/root/actual child.
@@ -792,6 +794,7 @@ impl Manager {
             directory,
             configuration,
             registry: Mutex::new(HashMap::new()),
+            resolution_cleanup: Mutex::new(HashMap::new()),
             journal_open_gates: Mutex::new(HashMap::new()),
             read_hubs: Mutex::new(HashMap::new()),
             child_journals: Arc::new(Mutex::new(HashMap::new())),
@@ -925,7 +928,7 @@ impl Manager {
         .await
         .map_err(|_| WireError::new("operation_failed", "Command owner failed"))?
     }
-    async fn record(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
+    async fn visible_record(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
         if !crate::config::valid_id(id) {
             return Err(unavailable());
         }
@@ -938,6 +941,10 @@ impl Manager {
         if !self.project_visible(&record).await {
             return Err(unavailable());
         }
+        Ok(record)
+    }
+    async fn record(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
+        let record = self.visible_record(owner, id).await?;
         if record.model_selection.is_none() {
             // Legacy model selection migration is a write. Refuse a retired
             // live catalog even when the record predates model selection.
@@ -948,7 +955,7 @@ impl Manager {
         }
         Ok(record)
     }
-    async fn check_retired_checkpoint(&self, id: &str) -> Result<(), WireError> {
+    async fn check_retired_checkpoint(&self, id: &str) -> Result<Option<Box<microcrab_session::SessionState>>, WireError> {
         if let Some(point) = self.inspect_detached_head(id).await.map_err(safe)? {
             if point.cursor.session_id != id || point.checkpoint.session_id != id {
                 return Err(WireError::new(
@@ -957,8 +964,9 @@ impl Manager {
                 ));
             }
             external_speakers::admission::check_retired(&point.checkpoint.recover.context.tools)?;
+            return Ok(Some(Box::new(point.checkpoint.recover.state)));
         }
-        Ok(())
+        Ok(None)
     }
     async fn active(
         &self,
@@ -967,12 +975,48 @@ impl Manager {
     ) -> Result<Arc<Managed>, WireError> {
         self.activate(record, restore, None, false).await
     }
+    async fn validate_delivery(&self, record: &SessionRecord, managed: &Managed) -> Result<(), WireError> {
+        if record.archived || !self.record_allowed(record) {
+            return Err(unavailable());
+        }
+        if !self.embedded {
+            self.record_host(record).await?;
+        }
+        if managed.flags.closing.load(Ordering::Acquire) || managed.flags.faulted.load(Ordering::Acquire) {
+            return Err(WireError::new("closed", "Session requires reopening"));
+        }
+        if managed.flags.suspended.load(Ordering::Acquire) {
+            return Err(WireError::new("host_detached", "Host detached before delivery"));
+        }
+        Ok(())
+    }
+    async fn activate_delivery(&self, record: SessionRecord) -> Result<Arc<Managed>, WireError> {
+        let result = self.activate_with_agent(
+            record.clone(), true, None, false, None, agent_init::Activation::Delivery,
+        ).await;
+        if let Err(mut error) = result {
+            agent_init::mark_interrupted(self, &record.owner, &record.id, &mut error).await;
+            return Err(error);
+        }
+        result
+    }
     async fn activate(
         &self,
         record: SessionRecord,
         restore: bool,
         fork_source: Option<fork::Source>,
         allow_blocked_init: bool,
+    ) -> Result<Arc<Managed>, WireError> {
+        self.activate_with_agent(record, restore, fork_source, allow_blocked_init, None, agent_init::Activation::Ordinary).await
+    }
+    async fn activate_with_agent(
+        &self,
+        record: SessionRecord,
+        restore: bool,
+        fork_source: Option<fork::Source>,
+        allow_blocked_init: bool,
+        prepared: Option<assembly::PreparedAgent>,
+        activation: agent_init::Activation,
     ) -> Result<Arc<Managed>, WireError> {
         if !self.record_allowed(&record) {
             return Err(unavailable());
@@ -984,8 +1028,18 @@ impl Manager {
             .self_ref
             .upgrade()
             .ok_or_else(|| WireError::new("closed", "Manager unavailable"))?;
-        self.track(async move {
-            let journal_open = manager.journal_open_gate(&record.id).lock_owned().await;
+        self.track(Box::pin(async move {
+            let mut activation = activation;
+            let delivery = matches!(activation, agent_init::Activation::Delivery);
+            let mut delivery_route = None;
+            let (journal_open, record, rebuild, already_live, cold) = loop {
+            let journal_open = match &mut activation {
+                agent_init::Activation::Rebuild { gate, .. } => match gate.take() {
+                    Some(held) => held,
+                    None => manager.journal_open_gate(&record.id).lock_owned().await,
+                },
+                _ => manager.journal_open_gate(&record.id).lock_owned().await,
+            };
             // Archive uses this same gate. Refresh after waiting so a restore
             // captured before DELETE cannot reopen an already archived writer.
             let record = manager
@@ -997,13 +1051,89 @@ impl Manager {
             if record.archived {
                 return Err(WireError::new("archived", "Session is archived"));
             }
+            let rebuild = match &activation {
+                agent_init::Activation::Rebuild { operation_id, revision, .. } => {
+                    if record.revision != *revision || !agent_init::needs_rebuild(&manager, &record).await? {
+                        return Err(WireError::new("revision_conflict", "Session changed before Agent rebuild"));
+                    }
+                    Some(operation_id.as_str())
+                }
+                _ => None,
+            };
+            if record.pending_resolution.is_some() && (delivery || matches!(activation, agent_init::Activation::Ordinary) || fork_source.is_some()) {
+                if assembly::resolution::interrupted(&manager, &record).await? {
+                    return Err(agent_init::rebuild_required());
+                }
+                return Err(agent_init::deferred_error());
+            }
             // Reject known retired execution evidence before slot publication,
             // model selector migration, or checking the live Host route.
-            let already_live = manager.registry.lock().unwrap_or_else(|error| error.into_inner())
-                .get(&record.id).is_some_and(|slot| slot.active.try_lock().is_ok_and(|active| active.is_some()));
-            if restore && fork_source.is_none() && !already_live {
-                manager.check_retired_checkpoint(&record.id).await?;
+            let live = settings::active(&manager, &record.id).await;
+            if delivery && let Some(managed) = live.as_ref() {
+                if managed.flags.closing.load(Ordering::Acquire) || managed.flags.faulted.load(Ordering::Acquire) {
+                    return Err(unavailable());
+                }
+                if record.agent.is_some() && !managed.session.agent_initialization_complete() {
+                    return Err(agent_init::failure(&managed.session).unwrap_or_else(agent_init::pending_error));
+                }
             }
+            let already_live = live.is_some();
+            if already_live && agent_init::running(&manager, &record.id)
+                && assembly::resolution::interrupted(&manager, &record).await?
+            {
+                return Err(agent_init::pending_error());
+            }
+            use microcrab_session::state::AgentStartup;
+            let saved = if restore && record.pending_resolution.is_none() && fork_source.is_none() && !already_live {
+                manager.check_retired_checkpoint(&record.id).await?
+            } else { None };
+            if record.pending_resolution.is_none() && !already_live
+                && assembly::resolution::interrupted(&manager, &record).await?
+                && (rebuild.is_none() || saved.is_none())
+            {
+                return Err(agent_init::rebuild_required());
+            }
+            if let Some(state) = saved.as_deref() && record.agent.is_some() && rebuild.is_none() {
+                if let Some(error) = agent_init::saved_failure(state) {
+                    return Err(error);
+                }
+                if matches!(activation, agent_init::Activation::Ordinary)
+                    || (delivery && state.agent_startup() != AgentStartup::Published)
+                {
+                    return Err(agent_init::deferred_error());
+                }
+            }
+            let cold = !already_live && restore && fork_source.is_none() && prepared.is_none()
+                && record.pending_resolution.is_none() && record.agent.is_some();
+            if cold {
+                if saved.is_none() {
+                    return Err(WireError::new("history_unavailable", "Agent restore requires the selected Session checkpoint"));
+                }
+                assembly::resolution::validate_initial_identity(&manager, &record).await?;
+            }
+            drop(saved);
+            if delivery && delivery_route.is_none() {
+                // Project deletion locks Host identity before the Journal. Resume
+                // outside this gate, then repeat all admission checks under it.
+                drop(journal_open);
+                delivery_route = Some(Box::pin(agent_init::ExecutionRoute::delivery(&manager, &record)).await?);
+                continue;
+            }
+            break (journal_open, record, rebuild, already_live, cold);
+            };
+            // Admission precedes capacity eviction. An unbound open cannot displace another Session.
+            let captured;
+            let route = if let agent_init::Activation::Rebuild { route, .. } = &activation {
+                Some(route)
+            } else if let Some(route) = &delivery_route {
+                route.validate()?;
+                Some(route)
+            } else if cold || record.pending_resolution.is_some() {
+                captured = agent_init::ExecutionRoute::capture(&manager, &record).await?;
+                Some(&captured)
+            } else {
+                None
+            };
             let record = manager.selected_record(record).await?;
             // Activation witnesses the project decision, but releases the owner
             // fence before Core restore, initialization or checkpointing.
@@ -1034,6 +1164,7 @@ impl Manager {
                                 let evicted = if let Ok(mut active) = candidate.active.try_lock() {
                                     if let Some(managed) = active.as_ref() {
                                         let is_idle = managed.hub.subscriber_count() == 0
+                                            && !candidate.initializing.load(Ordering::Acquire)
                                             && managed.hub.operation().is_none()
                                             && managed.worker.try_lock().is_ok_and(|w| w.is_none())
                                             && !managed.session.inbox_snapshot().active;
@@ -1117,8 +1248,9 @@ impl Manager {
                     manager.record_host(&record).await?;
                 }
                 if let Some(session) = active.as_ref() {
-                    if slot.initialization_deferred.load(Ordering::Acquire) && !allow_blocked_init {
-                        return Err(agent_init::deferred_error());
+                    if delivery {
+                        if let Some(route) = route { route.validate()?; }
+                        if session.flags.faulted.load(Ordering::Acquire) { return Err(unavailable()); }
                     }
                     if slot.initializing.load(Ordering::Acquire) && !allow_blocked_init {
                         return Err(agent_init::pending_error());
@@ -1137,6 +1269,9 @@ impl Manager {
                         // full-workspace bytes are historical data, not attach gates.
                         session.flags.suspended.store(false, Ordering::Release);
                     }
+                    if slot.initialization_deferred.load(Ordering::Acquire) && !allow_blocked_init {
+                        return Err(agent_init::deferred_error());
+                    }
                     if !allow_blocked_init
                         && let Some(error) = agent_init::failure(&session.session)
                     {
@@ -1147,14 +1282,39 @@ impl Manager {
                 if manager.shutdown.closed.load(Ordering::Acquire) {
                     return Err(WireError::new("closed", "Server is shutting down"));
                 }
+                if already_live {
+                    return Err(WireError::new("closed", "Session closed during activation; reopen it"));
+                }
+                if let Some(route) = route { route.validate()?; }
                 let speaker_owner = record.owner.clone();
                 let speaker_project = record.project_id.clone();
                 let speaker_session = record.id.clone();
                 let assembly_started = std::time::Instant::now();
-                let assembled = match fork_source.as_ref() {
-                    Some(source) => assembly::create_from(&manager, record, restore, Some(source)).await,
-                    None => assembly::create(&manager, record, restore).await,
+                // Revision for Rebuild was already consumed under the unbroken
+                // journal_open_gate in agent_init::rebuild.
+                let pending_revision = record.pending_resolution.as_ref().map(|_| record.revision);
+                let (record, restore, prepared) = if record.pending_resolution.is_some() {
+                    let route = route.ok_or_else(agent_init::executor_required)?;
+                    let (record, guest, resume) = Box::pin(assembly::PreparedAgent::open_pending(
+                        &manager, record, rebuild, route,
+                    )).await?;
+                    (record, resume, Some(guest))
+                } else {
+                    (record, restore, prepared)
                 };
+                let operation;
+                let cold_route = if cold {
+                    operation = rebuild.map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    assembly::resolution::settle_cleanup(&manager, &record.owner, &record.id).await?;
+                    Some((operation.as_str(), route.ok_or_else(agent_init::executor_required)?))
+                } else if rebuild.is_some() && pending_revision.is_none() {
+                    return Err(WireError::new("operation_conflict", "Agent restore requires its original resolution evidence"));
+                } else {
+                    None
+                };
+                let assembled = Box::pin(assembly::create_admitted(
+                    &manager, record, restore, fork_source.as_ref(), prepared, cold_route,
+                )).await;
                 tracing::info!(
                     event = "session.activation.assembled",
                     elapsed_ms = assembly_started.elapsed().as_millis() as u64,
@@ -1162,45 +1322,104 @@ impl Manager {
                     success = assembled.is_ok(),
                     "Session runtime assembly finished"
                 );
-                let managed = assembled.map_err(safe)?;
+                let managed = match assembled {
+                    Ok(managed) => managed,
+                    Err(error) => {
+                        if delivery && let Some((operation, _)) = cold_route
+                            && assembly::resolution::undispatched_restore(
+                                &manager, &speaker_owner, &speaker_session, operation,
+                            ).await?
+                        {
+                            return Err(WireError::new("host_detached", error.diagnostic_reason()));
+                        }
+                        return Err(safe(error));
+                    }
+                };
+                let eager = managed.session.agent_initialization_complete();
+                let prepare = async {
                 let speakers = {
                     let _owner = manager.speaker_gate(&speaker_owner).lock_owned().await;
                     manager.synchronize_external_speakers_locked(&speaker_owner,speaker_project.as_deref(),&speaker_session,&managed.session).await
                 };
-                if let Err(error) = speakers {
-                    if let Err(cause)=manager.close_managed(&managed).await {
-                        let mut failure=WireError::new("operation_failed","Speaker synchronization failed and Session cleanup requires reconciliation");
-                        failure.details=Some(Box::new(serde_json::json!({"cause":error,"cleanup":safe(cause)})));
-                        return Err(failure);
-                    }
-                    return Err(error);
-                }
+                speakers?;
+                if let Some(route) = route { route.validate()?; }
                 // A completed initialization permit (including no-WASM Sessions)
                 // needs no interactive guest work. Preserve serialized eager start
                 // under the existing locks, so concurrent opens reuse its result.
-                let eager = managed.session.agent_initialization_complete();
                 if eager {
                     agent_init::start(&managed.session, "already_initialized")
                         .await
                         .map_err(safe)?;
                     if fork_source.is_some() {
-                        microcrab_session::Journal::commit(
-                            &managed.journal,
-                            managed.session.checkpoint().await.map_err(safe)?,
-                        )
-                        .await
-                        .map_err(safe)?;
+                        // A pending epoch has no navigable baseline until materialization.
+                        if managed.session.context_snapshot().map_err(safe)?.pending_epoch {
+                            microcrab_session::Journal::commit(
+                                &managed.journal,
+                                managed.session.checkpoint().await.map_err(safe)?,
+                            ).await.map_err(safe)?;
+                        } else {
+                            managed.session.checkpoint_navigation().await.map_err(safe)?;
+                        }
                     }
                 }
-                let initialization = if eager {
+                let initialization = if eager && !cold {
                     None
                 } else {
                     Some(agent_init::Admission::acquire(slot.clone())?)
                 };
+                if let Some(route) = route { route.validate()?; }
+                if let Some(revision) = pending_revision {
+                    let publish = async {
+                        if !restore {
+                            microcrab_session::Journal::commit(&managed.journal, managed.session.checkpoint().await?).await?;
+                        }
+                        let record = managed.record.lock().await.clone();
+                        manager.directory.replace(&speaker_owner, revision, record).await
+                    }.await;
+                    publish.map_err(safe)?;
+                }
+                Ok::<_, WireError>(initialization)
+                }.await;
+                let initialization = match prepare {
+                    Ok(permit) => permit,
+                    Err(error) => return Err(manager.abort_activation(&managed, &mut active, error).await),
+                };
+                // A restored fork reached this point only after explicit open
+                // captured its own executor. Do not ask it to open a second time.
+                if rebuild.is_some() || (cold && matches!(activation, agent_init::Activation::Open)) {
+                    slot.initialization_deferred.store(false, Ordering::Release);
+                }
                 *active = Some(managed.clone());
+                let suspended = slot.take_pending_suspension(Some(&managed));
                 drop(active);
                 drop(journal_open);
-                if slot.initialization_deferred.load(Ordering::Acquire) {
+                let startup = async {
+                if suspended || managed.flags.suspended.load(Ordering::Acquire) {
+                    return Err(WireError::new("host_detached", "Host route changed before Agent startup; reopen the session"));
+                }
+                if let agent_init::Activation::Rebuild { route, .. } = &activation {
+                    route.validate()?;
+                    if !eager {
+                        let started = if restore {
+                            Box::pin(managed.session.retry_agent_init()).await
+                        } else {
+                            agent_init::start(&managed.session, "rebuild").await
+                        };
+                        started.map_err(|error| agent_init::failure(&managed.session).unwrap_or_else(|| safe(error)))?;
+                    }
+                } else if slot.initialization_deferred.load(Ordering::Acquire) {
+                    if pending_revision.is_some() {
+                        return Ok(());
+                    }
+                    // A cold fork already has its own Journal head. Reopening must not
+                    // advance it or admit ordinary commands ahead of executor binding.
+                    if restore && managed.session.state().unstarted_agent_fork() {
+                        return if allow_blocked_init {
+                            Ok(())
+                        } else {
+                            Err(agent_init::deferred_error())
+                        };
+                    }
                     // Admit identity and persist the pending batch before exposing
                     // create completion. Guest effects wait for bind then open.
                     microcrab_session::Journal::commit(
@@ -1209,33 +1428,51 @@ impl Manager {
                     )
                     .await
                     .map_err(safe)?;
-                    drop(initialization);
-                    return Ok(managed);
+                    return Ok(());
                 }
-                if !eager
+                if rebuild.is_none() && !eager
                     && (!allow_blocked_init || agent_init::failure(&managed.session).is_none())
                 {
-                    let started = async {
-                        agent_init::start(&managed.session, "activation").await?;
-                        if fork_source.is_some() {
-                            microcrab_session::Journal::commit(
-                                &managed.journal,
-                                managed.session.checkpoint().await?,
-                            )
-                            .await?;
-                        }
-                        Ok::<(), Error>(())
-                    }
-                    .await;
+                    // Agent setup commits the destination baseline with its receipt.
+                    let started = agent_init::start(&managed.session, "activation").await;
                     if let Err(error) = started {
                         if let Some(failure) = agent_init::failure(&managed.session) {
                             return Err(failure);
                         }
-                        managed.flags.faulted.store(true, Ordering::Release);
-                        let _ = manager.close_managed(&managed).await;
                         return Err(safe(error));
                     }
                 }
+                Ok(())
+                }.await;
+                if let Some((operation, route)) = cold_route {
+                    let _journal = manager.journal_open_gate(&speaker_session).lock_owned().await;
+                    let mut active = slot.active.lock().await;
+                    if !active.as_ref().is_some_and(|live| Arc::ptr_eq(live, &managed)) {
+                        return Err(unavailable());
+                    }
+                    let published = async {
+                        startup?;
+                        route.validate()?;
+                        if managed.flags.closing.load(Ordering::Acquire) || managed.flags.suspended.load(Ordering::Acquire) {
+                            return Err(unavailable());
+                        }
+                        assembly::resolution::publish_restore(&manager, &speaker_owner, &speaker_session, operation).await
+                    }.await;
+                    if let Err(error) = published {
+                        return Err(manager.abort_activation(&managed, &mut active, error).await);
+                    }
+                } else if let Err(error) = startup {
+                    if managed.session.is_faulted() || (agent_init::failure(&managed.session).is_none()
+                        && !slot.initialization_deferred.load(Ordering::Acquire)) {
+                        let mut active = slot.active.lock().await;
+                        if active.as_ref().is_some_and(|live| Arc::ptr_eq(live, &managed)) {
+                            return Err(manager.abort_activation(&managed, &mut active, error).await);
+                        }
+                    }
+                    return Err(error);
+                }
+                // A failed startup must still notify the original dormant observer.
+                manager.read_hubs.lock().unwrap_or_else(|error| error.into_inner()).remove(&speaker_session);
                 drop(initialization);
                 if managed.flags.closing.load(Ordering::Acquire) {
                     return Err(WireError::new("closed", "Session is closing"));
@@ -1264,7 +1501,7 @@ impl Manager {
                 }
                 return Ok(managed);
             }
-        })?
+        }))?
         .await
         .map_err(|_| WireError::new("operation_failed", "Activation owner failed"))?
     }
@@ -1331,29 +1568,53 @@ impl Manager {
         )
         .await
     }
+    async fn abort_activation(
+        &self, managed: &Arc<Managed>, active: &mut Option<Arc<Managed>>, cause: WireError,
+    ) -> WireError {
+        managed.flags.faulted.store(true, Ordering::Release);
+        // Never publish an uncommitted pre-CAS record revision into the Hub.
+        match self.close_managed_with_policy(managed, false, false, false).await {
+            Ok(()) => {
+                *active = None;
+                cause
+            }
+            Err(cleanup) => {
+                // Keep the exact owner reachable for explicit cleanup reconciliation.
+                *active = Some(managed.clone());
+                let mut failure = cleanup.wire_error();
+                if let Some(details) = &mut failure.details {
+                    details["cause"] = serde_json::json!(cause);
+                }
+                failure
+            }
+        }
+    }
     async fn close_managed(&self, managed: &Managed) -> Result<(), Error> {
         self.close_managed_owned(managed, false)
             .await
             .map_err(|_| Error::lifecycle("Session cleanup failed"))
     }
     async fn cleanup_route_generation(&self, managed: &Managed) -> Result<u64, CleanupDetail> {
+        let record = managed.record.lock().await.clone();
+        self.cleanup_generation(&record, &managed.host).await
+    }
+    async fn cleanup_generation(&self, record: &SessionRecord, retained: &Arc<dyn Host>) -> Result<u64, CleanupDetail> {
         if self.embedded {
             return Ok(0);
         }
-        let record = managed.record.lock().await.clone();
         // Reuse immutable pin and owner checks. Readiness must belong to the same
         // retained transport generation before and after cleanup acknowledgement.
         let host = self
-            .session_host(&record)
+            .session_host(record)
             .await
             .map_err(CleanupDetail::from_error)?;
-        if !Arc::ptr_eq(&host, &managed.host) {
+        if !Arc::ptr_eq(&host, retained) {
             return Err(CleanupDetail::known(
                 "identity_changed",
                 "Cleanup Host identity changed",
             ));
         }
-        if managed.host_flavor == Some(conversation_flavors::HostFlavor::ChatOnly) {
+        if !agent_init::defer_for_record(self, record) {
             return Ok(0);
         }
         fn ready_generation<C>(route: &bindings::Route<C>, owner: &str) -> Option<u64> {
@@ -1381,17 +1642,18 @@ impl Manager {
         managed: &Managed,
         reconcile: bool,
     ) -> Result<(), ManagedCleanup> {
-        self.close_managed_with_policy(managed, reconcile, false)
+        self.close_managed_with_policy(managed, reconcile, false, true)
             .await
     }
     async fn close_managed_for_delete(&self, managed: &Managed) -> Result<(), ManagedCleanup> {
-        self.close_managed_with_policy(managed, true, true).await
+        self.close_managed_with_policy(managed, true, true, true).await
     }
     async fn close_managed_with_policy(
         &self,
         managed: &Managed,
         reconcile: bool,
         discard_snapshot: bool,
+        publish_closed: bool,
     ) -> Result<(), ManagedCleanup> {
         // Return failure evidence under the same guard that determines the outcome;
         // a later explicit reconciliation may replace the cached Session failure.
@@ -1520,13 +1782,15 @@ impl Manager {
             Ok(())
         };
         *cleanup = Some(result);
-        let record = managed.record.lock().await;
-        managed.hub.session(view::session(
-            self,
-            &record,
-            &self.config.provider.model,
-            "closed",
-        ));
+        if publish_closed {
+            let record = managed.record.lock().await;
+            managed.hub.session(view::session(
+                self,
+                &record,
+                &self.config.provider.model,
+                "closed",
+            ));
+        }
         outcome
     }
     /// Stop stateless relay requests before HTTP graceful drain.
@@ -1583,6 +1847,9 @@ impl Manager {
             if result.is_err() {
                 failure.get_or_insert(Error::Protocol("command owner failed".into()));
             }
+        }
+        if let Err(error) = assembly::resolution::shutdown_cleanup(self).await {
+            failure.get_or_insert(error);
         }
         let slots: Vec<_> = self
             .registry
@@ -1736,7 +2003,23 @@ fn safe(error: Error) -> WireError {
         Error::Config(_) => WireError::new("invalid_request", &description),
         Error::Denied(_) => WireError::new("permission_denied", &description),
         Error::Transport | Error::TransportFailure(_) => WireError::new("transport", &description),
-        Error::ProviderStatus { .. } => WireError::new("provider_status", &description),
+        Error::ProviderStatus { status, detail } => {
+            let mut wire = WireError::new("provider_status", &description);
+            let mut obj = serde_json::json!({ "provider_status": status });
+            if let Some(detail) = detail {
+                for (key, value) in [
+                    ("provider_code", detail.provider_code()),
+                    ("provider_type", detail.provider_type()),
+                    ("reason", detail.message()),
+                ] {
+                    if let Some(value) = value {
+                        obj[key] = serde_json::json!(value);
+                    }
+                }
+            }
+            wire.details = Some(Box::new(obj));
+            wire
+        }
         Error::ProviderTimeout => WireError::new("provider_timeout", &description),
         Error::Protocol(_) => WireError::new("protocol", &description),
         Error::Provider(cause) => {
@@ -1761,9 +2044,9 @@ fn safe(error: Error) -> WireError {
                 details["provider_code"] = serde_json::json!("empty_assistant_response");
                 details["reasoning_present"] = serde_json::json!(empty.reasoning_present);
                 details["finish_reason"] = serde_json::json!(match empty.finish {
-                    microcrab_transport::EmptyCompletionFinish::Stop => "stop",
-                    microcrab_transport::EmptyCompletionFinish::Length => "length",
-                    microcrab_transport::EmptyCompletionFinish::Unknown => "unknown",
+                    microcrab_generate_transport::EmptyCompletionFinish::Stop => "stop",
+                    microcrab_generate_transport::EmptyCompletionFinish::Length => "length",
+                    microcrab_generate_transport::EmptyCompletionFinish::Unknown => "unknown",
                 });
             }
             if let Some(failure) = cause.failure_details() {

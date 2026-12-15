@@ -17,7 +17,7 @@ impl Client for DelegateModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let delegated = content.items.iter().any(|item| {
             matches!(item, ContentItem::Assistant { tool_calls, .. }
                 if tool_calls.iter().any(|call| call.name == "delegate"))
@@ -60,6 +60,8 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }];
     // The issuing parent advertises the child's effect so its independent live
     // ceiling asks rather than denying an unknown tool. Factory and parent share
@@ -77,6 +79,7 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
         aggregate: microcrab_creator::UsageLedger::open(None).unwrap(),
         client: Arc::new(Model),
         host: host.clone(),
+        agent_binding: None,
         wasm: vec![effect],
         external: vec![],
         catalog: catalog.clone(),
@@ -238,7 +241,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "settled".into(),
@@ -279,6 +282,8 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }];
     let runtime = Runtime::new(
         vec![ToolRegistration::Builtin(BuiltinTool::Delegate)],
@@ -291,6 +296,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         aggregate,
         client: Arc::new(AutoAllowModel(std::sync::atomic::AtomicBool::new(false))),
         host: host.clone(),
+        agent_binding: None,
         wasm: vec![],
         external: vec![],
         catalog: catalog.clone(),

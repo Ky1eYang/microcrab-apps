@@ -2,12 +2,16 @@
 use super::*;
 use serde_json::json;
 
-async fn fork_contract(storage: &str) {
-    let model = Arc::new(Model {
+pub(in crate::manager) fn fork_model() -> Arc<dyn microcrab_session::Client> {
+    Arc::new(Model {
         calls: AtomicUsize::new(0),
         entered: Notify::new(),
         release: Semaphore::new(8),
-    });
+    })
+}
+
+async fn fork_contract(storage: &str) {
+    let model = fork_model();
     let (manager, _root) = manager(model.clone(), storage).await;
     let create = command(
         "session.create",
@@ -154,7 +158,28 @@ async fn fork_contract(storage: &str) {
         serde_json::to_value(restored.journal.history_available().await.unwrap()).unwrap(),
         json!({"undo":false,"redo":false})
     );
+    assert_first_input_travel(&restored, selected_context).await;
     reopened.close().await.unwrap();
+}
+
+pub(in crate::manager) async fn assert_first_input_travel(
+    restored: &Managed,
+    selected_context: serde_json::Value,
+) {
+    Box::pin(restored.session.submit("First destination input")).await.unwrap();
+    let after = restored.session.context_snapshot().unwrap();
+    let (index, input) = after.items.iter().enumerate().rev().find(|(_, item)| {
+        matches!(item, microcrab_session::context::ContentItem::User { source: None, .. })
+    }).unwrap();
+    let before = restored.journal.prepare_undo_input_from_context(
+        restored.journal.cursor().await.unwrap(), &after, index, input,
+    ).await.unwrap();
+    Box::pin(restored.session.recover(before)).await.unwrap();
+    assert_eq!(serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(), selected_context);
+    let redo = restored.journal.prepare_travel(microcrab_storage::Travel::Redo).await.unwrap();
+    Box::pin(restored.session.recover(redo)).await.unwrap();
+    assert_eq!(serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(),
+        serde_json::to_value(after).unwrap());
 }
 
 #[cfg(feature = "storage-file")]

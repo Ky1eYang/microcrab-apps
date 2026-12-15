@@ -17,7 +17,7 @@ impl Client for SecretModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(microcrab_protocol::Response {
             content: if first { String::new() } else { "done".into() },

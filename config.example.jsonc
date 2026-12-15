@@ -18,7 +18,7 @@
   // Changing the backend does not migrate existing data; use a fresh namespace
   // or a separately verified migration. Keep the existing backend for old data.
   "storage": "sqlite",
-  // Copy microcrab-frontend/frontend/dist CONTENTS here after preparing its
+  // Copy microcrab-web/frontend/dist CONTENTS here after preparing its
   // plugin and browser Host assets. Must not overlap private data/config paths.
   "frontend_dir": "public",
   // Concurrent active Sessions, 1..4096. This is not the stored-session count.
@@ -154,11 +154,10 @@
   // Ordinary defaults for NEW Sessions; saved owner/project/session choices may
   // override them within administrator ceilings. This does not rewrite history.
   "session_defaults": {
-    "initialization": "allow", // allow | ask | deny; separate from tool permission
     "review": true, // internal action review; mode tabs do not grant permission
     "review_model": null, // use the current model for review
     "limits": {}, // omit per-field overrides to inherit the Server defaults
-    // Optional: model_selection, agent, mode, permissions, initialization,
+    // Optional: model_selection, agent, mode, permissions,
     // review, review_model, auto_compaction, auto_naming, system_template,
     // compact_template, auto_compact_template, rename_template,
     // action_review_template, client_prompt. Leave absent to inherit rather
@@ -171,6 +170,7 @@
   // max_rounds is a renewable round block, not a whole-turn wall-clock deadline.
   // "limit_ceilings": {
   //   "max_rounds": 4096,
+  //   "max_consecutive_agent_wakes": 64,
   //   "max_output_tokens": 1048576,
   //   "interaction_timeout_ms": 3600000,
   //   "max_pending_executions": 1024,

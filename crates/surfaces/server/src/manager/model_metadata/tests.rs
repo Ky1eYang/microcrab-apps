@@ -1,5 +1,5 @@
 use super::*;
-use microcrab_transport::model_metadata::MetadataError;
+use microcrab_generate_transport::model_metadata::MetadataError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Source {

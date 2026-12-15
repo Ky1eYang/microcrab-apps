@@ -4,6 +4,7 @@ mod attachment;
 mod body_frames;
 mod children;
 mod citations;
+mod cors;
 mod dashboard;
 mod endpoint;
 pub(crate) mod error;
@@ -82,6 +83,7 @@ pub(crate) fn router(state: Arc<Application>, frontend: &Path) -> Router {
         .route("/api", axum::routing::any(error::not_found))
         .route("/api/{*path}", axum::routing::any(error::not_found))
         .method_not_allowed_fallback(error::method_not_allowed)
+        .layer(middleware::from_fn_with_state(state.clone(), cors::owner_api))
         .layer(middleware::from_fn(error::no_store));
     #[cfg(feature = "dev")]
     let api = api.merge(provider);
@@ -101,6 +103,7 @@ async fn normalize_loopback_host(
     use axum::response::IntoResponse;
     if !matches!(req.uri().path(), "/v1")
         && !req.uri().path().starts_with("/v1/")
+        && !req.headers().contains_key(axum::http::header::ORIGIN)
         && req.method() == axum::http::Method::GET
         && let Some(host) = req
             .headers()

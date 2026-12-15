@@ -26,7 +26,7 @@ impl Client for QuestionModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.0.lock().unwrap();
         let first = seen.is_empty();
         seen.push(content.clone());
@@ -180,14 +180,14 @@ impl Fixture {
             assert!(content.items.iter().any(|item| matches!(
                 item,
                 ContentItem::User {
-                    source: Some(microcrab_transport::UserSource::Framework),
+                    source: Some(microcrab_generate_transport::UserSource::Framework),
                     ..
                 }
             )));
             let mut projected = json!({});
             for item in &content.items {
                 if let ContentItem::State(frame) = item {
-                    microcrab_transport::apply_state_patch(&mut projected, frame).unwrap();
+                    microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap();
                 }
             }
             let row = projected["executions"]

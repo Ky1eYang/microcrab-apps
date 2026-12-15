@@ -705,6 +705,9 @@ pub enum HostFrame {
     },
     Resume {
         credential: String,
+        /// Resume an existing grant on this idle workspace instance only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_idle_instance: Option<String>,
         scope: BindingScope,
         #[serde(default)]
         directory: Option<String>,
@@ -903,7 +906,11 @@ mod tests {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InspectAuthentication {
     Pair { token: String },
-    Resume { credential: String },
+    Resume {
+        credential: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_idle_instance: Option<String>,
+    },
 }
 impl std::fmt::Debug for InspectAuthentication {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -945,6 +952,7 @@ impl InspectRequest {
                 ),
                 HostFrame::Resume {
                     credential,
+                    expected_idle_instance,
                     scope,
                     directory,
                     expected_host_id,
@@ -953,6 +961,7 @@ impl InspectRequest {
                 } => (
                     InspectAuthentication::Resume {
                         credential: credential.clone(),
+                        expected_idle_instance: expected_idle_instance.clone(),
                     },
                     scope,
                     directory,
@@ -1006,8 +1015,9 @@ impl InspectRequest {
                 expected_descriptor_digest: None,
                 expected_workspace_root: None,
             },
-            InspectAuthentication::Resume { credential } => HostFrame::Resume {
+            InspectAuthentication::Resume { credential, expected_idle_instance } => HostFrame::Resume {
                 credential: credential.clone(),
+                expected_idle_instance: expected_idle_instance.clone(),
                 scope: self.scope.clone(),
                 directory: self.directory.clone(),
                 expected_host_id: self.expected_host_id.clone(),

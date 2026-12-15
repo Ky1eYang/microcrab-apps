@@ -103,7 +103,7 @@ fn jwt_audience() -> String {
 fn secure() -> bool {
     true
 }
-fn loopback(url: &Url) -> bool {
+pub(super) fn loopback_url(url: &Url) -> bool {
     match url.host_str() {
         Some("localhost" | "127.0.0.1" | "[::1]" | "::1") => true,
         Some(host) => host
@@ -113,6 +113,17 @@ fn loopback(url: &Url) -> bool {
     }
 }
 impl AuthConfig {
+    pub(crate) fn server_origin(&self) -> Option<String> {
+        Url::parse(&self.redirect_uri)
+            .ok()
+            .map(|url| url.origin().ascii_serialization())
+    }
+    pub(crate) fn has_cross_origin_allowed_origin(&self) -> bool {
+        let Some(server) = self.server_origin() else {
+            return false;
+        };
+        self.allowed_origins.iter().any(|origin| origin != &server)
+    }
     pub(super) fn validate(&self) -> Result<(), AuthError> {
         if self.client_id.is_empty() {
             return Err(AuthError::ConfigurationReason(
@@ -188,7 +199,7 @@ impl AuthConfig {
             let url = self.valid_url(origin)?;
             if url.path() != "/"
                 || url.origin().ascii_serialization() != *origin
-                || (!self.cookie_secure && !loopback(&url))
+                || (!self.cookie_secure && !loopback_url(&url))
             {
                 return Err(AuthError::Configuration);
             }
@@ -204,7 +215,7 @@ impl AuthConfig {
     /// Endpoint rule shared by configured and discovered URLs.
     pub(super) fn endpoint_url(&self, value: &str) -> Result<Url, AuthError> {
         let url = self.valid_url(value)?;
-        if !self.cookie_secure && (!self.allow_http_loopback || !loopback(&url)) {
+        if !self.cookie_secure && (!self.allow_http_loopback || !loopback_url(&url)) {
             return Err(AuthError::Configuration);
         }
         Ok(url)
@@ -220,7 +231,7 @@ impl AuthConfig {
             || url.query().is_some()
             || url.fragment().is_some()
             || (url.scheme() != "https"
-                && !(self.allow_http_loopback && url.scheme() == "http" && loopback(&url)))
+                && !(self.allow_http_loopback && url.scheme() == "http" && loopback_url(&url)))
         {
             return Err(AuthError::Configuration);
         }

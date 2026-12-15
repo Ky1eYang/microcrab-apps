@@ -5,7 +5,7 @@ mod tests;
 
 use super::{Manager, now, safe};
 use crate::{auth::Principal, config::Agent};
-use microcrab_agent_types::AgentInfo;
+use microcrab_agent_types::{AgentInfo, catalog::{AgentIdentity, StaticCatalog}};
 use microcrab_host_api::{FsApi, Host, HostAPI, HostInfo, NetApi, OsFamily, ProcessApi, ShellApi};
 use microcrab_protocol::application::WireError;
 use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits, WasmProbeReport};
@@ -14,8 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Mutex as AsyncMutex;
@@ -70,13 +69,21 @@ impl Host for ReadOnlyProbeHost {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+enum AgentListing {
+    Static(Vec<AgentIdentity>),
+    Probed(Vec<AgentInfo>),
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct UserAgentProbeView {
-    pub(crate) healthy: bool,
+    // A valid static catalog says nothing about execution health.
+    pub(crate) healthy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) abi_version: Option<String>,
     pub(crate) declared_imports: Vec<String>,
     pub(crate) capabilities: Vec<String>,
-    pub(crate) agents: Vec<AgentInfo>,
+    agents: AgentListing,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure_phase: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,15 +136,47 @@ fn probe_bytes_sync(bytes: &[u8], host: Arc<dyn Host>) -> WasmProbeReport {
 
 fn to_probe_view(report: WasmProbeReport) -> UserAgentProbeView {
     UserAgentProbeView {
-        healthy: report.healthy,
+        healthy: Some(report.healthy),
         abi_version: report.abi_version,
         declared_imports: report.declared_imports,
         capabilities: report.capabilities,
-        agents: report.agents,
+        agents: AgentListing::Probed(report.agents),
         failure_phase: report.failure_phase,
         failure_code: report.failure_code,
         diagnostic: report.diagnostic,
     }
+}
+
+fn inspection_view(bytes: &[u8], digest: &str, host: Option<&Arc<dyn Host>>) -> UserAgentProbeView {
+    let mut view = UserAgentProbeView {
+        healthy: None,
+        abi_version: None,
+        declared_imports: Vec::new(),
+        capabilities: Vec::new(),
+        agents: AgentListing::Static(Vec::new()),
+        failure_phase: None,
+        failure_code: None,
+        diagnostic: None,
+    };
+    if microcrab_host_protocol::sha256(bytes) != digest {
+        view.healthy = Some(false);
+        view.failure_phase = Some("file".into());
+        view.failure_code = Some("digest_mismatch".into());
+        view.diagnostic = Some("Agent bytes do not match the listed digest".into());
+    } else if let Some(host) = host {
+        return to_probe_view(probe_bytes_sync(bytes, host.clone()));
+    } else {
+        match StaticCatalog::from_component(bytes) {
+            Ok(catalog) => view.agents = AgentListing::Static(catalog.agents().to_vec()),
+            Err(reason) => {
+                view.healthy = Some(false);
+                view.failure_phase = Some("catalog".into());
+                view.failure_code = Some("invalid_catalog".into());
+                view.diagnostic = Some(reason);
+            }
+        }
+    }
+    view
 }
 
 async fn resolve_probe_host(
@@ -283,61 +322,34 @@ impl Manager {
         tokio::task::spawn_blocking(move || {
             let shared = store::scan_shared_root_blocking(&config);
             let manifest = store::read_manifest_blocking(&config, &owner_owned).unwrap_or_default();
-            let mut by_digest: BTreeMap<String, Agent> = BTreeMap::new();
+            let mut seen = HashSet::new();
             let mut result: Vec<Agent> = Vec::new();
 
             for item in &shared {
                 if item.missing {
                     continue;
                 }
-                if !restore && item.restore_only {
-                    continue;
-                }
                 if let Some(digest) = &item.sha256 {
-                    if !restore && manifest.disabled_shared.contains(digest) {
+                    // Reserve the digest even when this registration is not eligible for creation.
+                    if !seen.insert(digest.as_str()) || (!restore && manifest.disabled_shared.contains(digest)) {
                         continue;
                     }
-                    by_digest.entry(digest.clone()).or_insert_with(|| {
-                        let agent = store::shared_item_to_config_agent(item);
-                        result.push(agent.clone());
-                        agent
-                    });
-                } else {
+                }
+                if restore || !item.restore_only {
                     result.push(store::shared_item_to_config_agent(item));
                 }
             }
 
-            let shared_map: HashMap<String, &store::SharedRootAgent> = shared
-                .iter()
-                .filter_map(|item| item.sha256.as_ref().map(|d| (d.clone(), item)))
-                .collect();
-
             for entry in &manifest.entries {
-                if !restore && !entry.enabled {
+                // Shared references have no independent bytes or executable path.
+                if entry.storage_kind != store::PersonalStorageKind::Personal
+                    || (!restore && !entry.enabled)
+                    || !seen.insert(entry.sha256.as_str())
+                {
                     continue;
                 }
-                if by_digest.contains_key(&entry.sha256) {
-                    continue;
-                }
-                let path = match entry.storage_kind {
-                    store::PersonalStorageKind::Personal => {
-                        owner_wasm_path(&config, &owner_owned, &entry.sha256)
-                    }
-                    store::PersonalStorageKind::SharedRootRef => shared_map
-                        .get(&entry.sha256)
-                        .map(|root_item| root_item.path.clone())
-                        .unwrap_or_else(|| PathBuf::from(&entry.filename)),
-                };
+                let path = owner_wasm_path(&config, &owner_owned, &entry.sha256);
                 if path.is_file() {
-                    by_digest.insert(
-                        entry.sha256.clone(),
-                        Agent {
-                            path: path.clone(),
-                            name: None,
-                            mode: None,
-                            restore_only: false,
-                        },
-                    );
                     result.push(Agent {
                         path,
                         name: None,
@@ -356,10 +368,9 @@ impl Manager {
     pub(crate) async fn user_agents_list(
         &self,
         principal: &Principal,
-        project_id: Option<&str>,
+        _project_id: Option<&str>,
     ) -> Result<Value, WireError> {
-        let host = resolve_probe_host(self, &principal.owner, project_id).await;
-        let items = build_user_agent_views(self, &principal.owner, host, None).await?;
+        let items = build_user_agent_views(self, &principal.owner, None, None).await?;
         let quota = self.unified_storage_quota(&principal.owner).await?;
         Ok(json!({ "items": items, "quota": quota }))
     }
@@ -376,7 +387,7 @@ impl Manager {
             return Err(WireError::new("invalid_params", "Invalid WASM SHA-256 digest"));
         }
         let host = resolve_probe_host(self, &principal.owner, project_id).await;
-        let items = build_user_agent_views(self, &principal.owner, host, digest).await?;
+        let items = build_user_agent_views(self, &principal.owner, Some(host), digest).await?;
         if let Some(d) = digest {
             let item = items
                 .into_iter()
@@ -545,7 +556,7 @@ impl Manager {
                 filename: returned_filename,
                 source: if dedup { "shared_root_ref" } else { "personal" },
                 enabled: true,
-                restore_only: false,
+                restore_only: matching_root.is_some_and(|root| root.restore_only),
                 bytes: byte_len,
                 charged_bytes: charged,
                 shared_root_filename,
@@ -615,13 +626,7 @@ impl Manager {
         .await
         .map_err(|_| WireError::new("operation_failed", "Agent manifest update failed"))??;
 
-        let items = build_user_agent_views(
-            self,
-            &owner,
-            Arc::new(ReadOnlyProbeHost),
-            Some(digest),
-        )
-        .await?;
+        let items = build_user_agent_views(self, &owner, None, Some(digest)).await?;
         let item = items
             .into_iter()
             .find(|row| row.sha256 == digest)
@@ -674,7 +679,7 @@ impl Manager {
 async fn build_user_agent_views(
     manager: &Manager,
     owner: &str,
-    host: Arc<dyn Host>,
+    host: Option<Arc<dyn Host>>,
     filter_digest: Option<&str>,
 ) -> Result<Vec<UserAgentItemView>, WireError> {
     let config = manager.config.clone();
@@ -709,11 +714,11 @@ async fn build_user_agent_views(
                     configured_name: root.name.clone(),
                     missing: true,
                     probe: UserAgentProbeView {
-                        healthy: false,
+                        healthy: Some(false),
                         abi_version: None,
                         declared_imports: Vec::new(),
                         capabilities: Vec::new(),
-                        agents: Vec::new(),
+                        agents: AgentListing::Static(Vec::new()),
                         failure_phase: Some("file".into()),
                         failure_code: Some("missing_file".into()),
                         diagnostic: Some("Configured agent WASM file is missing on disk".into()),
@@ -737,13 +742,13 @@ async fn build_user_agent_views(
                 !manifest.disabled_shared.contains(digest)
             };
             let probe = match std::fs::read(&root.path) {
-                Ok(bytes) => to_probe_view(probe_bytes_sync(&bytes, host.clone())),
+                Ok(bytes) => inspection_view(&bytes, digest, host.as_ref()),
                 Err(error) => UserAgentProbeView {
-                    healthy: false,
+                    healthy: Some(false),
                     abi_version: None,
                     declared_imports: Vec::new(),
                     capabilities: Vec::new(),
-                    agents: Vec::new(),
+                    agents: AgentListing::Static(Vec::new()),
                     failure_phase: Some("file".into()),
                     failure_code: Some("missing_file".into()),
                     diagnostic: Some(error.to_string()),
@@ -778,15 +783,15 @@ async fn build_user_agent_views(
             }
             let path = owner_wasm_path(&config, &owner_owned, &entry.sha256);
             let (missing, probe) = match std::fs::read(&path) {
-                Ok(bytes) => (false, to_probe_view(probe_bytes_sync(&bytes, host.clone()))),
+                Ok(bytes) => (false, inspection_view(&bytes, &entry.sha256, host.as_ref())),
                 Err(_) => (
                     true,
                     UserAgentProbeView {
-                        healthy: false,
+                        healthy: Some(false),
                         abi_version: None,
                         declared_imports: Vec::new(),
                         capabilities: Vec::new(),
-                        agents: Vec::new(),
+                        agents: AgentListing::Static(Vec::new()),
                         failure_phase: Some("file".into()),
                         failure_code: Some("missing_file".into()),
                         diagnostic: Some(

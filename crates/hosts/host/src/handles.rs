@@ -305,32 +305,24 @@ impl LeaseHandles {
         Ok(active)
     }
 
-    /// Closes all lease-held handles immediately when a lease is replaced or detached.
-    pub(crate) async fn release_all(&self, host: &NativeHost) {
-        let list_streams: Vec<_> = std::mem::take(
-            &mut *self.list_streams.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .into_iter()
-        .collect();
+    /// Retirement may finish after a successor has already acquired handles.
+    pub(crate) async fn release_generation(&self, host: &NativeHost, generation: &str) {
+        fn take<K: Eq + std::hash::Hash>(
+            entries: &Mutex<HashMap<K, Owner>>,
+            generation: &str,
+        ) -> Vec<(K, Owner)> {
+            entries.lock().unwrap_or_else(|e| e.into_inner())
+                .extract_if(|_, owner| owner.generation == generation).collect()
+        }
+        let list_streams: Vec<_> = self.list_streams.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(|_, (owner, _)| owner.generation == generation).collect();
         for (_, (_, active)) in list_streams {
             active.cancel.cancel();
         }
-        let files: Vec<_> = std::mem::take(&mut *self.files.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .collect();
-        let sockets: Vec<_> =
-            std::mem::take(&mut *self.sockets.lock().unwrap_or_else(|e| e.into_inner()))
-                .into_iter()
-                .collect();
-        let listeners: Vec<_> =
-            std::mem::take(&mut *self.listeners.lock().unwrap_or_else(|e| e.into_inner()))
-                .into_iter()
-                .collect();
-        let udp_sockets: Vec<_> = std::mem::take(
-            &mut *self.udp_sockets.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .into_iter()
-        .collect();
+        let files = take(&self.files, generation);
+        let sockets = take(&self.sockets, generation);
+        let listeners = take(&self.listeners, generation);
+        let udp_sockets = take(&self.udp_sockets, generation);
         for (handle, owner) in files {
             let ctx = OpContext {
                 principal: lease_principal(&owner.scope),

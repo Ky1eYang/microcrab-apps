@@ -69,6 +69,8 @@ mod tests {
             variables: Default::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         }
     }
 

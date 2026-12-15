@@ -17,6 +17,21 @@ pub(super) fn retained(
         .resolved()
 }
 
+pub(super) fn freeze_initial(
+    record: &mut microcrab_storage::SessionRecord,
+    settings: &SettingsOverrides,
+    prepared: Option<&super::assembly::PreparedAgent>,
+) -> Result<microcrab_session::PromptProvenance, microcrab_session::Error> {
+    let selected = prepared.map(|guest| {
+        guest.agents().iter().find(|entry| Some(&entry.name) == record.agent.as_ref())
+            .ok_or_else(|| microcrab_session::Error::config("Resolved catalog omits selected Agent"))
+    }).transpose()?;
+    let (config, provenance) = resolve_with_agent(settings, selected)?;
+    config.render_system(selected)?;
+    record.prompt_config = Some(config);
+    Ok(provenance)
+}
+
 pub(super) fn resolve(settings: &SettingsOverrides) -> PromptConfig {
     let mut config = PromptConfig {
         client_prompt: DEFAULT_CLIENT_PROMPT.into(),
@@ -178,6 +193,8 @@ mod tests {
                 action_review: Some("AGENT REVIEW {{ tool }}".into()),
             }),
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         };
         let settings = SettingsOverrides {
             compact_template: Some("SESSION COMPACT {{ user_input }}".into()),

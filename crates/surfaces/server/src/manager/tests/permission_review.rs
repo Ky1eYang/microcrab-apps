@@ -27,11 +27,7 @@ async fn contract(storage: &str) {
         .await
         .unwrap();
     assert_eq!(initial["config"]["review"], true);
-    assert_eq!(initial["config"]["initialization"], "allow");
-    assert_eq!(
-        manager.record("owner", &id).await.unwrap().initialization,
-        microcrab_permission::Action::Allow
-    );
+    assert!(initial["config"].get("initialization").is_none());
     assert!(initial["config"].get("review_model").is_none());
     assert!(manager.record("owner", &id).await.unwrap().review);
     assert!(initial["tool_inventory"]["agent"].is_string());
@@ -54,7 +50,7 @@ async fn contract(storage: &str) {
         command(
             "permission.set",
             Some(&id),
-            json!({"expected_revision":revision,"overrides":overrides,"initialization":"deny","review":true,"review_model":review_model}),
+            json!({"expected_revision":revision,"overrides":overrides,"review":true,"review_model":review_model}),
         )
     };
     let saved = commands::execute(
@@ -65,11 +61,7 @@ async fn contract(storage: &str) {
     .await
     .unwrap();
     assert_eq!(saved["config"]["review_model"], selection);
-    assert_eq!(saved["config"]["initialization"], "deny");
-    assert_eq!(
-        manager.record("owner", &id).await.unwrap().initialization,
-        microcrab_permission::Action::Deny
-    );
+    assert!(saved["config"].get("initialization").is_none());
     let stale = commands::execute(
         &manager,
         &principal,
@@ -108,7 +100,7 @@ async fn contract(storage: &str) {
     .await
     .unwrap();
     assert_eq!(omitted["config"]["review_model"], selection);
-    assert_eq!(omitted["config"]["initialization"], "deny");
+    assert!(omitted["config"].get("initialization").is_none());
     assert_eq!(
         serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(),
         context
@@ -124,11 +116,7 @@ async fn contract(storage: &str) {
         .await
         .unwrap();
     assert_eq!(current["config"]["review_model"], selection);
-    assert_eq!(current["config"]["initialization"], "deny");
-    assert_eq!(
-        restored.record("owner", &id).await.unwrap().initialization,
-        microcrab_permission::Action::Deny
-    );
+    assert!(current["config"].get("initialization").is_none());
     assert_eq!(
         current["config"]["overrides"],
         omitted["config"]["overrides"]

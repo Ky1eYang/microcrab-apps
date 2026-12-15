@@ -68,6 +68,8 @@ message HostFrame {
     HandshakeRejected handshake_rejected = 18;
     FileReadRequest file_read_request = 19;
     FileReadReply file_read_reply = 20;
+    // A peer without guarded resume must reject, never decode it as ordinary Resume.
+    IdleResume idle_resume = 21;
   }
 }
 
@@ -101,6 +103,11 @@ message Resume {
   optional bool web_transport_ws_pull = 9;
   // Native Project Control only. Absent or unrecognized means unavailable.
   optional uint32 file_read_version = 10;
+}
+
+message IdleResume {
+  Resume resume = 1;
+  string bridge_instance_id = 2;
 }
 
 message WorkspaceBound {
@@ -234,6 +241,7 @@ message Inspect {
   oneof authentication {
     Pair pair = 2;
     Resume resume = 3;
+    IdleResume idle_resume = 4;
   }
 }
 message Inspected {

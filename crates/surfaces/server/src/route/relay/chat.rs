@@ -3,7 +3,7 @@
 use super::Failure;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use microcrab_protocol::{ImageSource, InputPart, ToolCall, ToolDefinition};
-use microcrab_transport::{Content, ContentItem, OpenAiCompatibleRequestOptions};
+use microcrab_generate_transport::{Content, ContentItem, OpenAiCompatibleRequestOptions};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;

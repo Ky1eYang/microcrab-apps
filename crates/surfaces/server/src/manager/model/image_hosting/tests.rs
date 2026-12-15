@@ -3,7 +3,7 @@ use crate::config::Config;
 use axum::{Json, http::StatusCode, routing::post};
 use microcrab_auditor::{ChannelAuditor, EmptyVariableView, NoopAuditor};
 use microcrab_protocol::{ImageSource, InputPart};
-use microcrab_transport::{
+use microcrab_generate_transport::{
     ContentItem, HostedImageHint, ImageHintRevocation, ImageUpload, ImageUploadError,
 };
 use serde_json::{Value, json};

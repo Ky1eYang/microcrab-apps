@@ -180,6 +180,7 @@ impl HostProxy {
         request_id: String,
         pending: Pending,
         frame: HostFrame,
+        digest: Option<String>,
     ) -> Result<(), ToolError> {
         let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         if !route
@@ -191,7 +192,48 @@ impl HostProxy {
         if !pending.readiness_operation {
             self.check_ready_admission(pending.generation)?;
         }
+        let HostFrame::Request { method, operation_id, .. } = &frame else {
+            return Err(unavailable("Host request admission requires a request frame"));
+        };
+        // Publish the digest and its live request together. An independent
+        // sibling must never see an unowned operation between these inserts.
+        let mut unresolved = digest.as_ref().map(|_| {
+            self.unresolved.lock().unwrap_or_else(|e| e.into_inner())
+        });
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(unresolved), Some(digest)) = (&mut unresolved, digest) {
+            let independent = method.is_process_operation() || method.is_start();
+            let key = method.consumption_key();
+            let mut consumption = self.consumption.lock().unwrap_or_else(|e| e.into_inner());
+            if unresolved.keys().any(|id| {
+                if let Some(existing) = consumption.get(id) {
+                    return key.as_ref() == Some(existing);
+                }
+                !requests.values().any(|request| {
+                    &request.operation_id == id && (independent || request.raw_read)
+                })
+            }) {
+                return Err(unavailable("an earlier Host mutation is pending or unknown"));
+            }
+            if pending.readiness_operation && let HostRequest::ProcessRelease { handle } = method {
+                self.processes.admit_release(*handle, operation_id)?;
+            }
+            unresolved.insert(operation_id.clone(), digest);
+            consumption.retain(|id, _| unresolved.contains_key(id));
+            if let Some(key) = key {
+                consumption.insert(operation_id.clone(), key);
+            }
+            if method.is_start() {
+                self.processes.starts.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    operation_id.clone(),
+                    processes::StartOwnership {
+                        generation: pending.generation,
+                        cancelled: false,
+                        receipt: None,
+                    },
+                );
+            }
+        }
         requests.insert(request_id, pending);
         // Capacity was reserved without locks. Replacement/reconciliation takes
         // route first, so it cannot interleave this final gate and the send.
@@ -238,8 +280,9 @@ impl HostProxy {
                 .entries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(handle)
-                .is_some_and(|entry| entry.release_pending),
+                .values()
+                .find(|entry| entry.wire == *handle)
+                .is_some_and(|entry| entry.release_pending()),
             _ => false,
         };
         let readiness_operation = owned_cleanup
@@ -332,51 +375,10 @@ impl HostProxy {
                     .with_public_reason("native mutation request exceeds the 128 KiB protobuf frame budget; reduce the whole patch before retrying"))
             })?;
         }
-        if mutation {
-            let digest = microcrab_host_protocol::payload_digest(&method).map_err(wire_error)?;
-            let mut unresolved = self.unresolved.lock().unwrap_or_else(|e| e.into_inner());
-            let independent = method.is_process_operation() || method.is_start();
-            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if unresolved.keys().any(|id| {
-                if let Some(key) = self
-                    .consumption
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id)
-                {
-                    return consumption_key.as_ref() == Some(key);
-                }
-                !pending
-                    .values()
-                    .any(|request| &request.operation_id == id && (independent || request.raw_read))
-            }) {
-                return Err(unavailable(
-                    "an earlier Host mutation is pending or unknown",
-                ));
-            }
-            drop(pending);
-            unresolved.insert(operation_id.clone(), digest);
-            let mut consumption = self.consumption.lock().unwrap_or_else(|e| e.into_inner());
-            consumption.retain(|id, _| unresolved.contains_key(id));
-            if let Some(key) = consumption_key.clone() {
-                consumption.insert(operation_id.clone(), key);
-            }
-        }
+        let digest = mutation.then(|| microcrab_host_protocol::payload_digest(&method))
+            .transpose().map_err(wire_error)?;
         let stream_read = method.is_blocking_read();
         let start = method.is_start();
-        if start {
-            self.processes
-                .starts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    operation_id.clone(),
-                    processes::StartOwnership {
-                        cancelled: false,
-                        receipt: None,
-                    },
-                );
-        }
         let (sender, receiver) = oneshot::channel();
         let mut guard = CallGuard {
             host: self,
@@ -409,6 +411,7 @@ impl HostProxy {
                 remaining_budget_ms,
                 method,
             },
+            digest,
         )?;
         guard.admitted = true;
         tracing::info!(bridge_request_id=%guard.request_id, bridge_operation_id=%guard.operation_id, generation, "Remote Host request admitted");
@@ -545,15 +548,16 @@ impl HostProxy {
                 operation_id,
                 result,
             } => {
-                let valid = self
+                let readiness_operation = self
                     .pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&request_id)
-                    .is_some_and(|pending| {
+                    .filter(|pending| {
                         pending.generation == generation && pending.operation_id == operation_id
-                    });
-                if !valid {
+                    })
+                    .map(|pending| pending.readiness_operation);
+                let Some(readiness_operation) = readiness_operation else {
                     let retired = self
                         .retired
                         .lock()
@@ -598,13 +602,7 @@ impl HostProxy {
                         return Ok(());
                     }
                     return Err(unavailable("uncorrelated Host response"));
-                }
-                let readiness_operation = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&request_id)
-                    .is_some_and(|pending| pending.readiness_operation);
+                };
                 if let Err(error) = &result
                     && !self.is_consumption(&operation_id)
                     && (readiness_operation
@@ -634,6 +632,9 @@ impl HostProxy {
                 }
                 let known = !matches!(&result,Err(error) if matches!(error.code,ErrorCode::OutcomeUnknown|ErrorCode::Disconnected|ErrorCode::LeaseExpired));
                 if known {
+                    if readiness_operation {
+                        self.processes.observe_release(&operation_id, &result);
+                    }
                     self.forget_consumption(&operation_id);
                     let digest = self
                         .unresolved
@@ -710,10 +711,8 @@ impl HostProxy {
                 handle,
                 revision,
             } => {
-                let valid = self
-                    .route
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
+                let valid = route
                     .as_ref()
                     .is_some_and(|route| {
                         route.generation == generation && route.lease == lease_generation

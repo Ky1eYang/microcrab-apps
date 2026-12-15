@@ -618,6 +618,9 @@ impl Manager {
                 .or_else(|| receipt.and_then(|r| r["subagent"].as_str()))
                 .unwrap_or(&id);
             let mut summary = json!({"id":id,"name":short_name(name),"status":binding.map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability,"controlling_session_id":record.id,"history_path":format!("/api/v1/sessions/{}/children/{id}", record.id)});
+            if let Some(title) = super::naming::load_child_title(self.configuration.as_ref(), &record.owner, &id).await {
+                summary["title"] = json!(title);
+            }
             self.child_communication_metadata(&mut summary, &record.id, &id, name, point.as_ref())
                 .await?;
             let child_status = summary["status"].as_str().unwrap_or("unknown");
@@ -907,6 +910,12 @@ impl Manager {
             (result.as_object_mut(), communication.as_object())
         {
             result.extend(communication.clone());
+        }
+        if let Some(title) =
+            super::naming::load_child_title(self.configuration.as_ref(), &record.owner, &request.child_id)
+                .await
+        {
+            result["title"] = json!(title);
         }
         let child_status = result["status"].as_str().unwrap_or("unknown").to_owned();
         let accepts = result["accepts_user_input"].as_bool().unwrap_or(false);

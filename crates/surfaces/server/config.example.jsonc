@@ -216,8 +216,6 @@
     //     "action": "ask"
     //   }
     // ],
-    // Component initialization lifecycle gate ("allow" | "ask" | "deny"). Default: "allow".
-    "initialization": "allow",
     // Enable internal clean-context action review. Default: true.
     "review": true,
     // Separate review model selection, or null to reuse the Session's active model.
@@ -239,6 +237,7 @@
   // object to use the Server hard ceilings shown here.
   "limit_ceilings": {
     "max_rounds": 4096,
+    "max_consecutive_agent_wakes": 64,
     "max_output_tokens": 1048576,
     "interaction_timeout_ms": 3600000,
     "max_pending_executions": 1024,

@@ -158,6 +158,7 @@ fn handshake_features_preserve_the_descriptor_and_do_not_escape_inspect() {
         expected_workspace_root: None,
     };
     let resume = HostFrame::Resume {
+        expected_idle_instance: None,
         credential: "credential".into(),
         scope,
         directory: None,

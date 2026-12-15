@@ -54,7 +54,7 @@ impl microcrab_session::Client for LegacyDelegateModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         self.entered.add_permits(1);
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
@@ -91,7 +91,6 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
     config.agent =
         Some(serde_json::from_value(json!({"path":component,"name":"universal"})).unwrap());
     config.session_defaults.review = Some(false);
-    config.session_defaults.initialization = Some(microcrab_permission::Action::Allow);
     config.session_defaults.permissions = Some(
         serde_json::from_value(json!([
             {"tool":{"kind":"exact","value":"delegate"},"action":"allow"}
@@ -108,12 +107,18 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
         "rename_template":"LEGACY NAME {{ user_input }}"}),
     )
     .await;
-    let managed = original
-        .active(original.record("owner", &id).await.unwrap(), true)
-        .await
-        .unwrap();
+    let record = original.record("owner", &id).await.unwrap();
+    let managed = crate::manager::agent_init::open_with_test_executor(&original, &record).await;
     let frozen = managed.session.prompt_config().clone();
     let system = managed.session.context_snapshot().unwrap().system;
+    // First open freezes the prompt via a directory WAL replacement. Compact
+    // the fixture through normal record removal before editing the base image.
+    let mut scratch = original.record("owner", &id).await.unwrap();
+    assert_eq!(scratch.prompt_config.as_ref(), Some(&frozen));
+    scratch.id = uuid::Uuid::new_v4().to_string();
+    scratch.revision = 0;
+    let scratch = original.directory.create(scratch).await.unwrap();
+    original.directory.remove("owner", &scratch.id, scratch.revision).await.unwrap();
     original.close().await.unwrap();
     // Decode-only legacy creator metadata has no prompt field. Immutable Journal
     // bytes still witness the original runtime snapshot and are never rewritten.
@@ -122,7 +127,8 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
     directory["sessions"][&id]
         .as_object_mut()
         .unwrap()
-        .remove("prompt_config");
+        .remove("prompt_config")
+        .expect("the compacted record contains the resolved templates");
     std::fs::write(&path, serde_json::to_vec(&directory).unwrap()).unwrap();
     config.session_defaults.system_template = Some("NEW DEFAULT".into());
     config.session_defaults.client_prompt = Some("new client".into());
@@ -130,7 +136,7 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
     let restored = Manager::with_client(config, model.clone()).await.unwrap();
     let record = restored.record("owner", &id).await.unwrap();
     assert!(record.prompt_config.is_none());
-    let managed = restored.active(record, true).await.unwrap();
+    let managed = crate::manager::agent_init::open_with_test_executor(&restored, &record).await;
     assert_eq!(managed.session.prompt_config(), &frozen);
     assert_eq!(managed.session.context_snapshot().unwrap().system, system);
     let submit = command(
@@ -241,6 +247,47 @@ async fn prompt_defaults_sparse_inheritance_empty_reset_and_literal_bytes() {
     assert!(source.get("compact_template").is_none());
     manager.close().await.unwrap();
 }
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn creation_snapshot_preserves_sparse_prompt_inputs_across_interruption() {
+    let (original, _root) = manager(model(), "file").await;
+    save(&original, "settings.set", 0, json!({
+        "system_template":"FIRST {{ client_prompt }}", "compact_template":"",
+        "client_prompt":"inherited"
+    })).await;
+    let id = create(&original, json!({"client_prompt":"", "rename_template":"NAME {{ user_input }}"})).await;
+    let snapshot = original.configuration.get("owner", "session_effective", &id)
+        .await.unwrap().unwrap().value.unwrap();
+    assert_eq!(snapshot["system_template"], "FIRST {{ client_prompt }}");
+    assert_eq!(snapshot["client_prompt"], "");
+    assert_eq!(snapshot["compact_template"], "");
+    assert_eq!(snapshot["rename_template"], "NAME {{ user_input }}");
+    assert!(snapshot.get("auto_compact_template").is_none());
+    assert!(snapshot.get("action_review_template").is_none());
+
+    // Simulate a stop between the effective settings CAS and directory creation.
+    let operation = uuid::Uuid::new_v4().to_string();
+    let pending = microcrab_storage::history::content_hash(&json!(["owner", operation])).unwrap()[..32].to_owned();
+    original.configuration.compare_exchange("owner", "session_effective", &pending, 0, Some(snapshot))
+        .await.unwrap();
+    let config = original.config.clone();
+    original.close().await.unwrap();
+    let reopened = Manager::with_client(config, model()).await.unwrap();
+    save(&reopened, "settings.set", 1, json!({
+        "system_template":"LATER", "client_prompt":"later", "auto_compact_template":"LATER AUTO"
+    })).await;
+    let resumed = create(&reopened, json!({
+        "operation_id":operation, "client_prompt":"", "rename_template":"NAME {{ user_input }}"
+    })).await;
+    assert_eq!(resumed, pending);
+    let frozen = reopened.record("owner", &resumed).await.unwrap().prompt_config.unwrap();
+    assert_eq!(frozen.system_template, "FIRST {{ client_prompt }}");
+    assert_eq!(frozen.client_prompt, "");
+    assert_eq!(frozen.rename_template, "NAME {{ user_input }}");
+    assert_ne!(frozen.auto_compact_template, "LATER AUTO");
+    reopened.close().await.unwrap();
+}
+
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn prompt_invalid_templates_reject_before_pins_records_tools_or_receipts() {
@@ -519,6 +566,8 @@ async fn agent_prompt_overrides_and_provenance_survive_settings_fork_and_restart
             action_review: Some("AGENT REVIEW {{ tool }}".into()),
         }),
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     };
     let settings = crate::config::settings::SettingsOverrides {
         compact_template: Some("SESSION COMPACT {{ user_input }}".into()),

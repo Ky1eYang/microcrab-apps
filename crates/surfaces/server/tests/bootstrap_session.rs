@@ -9,7 +9,7 @@ use microcrab_app_bootstrap::session::{Preparation, prepare};
 use microcrab_session::{
     AuditRecord, Auditor, Client, Moment, Session, SessionBuilder, VariableView,
     context::Content,
-    policy::{Action, PermissionConfig},
+    policy::PermissionConfig,
     protocol::Response,
     runtime::{
         Runtime, ToolRegistration,
@@ -32,7 +32,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "Historical assistant reply".into(),
@@ -59,6 +59,8 @@ fn builder(
             .collect(),
         Arc::new(AllowTools::new(["echo"])),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let journal = MemoryJournal::new();
     let (audit, events) = mpsc::unbounded_channel();
@@ -66,7 +68,6 @@ fn builder(
         .session_id(name)
         .system(system)
         .permissions(PermissionConfig {
-            initialization: Action::Allow,
             ..Default::default()
         })
         .journal(journal.clone())
@@ -81,7 +82,7 @@ async fn create_restore_and_fork_leave_start_to_the_caller() {
         microcrab_host_native::NativeHost::new_filesystem(root.path(), Default::default()).unwrap();
     let catalog = r#"[{"name":"fixture","modes":[{"name":"execute","role":"both"}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
     let wat = host_shell_fixture::shell_component_source(false, catalog, 0);
-    let wasm = typed_agent_fixture::component(&wat);
+    let wasm = typed_agent_fixture::component(&wat, catalog);
     let agent = WasmAgent::load(&wasm, WasmLimits::default(), Arc::new(host)).unwrap();
 
     let (create, source_journal, mut events) = builder(&agent, "source", "Frozen SYSTEM");

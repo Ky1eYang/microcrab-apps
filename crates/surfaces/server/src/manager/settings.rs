@@ -119,7 +119,6 @@ impl Manager {
             "agent",
             "mode",
             "permissions",
-            "initialization",
             "review",
             "review_model",
             "auto_compaction",
@@ -266,9 +265,6 @@ fn values(manager: &Manager, settings: &SettingsOverrides) -> Result<Value, Wire
     value["model_selection"] = json!(model_selection(manager, settings));
     if settings.review.is_none() {
         value["review"] = json!(true);
-    }
-    if settings.initialization.is_none() {
-        value["initialization"] = json!(microcrab_permission::Action::Allow);
     }
     if settings.permissions.is_none() {
         value["permissions"] = json!([]);
@@ -625,7 +621,6 @@ pub(super) async fn command(
         actual["agent"] = json!(record.agent);
         actual["mode"] = json!(record.mode);
         actual["permissions"] = json!(record.permissions);
-        actual["initialization"] = json!(record.initialization);
         actual["review"] = json!(record.review);
         actual["review_model"] = json!(record.review_model);
         actual["model_selection"] = json!(record.model_selection);
@@ -671,7 +666,6 @@ pub(super) async fn command(
                 .snapshot()
                 .map_err(|_| WireError::new("revision_conflict", "Permission changed"))?;
             actual["permissions"] = json!(snapshot.config.overrides);
-            actual["initialization"] = json!(snapshot.config.initialization);
             actual["review"] = json!(snapshot.config.review);
             actual["review_model"] = json!(snapshot.config.review_model);
             actual["model_selection"] = json!(managed.routing.selection());
@@ -857,7 +851,7 @@ async fn apply_after_limits(
         request_id: uuid::Uuid::new_v4().to_string(),
         method: "permission.set".into(),
         session_id: Some(record.id),
-        params: json!({"expected_revision":managed.session.permission_controller().snapshot().map_err(|_|WireError::new("revision_conflict","Permission changed"))?.revision,"overrides":effective["permissions"],"initialization":effective["initialization"],"review":effective["review"],"review_model":effective["review_model"]}),
+        params: json!({"expected_revision":managed.session.permission_controller().snapshot().map_err(|_|WireError::new("revision_conflict","Permission changed"))?.revision,"overrides":effective["permissions"],"review":effective["review"],"review_model":effective["review_model"]}),
     };
     super::commands::permission(manager, managed, &command).await?;
     if let Some(mode) = &settings.mode {

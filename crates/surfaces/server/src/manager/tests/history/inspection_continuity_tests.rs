@@ -19,7 +19,7 @@ impl microcrab_session::Client for InspectionModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let ids: &[&str] = match call {
             0 => &[],
@@ -28,7 +28,7 @@ impl microcrab_session::Client for InspectionModel {
             3 => {
                 self.final_entered.add_permits(1);
                 tokio::select! {
-                    _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                    _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                     permit = self.final_release.acquire() => permit.unwrap().forget(),
                 }
                 &[]

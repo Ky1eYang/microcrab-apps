@@ -250,7 +250,7 @@ async fn login_issues_pkce_nonce_and_browser_binding_but_wrong_binding_never_exc
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = microcrab_transport::http::client_builder()
+    let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -310,7 +310,7 @@ async fn logout_requires_origin_and_invalidates_the_session_probe() {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = microcrab_transport::http::client_builder().build().unwrap();
+    let client = microcrab_generate_transport::http::client_builder().build().unwrap();
     let cookie = format!("{SESSION_COOKIE}={token}");
     let url = format!("http://{address}/api/auth/logout");
     let rejected = client
@@ -343,4 +343,111 @@ async fn logout_requires_origin_and_invalidates_the_session_probe() {
     assert_eq!(probe.status(), StatusCode::UNAUTHORIZED);
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_policy() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let mut bundled = config();
+    bundled.cookie_secure = true;
+    bundled.allow_http_loopback = false;
+    bundled.issuer = "https://auth.example".into();
+    bundled.authorization_endpoint = Some("https://auth.example/authorize".into());
+    bundled.token_endpoint = Some("https://auth.example/token".into());
+    bundled.jwks_uri = Some("https://auth.example/jwks".into());
+    bundled.redirect_uri = "https://api.example/api/auth/callback".into();
+    bundled.allowed_origins = vec!["https://api.example".into()];
+    let bundled_app = router(Auth::new(bundled.clone()).unwrap());
+    let bundled_login = bundled_app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bundled_login.status(), StatusCode::TEMPORARY_REDIRECT);
+    let bundled_cookie = bundled_login.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(bundled_cookie.contains("SameSite=Lax; Secure"));
+    assert!(!bundled_cookie.contains("Partitioned"));
+
+    // Cross-origin HTTPS deployment: SESSION_COOKIE gets SameSite=None; Secure; LOGIN_COOKIE stays Lax.
+    bundled.allowed_origins.push("https://spa.example".into());
+    let cross_auth = Auth::new(bundled).unwrap();
+    let cross_app = router(cross_auth.clone());
+
+    let rejected_return = cross_app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/login?return_origin=https%3A%2F%2Fevil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected_return.status(), StatusCode::FORBIDDEN);
+
+    let allowed_login = cross_app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/login?return_origin=https%3A%2F%2Fspa.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_login.status(), StatusCode::TEMPORARY_REDIRECT);
+    let login_cookie = allowed_login.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(login_cookie.contains("SameSite=Lax; Secure"));
+    let loc = url::Url::parse(allowed_login.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let state = loc
+        .query_pairs()
+        .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+        .unwrap();
+    let binding = login_cookie
+        .strip_prefix(&format!("{LOGIN_COOKIE}="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let err_callback = cross_app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/auth/callback?error=access_denied&state={state}"))
+                .header(header::COOKIE, format!("{LOGIN_COOKIE}={binding}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_callback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        err_callback.headers()[header::LOCATION],
+        "https://spa.example/login?auth_error=access_denied"
+    );
+
+    let token = cross_auth.login_for_test("alice");
+    let session_probe = cross_app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/session")
+                .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_probe.status(), StatusCode::OK);
+    let session_cookie = session_probe.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(session_cookie.contains("SameSite=None; Secure"));
+    assert!(!session_cookie.contains("Partitioned"));
 }

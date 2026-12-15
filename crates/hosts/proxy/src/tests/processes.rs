@@ -4,6 +4,7 @@ mod followup;
 use microcrab_host_api::process::ProcessHandle;
 use microcrab_host_api::{HandleId, OpContext, ShellRequest};
 use microcrab_host_protocol::ProcessStarted;
+use std::time::Duration;
 fn relay_handle(value: u64) -> ProcessHandle {
     ProcessHandle(HandleId(value))
 }
@@ -70,17 +71,18 @@ async fn admit_with_pid(
         panic!("start request")
     };
     // Completion can overtake delivery of the admission response.
+    let generation = host.generation.load(Ordering::SeqCst);
     host.receive(
-        1,
+        generation,
         HostFrame::ProcessChanged {
-            lease_generation: "lease-1".into(),
+            lease_generation: format!("lease-{generation}"),
             handle: relay_handle(id),
             revision: 1,
         },
     )
     .unwrap();
     host.receive(
-        1,
+        generation,
         HostFrame::Response {
             request_id,
             operation_id,
@@ -96,14 +98,14 @@ async fn admit_with_pid(
     task.await.unwrap().unwrap()
 }
 #[tokio::test]
-async fn actual_receipt_watch_and_route_loss_preserve_owned_handle() {
+async fn route_loss_closes_watch_and_retires_handle() {
     let host = HostProxy::new(process_descriptor()).unwrap();
     assert!(host.tool_capabilities().contains(&"process".into()));
     let mut receiver = ready(&host, 1).await;
     let handle = admit(&host, &mut receiver, 17, 4321).await;
     assert!(!host.has_unresolved_cleanup());
     assert_eq!(stored_pid(&host, handle), Some(4321));
-    assert_eq!(handle, relay_handle(17));
+    assert_eq!(host.check_process(handle).unwrap(), relay_handle(17));
     assert!(host.watch(handle).unwrap().has_changed().unwrap());
     let mut changes = host.watch(handle).unwrap().clone();
     changes.borrow_and_update();
@@ -112,7 +114,7 @@ async fn actual_receipt_watch_and_route_loss_preserve_owned_handle() {
             1,
             HostFrame::ProcessChanged {
                 lease_generation: "wrong".into(),
-                handle,
+                handle: relay_handle(17),
                 revision: 2
             }
         )
@@ -123,7 +125,7 @@ async fn actual_receipt_watch_and_route_loss_preserve_owned_handle() {
         1,
         HostFrame::ProcessChanged {
             lease_generation: "lease-1".into(),
-            handle,
+            handle: relay_handle(17),
             revision: 2,
         },
     )
@@ -131,14 +133,14 @@ async fn actual_receipt_watch_and_route_loss_preserve_owned_handle() {
     changes.changed().await.unwrap();
     changes.borrow_and_update();
     host.detach(1);
-    changes.changed().await.unwrap();
-    assert!(host.has_running_processes());
+    assert!(changes.changed().await.is_err());
+    assert!(!host.has_running_processes());
     assert!(
         ProcessApi::status(host.as_ref(), &OpContext::default(), handle)
             .await
             .is_err()
     );
-    assert!(host.processes.entries.lock().unwrap().contains_key(&handle));
+    assert!(!host.processes.entries.lock().unwrap().contains_key(&handle));
     assert!(!host.has_unresolved_cleanup());
     let forged = relay_handle(99999);
     assert!(host.check_process(forged).is_err());
@@ -199,11 +201,12 @@ async fn independent_owned_jobs_overlap_and_unknown_drain_fences_only_its_output
     .unwrap();
     assert!(drain.await.unwrap().is_err());
     assert!(host.is_ready());
-    assert_eq!(host.unresolved_operations(), vec![first_operation]);
+    assert_eq!(host.unresolved_operations(), vec![first_operation.clone()]);
     assert!(host.drain(&OpContext::default(), a, 1024).await.is_err());
-    let before = host.processes.entries.lock().unwrap().len();
+    assert_eq!(host.processes.entries.lock().unwrap().len(), 2);
     host.detach(1);
-    assert_eq!(host.processes.entries.lock().unwrap().len(), before);
+    assert!(host.processes.entries.lock().unwrap().is_empty());
+    assert_eq!(host.unresolved_operations(), vec![first_operation]);
 }
 
 async fn next_rpc(receiver: &mut mpsc::Receiver<HostFrame>) -> HostFrame {
@@ -240,7 +243,7 @@ async fn answer_inventory(
     .unwrap();
 }
 #[tokio::test]
-async fn cancelled_lost_start_is_reconciled_then_released_without_start_replay() {
+async fn lost_start_reconciles_evidence_without_cross_controller_release_or_replay() {
     let host = HostProxy::new(process_descriptor()).unwrap();
     let mut first = ready(&host, 1).await;
     let cancel = CancellationToken::new();
@@ -270,17 +273,9 @@ async fn cancelled_lost_start_is_reconciled_then_released_without_start_replay()
     cancel.cancel();
     assert!(start.await.unwrap().is_err());
     host.detach(1);
-    assert!(host.has_running_processes());
-    assert!(
-        host.processes
-            .starts
-            .lock()
-            .unwrap()
-            .get(&original)
-            .unwrap()
-            .cancelled
-    );
-    assert!(host.has_unresolved_cleanup());
+    assert!(host.processes.starts.lock().unwrap().is_empty());
+    assert!(!host.has_unresolved_cleanup());
+    assert!(host.unresolved_operations().contains(&original));
     let (outbound, mut second) = mpsc::channel(32);
     host.attach_with_lease(outbound, 2, "lease-2".into())
         .unwrap();
@@ -333,42 +328,18 @@ async fn cancelled_lost_start_is_reconciled_then_released_without_start_replay()
         },
     )
     .unwrap();
-    answer_inventory(
-        &host,
-        2,
-        &mut second,
-        vec![ProcessStarted {
-            handle: relay_handle(707),
-            pid: Some(6543),
-            revision: 0,
-        }],
-    )
-    .await;
-    let HostFrame::Request {
-        request_id,
-        operation_id,
-        method: HostRequest::ProcessRelease { handle: handle_id },
-        ..
-    } = next_rpc(&mut second).await
-    else {
-        panic!("explicit owned cleanup")
-    };
-    assert_eq!(handle_id, relay_handle(707));
+    answer_inventory(&host, 2, &mut second, vec![]).await;
+    tokio::time::timeout(Duration::from_secs(2), reconcile)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(
         host.operations(100)
             .iter()
-            .any(|item| item["state"] == "cleanup_pending" && item["pid"] == 6543)
+            .any(|item| item["operation_id"] == original)
     );
-    host.receive(
-        2,
-        HostFrame::Response {
-            request_id,
-            operation_id,
-            result: Ok(serde_json::Value::Null),
-        },
-    )
-    .unwrap();
-    reconcile.await.unwrap().unwrap();
+    assert!(!matches!(second.try_recv(), Ok(HostFrame::Request { .. })));
     assert!(host.is_ready());
     assert!(host.processes.starts.lock().unwrap().is_empty());
     assert!(host.processes.entries.lock().unwrap().is_empty());
@@ -376,6 +347,118 @@ async fn cancelled_lost_start_is_reconciled_then_released_without_start_replay()
     assert!(!host.has_unresolved_cleanup());
     host.detach(2);
 }
+
+#[tokio::test]
+async fn terminal_unknown_start_does_not_admit_a_job_or_block_its_sibling() {
+    let host = HostProxy::new(process_descriptor()).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let sibling = admit(&host, &mut receiver, 210, 1234).await;
+    let cancel = CancellationToken::new();
+    let start = {
+        let host = host.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            host.launch(
+                &OpContext {
+                    cancel,
+                    ..Default::default()
+                },
+                request(),
+            )
+            .await
+        })
+    };
+    let HostFrame::Request {
+        operation_id: original,
+        method: method @ HostRequest::ShellLaunch(_),
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("launch")
+    };
+    cancel.cancel();
+    assert!(start.await.unwrap().is_err());
+    let HostFrame::Status {
+        request_id,
+        operation_id,
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("only observe the original operation")
+    };
+    assert_eq!(operation_id, original);
+    host.receive(
+        1,
+        HostFrame::Receipt {
+            request_id,
+            receipt: Some(OperationReceipt {
+                operation_id,
+                scope: scope(),
+                payload_digest: payload_digest(&method).unwrap(),
+                state: ReceiptState::FailedUnknown {
+                    reason: microcrab_host_protocol::WireError::new(
+                        microcrab_host_protocol::ErrorCode::OutcomeUnknown,
+                        "launch not confirmed",
+                    ),
+                    effects_may_have_occurred: true,
+                },
+            }),
+        },
+    )
+    .unwrap();
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::Recovery,
+        ..
+    } = next_rpc(&mut receiver).await
+    else {
+        panic!("recovery")
+    };
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(json!([])),
+        },
+    )
+    .unwrap();
+    answer_inventory(
+        &host,
+        1,
+        &mut receiver,
+        vec![ProcessStarted {
+            handle: relay_handle(210),
+            pid: Some(1234),
+            revision: 1,
+        }],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while host.is_reconciling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(host.is_ready());
+    assert!(host.watch(sibling).is_ok());
+    assert_eq!(host.processes.entries.lock().unwrap().len(), 1);
+    assert!(!host.has_unresolved_cleanup());
+    assert!(
+        host.operations(100)
+            .iter()
+            .any(|item| item["operation_id"] == original
+                && item["state"] == "failed_unknown"
+                && item["effects_may_have_occurred"] == true)
+    );
+    while let Ok(frame) = receiver.try_recv() {
+        assert!(matches!(frame, HostFrame::Ping { .. }));
+    }
+    host.detach(1);
+}
+
 #[tokio::test]
 async fn cancelled_start_late_receipt_releases_the_identified_process() {
     let host = HostProxy::new(process_descriptor()).unwrap();
@@ -515,117 +598,45 @@ async fn cancelled_start_late_receipt_releases_the_identified_process() {
     host.detach(1);
 }
 #[tokio::test]
-async fn reconnect_readiness_wakes_terminal_refresh_without_replayed_notification() {
+async fn reconnect_rejects_old_handle_without_a_remote_call() {
     let host = HostProxy::new(process_descriptor()).unwrap();
     let mut first = ready(&host, 1).await;
     let handle = admit(&host, &mut first, 111, 4321).await;
-    let mut changes = host.watch(handle).unwrap().clone();
+    let mut changes = host.watch(handle).unwrap();
     changes.borrow_and_update();
     host.detach(1);
-    changes.changed().await.unwrap();
-    changes.borrow_and_update();
+    assert!(changes.changed().await.is_err());
+    let mut second = ready(&host, 2).await;
+    let replacement = admit(&host, &mut second, 111, 4321).await;
+    assert_ne!(replacement, handle);
+    assert!(host.watch(handle).is_err());
     assert!(
         ProcessApi::status(host.as_ref(), &OpContext::default(), handle)
             .await
             .is_err()
     );
-    let (outbound, mut second) = mpsc::channel(32);
-    host.attach_with_lease(outbound, 2, "lease-2".into())
-        .unwrap();
-    // Consume the attach/unavailable wake. Only successful reconciliation can
-    // supply the next change; the bridge sends no ProcessChanged in this test.
-    changes.borrow_and_update();
-    let reconcile = {
-        let host = host.clone();
-        tokio::spawn(async move { host.reconcile().await })
-    };
-    let HostFrame::Request {
-        request_id,
-        operation_id,
-        method: HostRequest::Recovery,
-        ..
-    } = next_rpc(&mut second).await
-    else {
-        panic!("recovery")
-    };
-    assert!(!changes.has_changed().unwrap());
-    host.receive(
-        2,
-        HostFrame::Response {
-            request_id,
-            operation_id,
-            result: Ok(json!([])),
-        },
-    )
-    .unwrap();
-    answer_inventory(
-        &host,
-        2,
-        &mut second,
-        vec![ProcessStarted {
-            handle,
-            pid: stored_pid(&host, handle),
-            revision: 0,
-        }],
-    )
-    .await;
-    reconcile.await.unwrap().unwrap();
-    assert!(host.is_ready());
-    assert!(!host.has_unresolved_cleanup());
-    changes.changed().await.unwrap();
-    let status = {
-        let host = host.clone();
-        tokio::spawn(async move {
-            ProcessApi::status(host.as_ref(), &OpContext::default(), handle).await
-        })
-    };
-    let HostFrame::Request {
-        request_id,
-        operation_id,
-        method: HostRequest::ProcessStatus { handle: handle_id },
-        ..
-    } = next_rpc(&mut second).await
-    else {
-        panic!("metadata refresh")
-    };
-    assert_eq!(handle_id, handle);
-    host.receive(2, HostFrame::Response { request_id, operation_id, result: Ok(json!({"pid":stored_pid(&host, handle),"state":"exited","status":{"code":0,"signal":null},"elapsed_s":1})) }).unwrap();
-    assert!(matches!(
-        status.await.unwrap().unwrap().state,
-        microcrab_host_api::process::ProcessState::Exited {
-            status: microcrab_host_api::process::ExitStatus { code: Some(0), .. }
-        }
-    ));
-    assert!(!host.has_running_processes());
+    assert!(
+        host.kill_tree(&OpContext::default(), handle, true)
+            .await
+            .is_err()
+    );
+    host.release(&OpContext::default(), handle).await.unwrap();
+    assert!(host.watch(replacement).is_ok());
+    assert!(!matches!(second.try_recv(), Ok(HostFrame::Request { .. })));
     assert!(!host.has_unresolved_cleanup());
     host.detach(2);
 }
 #[tokio::test]
-async fn disconnected_release_retains_cancellation_intent_and_never_claims_cleanup() {
+async fn disconnected_release_does_not_recreate_a_remote_owner() {
     let host = HostProxy::new(process_descriptor()).unwrap();
     let mut receiver = ready(&host, 1).await;
     let handle = admit(&host, &mut receiver, 808, 7654).await;
     host.detach(1);
-    host.release_remote_process(handle);
-    assert!(host.release(&OpContext::default(), handle).await.is_err());
-    assert!(host.has_running_processes());
-    assert!(
-        host.processes
-            .entries
-            .lock()
-            .unwrap()
-            .get(&handle)
-            .unwrap()
-            .release_pending
-    );
-    assert!(host.has_unresolved_cleanup());
-    assert!(
-        host.operations(100)
-            .iter()
-            .any(|item| item["state"] == "cleanup_pending" && item["pid"] == 7654)
-    );
+    host.release(&OpContext::default(), handle).await.unwrap();
+    assert!(!host.has_running_processes());
+    assert!(!host.has_unresolved_cleanup());
+    assert!(host.processes.entries.lock().unwrap().is_empty());
 }
-
 #[tokio::test]
 async fn structured_raw_stream_admits_exactly_one_bounded_read_per_consumer_poll() {
     let host = HostProxy::new(process_descriptor()).unwrap();
@@ -667,10 +678,10 @@ async fn structured_raw_stream_admits_exactly_one_bounded_read_per_consumer_poll
         },
     )
     .unwrap();
-    assert_eq!(spawn.await.unwrap().unwrap(), handle);
-    let mut stream = host.stdout(handle).unwrap();
+    let local = spawn.await.unwrap().unwrap();
+    let mut stream = host.stdout(local).unwrap();
     assert!(
-        matches!(host.stdout(handle), Err(error) if error.category == microcrab_host_api::ErrorCategory::Conflict)
+        matches!(host.stdout(local), Err(error) if error.category == microcrab_host_api::ErrorCategory::Conflict)
     );
     let reading =
         tokio::spawn(async move { std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await });

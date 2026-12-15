@@ -53,7 +53,7 @@ impl HostProxy {
             if items.len() >= maximum {
                 break;
             }
-            if entry.release_pending {
+            if entry.release_pending() {
                 items.push(json!({"kind":"process_cleanup", "handle":id, "pid":entry.pid, "state":"cleanup_pending"}));
             }
         }
@@ -130,7 +130,31 @@ impl HostProxy {
         generation: u64,
     ) -> Result<(), ToolError> {
         if let ReceiptState::Completed(result) = &receipt.state {
+            if self
+                .unresolved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&receipt.operation_id)
+                == Some(&receipt.payload_digest)
+            {
+                self.processes
+                    .observe_release(&receipt.operation_id, result);
+            }
             self.observe_start_reply(&receipt.operation_id, result);
+        } else if matches!(receipt.state, ReceiptState::FailedUnknown { .. }) {
+            // No confirmed start means no Runtime job. Keep the operation's
+            // uncertainty in history, never adopt a handle from inventory.
+            let mut starts = self
+                .processes
+                .starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if starts
+                .get(&receipt.operation_id)
+                .is_some_and(|start| start.generation == generation && start.receipt.is_none())
+            {
+                starts.remove(&receipt.operation_id);
+            }
         }
         self.remember_receipt(receipt);
         if !matches!(
@@ -242,6 +266,13 @@ impl HostProxy {
         }
         result
     }
+    // Owned cleanup can be admitted during a pass. The final cleanup step
+    // joins its original waiter instead of settling a live release intent.
+    fn release_in_flight(&self, operation: &str) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.processes.has_active_release(&pending, Some(operation))
+    }
+
     async fn reconcile_outcomes(
         &self,
         generation: u64,
@@ -253,6 +284,9 @@ impl HostProxy {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         for (operation_id, digest) in operations {
+            if self.release_in_flight(&operation_id) {
+                continue;
+            }
             if settlement == Settlement::KnownOnly {
                 self.await_terminal_receipt(&operation_id, &digest, generation)
                     .await?;
@@ -319,6 +353,7 @@ impl HostProxy {
         })?;
         for receipt in receipts {
             if !self.valid_receipt_scope(&receipt)
+                || self.release_in_flight(&receipt.operation_id)
                 || self
                     .isolated_receipts
                     .lock()
@@ -346,8 +381,7 @@ impl HostProxy {
             }
         }
         self.reconcile_process_inventory(generation).await?;
-        self.cleanup_releases_for_generation(Some(generation))
-            .await?;
+        self.cleanup_releases_for_generation(generation).await?;
         Ok(())
     }
 }

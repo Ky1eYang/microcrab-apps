@@ -223,34 +223,26 @@ pub(in crate::manager) async fn create(
             .to_owned()
     };
     let prior_record = manager.directory.get(owner, &id).await.map_err(safe)?;
-    let mut prompt_provenance = None;
-    let prompt_config = if let Some(record) = &prior_record {
-        Some(record.prompt_config.clone().unwrap_or_default())
-    } else if let Some(snapshot) = manager
+    if prior_record.is_none() && let Some(snapshot) = manager
         .configuration
         .get(owner, "session_effective", &id)
         .await
         .map_err(safe)?
         .and_then(|record| record.value)
     {
-        let snapshot = crate::config::settings::SettingsOverrides::from_stored(snapshot)
+        prompt_settings = crate::config::settings::SettingsOverrides::from_stored(snapshot)
             .map_err(|error| {
                 WireError::new(
                     "invalid_params",
                     microcrab_protocol::diagnostic::json_reason(&error),
                 )
             })?;
-        Some(super::super::prompt_defaults::resolve(&snapshot))
-    } else {
-        // Fast syntax validation of caller overrides before Host/provider calls.
-        super::super::prompt_defaults::resolve(&prompt_settings)
-            .validate()
-            .map_err(safe)?;
-        None
-    };
-    if let Some(config) = &prompt_config {
-        config.validate().map_err(safe)?;
     }
+    // Validate syntax before Host/provider calls, without materializing missing
+    // helper templates as explicit overrides before Guest resolution.
+    prior_record.as_ref().map(|record| record.prompt_config.clone().unwrap_or_default())
+        .unwrap_or_else(|| super::super::prompt_defaults::resolve(&prompt_settings))
+        .validate().map_err(safe)?;
     let model_selection = super::super::model::normalize(
         params
             .model_selection
@@ -259,7 +251,7 @@ pub(in crate::manager) async fn create(
             .unwrap_or_else(|| super::super::model::default_selection(&manager.config)),
     );
     super::super::providers::resolve(manager, owner, &model_selection).await?;
-    let (project_id, project_root_configured, host) = match (
+    let (project_id, project_root_configured, _host) = match (
         params.project_id.as_deref(),
         params.conversation_id.as_deref(),
     ) {
@@ -291,61 +283,42 @@ pub(in crate::manager) async fn create(
         _ => return Err(invalid("Specify exactly one project_id or conversation_id")),
     };
     let discovery_started = Instant::now();
-    let catalog = super::super::assembly::component_catalog_for_owner(manager, owner, host, false)
-        .await
-        .and_then(|catalog| {
-            if params.component.is_some() {
-                Ok(catalog.components)
-            } else {
-                catalog.discovered()
-            }
-        });
+    let sources = manager.resolve_owner_agent_sources(owner, false).await;
+    let allow_agentless = manager.embedded && sources.is_empty();
+    let (components, unavailable_count) = tokio::task::spawn_blocking(move || {
+        super::super::assembly::main_components(sources)
+    }).await.map_err(|_| WireError::new("operation_failed", "Agent catalog worker failed"))?;
     tracing::info!(
         event = "session.create.discovery",
         elapsed_ms = discovery_started.elapsed().as_millis() as u64,
-        success = catalog.is_ok(),
+        unavailable_count,
         "Session creation Agent discovery finished"
     );
-    let components = catalog.map_err(safe)?;
     let selected = super::super::assembly::select_component(
         &components,
         params.component.as_deref(),
-        manager.embedded,
+        allow_agentless,
     )?;
+    let discovery_digest = match selected {
+        Some(component) => component.discovery_digest(),
+        None => super::super::assembly::identity_digest(&[]),
+    }.map_err(safe)?;
     let catalog = selected
-        .map(|component| component.agents.as_slice())
+        .map(|component| component.catalog.clone().into_main_agents())
         .unwrap_or_default();
-    let (agent, selected_agent, mode) = resolve_agent_and_mode(
-        catalog,
-        selected.and_then(|component| component.name()),
-        selected.and_then(|component| component.mode()),
+    let (agent, _, mode) = resolve_agent_and_mode(
+        &catalog,
+        selected.and_then(|component| component.source.name.as_deref()),
+        selected.and_then(|component| component.source.mode.as_deref()),
         defaults.agent.as_deref(),
         defaults.mode.as_deref(),
         params.agent,
         params.mode,
     )?;
-    let prompt_config = match prompt_config {
-        Some(config) => {
-            if prior_record.is_none() {
-                prompt_provenance = Some(config.infer_provenance(selected_agent));
-            }
-            config
-        }
-        None => {
-            let (resolved, provenance) = super::super::prompt_defaults::resolve_with_agent(
-                &prompt_settings,
-                selected_agent,
-            )
-            .map_err(safe)?;
-            prompt_provenance = Some(provenance);
-            resolved
-        }
-    };
-    if prior_record.is_none() {
-        prompt_config.render_system(selected_agent).map_err(safe)?;
+    if prior_record.is_none() && selected.is_none() {
+        super::super::prompt_defaults::resolve(&prompt_settings).render_system(None).map_err(safe)?;
     }
     let component_digest = selected.map(|component| component.digest.clone());
-    let discovery_digest = microcrab_storage::history::content_hash(&catalog).map_err(safe)?;
     let title = params.title.unwrap_or_else(|| "New session".into());
     validate_text(
         &title,
@@ -353,7 +326,7 @@ pub(in crate::manager) async fn create(
         "Session title exceeds 4096 bytes",
         4096,
     )?;
-    // Pins follow complete template validation and selected-Agent rendering.
+    // The execution route and full static identity must precede effectful Resolve.
     let project_root = if manager.embedded {
         manager
             .pins
@@ -420,7 +393,8 @@ pub(in crate::manager) async fn create(
     let existing = manager.directory.get(owner, &id).await.map_err(safe)?;
     let restore = existing.is_some();
     let record = if let Some(record) = existing {
-        if record.project_id != project_id
+        if record.pending_resolution.as_ref().is_some_and(|original| original != &params.operation_id)
+            || record.project_id != project_id
             || record.project_root != project_root
             || record.agent != agent
             || record.mode != mode
@@ -437,19 +411,40 @@ pub(in crate::manager) async fn create(
         record
     } else {
         let timestamp = now();
+        let mut record = SessionRecord {
+            version: RECORD_VERSION,
+            id: id.clone(), owner: owner.into(), project_id: project_id.clone(), project_root,
+            title, agent: agent.clone(), mode: mode.clone(), model_selection: Some(model_selection.clone()),
+            auto_compaction: Some(defaults.auto_compaction.clone()
+                .unwrap_or_else(|| manager.config.auto_compaction.clone())),
+            prompt_config: None,
+            pending_resolution: None,
+            permissions: defaults.permissions.clone().unwrap_or_default(),
+            review: defaults.review.unwrap_or(true), review_model: defaults.review_model.clone().flatten(),
+            revision: 0, archived: false, created_at_ms: timestamp, updated_at_ms: timestamp,
+        };
+        if selected.is_some() {
+            if super::super::assembly::resolution::has_initial_evidence(manager, owner, &id).await? {
+                return Err(WireError::new("operation_conflict", "Initial Agent resolution outcome is unknown; reconcile the original creation operation"));
+            }
+            record.pending_resolution = Some(params.operation_id.clone());
+        }
+        let provenance = if record.pending_resolution.is_none() {
+            Some(super::super::prompt_defaults::freeze_initial(
+                &mut record, &prompt_settings, None,
+            ).map_err(safe)?)
+        } else {
+            None
+        };
         let snapshot = manager
             .configuration
             .get(owner, "session_effective", &id)
             .await
             .map_err(safe)?;
         if snapshot.is_none() {
-            let mut frozen = defaults.clone();
-            frozen.system_template = Some(prompt_config.system_template.clone());
-            frozen.compact_template = Some(prompt_config.compact_template.clone());
-            frozen.auto_compact_template = Some(prompt_config.auto_compact_template.clone());
-            frozen.rename_template = Some(prompt_config.rename_template.clone());
-            frozen.action_review_template = Some(prompt_config.action_review_template.clone());
-            frozen.client_prompt = Some(prompt_config.client_prompt.clone());
+            // Keep absent, explicitly reset and literal slots distinct across
+            // interrupted creation. SessionRecord owns the resolved templates.
+            let mut frozen = prompt_settings;
             frozen.model_selection = Some(model_selection.clone());
             frozen.agent = agent.clone();
             frozen.mode = mode.clone();
@@ -466,8 +461,7 @@ pub(in crate::manager) async fn create(
                 .await
                 .map_err(safe)?;
         }
-        if let Some(provenance) = prompt_provenance.as_ref()
-            && manager
+        if let Some(provenance) = provenance && manager
                 .configuration
                 .get(owner, "session_prompt_provenance", &id)
                 .await
@@ -512,38 +506,7 @@ pub(in crate::manager) async fn create(
                 .await
                 .map_err(safe)?;
         }
-        manager
-            .directory
-            .create(SessionRecord {
-                version: RECORD_VERSION,
-                id: id.clone(),
-                owner: owner.into(),
-                project_id: project_id.clone(),
-                project_root,
-                title,
-                agent,
-                mode,
-                model_selection: Some(model_selection),
-                auto_compaction: Some(
-                    defaults
-                        .auto_compaction
-                        .clone()
-                        .unwrap_or_else(|| manager.config.auto_compaction.clone()),
-                ),
-                prompt_config: Some(prompt_config.clone()),
-                permissions: defaults.permissions.clone().unwrap_or_default(),
-                initialization: defaults
-                    .initialization
-                    .unwrap_or(microcrab_permission::Action::Allow),
-                review: defaults.review.unwrap_or(true),
-                review_model: defaults.review_model.clone().flatten(),
-                revision: 0,
-                archived: false,
-                created_at_ms: timestamp,
-                updated_at_ms: timestamp,
-            })
-            .await
-            .map_err(safe)?
+        manager.directory.create(record).await.map_err(safe)?
     };
     let record = manager.selected_record(record).await?;
     if !restore {
@@ -555,8 +518,19 @@ pub(in crate::manager) async fn create(
             .await
             .map_err(safe)?;
     }
+    // Deferred creation has no activation work left. Publish its final receipt
+    // in one write so a restart cannot strand an accepted, unopenable Session.
+    let deferred = record.pending_resolution.is_some()
+        && super::super::agent_init::defer_for_record(manager, &record);
+    let (status, result) = if deferred {
+        let mut result = view::session(manager, &record, &manager.config.provider.model, "idle");
+        result["component"] = json!(component_digest);
+        ("completed", result)
+    } else {
+        ("accepted", json!({"server_instance":manager.instance, "component":component_digest}))
+    };
     let timestamp = now();
-    let mut operation = manager
+    let operation = manager
         .directory
         .create_operation(OperationRecord {
             version: RECORD_VERSION,
@@ -565,57 +539,91 @@ pub(in crate::manager) async fn create(
             owner: owner.into(),
             method: command.method.clone(),
             payload_hash: digest,
-            status: "accepted".into(),
-            result: Some(json!({"server_instance":manager.instance})),
+            status: status.into(),
+            result: Some(result),
             revision: 0,
             created_at_ms: timestamp,
             updated_at_ms: timestamp,
         })
         .await
-        .map_err(safe)?;
+        .map_err(|error| creation_storage_failure(&id, "acceptance", safe(error), None))?;
     tracing::info!(
         event = "session.create.accepted",
+        status,
         elapsed_ms = admission_started.elapsed().as_millis() as u64,
         identity_wait_ms,
         restore,
         "Session creation receipt published"
     );
-    match manager.active(record, restore).await {
+    if deferred {
+        return operation.result.ok_or_else(serialization);
+    }
+    match manager.activate_with_agent(record, restore, None, false, None, super::super::agent_init::Activation::Open).await {
         Ok(managed) => {
             let record = managed.record.lock().await;
             let mut result =
                 view::session(manager, &record, &manager.config.provider.model, "idle");
             result["component"] = json!(component_digest);
-            result["agent_initialization_deferred"] = json!(super::super::agent_init::deferred(&managed));
-            result["agent_init_pending"] = json!(
-                super::super::agent_init::deferred(&managed)
-                    || super::super::agent_init::pending(&managed.session)
-            );
+            view::project_initialization(&mut result, &managed);
             drop(record);
-            operation.status = "completed".into();
-            operation.revision += 1;
-            operation.updated_at_ms = now().max(operation.updated_at_ms);
-            operation.result = Some(result.clone());
-            manager
-                .directory
-                .replace_operation(owner, 0, operation)
-                .await
-                .map_err(safe)?;
-            manager.refresh(&managed).await.map_err(safe)?;
+            let result = finish_creation(manager, operation, Ok(result)).await?;
+            manager.refresh(&managed).await.map_err(|error| {
+                creation_storage_failure(&id, "view refresh", safe(error), None)
+            })?;
             Ok(result)
         }
+        Err(error) => finish_creation(manager, operation, Err(error)).await,
+    }
+}
+
+// The directory already contains this Session. Its ID permits selection, not a retry.
+fn creation_storage_failure(
+    id: &str,
+    stage: &str,
+    cause: WireError,
+    activation: Option<&WireError>,
+) -> WireError {
+    let mut error = activation.cloned().unwrap_or_else(|| cause.clone());
+    let prefix = activation.map(|e| format!("{}; ", e.message)).unwrap_or_default();
+    error.message = format!("{prefix}Session creation {stage} failed: {}", cause.message);
+    let details = error.details.get_or_insert_with(|| Box::new(json!({})));
+    if let Some(fields) = details.as_object_mut() {
+        fields.insert("creation_session_id".into(), json!(id));
+        fields.insert("creation_stage".into(), json!(stage));
+        fields.insert("creation_error_code".into(), json!(cause.code));
+    }
+    error
+}
+
+async fn finish_creation(
+    manager: &Manager,
+    mut operation: OperationRecord,
+    mut outcome: Result<Value, WireError>,
+) -> Result<Value, WireError> {
+    let revision = operation.revision;
+    operation.revision += 1;
+    operation.updated_at_ms = now().max(operation.updated_at_ms);
+    let id = operation.session_id.clone();
+    let owner = operation.owner.clone();
+    match &mut outcome {
+        Ok(result) => {
+            operation.status = "completed".into();
+            operation.result = Some(result.clone());
+        }
         Err(error) => {
+            let details = error.details.get_or_insert_with(|| Box::new(json!({})));
+            if let Some(fields) = details.as_object_mut() {
+                fields.insert("creation_session_id".into(), json!(id));
+            }
             operation.status = "failed".into();
-            operation.revision += 1;
-            operation.updated_at_ms = now().max(operation.updated_at_ms);
-            operation.result = Some(json!({"error":error}));
-            let _ = manager
-                .directory
-                .replace_operation(owner, 0, operation)
-                .await;
-            Err(error)
+            let component = operation.result.as_ref().and_then(|value| value.get("component"));
+            operation.result = Some(json!({"error":error,"component":component}));
         }
     }
+    manager.directory.replace_operation(&owner, revision, operation).await.map_err(|error| {
+        creation_storage_failure(&id, "terminal receipt", safe(error), outcome.as_ref().err())
+    })?;
+    outcome
 }
 /// A title is directory metadata. Renaming a dormant session is one CAS under
 /// the activation gate and never restores a runtime; an already active session
@@ -670,29 +678,28 @@ pub(super) async fn rename_dormant(
     super::super::naming::suppress_record(&saved, manager.directory.as_ref())
         .await
         .map_err(safe)?;
-    Ok(Some(view::session(
+    let mut result = view::session(
         manager,
         &saved,
         &manager.config.provider.model,
         "idle",
-    )))
+    );
+    view::project_pending_resolution(manager, &saved, &mut result).await?;
+    Ok(Some(result))
 }
 
-fn is_main_mode(entry: &microcrab_agent_types::AgentMode) -> bool {
-    matches!(
-        entry.role,
-        microcrab_agent_types::AgentRole::MainAgent | microcrab_agent_types::AgentRole::Both
-    )
+fn is_main_mode(entry: &microcrab_agent_types::catalog::ModeIdentity) -> bool {
+    entry.role.allows_main()
 }
 
 type SelectedAgentAndMode<'a> = (
     Option<String>,
-    Option<&'a microcrab_agent_types::AgentInfo>,
+    Option<&'a microcrab_agent_types::catalog::AgentIdentity>,
     Option<String>,
 );
 
 fn resolve_agent_and_mode<'a>(
-    catalog: &'a [microcrab_agent_types::AgentInfo],
+    catalog: &'a [microcrab_agent_types::catalog::AgentIdentity],
     component_name: Option<&str>,
     component_mode: Option<&str>,
     defaults_agent: Option<&str>,
@@ -759,28 +766,43 @@ fn resolve_agent_and_mode<'a>(
 }
 
 #[cfg(test)]
+#[test]
+fn create_operation_lookup_preserves_activation_and_receipt_failures() {
+    let mut activation = WireError::new("agent_init_failed", "Guest refused activation");
+    activation.details = Some(Box::new(json!({"creation_session_id":"s", "reason":"guest_trap"})));
+    let error = creation_storage_failure(
+        "s",
+        "terminal receipt",
+        WireError::new("storage_unavailable", "Directory write failed"),
+        Some(&activation),
+    );
+    assert_eq!(error.code, "agent_init_failed");
+    assert!(error.message.contains("Guest refused activation"));
+    assert!(error.message.contains("Directory write failed"));
+    let details = error.details.unwrap();
+    assert_eq!(details["reason"], "guest_trap");
+    assert_eq!(details["creation_session_id"], "s");
+    assert_eq!(details["creation_error_code"], "storage_unavailable");
+}
+
+#[cfg(test)]
 mod mode_resolution_tests {
     use super::resolve_agent_and_mode;
-    use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
+    use microcrab_agent_types::{AgentRole, catalog::{AgentIdentity, ModeIdentity}};
 
-    fn mode(name: &str, role: AgentRole) -> AgentMode {
-        AgentMode {
+    fn mode(name: &str, role: AgentRole) -> ModeIdentity {
+        ModeIdentity {
             name: name.into(),
             description: String::new(),
             prompt: String::new(),
             role,
-            permissions: Vec::new(),
         }
     }
 
-    fn agent(name: &str, modes: Vec<AgentMode>) -> AgentInfo {
-        AgentInfo {
+    fn agent(name: &str, modes: Vec<ModeIdentity>) -> AgentIdentity {
+        AgentIdentity {
             name: name.into(),
             modes,
-            tools: Vec::new(),
-            variables: Variable::default(),
-            prompt_overrides: None,
-            lifecycle_events: vec![],
         }
     }
 

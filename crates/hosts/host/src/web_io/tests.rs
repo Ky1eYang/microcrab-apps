@@ -179,7 +179,11 @@ async fn http_cancellation_drops_body_and_preflight_never_dials() {
             cancel.cancel();
             match stream.read(&mut [0]).await {
                 Ok(0) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => (),
                 other => panic!("expected closed connection, got {other:?}"),
             }
         };

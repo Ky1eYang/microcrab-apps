@@ -170,6 +170,7 @@ async fn unauthorized_inspection_returns_no_descriptor_and_cannot_initialize_a_w
     );
     assert_eq!(authority(&service.default).await, before);
     let invalid_scope = HostFrame::Resume {
+        expected_idle_instance: None,
         credential: "wrong".into(),
         scope: BindingScope::project("backend".into(), "binding".into(), "a".into()),
         directory: Some("missing-directory".into()),
@@ -233,6 +234,7 @@ async fn rejected_candidate_preserves_current_credential_scope_lease_and_real_rp
     let reference: TransferRef = serde_json::from_value(read).unwrap();
     assert_eq!(reference.byte_length, 10);
     let resume = HostFrame::Resume {
+        expected_idle_instance: None,
         credential,
         scope: BindingScope::project("backend".into(), "binding-b".into(), "b".into()),
         directory: None,
@@ -247,6 +249,54 @@ async fn rejected_candidate_preserves_current_credential_scope_lease_and_real_rp
     assert_eq!(authority(&service.default).await, before);
 }
 #[tokio::test]
+async fn idle_resume_preserves_sibling_workspace_and_cannot_replace_a_new_controller() {
+    use microcrab_host_protocol::{decode_frame, encode_frame};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("b")).unwrap();
+    let (service, _) = BridgeService::open(root.path(), &[], false, None).unwrap();
+    let (a, hello) = service.authenticate(pair("", "a")).await.unwrap();
+    let HostFrame::Hello { descriptor, credential, .. } = hello else { panic!("Hello required") };
+    let mut second = pair("", "b");
+    if let HostFrame::Pair { directory, .. } = &mut second {
+        *directory = Some("b".into());
+    }
+    let (b, _) = service.authenticate(second).await.unwrap();
+    let sibling = authority(&b).await;
+    let resume = guarded(HostFrame::Resume {
+        credential,
+        expected_idle_instance: Some(descriptor.bridge_instance_id.clone()),
+        scope: BindingScope::project("backend".into(), "binding-a".into(), "a".into()),
+        directory: None,
+        expected_host_id: None,
+        expected_workspace_id: None,
+        expected_descriptor_digest: None,
+        expected_workspace_root: None,
+    }, &descriptor);
+    let resume = decode_frame(&encode_frame(&resume).unwrap()).unwrap();
+    let before = authority(&a).await;
+    assert_eq!(inspect(&service, "active", &resume).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(authority(&a).await, before);
+    a.authority.lock().await.lease_stop.cancel();
+    let mut changed = resume.clone();
+    if let HostFrame::Resume { expected_idle_instance, .. } = &mut changed {
+        *expected_idle_instance = Some("other-instance".into());
+    }
+    assert_eq!(inspect(&service, "changed", &changed).await.unwrap_err().code, ErrorCode::BindingMismatch);
+    inspect(&service, "idle", &resume).await.unwrap();
+    let (_, hello) = service.authenticate(resume.clone()).await.unwrap();
+    let HostFrame::Hello { lease_generation, .. } = hello else { panic!("Hello required") };
+    assert!(a.check_lease(&lease_generation).await.is_ok());
+    a.authority.lock().await.lease_stop.cancel();
+    inspect(&service, "race", &resume).await.unwrap();
+    service.authenticate(pair("", "replacement")).await.unwrap();
+    let replacement = authority(&a).await;
+    let err = service.authenticate(resume).await.err().unwrap();
+    assert_eq!(err.code, ErrorCode::PairingDenied);
+    assert_eq!(authority(&a).await, replacement);
+    assert_eq!(authority(&b).await, sibling);
+}
+
+#[tokio::test]
 async fn descriptor_changes_between_inspection_and_resume_fail_before_authority_mutation() {
     let root = tempfile::tempdir().unwrap();
     let (mut bridge, _) =
@@ -256,6 +306,7 @@ async fn descriptor_changes_between_inspection_and_resume_fail_before_authority_
         panic!("Hello required")
     };
     let resume = HostFrame::Resume {
+        expected_idle_instance: None,
         credential,
         scope: BindingScope::project("backend".into(), "binding-a".into(), "a".into()),
         directory: None,

@@ -28,7 +28,7 @@ use axum::{
 use futures_util::StreamExt;
 use microcrab_auditor::{EmptyVariableView, NoopAuditor};
 use microcrab_protocol::Usage;
-use microcrab_transport::{
+use microcrab_generate_transport::{
     Client, Content, ModelEvent, OpenAiCompatibleRequestOptions, OpenAiResponseRequestOptions,
     TransportClient, TransportConfig,
 };
@@ -504,8 +504,8 @@ fn body_failure(error: ReadJsonError) -> Failure {
     }
 }
 
-fn provider_failure(error: microcrab_transport::Error) -> (Failure, Outcome, Option<u16>) {
-    use microcrab_transport::Error;
+fn provider_failure(error: microcrab_generate_transport::Error) -> (Failure, Outcome, Option<u16>) {
+    use microcrab_generate_transport::Error;
     if let Error::RequestTooLarge {
         required, budget, ..
     } = error
@@ -552,7 +552,7 @@ fn provider_failure(error: microcrab_transport::Error) -> (Failure, Outcome, Opt
             Outcome::InvalidResponse,
             None,
         ),
-        Error::ProviderStatus { status } => (
+        Error::ProviderStatus { status, .. } => (
             StatusCode::BAD_GATEWAY,
             "provider_error",
             "Provider returned an HTTP error",

@@ -30,10 +30,12 @@ async fn chat_only_maintained_components_preserve_client_tools_in_provider_paylo
         .expect("root-built Universal component path");
     let coding_bytes = std::fs::read(&coding).expect("read maintained Coding component");
     let loaded = tokio::task::spawn_blocking(move || {
-        microcrab_session::runtime::wasm::WasmAgent::load(
+        microcrab_session::runtime::wasm::WasmAgent::load_selected(
             &coding_bytes,
             microcrab_session::runtime::wasm::WasmLimits::default(),
             Arc::new(ChatHost),
+            "coding",
+            "build",
         )
         .map(|agent| agent.agents().to_vec())
     })
@@ -68,7 +70,7 @@ async fn chat_only_maintained_components_preserve_client_tools_in_provider_paylo
         .collect();
     assert_eq!(names, ["coding", "universal"]);
     for agent in catalog["items"].as_array().unwrap() {
-        assert_eq!(agent["tools"], json!([]), "unexpected Host tools: {agent}");
+        assert!(agent.get("tools").is_none(), "unexpected Host tools: {agent}");
     }
     let client_tools: Vec<_> = ["ask_user_question", "todo_write", "fixture_lookup"]
         .into_iter()
@@ -107,10 +109,8 @@ async fn chat_only_maintained_components_preserve_client_tools_in_provider_paylo
         .await
         .unwrap();
         let id = created["id"].as_str().unwrap();
-        let managed = manager
-            .active(manager.record("owner", id).await.unwrap(), true)
-            .await
-            .unwrap();
+        let record = manager.record("owner", id).await.unwrap();
+        let managed = crate::manager::agent_init::open_with_test_executor(&manager, &record).await;
         submit(&manager, &managed, "Describe available client tools.").await;
         {
             let requests = a.wire.requests.lock().unwrap();

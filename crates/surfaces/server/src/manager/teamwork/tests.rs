@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::project::ProjectRecord;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage, application::Command};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ impl microcrab_session::Client for IdleClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "ok".into(),
@@ -249,16 +249,24 @@ async fn teamwork_reply_wakeup_preserves_sourced_external_identity_and_status_to
     assert!(!tools::reserved("teamwork_list_members"));
 
     // Enqueue sourced teamwork update cleanly wakes/queues without creating active_external_dialogues
+    let operation = uuid::Uuid::new_v4().to_string();
     let receipt = super::super::commands::enqueue_teamwork_update(
         &mgr,
         "owner",
         &created.teamwork_session_id,
+        &operation,
         teamwork_reply_source_identity("core-comux"),
         "Final reply payload".into(),
     )
     .await
     .unwrap();
     assert_eq!(receipt["status"], "completed");
+    assert_eq!(receipt["result"]["admitted"], true);
+    let observed = super::super::commands::enqueue_teamwork_update(
+        &mgr, "owner", &created.teamwork_session_id, &operation,
+        teamwork_reply_source_identity("core-comux"), "Final reply payload".into(),
+    ).await.unwrap();
+    assert_eq!(observed, receipt);
 
     let slot = mgr
         .registry

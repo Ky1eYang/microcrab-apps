@@ -1,5 +1,5 @@
 //! Display-only failed attempts: durable references, or complete volatile fallback.
-use microcrab_transport::{ModelObservation, ObservationState};
+use microcrab_generate_transport::{ModelObservation, ObservationState};
 use serde_json::{Value, json};
 
 #[cfg(test)]

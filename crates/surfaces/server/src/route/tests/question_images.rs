@@ -6,11 +6,11 @@ struct QuestionClient;
 impl microcrab_session::Client for QuestionClient {
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: tokio_util::sync::CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         let _ = content;
         Ok(microcrab_protocol::Response {
             content: String::new(),

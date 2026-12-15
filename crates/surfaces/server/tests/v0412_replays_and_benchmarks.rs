@@ -604,7 +604,7 @@ impl Client for SequenceClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(self
             .0
             .lock()
@@ -624,7 +624,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
     let coding_bytes = std::fs::read(coding_wasm_path()).expect("read coding.component.wasm");
-    let coding = WasmAgent::load(&coding_bytes, WasmLimits::default(), host.clone()).unwrap();
+    let coding = WasmAgent::load_selected(&coding_bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
     let coding_info = coding.agents()[0].clone();
     let shell_tool = if cfg!(windows) { "pwsh" } else { "bash" };
 
@@ -662,7 +662,9 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     let interaction = ReplayInteraction::new();
     let mut registrations: Vec<_> = coding.tools().into_iter().map(ToolRegistration::Wasm).collect();
     registrations.push(ToolRegistration::Builtin(BuiltinTool::Delegate));
-    let runtime = Runtime::new(registrations, interaction.clone()).unwrap();
+    let runtime = Runtime::new(registrations, interaction.clone()).unwrap()
+        .with_agent_binding(coding.lifecycle())
+        .unwrap();
     let parent_ctrl = runtime.permission_controller();
 
     let children = Children::default();
@@ -680,7 +682,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let text = format!("{:?}", content.items);
             if text.contains("task-1") {
                 if !text.contains("c1-write") {
@@ -785,7 +787,8 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
         aggregate: UsageLedger::open(None).unwrap(),
         client: child_client.clone(),
         host: host.clone(),
-        wasm: coding.tools(),
+        agent_binding: Some(coding.lifecycle()),
+        wasm: vec![],
         external: vec![],
         catalog: vec![coding_info.clone()],
         permissions: parent_ctrl.clone(),
@@ -881,7 +884,6 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     .catalog(vec![coding_info.clone()])
     .agent(coding_info.clone())
     .permissions(PermissionConfig {
-        initialization: Action::Allow,
         review: false,
         ..Default::default()
     })
@@ -1116,8 +1118,8 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
         model_selection: None,
         auto_compaction: None,
         prompt_config: None,
+        pending_resolution: None,
         permissions: vec![],
-        initialization: Action::Allow,
         review: false,
         review_model: None,
         revision: 0,

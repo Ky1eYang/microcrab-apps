@@ -1,0 +1,133 @@
+.tool-diagnostic {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+.execution-metadata {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  gap: var(--sp-1) var(--sp-4);
+  min-width: 0;
+  margin: 0;
+}
+
+.execution-metadata > dt {
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.execution-metadata > dd {
+  min-width: 0;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tool-diagnostic {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-block: var(--sp-2);
+  border-top: 1px solid var(--border);
+}
+
+.tool-diagnostic-summary {
+  color: var(--danger);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.execution-peek {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-sm);
+}
+
+.execution-peek-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.execution-peek p {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.execution-peek [role="alert"] {
+  color: var(--danger);
+}
+
+.execution-peek-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+.execution-peek-section > h3 {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.running-tools-menu {
+  max-width: calc(100vw - var(--sp-4));
+}
+
+.running-tools-menu .running-tool-item {
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  min-width: 0;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+}
+
+.running-tools-menu .running-tool-name {
+  overflow-wrap: anywhere;
+}
+
+.running-tool-right {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.execution-peek-button.ghost-btn {
+  min-width: var(--sp-5);
+  min-height: var(--sp-5);
+  padding: var(--sp-1);
+}
+
+.running-tool-item[data-status="failed"] .running-tool-summary {
+  color: var(--danger);
+}
+
+@media (max-width: 480px) {
+  .execution-metadata {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-1);
+  }
+
+  .execution-metadata > dd:not(:last-child) {
+    margin-bottom: var(--sp-2);
+  }
+}

@@ -13,11 +13,12 @@ The Rust workspace contains an authenticated HTTP/WebSocket server, Host protoco
 - [`crates/hosts/protocol`](crates/hosts/protocol) (`microcrab-host-protocol`), [`crates/hosts/proxy`](crates/hosts/proxy) (`microcrab-host-proxy`), [`crates/hosts/browser`](crates/hosts/browser) (`microcrab-host-browser`):
   wire framing, Server-side `HostProxy` adapter, and browser sandbox Host assets.
 - [`crates/bootstrap`](crates/bootstrap) (`microcrab-app-bootstrap`): pure Session
-  assembly helpers; see [architecture](docs/architecture.md) for what stays in Server.
+  assembly helpers.
 - [`dev`](dev): source-only integration and browser acceptance tooling.
 
-Core packages are Git dependencies from the same repository and revision. The
-committed lockfile pins their resolved source.
+`Cargo.toml` pins Core packages to one Core `git`/`rev`, and the committed
+lockfile pins their resolved source. Switching to `crates.io` consumption
+remains deferred (`v0.6.3`).
 
 ## Development
 
@@ -34,7 +35,7 @@ cargo test --workspace --all-features --locked --offline -- --test-threads=1
 ```
 
 Runtime acceptance also requires prepared Agent components and, for browser flows,
-the separately built [web frontend](https://github.com/Ky1eYang/microcrab-frontend).
+the integrated [`microcrab-web`](microcrab-web/README.md) UI.
 Prepare Zig Coding and Rust Universal through the superproject build and supply
 their paths explicitly. Deploy frontend build output into `public/` or set
 `frontend_dir` in the server config.
@@ -61,8 +62,7 @@ file is absent. The optional external TOML provider catalog is a distinct advanc
 input; it is not the Server startup configuration. Each native Project requires
 authenticated Host attachment.
 
-Rust embedders can [prepare an opt-in provider image hosting route](docs/image-hosting.md)
-with an injected uploader; ordinary Server model traffic remains inline.
+Rust embedders can prepare an opt-in provider image hosting route with an injected uploader; ordinary Server model traffic remains inline.
 
 Bridge token mode has no pairing-token time limit. `--require-token` generates a
 code that remains valid until the first successful pairing (across all workspaces
@@ -197,9 +197,6 @@ chunks. Terminal status/reason pairs are `completed`/`turn_settled`,
 `completed`/`no_reply_invoked`, `cancelled`/`cancelled`, and
 `interrupted`/`interrupted`. Legacy inbox receipts without an alias remain
 observable as operation receipts but gain no reply association.
-
-See [Chat Host flavors](docs/chat-host-flavors.md) for the browser conversation
-binding and attachment contract.
 
 Optional acceptance tooling uses `npm install` and
 `python -m pip install -r dev/requirements.txt`. Its browser fixtures require

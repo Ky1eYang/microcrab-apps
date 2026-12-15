@@ -1,7 +1,7 @@
 use super::{CAPACITY, Counters, DAY_MS, Event, RETENTION_MS, Source, store::Snapshot};
 use microcrab_creator::usage::ReportedCacheUsage;
 use microcrab_session::Error;
-use microcrab_transport::model_metadata::{MetadataSnapshot, ModelMetadata, ModelPricing};
+use microcrab_generate_transport::model_metadata::{MetadataSnapshot, ModelMetadata, ModelPricing};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

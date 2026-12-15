@@ -118,6 +118,7 @@ impl From<WireError> for Error {
             | "host_reconciliation_required"
             | "host_route_observation_changed"
             | "workspace_conflict"
+            | "existing_project"
             | "operation_interrupted"
             | "component_mismatch"
             | "binding_mismatch"

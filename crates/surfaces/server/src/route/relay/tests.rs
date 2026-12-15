@@ -9,14 +9,14 @@ use axum::{
     http::Request,
     routing::post as axum_post,
 };
-use microcrab_transport::Protocol;
+use microcrab_generate_transport::Protocol;
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 
 #[test]
 fn oversized_provider_request_has_no_upstream_status() {
     let (failure, outcome, upstream) =
-        provider_failure(microcrab_transport::Error::RequestTooLarge {
+        provider_failure(microcrab_generate_transport::Error::RequestTooLarge {
             required: 1001,
             budget: 1000,
             sent: false,
@@ -31,6 +31,27 @@ fn oversized_provider_request_has_no_upstream_status() {
     assert_eq!(upstream, None);
 }
 
+#[test]
+fn provider_status_detail_does_not_leak_upstream_text_to_relay() {
+    let error = microcrab_generate_transport::Error::provider_status_with_detail(
+        429,
+        microcrab_generate_transport::ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("private-upstream-detail Bearer sk-secret12345678901234567890")),
+    );
+    let (failure, outcome, upstream) = provider_failure(error);
+    assert_eq!(failure.0, StatusCode::BAD_GATEWAY);
+    let body = serde_json::to_string(&failure.value()).unwrap();
+    assert_eq!(failure.value()["error"]["code"], "provider_error");
+    assert_eq!(
+        failure.value()["error"]["message"],
+        "Provider returned an HTTP error"
+    );
+    assert!(!body.contains("private-upstream-detail"));
+    assert!(!body.contains("rate_limit_exceeded"));
+    assert!(!body.contains("sk-secret"));
+    assert!(matches!(outcome, Outcome::Unavailable));
+    assert_eq!(upstream, Some(429));
+}
+
 struct FixtureClient {
     fail: bool,
 }
@@ -43,7 +64,7 @@ impl Client for FixtureClient {
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         unreachable!("the relay consumes the streaming transport for both client formats")
     }
 
@@ -54,7 +75,7 @@ impl Client for FixtureClient {
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         events
             .unwrap()
             .send(ModelEvent::TextDelta {
@@ -63,7 +84,7 @@ impl Client for FixtureClient {
             .await
             .unwrap();
         if self.fail {
-            return Err(microcrab_transport::Error::ProviderStatus { status: 502 });
+            return Err(microcrab_generate_transport::Error::provider_status(502));
         }
         Ok(microcrab_protocol::Response {
             content: "fixture answer".into(),
@@ -624,7 +645,7 @@ async fn relay_reframes_large_fixed_length_json_and_native_sse() {
 fn chat_preserves_large_media_and_catalogs_across_former_local_caps() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use microcrab_protocol::{ImageSource, InputPart};
-    use microcrab_transport::ContentItem;
+    use microcrab_generate_transport::ContentItem;
 
     let data = vec![42; 8 * 1024 * 1024 + 1];
     let mut messages = vec![json!({"role":"user","content":"ordinary message"}); 256];

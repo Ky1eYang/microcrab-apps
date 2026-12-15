@@ -12,7 +12,7 @@ use microcrab_creator::{
 use microcrab_protocol::Usage;
 use microcrab_session::{Error, context::ContextMeasurement};
 use microcrab_storage::{ModelSelection, OperationRecord, SessionRecord};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -157,9 +157,9 @@ impl<'a> FingerprintAuditor<'a> {
         inner: &'a dyn Auditor,
         content: &Content,
         selection: &ModelSelection,
-    ) -> Result<Self, microcrab_transport::Error> {
+    ) -> Result<Self, microcrab_generate_transport::Error> {
         let measurement = ContextMeasurement::for_content(content)
-            .map_err(|_| microcrab_transport::Error::protocol("context measurement failed"))?;
+            .map_err(|_| microcrab_generate_transport::Error::protocol("context measurement failed"))?;
         Ok(Self {
             inner,
             fingerprint: measurement.fingerprint,
@@ -194,6 +194,14 @@ impl Auditor for FingerprintAuditor<'_> {
     }
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.inner.flush()
+    }
+    fn observes_lifecycle(&self) -> bool {
+        self.inner.observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, span: microcrab_auditor::LifecycleSpan) {
+        if self.inner.observes_lifecycle() {
+            self.inner.publish_lifecycle(span);
+        }
     }
 }
 
@@ -543,3 +551,35 @@ fn project(
 
 #[cfg(all(test, feature = "storage-sqlite"))]
 mod sqlite_tests;
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_auditor_forwards_lifecycle_observation_when_enabled() {
+        let disabled = FingerprintAuditor {
+            inner: &microcrab_auditor::NoopAuditor,
+            fingerprint: "fp".into(),
+            target: "target".into(),
+            rewritten: AtomicBool::new(false),
+        };
+        assert!(!disabled.observes_lifecycle());
+
+        let (collector, mut rx) = microcrab_auditor::LifecycleCollector::new(4);
+        let enabled = FingerprintAuditor {
+            inner: &collector,
+            fingerprint: "fp".into(),
+            target: "target".into(),
+            rewritten: AtomicBool::new(false),
+        };
+        assert!(enabled.observes_lifecycle());
+        let span = microcrab_auditor::LifecycleSpan::new(
+            microcrab_auditor::next_span_id(),
+            microcrab_auditor::LifecycleSpanKind::RoundAttempt,
+            microcrab_auditor::LifecycleEventPhase::Started,
+        );
+        enabled.publish_lifecycle(span.clone());
+        assert_eq!(rx.drain(), vec![span]);
+    }
+}

@@ -2,7 +2,7 @@
 //! owner publishes only snapshots whose atomic private-cache write succeeded.
 use crate::config::{Config, ModelMetadataSettings};
 use microcrab_session::Error;
-use microcrab_transport::model_metadata::{
+use microcrab_generate_transport::model_metadata::{
     MetadataSnapshot, ModelMatch, ModelMetadataManager, OpenRouterModelManager,
 };
 use serde_json::{Value, json};

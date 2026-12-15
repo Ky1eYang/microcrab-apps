@@ -57,7 +57,7 @@ async fn owner_reads_are_authenticated_and_never_infer_unreported_usage() {
             Model {
                 provider_id: "example".into(),
                 model: "no-reference-price".into(),
-                protocol: Some(microcrab_transport::Protocol::Google),
+                protocol: Some(microcrab_generate_transport::Protocol::Google),
             },
             Terminal {
                 outcome: Outcome::Accepted,

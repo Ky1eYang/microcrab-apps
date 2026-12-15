@@ -6,7 +6,7 @@ use crate::config::Config;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage};
 use microcrab_storage::library::{CreateLibraryObject, LocalBlobOrigin};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ impl microcrab_session::Client for IdleClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "ok".into(),
@@ -41,6 +41,13 @@ fn fake_wasm(tag: &[u8], pad_len: usize) -> Vec<u8> {
 }
 
 async fn setup_manager(max_user_bytes: u64) -> (Arc<Manager>, std::path::PathBuf) {
+    setup_with_agents(max_user_bytes, Vec::new()).await
+}
+
+async fn setup_with_agents(
+    max_user_bytes: u64,
+    agents: Vec<Agent>,
+) -> (Arc<Manager>, std::path::PathBuf) {
     let root = std::env::temp_dir().join(format!("microcrab-ua-mgr-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let value = json!({
@@ -69,11 +76,41 @@ async fn setup_manager(max_user_bytes: u64) -> (Arc<Manager>, std::path::PathBuf
         }
     });
     let mut config: Config = serde_json::from_value(value).unwrap();
+    config.agents = agents;
     config.resolve(&root).unwrap();
     let mgr = Manager::with_client(config, Arc::new(IdleClient))
         .await
         .unwrap();
     (mgr, root)
+}
+
+#[tokio::test]
+async fn shared_upload_cannot_reintroduce_a_restore_only_component() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("retained.wasm");
+    let mut bytes = wat::parse_str("(component)").unwrap();
+    let identity = json!([{"name":"retained", "modes":[{
+        "name":"chat", "role":"main_agent", "description":"", "prompt":""
+    }]}]);
+    StaticCatalog::from_json(identity.to_string().as_bytes()).unwrap().append_to(&mut bytes).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (mgr, root) = setup_with_agents(4096, vec![Agent {
+        path, name: Some("retained".into()), mode: Some("chat".into()), restore_only: true,
+    }]).await;
+    let owner = Principal::for_test("alice");
+    assert!(mgr.resolve_owner_agent_sources("alice", false).await.is_empty());
+    let upload = mgr.user_agents_upload(&owner, Some("copy.wasm"), bytes, None).await.unwrap();
+    assert_eq!(upload["deduplicated"], true);
+    assert!(mgr.resolve_owner_agent_sources("alice", false).await.is_empty(),
+        "a deduplicated reference must not grant fresh selection");
+    assert_eq!(upload["entry"]["restore_only"], true);
+    let restored = mgr.resolve_owner_agent_sources("alice", true).await;
+    assert_eq!(restored.len(), 1);
+    assert!(restored[0].restore_only);
+    assert_eq!(restored[0].name.as_deref(), Some("retained"));
+    assert_eq!(restored[0].mode.as_deref(), Some("chat"));
+    mgr.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -98,9 +135,9 @@ async fn shared_root_scan_deduplication_and_disable_restore() {
     assert_eq!(items[0]["sha256"], shared_sha);
     assert_eq!(items[0]["source"], "shared_root");
     assert_eq!(items[0]["charged_bytes"], 0);
-    // Core module fails component compile probe with structured diagnostics rather than crashing.
+    // Static discovery rejects a bare core module without attempting compilation.
     assert_eq!(items[0]["probe"]["healthy"], false);
-    assert!(items[0]["probe"]["failure_phase"].is_string());
+    assert_eq!(items[0]["probe"]["failure_phase"], "catalog");
 
     // Uploading identical bytes deduplicates to SharedRootRef with 0 charged bytes and no duplicate file.
     let upload = mgr
@@ -128,6 +165,35 @@ async fn shared_root_scan_deduplication_and_disable_restore() {
     assert_eq!(deleted["deleted"], true);
     assert!(shared_dir.join("shared-agent.wasm").is_file());
 
+    mgr.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn listing_and_toggles_read_all_roles_without_running_a_guest() {
+    let (mgr, root) = setup_manager(4096).await;
+    let owner = Principal::for_test("alice");
+    let shared = mgr.config.data_dir.join("agents");
+    std::fs::create_dir_all(&shared).unwrap();
+    let agents = json!([{"name":"helper", "modes":[{
+        "name":"assist", "role":"sub_agent", "description":"Child only", "prompt":""
+    }]}]);
+    let mut bytes = wat::parse_str("(component)").unwrap();
+    StaticCatalog::from_json(agents.to_string().as_bytes()).unwrap().append_to(&mut bytes).unwrap();
+    let digest = microcrab_host_protocol::sha256(&bytes);
+    std::fs::write(shared.join("helper.wasm"), &bytes).unwrap();
+    let listed = mgr.user_agents_list(&owner, Some("offline")).await.unwrap();
+    let view = &listed["items"][0]["probe"];
+    assert_eq!(view["agents"], agents);
+    assert_eq!(view.get("healthy"), Some(&Value::Null));
+    assert!(view.get("failure_phase").is_none());
+    let toggled = mgr.user_agents_set_enabled(&owner, &digest, false).await.unwrap();
+    assert_eq!(toggled["item"]["probe"], *view);
+    let probed = mgr.user_agents_probe(&owner, Some(&digest), None).await.unwrap();
+    assert_eq!(probed["item"]["probe"]["healthy"], false);
+    assert!(probed["item"]["probe"]["failure_phase"].is_string());
+    let mismatch = inspection_view(&bytes, &"0".repeat(64), None);
+    assert_eq!(mismatch.failure_code.as_deref(), Some("digest_mismatch"));
     mgr.close().await.unwrap();
     let _ = std::fs::remove_dir_all(root);
 }

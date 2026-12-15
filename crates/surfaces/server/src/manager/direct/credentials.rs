@@ -3,6 +3,40 @@
 use super::*;
 
 impl Manager {
+    // Caller holds the same Project gate as connection publication and disconnect.
+    pub(super) async fn disarm_restart(
+        &self,
+        project: &str,
+        authority: Authority<'_>,
+        bridge: Option<&str>,
+    ) -> Result<Option<Credential>, WireError> {
+        let mut saved = self.load_direct_credential(project).await?;
+        if let Authority::Delivery(..) = authority {
+            let eligible = saved.as_ref().is_some_and(|record| {
+                record.owner == authority.owner()
+                    && record.restart.as_ref().is_some_and(|resume| {
+                        resume.server != self.instance
+                            && !resume.server.is_empty()
+                            && Some(resume.bridge_instance_id.as_str()) == bridge
+                    })
+            });
+            if !eligible {
+                return Err(WireError::new(
+                    "host_detached",
+                    "Original Host instance unavailable; reconnect explicitly",
+                ));
+            }
+        }
+        if let Some(record) = saved.as_mut()
+            && let Some(restart) = record.restart.take()
+        {
+            self.save_direct_credential(project, Some(record.clone())).await?;
+            record.restart = Some(restart);
+            return Ok(saved);
+        }
+        Ok(None)
+    }
+
     async fn read_direct_credentials(&self) -> Result<HashMap<String, Credential>, WireError> {
         let path = self.config.data_dir.join("host-connections.json");
         let bytes = match tokio::fs::read(path).await {
@@ -35,7 +69,7 @@ impl Manager {
         let _serial = self.direct_hosts.persistence.lock().await;
         Ok(self.read_direct_credentials().await?.remove(project))
     }
-    pub(super) async fn save_direct_credential(
+    pub(in crate::manager) async fn save_direct_credential(
         &self,
         project: &str,
         record: Option<Credential>,
@@ -44,8 +78,8 @@ impl Manager {
         let mut records = self.read_direct_credentials().await?;
         if let Some(record) = record {
             records.insert(project.into(), record);
-        } else {
-            records.remove(project);
+        } else if records.remove(project).is_none() {
+            return Ok(());
         }
         let bytes = serde_json::to_vec(&records)
             .map_err(|_| failure("Cannot encode native Host resume storage"))?;

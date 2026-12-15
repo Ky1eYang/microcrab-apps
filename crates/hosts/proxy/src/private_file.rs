@@ -39,6 +39,9 @@ impl PrivateFileTransfer {
                 {
                     return Err(unavailable("invalid private file transfer declaration"));
                 }
+                if transfer.byte_length > self.request.max_bytes {
+                    return Err(ToolError::FileLimit);
+                }
                 self.buffer.allocate(transfer.byte_length as usize)?;
                 self.declared = Some(transfer);
                 Ok(())
@@ -107,7 +110,9 @@ impl HostProxy {
         if path.is_empty() || path.len() > MAX_PRIVATE_FILE_PATH_BYTES || path.contains('\0') {
             return Err(ToolError::invalid_request("unsupported private file path"));
         }
-        if !(1..=MAX_PRIVATE_FILE_BYTES).contains(&buffer.max_bytes()) {
+        // The caller's reservation can exceed what this carrier permits for a single file.
+        let max_bytes = buffer.max_bytes().min(MAX_PRIVATE_FILE_BYTES);
+        if max_bytes == 0 {
             return Err(ToolError::FileLimit);
         }
         let mut context = context.clone();
@@ -171,7 +176,7 @@ impl HostProxy {
                     scope: Some(scope),
                     remaining_budget_ms,
                     path,
-                    max_bytes: buffer.max_bytes() as u32,
+                    max_bytes: max_bytes as u32,
                 },
                 buffer,
                 declared: None,

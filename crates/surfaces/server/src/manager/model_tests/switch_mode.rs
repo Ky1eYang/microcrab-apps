@@ -58,8 +58,22 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         ("a", "allow", "a"),
     ] {
         let root = tempfile::tempdir().unwrap();
-        // Block the second provider response until ordered metadata is observed.
-        let provider_a = scripted_provider(1, vec![switch_reply(target)]).await;
+        // The default Ask review shares the foreground provider. Let it defer
+        // to the user, then hold the next foreground response for inspection.
+        let review = json!({"choices":[{"message":{"role":"assistant",
+            "content":json!({"action":"ask","reason":"Await the user"}).to_string()},
+            "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+        let review_sent = Arc::new(tokio::sync::Notify::new());
+        let sent = review_sent.clone();
+        let provider_a = indexed_provider(2, move |index| match index {
+            0 => Some(switch_reply(target)),
+            1 => {
+                sent.notify_one();
+                Some(review.clone())
+            }
+            _ => None,
+        })
+        .await;
         let provider_b = provider(0).await;
         let manager = mode_manager(root.path(), &provider_a, &provider_b, None).await;
         let managed = create_mode(&manager).await;
@@ -98,14 +112,35 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
             .as_u64()
             .expect("model response time does not wait for the pending tool");
         assert!(first_completion > 0);
+        // The provider records entry before taking its release permit. Wait for
+        // the review to consume it so the next foreground round stays gated.
+        tokio::time::timeout(DEADLINE, review_sent.notified())
+            .await
+            .expect("provider must release the action review");
+        tokio::time::timeout(DEADLINE, provider_a.wire.entered.acquire_many(2))
+            .await
+            .expect("first round and action review must reach the provider")
+            .unwrap()
+            .forget();
+        {
+            let requests = provider_a.wire.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let review = &requests[1].1;
+            assert!(review.get("tools").is_none());
+            assert!(
+                review["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("switch_mode")
+            );
+        }
+        assert_eq!(managed.hub.snapshot()["session"]["mode"], "b");
         manager.permission_reply(&owner, "socket_a", &command("permission.reply", Some(id), json!({"request_id":request["request_id"],"lease_id":lease,"decision":decision}))).await.unwrap();
-        tokio::time::timeout(DEADLINE, async {
-            for _ in 0..2 {
-                provider_a.wire.entered.acquire().await.unwrap().forget();
-            }
-        })
-        .await
-        .expect("provider must receive the next round");
+        tokio::time::timeout(DEADLINE, provider_a.wire.entered.acquire())
+            .await
+            .expect("provider must receive the next foreground round")
+            .unwrap()
+            .forget();
         let before_completion = managed.hub.snapshot();
         assert_eq!(before_completion["session"]["mode"], applied);
         assert_eq!(before_completion["session"]["configured_mode"], "b");
@@ -132,10 +167,11 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         }
         {
             let requests = provider_a.wire.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert!(requests.iter().all(|(_, request)| advertises(request)));
-            assert_eq!(requests[0].1["tools"], requests[1].1["tools"]);
-            assert_eq!(requests[0].1["messages"][0], requests[1].1["messages"][0]);
+            assert_eq!(requests.len(), 3);
+            let (first, next) = (&requests[0].1, &requests[2].1);
+            assert!(advertises(first) && advertises(next));
+            assert_eq!(first["tools"], next["tools"]);
+            assert_eq!(first["messages"][0], next["messages"][0]);
         }
         provider_a.wire.release.add_permits(1);
         finish_turn(&managed).await;
@@ -189,7 +225,7 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         let mut projected = json!({});
         for item in &settled.items {
             if let ContentItem::State(frame) = item {
-                microcrab_transport::apply_state_patch(&mut projected, frame).unwrap();
+                microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap();
             }
         }
         assert_eq!(projected["mode"], applied);
@@ -434,10 +470,8 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     journal.commit(old.clone()).await.unwrap();
     journal.close().await.unwrap();
     let manager = Manager::with_host(config, host).await.unwrap();
-    let source = manager
-        .active(manager.record("owner", &id).await.unwrap(), true)
-        .await
-        .unwrap();
+    let saved = manager.record("owner", &id).await.unwrap();
+    let source = crate::manager::agent_init::open_with_test_executor(&manager, &saved).await;
     assert_eq!(
         source.session.context_snapshot().unwrap().tools,
         old.context.tools
@@ -469,10 +503,8 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     );
     assert_eq!(forked["configured_mode"], "a");
     let fork_id = forked["id"].as_str().unwrap();
-    let destination = manager
-        .active(manager.record("owner", fork_id).await.unwrap(), true)
-        .await
-        .unwrap();
+    let fork_record = manager.record("owner", fork_id).await.unwrap();
+    let destination = crate::manager::agent_init::open_with_test_executor(&manager, &fork_record).await;
     assert_eq!(
         destination.session.context_snapshot().unwrap().tools,
         old.context.tools
@@ -486,7 +518,7 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     let dormant = manager.inspect(&record).await.unwrap();
     assert_eq!(dormant["session"]["mode"], "b");
     assert_eq!(dormant["session"]["configured_mode"], "a");
-    let reopened = manager.active(record, true).await.unwrap();
+    let reopened = crate::manager::agent_init::open_with_test_executor(&manager, &record).await;
     assert_eq!(reopened.session.state().selected_mode.as_deref(), Some("b"));
     assert_eq!(
         reopened.session.context_snapshot().unwrap().tools,

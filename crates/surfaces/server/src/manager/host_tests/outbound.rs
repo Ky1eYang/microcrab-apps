@@ -196,6 +196,55 @@ async fn attempts_are_owner_project_scoped_single_use_and_cancelled_before_pair(
     manager.close().await.unwrap();
 }
 #[tokio::test]
+async fn exact_relay_release_preserves_a_newer_outbound_offer() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = Manager::new(config(root.path())).await.unwrap();
+    let owner = Principal::for_test("owner");
+    let (release, relay) = super::direct::attach_relay_fixture(&manager, "old-relay").await;
+    let offer = manager.start_outbound_host(&owner, connect()).await.unwrap();
+    let retired = manager.disconnect_direct_host(&owner, crate::manager::direct::Disconnect {
+        project_id: "a".into(), revoke: false, relay_release: Some(release),
+    }).await.unwrap();
+    assert_eq!(retired["disconnected"], true);
+    let (mut socket, server) = socket(manager.clone(), &offer).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), inspect_before_pair(&mut socket))
+        .await.unwrap();
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+        .await.unwrap().unwrap().unwrap();
+    let Message::Binary(bytes) = message else { panic!("expected Pair") };
+    assert!(matches!(decode_frame(&bytes).unwrap(), HostFrame::Pair { .. }));
+    drop(socket);
+    server.abort();
+    relay.abort();
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn credential_failure_does_not_skip_explicit_disconnect_or_fencing() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let path = config.data_dir.join("host-connections.json");
+    let manager = Manager::new(config).await.unwrap();
+    let owner = Principal::for_test("owner");
+    let (_, relay) = super::direct::attach_relay_fixture(&manager, "old-relay").await;
+    let offer = manager.start_outbound_host(&owner, connect()).await.unwrap();
+    std::fs::write(path, b"{").unwrap();
+    let error = manager.disconnect_direct_host(&owner, crate::manager::direct::Disconnect {
+        project_id: "a".into(), revoke: false, relay_release: None,
+    }).await.unwrap_err();
+    assert_eq!(error.code, "host_credentials_unavailable");
+    assert!(!manager.routes.lock().await.get("a").is_some_and(|route| route.remote.is_connected()));
+    let (mut socket, server) = socket(manager.clone(), &offer).await;
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap();
+    assert!(!matches!(first, Some(Ok(Message::Binary(_)))));
+    assert_eq!(manager.finish_outbound_host(&owner, params(&offer)).await.unwrap_err().code,
+        "host_outbound_unavailable");
+    server.abort();
+    relay.abort();
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_disconnect_fences_late_outbound_attempt_before_pair() {
     let root = tempfile::tempdir().unwrap();
     let manager = Manager::new(config(root.path())).await.unwrap();

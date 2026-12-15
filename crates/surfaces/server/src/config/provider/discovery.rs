@@ -1,7 +1,7 @@
 //! Bounded gateway model discovery; the parent owns fallback and catalog overlays.
 //! Only safe diagnostics cross this boundary; bodies, credentials and URLs stay private.
 use super::{ConfigError, ModelMeta, Provider};
-use microcrab_transport::Protocol;
+use microcrab_generate_transport::Protocol;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -299,12 +299,12 @@ async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, Config
             )
         })?;
     let base = models_url(&provider.endpoint, provider.protocol)?;
-    let client = microcrab_transport::http::client_builder()
+    let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(provider.timeout_ms))
         .build()
         .map_err(request_error)?;
-    let custom_headers = microcrab_transport::parse_custom_headers(&provider.headers).map_err(|failure| {
+    let custom_headers = microcrab_generate_transport::parse_custom_headers(&provider.headers).map_err(|failure| {
         ConfigError::with_cause(
             "provider_catalog",
             "invalid_options",
@@ -332,8 +332,9 @@ async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, Config
             }
             Protocol::OpenaiCompatible | Protocol::OpenaiResponses => {}
         }
-        let request = provider.auth.apply(
-            microcrab_transport::apply_custom_headers(client.get(url), &custom_headers),
+        let request = microcrab_generate_transport::apply_auth(
+            provider.auth,
+            microcrab_generate_transport::apply_custom_headers(client.get(url), &custom_headers),
             provider.protocol,
             provider.api_key.as_deref(),
         );
@@ -433,8 +434,8 @@ mod tests {
         });
         let provider = Provider {
             google_function_response_media: false,
-            protocol: microcrab_transport::Protocol::Google,
-            auth: microcrab_transport::AuthMode::Native,
+            protocol: microcrab_generate_transport::Protocol::Google,
+            auth: microcrab_generate_transport::AuthMode::Native,
             endpoint: base.clone(),
             model: "discovery".into(),
             api_key: Some("synthetic-private-key".into()),
@@ -494,8 +495,8 @@ mod tests {
             });
             let provider = Provider {
                 google_function_response_media: false,
-                protocol: microcrab_transport::Protocol::Google,
-                auth: microcrab_transport::AuthMode::Native,
+                protocol: microcrab_generate_transport::Protocol::Google,
+                auth: microcrab_generate_transport::AuthMode::Native,
                 endpoint,
                 model: "discovery".into(),
                 api_key: Some("synthetic-private-key".into()),
@@ -534,8 +535,8 @@ mod tests {
         });
         let provider = Provider {
             google_function_response_media: false,
-            protocol: microcrab_transport::Protocol::Google,
-            auth: microcrab_transport::AuthMode::Native,
+            protocol: microcrab_generate_transport::Protocol::Google,
+            auth: microcrab_generate_transport::AuthMode::Native,
             endpoint,
             model: "discovery".into(),
             api_key: None,
@@ -555,7 +556,7 @@ mod tests {
         Provider {
             google_function_response_media: false,
             protocol,
-            auth: microcrab_transport::AuthMode::Native,
+            auth: microcrab_generate_transport::AuthMode::Native,
             endpoint,
             // This routing identity must never be appended to the discovery URL.
             model: "private/model:encoded%2Fidentity".into(),
@@ -660,7 +661,7 @@ mod tests {
                 .await;
             });
             let mut configured = provider(protocol, endpoint);
-            configured.auth = microcrab_transport::AuthMode::Bearer;
+            configured.auth = microcrab_generate_transport::AuthMode::Bearer;
             let models = tokio::task::spawn_blocking(move || discover(configured))
                 .await
                 .unwrap()

@@ -79,7 +79,7 @@ fn user_texts(managed: &Managed) -> Vec<String> {
         .items
         .iter()
         .filter_map(|item| match item {
-            microcrab_transport::ContentItem::User {
+            microcrab_generate_transport::ContentItem::User {
                 source: None,
                 parts,
                 ..
@@ -145,7 +145,7 @@ impl microcrab_session::Client for FourRoundModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.0.fetch_add(1, Ordering::SeqCst);
         Ok(Response {
             provider_metadata: None,
@@ -245,7 +245,7 @@ async fn multi_round_contract(storage: &str) {
             .unwrap()
             .items
             .iter()
-            .filter(|item| matches!(item, microcrab_transport::ContentItem::Tool { .. }))
+            .filter(|item| matches!(item, microcrab_generate_transport::ContentItem::Tool { .. }))
             .count(),
         3
     );
@@ -610,7 +610,7 @@ async fn initialized_guest_contract(storage: &str) {
         length = catalog.len()
     );
     let path = root.join("history-init.wasm");
-    std::fs::write(&path, typed_agent_fixture::component(&source)).unwrap();
+    std::fs::write(&path, typed_agent_fixture::component(&source, catalog)).unwrap();
     config.agent = Some(crate::config::Agent {
         path,
         name: Some("history-init".into()),
@@ -635,47 +635,50 @@ async fn initialized_guest_contract(storage: &str) {
     .await
     .unwrap();
     let id = created["id"].as_str().unwrap().to_owned();
-    let slot = manager.registry.lock().unwrap().get(&id).cloned().unwrap();
-    let managed = slot.active.lock().await.clone().unwrap();
-    // This fixture tests navigation across completed initialization. Its owner
-    // explicitly trusts lifecycle setup before opening the generated component.
-    let revision = managed
-        .session
-        .permission_controller()
-        .snapshot()
-        .unwrap()
-        .revision;
+    assert_eq!(created["agent_initialization_deferred"], true);
+    // Editing tool review before open must not affect Guest creation or Undo.
+    let owner = crate::auth::Principal::for_test("owner");
+    let pending = commands::execute(
+        &manager,
+        &owner,
+        &command("permission.get", Some(&id), json!({"view":"management"})),
+    )
+    .await
+    .unwrap();
+    assert!(pending["current"].is_null());
+    let revision = pending["revision"].as_u64().unwrap();
     let permission = commands::execute(
         &manager,
-        &crate::auth::Principal::for_test("owner"),
+        &owner,
         &command(
             "permission.set",
             Some(&id),
             json!({
                 "expected_revision":revision, "overrides":[],
-                "initialization":"allow", "review":false
+                "review":false
             }),
         ),
     )
     .await
     .unwrap();
-    assert_eq!(permission["config"]["initialization"], "allow");
-    assert_eq!(
-        manager.record("owner", &id).await.unwrap().initialization,
-        microcrab_permission::Action::Allow
-    );
-    manager.client_tool_command(&crate::auth::Principal::for_test("owner"), "history-init-executor", &command(
+    assert!(permission["config"].get("initialization").is_none());
+    let tools = manager.client_tools(&id).await.unwrap();
+    manager.client_tool_command(&owner, "history-init-executor", &command(
         "client_tools.bind", Some(&id), json!({
-            "client_id":"history-init-browser", "catalog_digest":managed.client_tools.snapshot().await.catalog_digest
+            "client_id":"history-init-browser", "catalog_digest":tools.snapshot().await.catalog_digest
         })
     )).await.unwrap();
+    assert!(!manager.registry.lock().unwrap().contains_key(&id));
     commands::execute(
         &manager,
-        &crate::auth::Principal::for_test("owner"),
+        &owner,
         &command("session.open", Some(&id), json!({})),
     )
     .await
     .unwrap();
+    let slot = manager.registry.lock().unwrap().get(&id).cloned().unwrap();
+    let managed = slot.active.lock().await.clone().unwrap();
+    assert!(!managed.session.permission_controller().snapshot().unwrap().config.review);
     assert!(managed.session.agent_initialization_complete());
     let ready = managed.session.state().agent_init;
     assert_eq!(ready.len(), 1);

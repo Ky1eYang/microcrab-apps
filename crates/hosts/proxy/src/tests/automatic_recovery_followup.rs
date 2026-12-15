@@ -216,9 +216,10 @@ async fn start_followup(spawn: bool, success: bool) {
                 .entries
                 .lock()
                 .unwrap()
-                .get(&started.handle)
+                .values()
+                .find(|entry| entry.wire == started.handle)
                 .unwrap()
-                .release_pending
+                .release_pending()
         );
         assert!(host.has_unresolved_cleanup());
     } else {

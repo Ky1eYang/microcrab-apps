@@ -4,7 +4,7 @@ use super::{Manager, safe};
 use crate::config::{Config, ModelChoice, Provider, ResolvedProviderSelection};
 use microcrab_protocol::application::WireError;
 use microcrab_storage::{ModelSelection, configuration::ConfigurationRecord};
-use microcrab_transport::{AuthMode, Protocol};
+use microcrab_generate_transport::{AuthMode, Protocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -363,7 +363,7 @@ fn validate(provider: &PrivateProvider) -> Result<(), WireError> {
             "API key must contain 1..16384 bytes without control characters",
         ));
     }
-    microcrab_transport::parse_custom_headers(&p.headers)
+    microcrab_generate_transport::parse_custom_headers(&p.headers)
         .map_err(|error| invalid(format!("Provider headers: {error}")))?;
     validate_overlay_list(&p.models, provider.discovered.len())?;
     for model in std::iter::once(None).chain(
@@ -904,7 +904,7 @@ fn validate_selected_model(
         ));
     }
     provider.model = metadata.id.clone();
-    let options = microcrab_transport::OpenAiCompatibleRequestOptions {
+    let options = microcrab_generate_transport::OpenAiCompatibleRequestOptions {
         reasoning_effort: variant.map(str::to_owned),
     };
     options

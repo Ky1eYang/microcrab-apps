@@ -96,6 +96,42 @@ impl Drop for ActiveEffect<'_> {
     }
 }
 impl Bridge {
+    // A cancelled caller can lose the rejection itself. Preserve the negative
+    // launch receipt before replying, even when no native slot was acquired.
+    pub(crate) async fn reject_before_admission(
+        &self,
+        operation_id: String,
+        generation: &str,
+        method: &HostRequest,
+        reason: WireError,
+    ) -> WireError {
+        if !method.is_start() || operation_id.is_empty() || operation_id.len() > 256 {
+            return reason;
+        }
+        let scope = match self.check_lease(generation).await {
+            Ok(scope) => scope,
+            Err(error) => return error,
+        };
+        let digest = match payload_digest(method) {
+            Ok(digest) => digest,
+            Err(error) => return error,
+        };
+        self.with_receipts(move |records| {
+            records.ready()?;
+            if records.fence(&operation_id).is_some() {
+                return Err(WireError::new(ErrorCode::OutcomeUnknown,
+                    "launch already recorded; observe the original operation"));
+            }
+            let mut receipt = OperationReceipt {
+                operation_id, scope, payload_digest: digest, state: ReceiptState::Intent,
+            };
+            records.intent(&receipt)?;
+            receipt.state = ReceiptState::Completed(Err(reason.clone()));
+            records.complete(&receipt)?;
+            Ok(reason)
+        }).await.unwrap_or_else(|error| error)
+    }
+
     async fn with_receipts<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut receipts::ReceiptStore) -> R + Send + 'static,
@@ -134,19 +170,19 @@ impl Bridge {
         {
             let admitted = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return (Err(WireError::new(ErrorCode::Cancelled, "Host admission cancelled").with_cause(Some(HostCause::AdmissionCancelled))), vec![]),
+                _ = cancel.cancelled() => {
+                    let reason = WireError::new(ErrorCode::Cancelled, "Host admission cancelled")
+                        .with_cause(Some(HostCause::AdmissionCancelled));
+                    return (Err(self.reject_before_admission(operation_id, &generation, &method, reason).await), vec![]);
+                }
                 admitted = tokio::time::timeout_at(deadline.into(), self.admission.lock()) => admitted,
             };
             match admitted {
                 Ok(guard) => Some(guard),
                 Err(_) => {
-                    return (
-                        Err(
-                            WireError::new(ErrorCode::Timeout, "Host admission deadline exceeded")
-                                .with_cause(Some(HostCause::AdmissionTimeout)),
-                        ),
-                        vec![],
-                    );
+                    let reason = WireError::new(ErrorCode::Timeout, "Host admission deadline exceeded")
+                        .with_cause(Some(HostCause::AdmissionTimeout));
+                    return (Err(self.reject_before_admission(operation_id, &generation, &method, reason).await), vec![]);
                 }
             }
         } else {
@@ -157,16 +193,11 @@ impl Bridge {
             Err(error) => return (Err(error), vec![]),
         };
         if cancel.is_cancelled() || budget == 0 || Instant::now() >= deadline {
-            return (
-                Err(WireError::new(
-                    ErrorCode::Cancelled,
-                    "Host operation cancelled before admission",
-                )),
-                vec![],
-            );
+            let reason = WireError::new(ErrorCode::Cancelled, "Host operation cancelled before admission");
+            return (Err(self.reject_before_admission(operation_id, &generation, &method, reason).await), vec![]);
         }
         if let Err(error) = self.policy.check(&method) {
-            return (Err(error), vec![]);
+            return (Err(self.reject_before_admission(operation_id, &generation, &method, error).await), vec![]);
         }
         let shell = matches!(
             &method,
@@ -300,7 +331,8 @@ impl Bridge {
                 timer_cancel.cancel();
             })
         });
-        let result = self.dispatch(method, &ctx, &scope, &generation).await;
+        let start = method.is_start();
+        let result = self.dispatch(method, &ctx, &scope, &generation, &operation_id).await;
         if let Some(timer) = timer {
             timer.abort();
         }
@@ -308,7 +340,8 @@ impl Bridge {
             let unknown = result.as_ref().is_err_and(|error| {
                 error.code == ErrorCode::Io
                     || error.code == ErrorCode::OutcomeUnknown
-                    || (shell && matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout))
+                    || (shell && matches!(error.code, ErrorCode::Cancelled | ErrorCode::Timeout)
+                        && !matches!(error.cause, Some(HostCause::AdmissionCancelled | HostCause::AdmissionTimeout)))
             });
             let outcome_state = if unknown {
                 Err(result.as_ref().err().cloned().unwrap_or_else(|| {
@@ -360,6 +393,9 @@ impl Bridge {
                 })
                 .await;
             if let Err(error) = settle_res {
+                if start {
+                    self.release_unpublished_start(&generation, &operation_id).await;
+                }
                 return (Err(error), vec![]);
             }
         }
@@ -374,6 +410,7 @@ impl Bridge {
         ctx: &OpContext,
         scope: &BindingScope,
         generation: &str,
+        operation_id: &str,
     ) -> Result<(Value, Vec<HostFrame>), WireError> {
         let token = ctx.cancel.clone();
         let value = match method {
@@ -451,11 +488,11 @@ impl Bridge {
                 );
             }
             method @ (HostRequest::ProcessSpawn(_) | HostRequest::ShellLaunch(_)) => {
-                encoded(self.start_owned_process(method, scope, ctx).await?)?
+                encoded(self.start_owned_process(method, scope, generation, operation_id, ctx).await?)?
             }
-            HostRequest::ProcessInventory => encoded(self.process_inventory(scope).await)?,
+            HostRequest::ProcessInventory => encoded(self.process_inventory(scope, generation).await)?,
             HostRequest::ProcessStatus { handle } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(
                     self.host
                         .status(ctx, owned.handle)
@@ -464,11 +501,11 @@ impl Bridge {
                 )?
             }
             HostRequest::ProcessPid { handle } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(self.host.pid(ctx, owned.handle).await.map_err(host_error)?)?
             }
             HostRequest::ProcessWait { handle } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(
                     self.host
                         .wait(ctx, owned.handle)
@@ -477,7 +514,7 @@ impl Bridge {
                 )?
             }
             HostRequest::ProcessSignal { handle, signal } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 self.host
                     .signal(ctx, owned.handle, signal)
                     .await
@@ -485,7 +522,7 @@ impl Bridge {
                 Value::Null
             }
             HostRequest::ProcessKill { handle, force } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 self.host
                     .kill_tree(ctx, owned.handle, force)
                     .await
@@ -493,7 +530,7 @@ impl Bridge {
                 Value::Null
             }
             HostRequest::ProcessRelease { handle } => {
-                self.release_owned_process(handle, scope).await?;
+                self.release_owned_process(handle, scope, generation).await?;
                 Value::Null
             }
             HostRequest::ProcessWrite { handle, data } => {
@@ -503,7 +540,7 @@ impl Bridge {
                         "process stdin chunk too large",
                     ));
                 }
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 self.host
                     .write_stdin(ctx, owned.handle, data.into())
                     .await
@@ -511,7 +548,7 @@ impl Bridge {
                 Value::Null
             }
             HostRequest::ProcessCloseStdin { handle } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 self.host
                     .close_stdin(ctx, owned.handle)
                     .await
@@ -519,7 +556,7 @@ impl Bridge {
                 Value::Null
             }
             HostRequest::ProcessResize { handle, rows, cols } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 self.host
                     .resize_pty(ctx, owned.handle, rows, cols)
                     .await
@@ -527,7 +564,7 @@ impl Bridge {
                 Value::Null
             }
             HostRequest::ProcessStreamOpen { handle, stderr } => {
-                self.open_process_stream(handle, scope, stderr).await?;
+                self.open_process_stream(handle, scope, generation, stderr).await?;
                 Value::Null
             }
             HostRequest::ProcessStreamRead {
@@ -536,11 +573,11 @@ impl Bridge {
                 offset,
                 max_bytes,
             } => encoded(
-                self.read_process_stream(handle, scope, stderr, offset, max_bytes, ctx)
+                self.read_process_stream(handle, scope, generation, stderr, offset, max_bytes, ctx)
                     .await?,
             )?,
             HostRequest::ShellCaptureStatus { handle } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(
                     self.host
                         .capture_status(ctx, owned.handle)
@@ -549,7 +586,7 @@ impl Bridge {
                 )?
             }
             HostRequest::ShellRead { handle, from } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(
                     ShellApi::read(&self.host, ctx, owned.handle, from)
                         .await
@@ -557,7 +594,7 @@ impl Bridge {
                 )?
             }
             HostRequest::ShellDrain { handle, max_bytes } => {
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 encoded(
                     self.host
                         .drain(ctx, owned.handle, max_bytes as usize)
@@ -572,7 +609,7 @@ impl Bridge {
                         "shell stdin chunk too large",
                     ));
                 }
-                let owned = self.owned_process(handle, scope).await?;
+                let owned = self.owned_process(handle, scope, generation).await?;
                 ShellApi::write(&self.host, ctx, owned.handle, data, eof)
                     .await
                     .map_err(host_error)?;
@@ -931,15 +968,15 @@ impl Bridge {
                 payload_digest,
                 scope: original_scope,
             } => {
-                // execute holds admission until dispatch and receipt publication finish.
-                // Old controllers cannot admit another effect after lease replacement.
-                // Waiting for this fence joins the original owner, including cancellation.
                 if original_scope != *scope || operation_id.is_empty() || operation_id.len() > 256 {
                     return Err(WireError::new(
                         ErrorCode::OperationConflict,
                         "settlement scope mismatch",
                     ));
                 }
+                // Process controls bypass the ordinary admission mutex. Their
+                // intent and executing marker are published under this lock.
+                let mut records = self.receipts.clone().lock_owned().await;
                 if self
                     .executing
                     .lock()
@@ -959,8 +996,7 @@ impl Bridge {
                         "invalid original payload digest",
                     ));
                 }
-                let receipt = self
-                    .with_receipts(move |records| {
+                let receipt = tokio::task::spawn_blocking(move || {
                         records.ready()?;
                         let missing = records.fence(&operation_id).is_none();
                         if missing {
@@ -1006,7 +1042,8 @@ impl Bridge {
                         }
                         Ok::<_, WireError>(receipt)
                     })
-                    .await?;
+                    .await
+                    .map_err(|_| WireError::new(ErrorCode::Io, "Host settlement worker stopped"))??;
                 encoded(receipt)?
             }
             HostRequest::Recovery => {

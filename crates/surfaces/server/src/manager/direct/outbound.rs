@@ -24,6 +24,17 @@ const TTL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct Attempts(Mutex<HashMap<uuid::Uuid, Arc<Attempt>>>);
 impl Attempts {
+    pub(super) fn blocks_resume(&self, id: uuid::Uuid) -> bool {
+        let attempts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(attempt) = attempts.get(&id) else {
+            return false;
+        };
+        if Instant::now() >= attempt.deadline {
+            attempt.fail("Outbound attempt expired before authentication");
+        }
+        attempt.result.borrow().is_none()
+    }
+
     pub(super) fn stop(&self) {
         for attempt in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
             attempt.fail("Server stopped before outbound authentication completed");
@@ -65,14 +76,18 @@ fn unknown() -> WireError {
     error
 }
 impl Attempt {
-    fn begin_auth(&self) -> Result<(), WireError> {
-        let _phase = self.phase_gate.lock().unwrap_or_else(|e| e.into_inner());
+    fn check_auth(&self) -> Result<(), WireError> {
         if self.stop.is_cancelled()
             || Instant::now() >= self.deadline
             || self.result.borrow().is_some()
         {
             return Err(self.failure("Outbound attempt cancelled or expired before authentication"));
         }
+        Ok(())
+    }
+    fn begin_auth(&self) -> Result<(), WireError> {
+        let _phase = self.phase_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_auth()?;
         self.auth_sent
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -172,10 +187,11 @@ impl Manager {
         url.set_path("/api/v1/host/outbound");
         let entry = self.direct_hosts.entry(&params.project_id);
         let mut connection = entry.lock().await;
-        self.require_unattached_route(principal, &params).await?;
+        self.require_unattached_route(Authority::User(principal), &params)
+            .await?;
         if params.token.as_ref().is_none_or(|token| token.is_empty())
             && self
-                .matching_credential(principal, &params, &locator)
+                .matching_credential(&principal.owner, &params, &locator)
                 .await?
                 .is_some()
             && let Some(state) = self
@@ -353,7 +369,8 @@ impl Manager {
         }
         self.editable_project(&attempt.principal.owner, &attempt.params.project_id)
             .await?;
-        self.require_unattached_route(&attempt.principal, &attempt.params)
+        let authority = Authority::User(&attempt.principal);
+        self.require_unattached_route(authority, &attempt.params)
             .await?;
         if connection.pending_outbound != Some(attempt.id) {
             return Err(attempt.failure("Outbound attempt superseded by another connection intent"));
@@ -362,10 +379,10 @@ impl Manager {
             return Err(unavailable("Invalid outbound locator"));
         };
         let saved = self
-            .matching_credential(&attempt.principal, &attempt.params, &url)
+            .matching_credential(&attempt.principal.owner, &attempt.params, &url)
             .await?;
         let (mut handshake, pin) = self
-            .handshake(&attempt.principal, &attempt.params, saved.as_ref())
+            .handshake(authority, &attempt.params, saved.as_ref())
             .await?;
         let (request_id, inspect) = preflight::inspect(&handshake)?;
         let bytes =
@@ -393,20 +410,30 @@ impl Manager {
             .direct_hosts
             .admit_workspace(&attempt.principal.owner, &descriptor)
             .await;
-        if let Some(existing) = self
-            .preflight_candidate(&attempt.principal, &attempt.params, &descriptor)
-            .await?
-        {
-            return Ok(existing);
-        }
+        self.preflight_candidate(authority, &attempt.params, &descriptor)
+            .await?;
         preflight::guard(&mut handshake, &descriptor)?;
         let offer = preflight::native_control_offer(&handshake);
         let bytes =
             encode_frame_with_native_control_features(&handshake, offer).map_err(|error| {
                 unavailable(format!("Cannot encode Host handshake: {}", error.message))
             })?;
+        // Workspace admission may have outlived this offer.
+        attempt.check_auth()?;
+        let prior = self.disarm_restart(
+            &attempt.params.project_id,
+            Authority::User(&attempt.principal),
+            None,
+        )
+        .await?;
         // Mark before write: a partial write can have delivered a complete Pair.
-        attempt.begin_auth()?;
+        if let Err(cancelled) = attempt.begin_auth() {
+            // Still under the Project gate; authentication never reached the wire.
+            if prior.is_some() {
+                self.save_direct_credential(&attempt.params.project_id, prior).await?;
+            }
+            return Err(cancelled);
+        }
         let exchange = async {
             transport
                 .outbound_tx
@@ -431,6 +458,7 @@ impl Manager {
                 directory: attempt.params.directory.clone(),
                 credential: accepted.credential.clone(),
                 ssh: None,
+                restart: None,
             }),
         )
         .await?;
@@ -478,7 +506,7 @@ impl Manager {
         };
         let result = self
             .publish_carrier(
-                &attempt.principal,
+                authority,
                 &mut connection,
                 params,
                 accepted,

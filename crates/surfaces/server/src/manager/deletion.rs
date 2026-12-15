@@ -10,6 +10,7 @@ pub(super) async fn archived_view(
     record: &microcrab_storage::SessionRecord,
 ) -> Result<Value, WireError> {
     let mut value = view::session(manager, record, &manager.config.provider.model, "closed");
+    view::project_pending_resolution(manager, record, &mut value).await?;
     let path = manager.config.data_dir.join("sessions").join(&record.id);
     let point = manager.child_checkpoint(&path, &record.id).await?;
     value["mode"] = json!(
@@ -53,6 +54,8 @@ pub(super) async fn archive_session(
             "Session revision changed",
         ));
     }
+    // Cold Resolve can own a release even after initial publication.
+    super::assembly::resolution::settle_cleanup(manager, owner, id).await?;
     let slot = manager
         .registry
         .lock()
@@ -89,17 +92,36 @@ pub(super) async fn archive_session(
 /// destructive close skips the full terminal checkpoint. A tombstone left in
 /// `cleanup_pending` is resumed at startup, and a repeated DELETE for the same
 /// owner answers from the tombstone instead of 404.
+const FORCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+const FORCE_PROJECT_HOST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub(super) async fn delete_session(
     manager: &Manager,
     owner: &str,
     id: &str,
     expected_revision: Option<u64>,
 ) -> Result<Value, WireError> {
+    delete_session_with_policy(manager, owner, id, expected_revision, false).await
+}
+
+pub(super) async fn delete_session_with_policy(
+    manager: &Manager,
+    owner: &str,
+    id: &str,
+    expected_revision: Option<u64>,
+    force: bool,
+) -> Result<Value, WireError> {
     if !crate::config::valid_id(id) {
         return Err(unavailable());
     }
     // The same fence archive uses: deletion cannot race a restore or activation.
-    let _activation = manager.journal_open_gate(id).lock_owned().await;
+    let _activation = if force {
+        tokio::time::timeout(FORCE_LOCK_TIMEOUT, manager.journal_open_gate(id).lock_owned())
+            .await
+            .ok()
+    } else {
+        Some(manager.journal_open_gate(id).lock_owned().await)
+    };
     let Some(record) = manager.directory.get(owner, id).await.map_err(safe)? else {
         return match tombstone::read(manager, id).await {
             Some(stone) if stone.owner == owner => {
@@ -119,10 +141,10 @@ pub(super) async fn delete_session(
             _ => Err(unavailable()),
         };
     };
-    if !manager.project_visible(&record).await {
+    if !force && !manager.project_visible(&record).await {
         return Err(unavailable());
     }
-    if expected_revision.is_some_and(|expected| record.revision != expected) {
+    if !force && expected_revision.is_some_and(|expected| record.revision != expected) {
         return Err(WireError::new(
             "revision_conflict",
             "Session revision changed",
@@ -136,6 +158,12 @@ pub(super) async fn delete_session(
             .get(id)
             .cloned();
         match slot {
+            Some(slot) if force => {
+                tokio::time::timeout(FORCE_LOCK_TIMEOUT, slot.active.lock())
+                    .await
+                    .ok()
+                    .and_then(|guard| guard.clone())
+            }
             Some(slot) => slot.active.lock().await.clone(),
             None => None,
         }
@@ -153,18 +181,37 @@ pub(super) async fn delete_session(
         managed.hub.interrupt_operation();
     }
     let _commands = match active.as_ref() {
+        Some(managed) if force => {
+            tokio::time::timeout(FORCE_LOCK_TIMEOUT, managed.commands.lock())
+                .await
+                .ok()
+        }
         Some(managed) => Some(managed.commands.lock().await),
         None => None,
     };
     if let Some(managed) = active.as_ref() {
-        super::naming::stop(managed).await.map_err(|error| {
+        let naming = super::naming::stop(managed);
+        let stopped = if force {
+            tokio::time::timeout(FORCE_LOCK_TIMEOUT, naming).await.ok()
+        } else {
+            Some(naming.await)
+        };
+        if let Some(Err(error)) = stopped {
             let detail = super::CleanupDetail::from_join(error);
-            WireError::new(detail.code, detail.message)
-        })?;
+            if !force {
+                return Err(WireError::new(detail.code, detail.message));
+            }
+        }
     }
     // A started reply can retain the owner guard beyond its waiter. Fence
     // tombstone publication after that ACK, without waiting for a Turn here.
-    let _owner = manager.speaker_gate(owner).lock_owned().await;
+    let _owner = if force {
+        tokio::time::timeout(FORCE_LOCK_TIMEOUT, manager.speaker_gate(owner).lock_owned())
+            .await
+            .ok()
+    } else {
+        Some(manager.speaker_gate(owner).lock_owned().await)
+    };
     tombstone::write(manager, id, owner, tombstone::CLEANUP_PENDING, None)
         .await
         .map_err(|_| removal_failed())?;
@@ -309,6 +356,10 @@ fn schedule_cleanup(manager: &Manager, owner: &str, id: &str) {
         {
             stage = "runtime";
             outcome = commands::settle_for_delete(&this, &managed, &owner, &id).await;
+        }
+        if outcome.is_ok() {
+            stage = "runtime";
+            outcome = super::assembly::resolution::settle_cleanup(&this, &owner, &id).await;
         }
         if outcome.is_ok() {
             stage = "storage";
@@ -585,7 +636,29 @@ pub(super) async fn delete_project(
     owner: &str,
     project_id: &str,
 ) -> Result<Value, WireError> {
-    let _identity = manager.identity_gate.lock().await;
+    delete_project_with_policy(manager, owner, project_id, false).await
+}
+
+pub(super) async fn delete_project_with_policy(
+    manager: &Manager,
+    owner: &str,
+    project_id: &str,
+    force: bool,
+) -> Result<Value, WireError> {
+    // Match carrier admission: Project connection before identity. Recheck
+    // ownership under both gates before any irreversible operation.
+    manager.editable_project(owner, project_id).await?;
+    let mut connection = if force {
+        tokio::time::timeout(
+            FORCE_PROJECT_HOST_TIMEOUT,
+            manager.direct_hosts.entry(project_id).lock_owned(),
+        )
+        .await
+        .ok()
+    } else {
+        Some(manager.direct_hosts.entry(project_id).lock_owned().await)
+    };
+    let identity = manager.identity_gate.lock().await;
     manager.editable_project(owner, project_id).await?;
     let teamworks = manager.teamworks.list(owner).await.map_err(safe)?;
     if teamworks
@@ -605,16 +678,30 @@ pub(super) async fn delete_project(
     {
         // Project removal is irreversible too, so its sessions are deleted rather
         // than archived: no orphaned archived records or retained bytes remain.
-        delete_session(manager, owner, &record.id, Some(record.revision)).await?;
+        delete_session_with_policy(
+            manager,
+            owner,
+            &record.id,
+            if force { None } else { Some(record.revision) },
+            force,
+        )
+        .await?;
         deleted_session_ids.push(record.id);
     }
     // Only publish the parent removal after every owned conversation is gone, so a
     // failed cascade leaves a visible project that can be retried.
     {
-        let _owner = manager.speaker_gate(owner).lock_owned().await;
+        let _owner = if force {
+            tokio::time::timeout(FORCE_LOCK_TIMEOUT, manager.speaker_gate(owner).lock_owned())
+                .await
+                .ok()
+        } else {
+            Some(manager.speaker_gate(owner).lock_owned().await)
+        };
         manager
             .retire_project_external_messaging_locked(owner, project_id)
             .await?;
+        manager.save_direct_credential(project_id, None).await?;
         manager
             .projects
             .delete(owner, project_id)
@@ -627,6 +714,16 @@ pub(super) async fn delete_project(
     manager.project_host_changed(project_id);
     manager.suspend_project(project_id).await;
     manager.retire_project(project_id);
-    manager.cleanup_deleted_project_host(project_id).await;
+    drop(identity);
+    if let Some(conn) = connection.as_mut() {
+        manager.cleanup_deleted_project_host(conn).await;
+    } else if let Some(this) = manager.self_ref.upgrade() {
+        let project_id = project_id.to_owned();
+        tokio::spawn(async move {
+            let mut conn = this.direct_hosts.entry(&project_id).lock_owned().await;
+            this.cleanup_deleted_project_host(&mut conn).await;
+            let _ = this.save_direct_credential(&project_id, None).await;
+        });
+    }
     Ok(json!({"deleted":true,"project_id":project_id,"deleted_session_ids":deleted_session_ids}))
 }

@@ -18,14 +18,17 @@ impl HostProxy {
         &self,
         ctx: &OpContext,
         handle: ProcessHandle,
-        request: HostRequest,
+        request: impl FnOnce(ProcessHandle) -> HostRequest + Send,
     ) -> Result<T, HostError> {
         ctx.check()?;
-        self.check_process(handle).map_err(native_error)?;
         ctx.run(async {
-            self.typed(request, ctx.cancel.clone())
+            let generation = self.await_ready(&ctx.cancel).await.map_err(native_error)?;
+            let wire = self.check_process(handle).map_err(native_error)?;
+            let value = self
+                .call_for_generation(request(wire), ctx.cancel.clone(), Some(generation))
                 .await
-                .map_err(native_error)
+                .map_err(native_error)?;
+            payload::decode(value).map_err(native_error)
         })
         .await
     }
@@ -62,24 +65,18 @@ impl HostProxy {
                 let ctx = OpContext::default();
                 let result = async {
                     if !opened {
-                        host.process_call::<()>(
-                            &ctx,
-                            handle,
-                            HostRequest::ProcessStreamOpen { handle, stderr },
-                        )
+                        host.process_call::<()>(&ctx, handle, |handle| {
+                            HostRequest::ProcessStreamOpen { handle, stderr }
+                        })
                         .await?;
                     }
                     let chunk: ProcessChunk = host
-                        .process_call(
-                            &ctx,
+                        .process_call(&ctx, handle, |handle| HostRequest::ProcessStreamRead {
                             handle,
-                            HostRequest::ProcessStreamRead {
-                                handle,
-                                stderr,
-                                offset: Some(offset),
-                                max_bytes: MAX_CHUNK_BYTES as u32,
-                            },
-                        )
+                            stderr,
+                            offset: Some(offset),
+                            max_bytes: MAX_CHUNK_BYTES as u32,
+                        })
                         .await?;
                     if chunk.data.len() > MAX_CHUNK_BYTES {
                         return Err(HostError::known(
@@ -98,7 +95,10 @@ impl HostProxy {
                         } else {
                             offset.saturating_add(chunk.data.len() as u64)
                         };
-                        Some((Ok(Bytes::from(chunk.data)), (host, true, next_offset, chunk.eof)))
+                        Some((
+                            Ok(Bytes::from(chunk.data)),
+                            (host, true, next_offset, chunk.eof),
+                        ))
                     }
                     Err(error) => Some((Err(error), (host, true, offset, true))),
                 }
@@ -109,14 +109,12 @@ impl HostProxy {
 #[async_trait::async_trait]
 impl ProcessApi for HostProxy {
     fn has_running_processes(&self) -> bool {
-        !self.is_connected()
-            || self
-                .processes
-                .starts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .any(|start| start.cancelled)
+        self.processes
+            .starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|start| start.cancelled)
             || !self
                 .unresolved
                 .lock()
@@ -128,7 +126,7 @@ impl ProcessApi for HostProxy {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                .any(|entry| !entry.terminal || entry.release_pending)
+                .any(|entry| !entry.terminal || entry.release_pending())
     }
     fn has_unresolved_cleanup(&self) -> bool {
         self.processes
@@ -143,7 +141,7 @@ impl ProcessApi for HostProxy {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                .any(|entry| entry.release_pending)
+                .any(|entry| entry.release_pending())
     }
     async fn spawn(&self, ctx: &OpContext, spec: ProcessSpec) -> Result<ProcessHandle, HostError> {
         ctx.check()?;
@@ -176,7 +174,7 @@ impl ProcessApi for HostProxy {
         handle: ProcessHandle,
     ) -> Result<ProcessStatus, HostError> {
         let status: ProcessStatus = self
-            .process_call(ctx, handle, HostRequest::ProcessStatus { handle })
+            .process_call(ctx, handle, |handle| HostRequest::ProcessStatus { handle })
             .await?;
         let pid = self
             .processes
@@ -209,7 +207,7 @@ impl ProcessApi for HostProxy {
         // A virtual handle is authoritative without an OS PID. Do not issue an
         // unsupported RPC or fabricate an identity for that process.
         let pid: u32 = self
-            .process_call(ctx, handle, HostRequest::ProcessPid { handle })
+            .process_call(ctx, handle, |handle| HostRequest::ProcessPid { handle })
             .await?;
         let current = self
             .processes
@@ -253,8 +251,11 @@ impl ProcessApi for HostProxy {
         handle: ProcessHandle,
         signal: Signal,
     ) -> Result<(), HostError> {
-        self.process_call(ctx, handle, HostRequest::ProcessSignal { handle, signal })
-            .await
+        self.process_call(ctx, handle, |handle| HostRequest::ProcessSignal {
+            handle,
+            signal,
+        })
+        .await
     }
     async fn kill_tree(
         &self,
@@ -263,19 +264,25 @@ impl ProcessApi for HostProxy {
         force: bool,
     ) -> Result<(), HostError> {
         ctx.check()?;
-        self.check_process(handle).map_err(native_error)?;
+        let generation = ctx
+            .run(async { self.await_ready(&ctx.cancel).await.map_err(native_error) })
+            .await?;
+        let handle = self.check_process(handle).map_err(native_error)?;
         let host = self
             .weak_self
             .upgrade()
             .ok_or_else(|| HostError::known(ErrorCategory::Io, "Host owner unavailable"))?;
         // Publication remains owned after the observation future is dropped.
         let owned = tokio::spawn(async move {
-            host.typed::<()>(
-                HostRequest::ProcessKill { handle, force },
-                CancellationToken::new(),
-            )
-            .await
-            .map_err(native_error)
+            let value = host
+                .call_for_generation(
+                    HostRequest::ProcessKill { handle, force },
+                    CancellationToken::new(),
+                    Some(generation),
+                )
+                .await
+                .map_err(native_error)?;
+            payload::decode::<()>(value).map_err(native_error)
         });
         ctx.run(async {
             owned
@@ -298,21 +305,19 @@ impl ProcessApi for HostProxy {
     ) -> Result<(), HostError> {
         // Sequential chunks preserve stdin order and each effect's no-replay fence.
         for chunk in data.chunks(MAX_CHUNK_BYTES) {
-            self.process_call::<()>(
-                ctx,
+            self.process_call::<()>(ctx, handle, |handle| HostRequest::ProcessWrite {
                 handle,
-                HostRequest::ProcessWrite {
-                    handle,
-                    data: chunk.to_vec(),
-                },
-            )
+                data: chunk.to_vec(),
+            })
             .await?;
         }
         Ok(())
     }
     async fn close_stdin(&self, ctx: &OpContext, handle: ProcessHandle) -> Result<(), HostError> {
-        self.process_call(ctx, handle, HostRequest::ProcessCloseStdin { handle })
-            .await
+        self.process_call(ctx, handle, |handle| HostRequest::ProcessCloseStdin {
+            handle,
+        })
+        .await
     }
     async fn resize_pty(
         &self,
@@ -321,22 +326,28 @@ impl ProcessApi for HostProxy {
         rows: u16,
         cols: u16,
     ) -> Result<(), HostError> {
-        self.process_call(
-            ctx,
+        self.process_call(ctx, handle, |handle| HostRequest::ProcessResize {
             handle,
-            HostRequest::ProcessResize { handle, rows, cols },
-        )
+            rows,
+            cols,
+        })
         .await
     }
     async fn release(&self, ctx: &OpContext, handle: ProcessHandle) -> Result<(), HostError> {
         // Install intent synchronously before any await, including ctx cancellation.
-        self.release_remote_process(handle);
+        let Some(generation) = self.release_remote_process(handle) else {
+            // No local owner remains. Disconnect handed cleanup to the Host.
+            return Ok(());
+        };
         let host = self
             .weak_self
             .upgrade()
             .ok_or_else(|| HostError::known(ErrorCategory::Io, "Host owner unavailable"))?;
-        let owned =
-            tokio::spawn(async move { host.cleanup_releases().await.map_err(native_error) });
+        let owned = tokio::spawn(async move {
+            host.cleanup_process(generation, handle)
+                .await
+                .map_err(native_error)
+        });
         ctx.run(async {
             owned
                 .await
@@ -365,8 +376,10 @@ impl ShellApi for HostProxy {
         ctx: &OpContext,
         handle: ProcessHandle,
     ) -> Result<ShellCaptureStatus, HostError> {
-        self.process_call(ctx, handle, HostRequest::ShellCaptureStatus { handle })
-            .await
+        self.process_call(ctx, handle, |handle| HostRequest::ShellCaptureStatus {
+            handle,
+        })
+        .await
     }
     async fn read(
         &self,
@@ -374,8 +387,11 @@ impl ShellApi for HostProxy {
         handle: ProcessHandle,
         from: Option<ShellPosition>,
     ) -> Result<ShellOutput, HostError> {
-        self.process_call(ctx, handle, HostRequest::ShellRead { handle, from })
-            .await
+        self.process_call(ctx, handle, |handle| HostRequest::ShellRead {
+            handle,
+            from,
+        })
+        .await
     }
     async fn drain(
         &self,
@@ -383,14 +399,10 @@ impl ShellApi for HostProxy {
         handle: ProcessHandle,
         max_bytes: usize,
     ) -> Result<ShellOutput, HostError> {
-        self.process_call(
-            ctx,
+        self.process_call(ctx, handle, |handle| HostRequest::ShellDrain {
             handle,
-            HostRequest::ShellDrain {
-                handle,
-                max_bytes: max_bytes.min(u32::MAX as usize) as u32,
-            },
-        )
+            max_bytes: max_bytes.min(u32::MAX as usize) as u32,
+        })
         .await
     }
     async fn write(
@@ -401,27 +413,19 @@ impl ShellApi for HostProxy {
         eof: bool,
     ) -> Result<(), HostError> {
         for chunk in data.chunks(MAX_CHUNK_BYTES) {
-            self.process_call::<()>(
-                ctx,
+            self.process_call::<()>(ctx, handle, |handle| HostRequest::ShellWrite {
                 handle,
-                HostRequest::ShellWrite {
-                    handle,
-                    data: chunk.to_vec(),
-                    eof: false,
-                },
-            )
+                data: chunk.to_vec(),
+                eof: false,
+            })
             .await?;
         }
         if eof {
-            self.process_call::<()>(
-                ctx,
+            self.process_call::<()>(ctx, handle, |handle| HostRequest::ShellWrite {
                 handle,
-                HostRequest::ShellWrite {
-                    handle,
-                    data: Vec::new(),
-                    eof: true,
-                },
-            )
+                data: Vec::new(),
+                eof: true,
+            })
             .await?;
         }
         Ok(())

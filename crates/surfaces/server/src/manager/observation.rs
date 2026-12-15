@@ -138,11 +138,47 @@ impl Auditor for ObservedAuditor {
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.inner.flush()
     }
+    fn observes_lifecycle(&self) -> bool {
+        self.inner.observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, span: microcrab_auditor::LifecycleSpan) {
+        if self.inner.observes_lifecycle() {
+            self.inner.publish_lifecycle(span);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_auditor_forwards_lifecycle_observation_when_enabled() {
+        let disabled = ObservedAuditor {
+            inner: Arc::new(microcrab_auditor::NoopAuditor),
+            hub: Arc::new(Hub::new()),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            executions: Arc::new(Mutex::new(None)),
+            presentations: Arc::default(),
+        };
+        assert!(!disabled.observes_lifecycle());
+
+        let (collector, mut rx) = microcrab_auditor::LifecycleCollector::new(4);
+        let enabled = ObservedAuditor {
+            inner: Arc::new(collector),
+            hub: Arc::new(Hub::new()),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            executions: Arc::new(Mutex::new(None)),
+            presentations: Arc::default(),
+        };
+        assert!(enabled.observes_lifecycle());
+        let span = microcrab_auditor::LifecycleSpan::new(
+            microcrab_auditor::next_span_id(),
+            microcrab_auditor::LifecycleSpanKind::ToolInvocation,
+            microcrab_auditor::LifecycleEventPhase::Started,
+        );
+        enabled.publish_lifecycle(span.clone());
+        assert_eq!(rx.drain(), vec![span]);
+    }
     #[tokio::test]
     async fn progress_decorator_preserves_effective_requests_and_flush_errors() {
         use microcrab_auditor::EmptyVariableView;

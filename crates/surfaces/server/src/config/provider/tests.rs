@@ -363,7 +363,7 @@ fn recognized_suffixes_are_replaced_without_guessing_google_versions() {
 async fn effective_model_routes_send_native_wire_requests_and_custom_headers_to_exact_endpoints() {
     use microcrab_auditor::{EmptyVariableView, NoopAuditor};
     use microcrab_protocol::InputPart;
-    use microcrab_transport::{Client, Content, ContentItem, TransportClient};
+    use microcrab_generate_transport::{Client, Content, ContentItem, TransportClient};
     use std::sync::{Arc, Mutex};
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
@@ -816,7 +816,7 @@ fn invalid_catalog_model_context_is_rejected_without_echoing_private_input() {
 #[test]
 fn native_protocol_models_remain_visible_selectable_and_use_native_adapters() {
     use microcrab_protocol::{InputPart, Message, Request};
-    use microcrab_transport::{Protocol, TransportClient};
+    use microcrab_generate_transport::{Protocol, TransportClient};
 
     let providers = json!({
         "grok": compatible_entry(),
@@ -916,7 +916,7 @@ fn native_protocol_models_remain_visible_selectable_and_use_native_adapters() {
 
 #[test]
 fn protocol_aliases_and_native_endpoint_suffixes_are_preserved() {
-    use microcrab_transport::Protocol;
+    use microcrab_generate_transport::Protocol;
     for (raw, expected) in [
         ("gemini", Protocol::Google),
         ("claude", Protocol::Anthropic),
@@ -955,7 +955,7 @@ fn protocol_aliases_and_native_endpoint_suffixes_are_preserved() {
 
 #[test]
 fn direct_provider_defaults_to_chat_completions_and_accepts_explicit_native_protocol() {
-    use microcrab_transport::{Protocol, TransportClient};
+    use microcrab_generate_transport::{Protocol, TransportClient};
     let legacy: Provider = serde_json::from_value(
         json!({"endpoint":"https://provider.invalid/v1/chat/completions","model":"legacy"}),
     )

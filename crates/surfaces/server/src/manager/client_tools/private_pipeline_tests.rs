@@ -22,7 +22,7 @@ impl Client for PipelineModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         let mut seen = self.seen.lock().unwrap();
         let ordinal = seen.len();
         seen.push(content.clone());

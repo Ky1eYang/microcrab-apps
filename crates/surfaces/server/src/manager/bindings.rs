@@ -157,15 +157,17 @@ pub(crate) struct Attach {
     pub descriptor: HostDescriptor,
     pub lease_generation: String,
 }
+
 impl Manager {
     // Caller holds identity_gate; retained pins for deleted projects do not reserve
     // a workspace. Descriptor capability changes never bypass canonical identity.
-    pub(super) async fn canonical_project(
+    pub(super) async fn require_unique_workspace(
         &self,
         owner: &str,
         requested: &str,
         descriptor: &HostDescriptor,
-    ) -> Result<Option<String>, WireError> {
+        authenticated: bool,
+    ) -> Result<(), WireError> {
         for project in self.projects.list(owner).await {
             if project.id == requested {
                 continue;
@@ -176,10 +178,24 @@ impl Manager {
                 && (existing.workspace_id == descriptor.workspace_id
                     || existing.workspace_root == descriptor.workspace_root)
             {
-                return Ok(Some(existing.project_id));
+                let mut error = WireError::new(
+                    "existing_project",
+                    "This Host directory already belongs to an existing Project",
+                );
+                error.details = Some(Box::new(json!({
+                    "project_id": requested, "existing_project_id": existing.project_id,
+                    "phase": if authenticated { "post_auth" } else { "pre_auth" },
+                    "pairing_token_consumed": authenticated,
+                    "descriptor": {
+                        "host_id": existing.host_id,
+                        "workspace_id": existing.workspace_id,
+                        "workspace_root": existing.workspace_root,
+                    }
+                })));
+                return Err(error);
             }
         }
-        Ok(None)
+        Ok(())
     }
     /// Caller holds identity_gate and has established that no Project pin exists.
     /// Inspection and publication use the same legacy-history admission policy.
@@ -231,6 +247,29 @@ impl Manager {
     pub(crate) fn next_connection_generation(&self) -> u64 {
         self.next_route.fetch_add(1, Ordering::AcqRel)
     }
+    pub(super) async fn saved_binding_scope(
+        &self,
+        owner: &str,
+        project: &str,
+    ) -> Result<BindingScope, WireError> {
+        let grant = self
+            .pins
+            .grant(project)
+            .await
+            .map_err(super::safe)?
+            .filter(|grant| grant.owner == owner && grant.project_id == project)
+            .ok_or_else(|| {
+                WireError::new("host_detached", "The original Project binding is missing")
+            })?;
+        let scope = BindingScope::project(grant.backend_id, grant.binding_id, grant.project_id);
+        if !scope.valid() {
+            return Err(WireError::new(
+                "binding_mismatch",
+                "The saved Project scope is malformed",
+            ));
+        }
+        Ok(scope)
+    }
     pub(super) async fn binding_scope(
         &self,
         owner: &str,
@@ -263,7 +302,7 @@ impl Manager {
                 }
             }
         };
-        if grant.owner != owner {
+        if grant.owner != owner || grant.project_id != project {
             return Err(unavailable());
         }
         Ok(microcrab_host_protocol::BindingScope::project(
@@ -283,7 +322,7 @@ impl Manager {
         mode: ProjectCarrierMode,
     ) -> Result<Value, WireError> {
         self.attach_native_project(
-            principal,
+            super::direct::Authority::User(principal),
             socket,
             params,
             outbound,
@@ -302,7 +341,7 @@ impl Manager {
 
     pub(super) async fn attach_native_project(
         &self,
-        principal: &Principal,
+        authority: super::direct::Authority<'_>,
         socket: &str,
         params: Attach,
         outbound: mpsc::Sender<HostFrame>,
@@ -345,9 +384,7 @@ impl Manager {
                 "Explicit Host embedding owns execution",
             ));
         }
-        if principal.expires_at <= super::now() / 1000 {
-            return Err(WireError::new("unauthenticated", "Authentication expired"));
-        }
+        let owner = authority.authorize(&params.project_id)?;
         if self.shutdown.closed.load(Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
@@ -364,7 +401,7 @@ impl Manager {
         }
         let identity = self.identity_gate.lock().await;
         let registered = self.projects.find(&params.project_id).await;
-        let allowed = self.project_allowed(&principal.owner, &params.project_id);
+        let allowed = self.project_allowed(owner, &params.project_id);
         if !allowed {
             return Err(unavailable());
         }
@@ -392,31 +429,36 @@ impl Manager {
         }) {
             return Err(WireError::new(
                 "binding_mismatch",
-                "Project Host or workspace identity differs",
+                "Project Host or workspace identity differs. Connect the original Host and workspace.",
             ));
         }
         let candidate = HostProxy::new(params.descriptor.clone())
             .map_err(|_| WireError::new("invalid_host", "Host descriptor is invalid"))?;
         // Project registry membership owns canonicalization. Historical pins are
         // retained for Sessions, but a deleted Project cannot reserve a workspace.
-        if let Some(existing) = self
-            .canonical_project(&principal.owner, &params.project_id, &params.descriptor)
-            .await?
-        {
-            return Ok(
-                json!({"status":"existing_project","existing_project_id":existing,
-                "project_id":params.project_id,"connected":false,"ready":false,"pairing_token_consumed":true}),
-            );
-        }
-        let scope = self
-            .binding_scope(&principal.owner, &params.project_id)
+        self.require_unique_workspace(owner, &params.project_id, &params.descriptor, true)
             .await?;
+        let scope = match authority {
+            super::direct::Authority::User(_) => {
+                self.binding_scope(owner, &params.project_id).await?
+            }
+            super::direct::Authority::Delivery(_, expected) => {
+                let scope = self.saved_binding_scope(owner, &params.project_id).await?;
+                if &scope != expected {
+                    return Err(WireError::new(
+                        "binding_mismatch",
+                        "Project binding changed during resume",
+                    ));
+                }
+                scope
+            }
+        };
         candidate
             .set_scope(scope.clone())
             .map_err(|_| WireError::new("binding_mismatch", "Host scope rejected"))?;
         let pin = ProjectBinding {
             project_id: params.project_id.clone(),
-            owner: principal.owner.clone(),
+            owner: owner.to_owned(),
             host_id: params.descriptor.host_id.clone(),
             workspace_id: params.descriptor.workspace_id.clone(),
             workspace_root: params.descriptor.workspace_root.clone(),
@@ -441,7 +483,7 @@ impl Manager {
                 {
                     return Err(WireError::new(
                         "binding_mismatch",
-                        "Project is pinned to another owner, Host or workspace",
+                        "Project is pinned to another owner, Host or workspace. Connect the original Host and workspace.",
                     ));
                 }
                 existing
@@ -460,7 +502,7 @@ impl Manager {
         })?;
         if registered.is_some() {
             self.projects
-                .finalize(&principal.owner, &params.project_id)
+                .finalize(owner, &params.project_id)
                 .await
                 .map_err(|_| {
                     WireError::new(
@@ -491,7 +533,7 @@ impl Manager {
         .await;
         let remote = {
             let mut routes = self.routes.lock().await;
-            if !self.project_allowed(&principal.owner, &params.project_id) {
+            if !self.project_allowed(owner, &params.project_id) {
                 return Err(unavailable());
             }
             let remote = match routes.get(&params.project_id) {
@@ -532,7 +574,7 @@ impl Manager {
             routes.insert(
                 params.project_id.clone(),
                 Route {
-                    owner: principal.owner.clone(),
+                    owner: owner.to_owned(),
                     socket: socket.into(),
                     generation,
                     remote: remote.clone(),
@@ -860,7 +902,7 @@ impl Manager {
             .ok_or_else(|| microcrab_session::Error::config("Project identity missing"))?;
         let pin = self.pins.session(&record.id).await?.ok_or_else(|| {
             microcrab_session::Error::config(
-                "session has no execution identity; legacy history cannot be rebound",
+                "Session has no execution identity; legacy history cannot be rebound",
             )
         })?;
         if pin.project.owner != record.owner
@@ -869,7 +911,7 @@ impl Manager {
             || self.pins.project(project).await?.as_ref() != Some(&pin.project)
         {
             return Err(microcrab_session::Error::config(
-                "session execution identity mismatch",
+                "Session execution identity mismatch. Connect the original Host and workspace.",
             ));
         }
         self.project_host(&record.owner, project)

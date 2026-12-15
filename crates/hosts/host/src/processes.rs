@@ -4,11 +4,16 @@ use futures_util::StreamExt;
 use microcrab_host_api::process::ProcessHandle;
 use microcrab_host_api::{BoxStream, Bytes, HandleId, OpContext, ProcessApi, ShellApi};
 use microcrab_host_protocol::{
-    BindingScope, ErrorCode, HostRequest, MAX_CHUNK_BYTES, ProcessChunk, ProcessStarted, WireError,
+    BindingScope, ErrorCode, HostCause, HostRequest, MAX_CHUNK_BYTES, ProcessChunk, ProcessStarted,
+    WireError,
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
@@ -24,11 +29,21 @@ struct Pipe {
 }
 pub(crate) struct OwnedProcess {
     pub scope: BindingScope,
+    generation: String,
+    operation_id: String,
+    released: Mutex<bool>,
+    sweeping: AtomicBool,
     pub handle: ProcessHandle,
     pub pid: u32,
     pub changes: watch::Receiver<u64>,
     pipes: [Mutex<Option<Pipe>>; 2],
     stop: CancellationToken,
+}
+#[cfg(test)]
+impl OwnedProcess {
+    pub(crate) async fn hold_release(&self) -> tokio::sync::MutexGuard<'_, bool> {
+        self.released.lock().await
+    }
 }
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
@@ -49,18 +64,58 @@ impl Default for Processes {
         }
     }
 }
+impl Processes {
+    async fn release(
+        &self,
+        host: &microcrab_host_native::NativeHost,
+        id: ProcessHandle,
+        owned: &Arc<OwnedProcess>,
+    ) -> Result<(), WireError> {
+        let mut released = owned.released.lock().await;
+        if !*released {
+            host.release(&OpContext::default(), owned.handle)
+                .await
+                .map_err(host_error)?;
+            *released = true;
+        }
+        let mut entries = self.entries.lock().await;
+        if entries
+            .get(&id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, owned))
+        {
+            entries.remove(&id);
+        }
+        Ok(())
+    }
+}
+
 impl Bridge {
+    #[cfg(test)]
+    pub(crate) async fn hold_process_admission(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.processes.start_admission.lock().await
+    }
+
     pub(crate) async fn start_owned_process(
         &self,
         method: HostRequest,
         scope: &BindingScope,
+        generation: &str,
+        operation_id: &str,
         ctx: &OpContext,
     ) -> Result<ProcessStarted, WireError> {
         // Admission never holds the table used by kill, status and inventory.
         let _admission = ctx
             .run(async { Ok(self.processes.start_admission.lock().await) })
             .await
-            .map_err(host_error)?;
+            .map_err(|error| {
+                let error = host_error(error);
+                match error.code {
+                    ErrorCode::Cancelled => error.with_cause(Some(HostCause::AdmissionCancelled)),
+                    ErrorCode::Timeout => error.with_cause(Some(HostCause::AdmissionTimeout)),
+                    _ => error,
+                }
+            })?;
+        self.check_lease(generation).await?;
         let native = match method {
             HostRequest::ProcessSpawn(spec) => self.host.spawn(ctx, spec).await,
             HostRequest::ShellLaunch(request) => self.host.launch(ctx, request).await,
@@ -88,6 +143,9 @@ impl Bridge {
             }
         };
         let mut entries = self.processes.entries.lock().await;
+        // Shutdown fences the lease before inspecting the table. Never wait
+        // for admission during cleanup: a queued launch may need a freed slot.
+        let retired = self.check_lease(generation).await.err();
         let handle = loop {
             let value = (uuid::Uuid::new_v4().as_u128() as u64) & ((1_u64 << 53) - 1);
             let candidate = ProcessHandle(HandleId(value));
@@ -114,6 +172,10 @@ impl Bridge {
             handle,
             Arc::new(OwnedProcess {
                 scope: scope.clone(),
+                generation: generation.to_owned(),
+                operation_id: operation_id.to_owned(),
+                released: Mutex::new(false),
+                sweeping: AtomicBool::new(false),
                 handle: native,
                 pid,
                 changes,
@@ -121,6 +183,12 @@ impl Bridge {
                 stop,
             }),
         );
+        drop(entries);
+        if let Some(error) = retired {
+            self.release_unpublished_start(generation, operation_id)
+                .await;
+            return Err(error);
+        }
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -137,17 +205,68 @@ impl Bridge {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(receipt)
     }
+    pub(crate) async fn release_controller_processes(&self, generation: &str) {
+        self.sweep_processes(generation, None).await;
+    }
+
+    pub(crate) async fn release_unpublished_start(&self, generation: &str, operation_id: &str) {
+        self.sweep_processes(generation, Some(operation_id)).await;
+    }
+
+    async fn sweep_processes(&self, generation: &str, operation: Option<&str>) {
+        let entries = self.processes.entries.lock().await;
+        let mut workers = Vec::new();
+        for (&id, entry) in entries.iter() {
+            let selected = entry.generation == generation
+                && operation.is_none_or(|op| op == entry.operation_id);
+            // A failed retirement stays owned for a subsequent controller sweep.
+            if !selected && (operation.is_some() || !entry.stop.is_cancelled()) {
+                continue;
+            }
+            entry.stop.cancel();
+            if entry.sweeping.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let processes = self.processes.clone();
+            let host = self.host.clone();
+            let owned = entry.clone();
+            workers.push(tokio::spawn(async move {
+                if let Err(error) = processes.release(&host, id, &owned).await {
+                    owned.sweeping.store(false, Ordering::Release);
+                    tracing::warn!(lease_generation = %owned.generation, code = ?error.code,
+                        "Host retained a process after controller cleanup failed");
+                }
+            }));
+        }
+        drop(entries);
+        // Bound observation, not supervision. Dropping a JoinHandle leaves the
+        // Host worker responsible for the native reap, independently of peers.
+        if tokio::time::timeout(
+            Duration::from_secs(1),
+            futures_util::future::join_all(workers),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                lease_generation = generation,
+                "Host process cleanup continues after controller retirement"
+            );
+        }
+    }
+
     pub(crate) async fn owned_process(
         &self,
         id: ProcessHandle,
         scope: &BindingScope,
+        generation: &str,
     ) -> Result<Arc<OwnedProcess>, WireError> {
         self.processes
             .entries
             .lock()
             .await
             .get(&id)
-            .filter(|entry| &entry.scope == scope)
+            .filter(|entry| &entry.scope == scope && entry.generation == generation)
             .cloned()
             .ok_or_else(|| WireError::new(ErrorCode::NotFound, "unknown Host process"))
     }
@@ -155,32 +274,34 @@ impl Bridge {
         &self,
         id: ProcessHandle,
         scope: &BindingScope,
+        generation: &str,
     ) -> Result<(), WireError> {
         let owned = {
             let entries = self.processes.entries.lock().await;
             match entries.get(&id) {
-                Some(entry) if &entry.scope == scope => Some(entry.clone()),
+                Some(entry) if &entry.scope == scope && entry.generation == generation => {
+                    Some(entry.clone())
+                }
                 Some(_) => return Err(WireError::new(ErrorCode::NotFound, "unknown Host process")),
                 None => None,
             }
         };
         if let Some(owned) = owned {
-            // Remove retained stream state only after native confirmed kill/reap/release.
-            self.host
-                .release(&OpContext::default(), owned.handle)
-                .await
-                .map_err(host_error)?;
-            self.processes.entries.lock().await.remove(&id);
+            self.processes.release(&self.host, id, &owned).await?;
         }
         Ok(())
     }
-    pub(crate) async fn process_inventory(&self, scope: &BindingScope) -> Vec<ProcessStarted> {
+    pub(crate) async fn process_inventory(
+        &self,
+        scope: &BindingScope,
+        generation: &str,
+    ) -> Vec<ProcessStarted> {
         self.processes
             .entries
             .lock()
             .await
             .iter()
-            .filter(|(_, entry)| &entry.scope == scope)
+            .filter(|(_, entry)| &entry.scope == scope && entry.generation == generation)
             .map(|(handle, entry)| ProcessStarted {
                 handle: *handle,
                 pid: Some(entry.pid),
@@ -191,8 +312,9 @@ impl Bridge {
     pub(crate) async fn process_revisions(
         &self,
         scope: &BindingScope,
+        generation: &str,
     ) -> Vec<(ProcessHandle, u64)> {
-        self.process_inventory(scope)
+        self.process_inventory(scope, generation)
             .await
             .into_iter()
             .map(|entry| (entry.handle, entry.revision))
@@ -202,9 +324,10 @@ impl Bridge {
         &self,
         id: ProcessHandle,
         scope: &BindingScope,
+        generation: &str,
         stderr: bool,
     ) -> Result<(), WireError> {
-        let owned = self.owned_process(id, scope).await?;
+        let owned = self.owned_process(id, scope, generation).await?;
         let mut pipe = owned.pipes[usize::from(stderr)].lock().await;
         if pipe.is_some() {
             return Err(WireError::new(
@@ -231,6 +354,7 @@ impl Bridge {
         &self,
         id: ProcessHandle,
         scope: &BindingScope,
+        generation: &str,
         stderr: bool,
         offset: Option<u64>,
         max_bytes: u32,
@@ -242,7 +366,7 @@ impl Bridge {
                 "invalid process chunk bound",
             ));
         }
-        let owned = self.owned_process(id, scope).await?;
+        let owned = self.owned_process(id, scope, generation).await?;
         let mut pipe = ctx
             .run(async { Ok(owned.pipes[usize::from(stderr)].lock().await) })
             .await
@@ -276,7 +400,9 @@ impl Bridge {
                         pipe.next_offset = pipe
                             .next_offset
                             .checked_add(chunk.len() as u64)
-                            .ok_or_else(|| WireError::new(ErrorCode::Limit, "stream offset overflow"))?;
+                            .ok_or_else(|| {
+                                WireError::new(ErrorCode::Limit, "stream offset overflow")
+                            })?;
                         while pipe.ring.len() > MAX_PIPE_RING_BYTES && pipe.base_offset < cursor {
                             let drop_count = (pipe.ring.len() - MAX_PIPE_RING_BYTES)
                                 .min((cursor - pipe.base_offset) as usize);

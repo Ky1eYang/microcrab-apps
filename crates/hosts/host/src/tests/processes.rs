@@ -90,11 +90,11 @@ async fn relay_keeps_same_real_process_and_forwards_owned_watch_transitions() {
     let foreign = foreign_scope();
     assert!(
         bridge
-            .owned_process(started.handle, &foreign)
+            .owned_process(started.handle, &foreign, &lease)
             .await
             .is_err()
     );
-    assert!(bridge.process_revisions(&foreign).await.is_empty());
+    assert!(bridge.process_revisions(&foreign, &lease).await.is_empty());
     let mut changed = bridge.processes.changed.subscribe();
     changed.borrow_and_update();
     rpc(
@@ -146,7 +146,7 @@ async fn relay_keeps_same_real_process_and_forwards_owned_watch_transitions() {
     .unwrap();
     assert!(
         bridge
-            .process_revisions(&scope())
+            .process_revisions(&scope(), &lease)
             .await
             .iter()
             .any(|(id, revision)| *id == started.handle && *revision > 0)
@@ -235,7 +235,7 @@ async fn relay_keeps_same_real_process_and_forwards_owned_watch_transitions() {
     assert_eq!(retained.stderr, read.stderr);
     assert!(
         bridge
-            .process_inventory(&scope())
+            .process_inventory(&scope(), &lease)
             .await
             .iter()
             .any(|entry| entry.handle == started.handle),
@@ -335,7 +335,7 @@ async fn relay_keeps_same_real_process_and_forwards_owned_watch_transitions() {
     .unwrap();
     assert!(
         bridge
-            .owned_process(started.handle, &scope())
+            .owned_process(started.handle, &scope(), &lease)
             .await
             .is_err()
     );
@@ -349,7 +349,7 @@ async fn release_stops_running_job_and_stale_ids_cannot_find_another_process() {
         serde_json::from_value(rpc(&bridge, &lease, request(interactive())).await.unwrap())
             .unwrap();
     let native = bridge
-        .owned_process(started.handle, &scope())
+        .owned_process(started.handle, &scope(), &lease)
         .await
         .unwrap();
     rpc(
@@ -419,7 +419,7 @@ async fn release_stops_running_job_and_stale_ids_cannot_find_another_process() {
     .unwrap();
     assert!(
         bridge
-            .owned_process(ProcessHandle(microcrab_host_api::HandleId(0)), &scope())
+            .owned_process(ProcessHandle(microcrab_host_api::HandleId(0)), &scope(), &lease)
             .await
             .is_err()
     );
@@ -449,7 +449,7 @@ async fn structured_spawn_owns_raw_pipes_and_same_process_controls() {
     let shell: ProcessStarted =
         serde_json::from_value(rpc(&bridge, &lease, request(interactive())).await.unwrap())
             .unwrap();
-    let inventory = bridge.process_inventory(&scope()).await;
+    let inventory = bridge.process_inventory(&scope(), &lease).await;
     assert_eq!(inventory.len(), 2);
     assert!(
         inventory
@@ -589,7 +589,7 @@ async fn structured_spawn_owns_raw_pipes_and_same_process_controls() {
             .await
             .unwrap();
     }
-    assert!(bridge.process_inventory(&scope()).await.is_empty());
+    assert!(bridge.process_inventory(&scope(), &lease).await.is_empty());
 }
 
 #[tokio::test]
@@ -621,6 +621,7 @@ async fn raw_stream_read_is_bounded_and_scope_checked_without_consuming_foreign_
             .read_process_stream(
                 handle,
                 &foreign,
+                &lease,
                 false,
                 Some(0),
                 16,

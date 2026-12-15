@@ -1,0 +1,1257 @@
+/* v0.1.13 interaction polish: session permissions dialog shell, tool execution
+   status glyphs, inline notices. Tokens only; one rounded container layer. */
+
+/* ── Session permissions dialog ───────────────────────────────────────── */
+.perm-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(720px, calc(100vw - 2 * var(--sp-4)));
+  max-height: min(85dvh, calc(100dvh - 2 * var(--sp-4)));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  color: var(--text);
+}
+
+.perm-dialog-header {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-5) var(--sp-5) 0;
+}
+
+.perm-dialog-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+
+.perm-dialog-title-row h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.perm-dialog-scope {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.perm-tabs {
+  display: flex;
+  gap: var(--sp-4);
+  border-bottom: 1px solid var(--border);
+  margin-top: var(--sp-1);
+}
+
+.perm-tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  padding: var(--sp-2) 0;
+  min-height: 36px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.perm-tab[aria-selected="true"] {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--ink);
+}
+
+.perm-tab:focus-visible,
+.perm-mode:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.perm-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--sp-4) var(--sp-5);
+  scroll-padding-block: var(--sp-4);
+}
+
+.perm-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.perm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.perm-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.perm-mode {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--r-full);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  padding: var(--sp-1) var(--sp-3);
+  min-height: 32px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.perm-mode[aria-selected="true"] {
+  color: var(--text);
+  border-color: var(--ink);
+  font-weight: 600;
+}
+
+.perm-mode-current {
+  font-weight: 400;
+  color: var(--text-2);
+}
+
+.perm-help {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  color: var(--text-2);
+}
+
+.perm-help[data-unavailable] {
+  color: var(--warn);
+}
+
+.perm-tool-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.perm-tool-row {
+  border-top: 1px solid var(--border);
+}
+
+.perm-tool-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 40%);
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-block-size: 36px;
+  padding: var(--sp-2);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+  cursor: pointer;
+}
+
+.perm-tool-header[aria-expanded="true"] > svg {
+  rotate: 90deg;
+}
+
+.perm-tool-header:hover,
+.perm-tool-header[aria-expanded="true"] {
+  background: var(--bg-subtle);
+}
+
+.perm-tool-header:focus-visible,
+.perm-tool-body:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.perm-tool-policy {
+  justify-self: end;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.perm-tool-body:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 200px);
+  align-items: start;
+  gap: var(--sp-3);
+  max-block-size: 42dvh;
+  overflow-y: auto;
+  padding: var(--sp-3);
+  border-inline-start: 1px solid var(--border);
+}
+
+.perm-facts > li {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.perm-tool-row:last-child {
+  border-bottom: 1px solid var(--border);
+}
+
+.perm-tool-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.perm-tool-name {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.perm-tool-desc {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.perm-facts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--sp-3);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  color: var(--text-2);
+}
+
+.perm-select {
+  min-height: 36px;
+}
+
+.perm-advanced-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.perm-disclosure {
+  margin-left: var(--sp-1);
+  transition: transform 0.14s ease;
+}
+
+.perm-disclosure.open {
+  transform: rotate(90deg);
+}
+
+.perm-advanced:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.perm-json {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: var(--fs-xs);
+  line-height: 19px;
+  resize: vertical;
+}
+
+.perm-json[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.perm-check-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 36px;
+  font-size: var(--fs-md);
+  font-weight: 500;
+}
+
+.perm-check-row input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.perm-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.perm-field-label {
+  font-size: var(--fs-md);
+  font-weight: 500;
+}
+
+.perm-dialog-loading {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.perm-spinner,
+.status-spinner {
+  animation: tool-spin 0.9s linear infinite;
+}
+
+.perm-dialog-footer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-5) var(--sp-5);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.perm-status:empty {
+  display: none;
+}
+
+.perm-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  max-height: 30dvh;
+  overflow-y: auto;
+}
+
+/* Notice-bar pattern: transparent, 2px status line, --text-2 copy. */
+.perm-notice,
+.inline-notice {
+  margin: 0;
+  padding: 2px 0 2px var(--sp-2);
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.perm-notice p {
+  margin: 0;
+}
+
+.perm-notice-danger,
+.inline-notice[data-tone="danger"] {
+  border-left-color: var(--danger);
+}
+
+.perm-notice-danger > p:first-child {
+  color: var(--danger);
+}
+
+.perm-notice-success,
+.inline-notice[data-tone="success"] {
+  border-left-color: var(--success);
+}
+
+.inline-notice[data-tone="warn"] {
+  border-left-color: var(--warn);
+}
+
+.perm-error-detail {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+}
+
+.perm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.perm-reload {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.perm-reload-warning {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--warn);
+  max-width: 280px;
+}
+
+.perm-commit {
+  display: flex;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+.perm-actions .ghost-btn,
+.perm-actions .primary-btn {
+  min-height: 36px;
+}
+
+@media (max-width: 600px) {
+  .perm-dialog-header {
+    padding: var(--sp-4) var(--sp-4) 0;
+  }
+  .perm-dialog-body {
+    padding: var(--sp-3) var(--sp-4);
+  }
+  .perm-dialog-footer {
+    padding: var(--sp-3) var(--sp-4)
+      calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+  }
+  .perm-tool-body:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-2);
+  }
+  .perm-reload {
+    flex: 1 0 100%;
+  }
+  .perm-reload-warning {
+    max-width: none;
+  }
+  .perm-commit {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+  }
+  .perm-actions .ghost-btn,
+  .perm-actions .primary-btn,
+  .perm-tab,
+  .perm-tool-header,
+  .perm-select {
+    min-height: 44px;
+  }
+}
+
+/* ── Tool execution status glyph ──────────────────────────────────────── */
+.tool-status-glyph {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  color: var(--text-2);
+}
+
+.tool-status-glyph[data-status="succeeded"] {
+  color: var(--success);
+}
+
+.tool-status-glyph[data-status="failed"] {
+  color: var(--danger);
+}
+
+.tool-status-glyph[data-status="running"] svg,
+.tool-status-glyph[data-status="cancelling"] svg {
+  animation: tool-spin 0.9s linear infinite;
+}
+
+.tool-status-label {
+  flex: none;
+  margin-left: 6px;
+  font-size: var(--fs-xs);
+  line-height: 16px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.tool-status-label[data-status="failed"] {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.tool-group-outcomes {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.tool-group-outcomes > [data-status="failed"] {
+  color: var(--danger);
+}
+
+.tool-group-glyphs {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-left: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tool-group-glyph {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.tool-group-glyph .tool-status-glyph {
+  width: 12px;
+  height: 12px;
+  margin-right: 0;
+}
+
+.tool-group-glyph[data-status="failed"] {
+  color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tool-status-glyph svg,
+  .perm-spinner,
+  .status-spinner {
+    animation: none !important;
+  }
+}
+
+/* ── Queue dock (pending input) ──────────────────────────────────────── */
+.queue-dock-header {
+  height: auto;
+  min-height: 32px;
+  padding: var(--sp-1) var(--sp-3);
+  gap: var(--sp-2);
+}
+
+.queue-dock-header-left {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.queue-dock-summary {
+  white-space: normal;
+}
+
+.queue-dock-toggle-label {
+  flex: none;
+  color: var(--text-2);
+}
+
+.queue-dock-note,
+.queue-dock-retrieved {
+  margin: 0 var(--sp-3) var(--sp-2);
+}
+
+.queue-dock-note {
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  color: var(--text-2);
+}
+
+.queue-dock-retrieved {
+  flex-wrap: wrap;
+  row-gap: var(--sp-1);
+}
+
+.queue-dock-list {
+  padding: 0 var(--sp-3);
+}
+
+.queue-dock-item-group {
+  padding: var(--sp-2) 0;
+}
+
+.queue-dock-item-group + .queue-dock-item-group {
+  border-top: 1px solid var(--border);
+}
+
+.queue-dock-item {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  row-gap: var(--sp-1);
+  padding: 0;
+}
+
+.queue-item-badge {
+  line-height: 20px;
+}
+
+.queue-item-body {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.queue-item-body > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.queue-item-body > summary::-webkit-details-marker {
+  display: none;
+}
+
+.queue-item-body > summary.queue-item-text {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+/* Part B D3: when open, the summary becomes a short "Collapse full text" toggle
+ * above the raw text instead of disappearing. */
+.queue-item-collapse { display: none; }
+.queue-item-body[open] > summary.queue-item-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  margin-bottom: var(--sp-1);
+}
+.queue-item-body[open] .queue-item-preview { display: none; }
+.queue-item-body[open] .queue-item-collapse { display: inline; }
+
+.queue-item-full {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xs);
+  line-height: 20px;
+  color: var(--text);
+  max-height: 40dvh;
+  overflow-y: auto;
+  cursor: pointer;
+}
+
+.queue-item-body > summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.queue-item-meta {
+  flex: 1 0 100%;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  order: 3;
+}
+
+.queue-item-actions {
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.queue-item-action-btn {
+  min-height: 28px;
+  padding: 2px var(--sp-2);
+}
+
+.queue-item-delete-btn {
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+}
+
+.queue-item-delete-btn:focus-visible,
+.queue-item-action-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.queue-item-error {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-xs);
+}
+
+@media (hover: none), (max-width: 600px) {
+  .queue-dock-header {
+    min-height: 44px;
+  }
+  .queue-item-actions {
+    flex: 1 0 100%;
+    justify-content: flex-end;
+    order: 4;
+  }
+  .queue-item-action-btn,
+  .queue-item-delete-btn {
+    min-height: 40px;
+    min-width: 40px;
+  }
+}
+
+/* ── Inline actionable notices (permission / round limit / question) ── */
+.flow-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.flow-card > h3 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.flow-card > p {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.flow-card-meta {
+  color: var(--text-2);
+}
+
+.flow-card-details > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+}
+
+.flow-card-details > summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.flow-card-details[open] > summary {
+  color: var(--text);
+}
+
+.flow-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+@media (max-width: 600px) {
+  .flow-card-actions > button {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+}
+
+/* ── Subagent status: neutral for non-success, non-failure outcomes ─── */
+.subagent-status-tag.cancelled,
+.subagent-status-tag.interrupted,
+.subagent-status-tag.cancelling,
+.subagent-status-tag.loading,
+.subagent-status-tag.idle,
+.subagent-status-tag.unknown {
+  background: var(--bg-muted);
+  color: var(--text-2);
+}
+
+.subagent-status-dot-sm.cancelled,
+.subagent-status-dot-sm.interrupted,
+.subagent-status-dot-sm.cancelling,
+.subagent-status-dot-sm.loading,
+.subagent-status-dot-sm.idle,
+.subagent-status-dot.cancelled,
+.subagent-status-dot.interrupted,
+.subagent-status-dot.cancelling,
+.subagent-status-dot.loading,
+.subagent-status-dot.idle {
+  background: transparent;
+  border: 1px solid var(--text-2);
+}
+
+.subagent-item-status {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.subagent-item-status[data-status="failed"] {
+  color: var(--danger);
+}
+
+/* ── Narrow composer: busy actions never overlap the pills ────────────── */
+@media (max-width: 600px) {
+  .composer-right-actions,
+  .composer-bar-right {
+    flex-wrap: wrap;
+    row-gap: var(--sp-1);
+  }
+  .composer-agent-picker-wrap,
+  .composer-model-picker-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .composer-pill {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .composer-pill .model-pill-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .composer-busy-actions {
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+}
+
+/* ── Contrast: essential labels must not use --text-3 (2.81:1 light / 3.33:1 dark).
+ * Statistics row labels and the Payload empty marker are the only measured
+ * enabled text under 4.5:1 on reviewed surfaces; --text-2 gives 6.39 / 6.00. */
+.dock-stat-label,
+.payload-empty {
+  color: var(--text-2);
+}
+
+/* ── Part A P1 #1: composer +/slash rows never overlap (desc below title on narrow). */
+.composer-action-label {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+@media (max-width: 640px) {
+  .composer-action-row {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr);
+    column-gap: var(--sp-3);
+    row-gap: 2px;
+    align-items: start;
+  }
+  .composer-action-icon { grid-row: 1 / span 2; }
+  .composer-action-label {
+    grid-column: 2;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .composer-action-title {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .composer-action-desc {
+    grid-column: 2;
+    grid-row: 2;
+    margin-left: 0;
+    text-align: left;
+    font-size: var(--fs-sm);
+    color: var(--text-2);
+    white-space: normal;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+}
+@media (pointer: coarse) {
+  .composer-action-hint { display: none; }
+}
+
+/* ── Part A P1 #2: 390 header keeps the title and every control on screen. */
+.header-subagents-count { display: none; }
+@media (max-width: 640px) {
+  .header-main-row { gap: var(--sp-2); padding: 0 var(--sp-3); }
+  .header-left-zone { flex: 1 1 auto; min-width: 48px; }
+  .header-left-zone .header-crumb-current { min-width: 0; max-width: 100%; }
+  .header-right-zone { flex: 0 1 auto; min-width: 0; gap: var(--sp-1); }
+  .header-right-zone > * { flex-shrink: 0; }
+  .header-right-zone > [data-testid="header-host-connection"] {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 128px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .header-subagents-full { display: none; }
+  .header-subagents-count { display: inline; }
+}
+
+/* ── Part A P2 #3: no uppercase headings (sentence case, 600, --text-2). */
+.settings-nav-group-label,
+.payload-label,
+.model-picker-section-title,
+.dropdown-section-title,
+.model-provider-title {
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+/* ── Part A P2 #4: one separator between summary segments; segments never split. */
+.tool-accordion-group-header .group-header-left { flex-wrap: wrap; column-gap: 0; row-gap: 2px; min-width: 0; }
+.tool-group-seg { white-space: nowrap; }
+.tool-group-outcomes { display: inline; }
+.tool-group-sep { color: var(--text-2); }
+@media (max-width: 640px) {
+  /* The expanded list already shows a live running row. */
+  .tool-group-active[data-expanded="true"] { display: none; }
+}
+
+/* ── Part A P2 #6: facts read "label：value · label：value" (no double spaces). */
+.perm-facts { gap: 0; }
+.perm-facts > li + li::before { content: " · "; color: var(--text-2); white-space: pre; }
+
+/* ── Part A P2 #8: disabled actions in observer cards are quiet outlines, not grey blocks. */
+[data-testid="permission-request"] .primary-btn:disabled,
+[data-testid="round-limit-request"] .primary-btn:disabled {
+  background: transparent;
+  border: 1px solid var(--control-border);
+  color: var(--text-2);
+  opacity: 1;
+  cursor: not-allowed;
+}
+[data-testid="permission-request"] .ghost-btn:disabled,
+[data-testid="round-limit-request"] .ghost-btn:disabled {
+  color: var(--text-2);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+/* ── --control-border: rest boundary of text inputs, selects and checkboxes.
+ * Decorative separators, cards, groups, ghosts and the composer shell keep --border. */
+.settings-input,
+.port-input,
+.dropdown-text-input,
+.settings-textarea,
+.trajectory-search {
+  border-color: var(--control-border);
+}
+.settings-input:focus,
+.dropdown-text-input:focus,
+.settings-textarea:focus {
+  border-color: var(--focus);
+}
+.settings-textarea.perm-json[aria-invalid="true"] { border-color: var(--danger); }
+.perm-check-row input[type="checkbox"],
+.markdown-body input[type="checkbox"],
+.markdown-content input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+  background: var(--surface);
+  display: inline-grid;
+  place-content: center;
+  vertical-align: middle;
+}
+.perm-check-row input[type="checkbox"]:checked,
+.markdown-body input[type="checkbox"]:checked,
+.markdown-content input[type="checkbox"]:checked {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.perm-check-row input[type="checkbox"]:checked::after,
+.markdown-body input[type="checkbox"]:checked::after,
+.markdown-content input[type="checkbox"]:checked::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  border-left: 2px solid var(--ink-contrast);
+  border-bottom: 2px solid var(--ink-contrast);
+  transform: translateY(-1px) rotate(-45deg);
+}
+.markdown-body input[type="checkbox"],
+.markdown-content input[type="checkbox"] { margin: 0 6px 0 0; }
+.perm-check-row input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.perm-check-row input[type="checkbox"]:disabled { opacity: 0.6; }
+
+/* ── Part A P2 #10: long attachment names wrap to two lines instead of one ellipsis. */
+.image-attachment-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+/* ── Part A P2 #11: a disabled "Retrieve to edit" is quiet text; the reason lives in the header. */
+.queue-item-action-btn[data-testid="inbox-take"]:disabled {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+/* ── Part A P2 #9: payload text keeps words whole where it can; only long tokens wrap anywhere. */
+.payload .payload-body,
+.tool-output-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+/* Part A P2 #9 at narrow widths: permission JSON keeps its structure. Long paths and
+ * commands scroll sideways instead of jumping to column 0 or splitting mid-word.
+ * The full value is also available through the payload's copy and expand dialog buttons. */
+@media (max-width: 640px) {
+  .flow-card-details .payload .payload-body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: normal;
+    overflow-x: hidden;
+    max-width: 100%;
+    padding-bottom: var(--sp-1);
+  }
+}
+
+/* ── Part B D1: results are real buttons (keyboard-reachable inside the trap). */
+button.search-result-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.search-result-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* ── Part B D5: Search headings in sentence case, like the rest of the new chrome. */
+.search-preview-badge,
+.preview-section-header,
+.search-list-section-header {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* ── Part B D2: at ≤640px the list stacks above a readable preview. The list gets a
+ * modest max-height, the preview takes the rest, and Open session stays inside the dialog. */
+@media (max-width: 640px) {
+  .search-dialog-body {
+    flex-direction: column;
+    min-height: 0;
+  }
+  .search-dialog-list {
+    width: auto;
+    min-width: 0;
+    max-height: min(32dvh, 240px);
+    flex: 0 0 auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .search-dialog-preview {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    padding: var(--sp-3) var(--sp-4);
+    display: block;
+  }
+  .search-preview-card {
+    min-height: auto;
+  }
+  .search-preview-top {
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+  .search-open-btn {
+    flex: 0 0 auto;
+    max-width: 100%;
+  }
+  .search-preview-meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Part B D6: the read-only reason sits right above Save. */
+.perm-save-unsupported { flex: 1 1 100%; margin: 0; }
+/* Part B D4: reset scope note directly under Reset / Advanced. */
+.perm-reset-scope { margin: 0; }
+
+/* Readable secondary text (12 → 13px via token reference). */
+.tool-summary-text,
+.tool-status-label,
+.tool-accordion-group-header .group-header-left,
+.message-time-label,
+.rail-project-title,
+.session-item-time {
+  font-size: var(--fs-sm);
+}
+
+/* Touch hit areas ≥44px; visuals stay compact. */
+@media (pointer: coarse), (max-width: 767.98px) {
+  .action-icon-btn,
+  .composer-plus-btn,
+  .composer-permission-btn,
+  .composer-pill,
+  .secondary-tab-btn,
+  .rail-project-btn,
+  .session-action-icon-btn,
+  .queue-item-action-btn,
+  .rail-sec-action-btn,
+  .header-capsule-btn,
+  .composer-send-arrow-btn,
+  .composer-stop-square-btn,
+  .composer-insert-btn,
+  .dock-pill-btn,
+  .rail-tool-btn,
+  .project-host-warn,
+  .settings-close-btn,
+  .home-workspace-badge-btn,
+  .statistics-help {
+    position: relative;
+  }
+
+  .header-capsule-btn,
+  .composer-plus-btn,
+  .composer-send-arrow-btn,
+  .composer-stop-square-btn,
+  .composer-insert-btn,
+  .dock-pill-btn,
+  .rail-tool-btn,
+  .project-host-warn,
+  .rail-project-btn,
+  .settings-close-btn {
+    z-index: 1;
+  }
+
+  .action-icon-btn::after,
+  .composer-plus-btn::after,
+  .composer-permission-btn::after,
+  .composer-pill::after,
+  .secondary-tab-btn::after,
+  .rail-project-btn::after,
+  .session-action-icon-btn::after,
+  .queue-item-action-btn::after,
+  .rail-sec-action-btn::after,
+  .header-capsule-btn::after,
+  .composer-send-arrow-btn::after,
+  .composer-stop-square-btn::after,
+  .composer-insert-btn::after,
+  .dock-pill-btn::after,
+  .rail-tool-btn::after,
+  .project-host-warn::after,
+  .settings-close-btn::after,
+  .home-workspace-badge-btn::after,
+  .statistics-help::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: max(100%, 46px);
+    height: max(100%, 46px);
+    transform: translate(-50%, -50%);
+  }
+
+  .composer-pill,
+  .composer-agent-picker-wrap,
+  .composer-model-picker-wrap,
+  .header-capsule-btn.header-capsule-btn {
+    overflow: visible;
+  }
+
+  .composer-bar-left {
+    gap: 18px;
+  }
+
+  .composer-bar-right {
+    row-gap: 16px;
+  }
+
+  .composer-bar-right .composer-busy-actions {
+    gap: 8px;
+  }
+
+  .rail-project-actions {
+    gap: 22px;
+  }
+
+  .rail-project-row .project-host-warn {
+    margin-inline-end: 20px;
+  }
+
+  .header-subnav-row {
+    min-height: 44px;
+  }
+
+  .secondary-tab-btn::after {
+    height: 44px;
+  }
+
+  .settings-dialog .settings-nav .settings-nav-item.settings-nav-item {
+    min-height: 44px;
+  }
+
+  .subnav-item-btn,
+  .session-rail-new-btn,
+  .settings-nav-item,
+  .tool-accordion-header,
+  .tool-accordion-group-header,
+  .composer-action-row,
+  .flow-card-details > summary,
+  .ghost-btn,
+  .primary-btn,
+  .perm-mode {
+    min-height: 44px;
+  }
+
+  .queue-item-action-btn,
+  .queue-item-delete-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .queue-item-body > summary.queue-item-text {
+    padding-block: 12px;
+  }
+
+  .toast-close.toast-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .home-dropdown-menu .picker-row.picker-row {
+    min-height: 44px;
+  }
+
+  .home-dropdown-menu .dropdown-section-title {
+    pointer-events: none;
+  }
+}
+
+/* 16px text inputs on narrow screens prevent iOS focus zoom. */
+@media (max-width: 767.98px) {
+  textarea,
+  input[type="text"],
+  input[type="search"],
+  input[type="url"],
+  input[type="email"],
+  input[type="password"],
+  input:not([type]) {
+    font-size: 16px !important;
+  }
+}

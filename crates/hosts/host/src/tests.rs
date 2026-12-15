@@ -69,6 +69,7 @@ async fn one_controller_and_project_scope_are_fenced() {
     );
     let second = bridge
         .authenticate(HostFrame::Resume {
+            expected_idle_instance: None,
             directory: None,
             expected_host_id: None,
             expected_workspace_id: None,
@@ -85,6 +86,7 @@ async fn one_controller_and_project_scope_are_fenced() {
     assert!(
         bridge
             .authenticate(HostFrame::Resume {
+                expected_idle_instance: None,
                 directory: None,
                 expected_host_id: None,
                 expected_workspace_id: None,
@@ -161,6 +163,7 @@ async fn expired_capabilities_and_restarted_binding_remain_scoped() {
     assert!(
         bridge
             .authenticate(HostFrame::Resume {
+                expected_idle_instance: None,
                 directory: None,
                 expected_host_id: None,
                 expected_workspace_id: None,
@@ -679,6 +682,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
     assert!(
         bridge
             .authenticate(HostFrame::Resume {
+                expected_idle_instance: None,
                 credential: credential.clone(),
                 scope: other.clone(),
                 directory: None,
@@ -716,6 +720,7 @@ async fn authorized_new_project_pair_replaces_lease_but_never_transfers_old_cred
     assert!(
         bridge
             .authenticate(HostFrame::Resume {
+                expected_idle_instance: None,
                 credential,
                 scope: scope(),
                 directory: None,
@@ -1070,6 +1075,7 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     assert!(
         bridge
             .authenticate(HostFrame::Resume {
+                expected_idle_instance: None,
                 credential,
                 scope: scope(),
                 directory: None,
@@ -1124,6 +1130,7 @@ async fn legacy_project_binding_is_ignored_and_explicit_identity_pins_survive() 
     assert_eq!(descriptor.host_id, expected_host);
     let resumed = bridge
         .authenticate(HostFrame::Resume {
+            expected_idle_instance: None,
             credential,
             scope: scope(),
             directory: None,
@@ -1157,6 +1164,7 @@ async fn initial_tokenless_resume_uses_only_in_memory_binding_scope() {
     let (bridge, _) = Bridge::open_with_options(dir.path(), false, None).unwrap();
     let hello = bridge
         .authenticate(HostFrame::Resume {
+            expected_idle_instance: None,
             credential: "browser-capability".into(),
             scope: scope(),
             directory: None,

@@ -13,6 +13,7 @@ struct ChildDisplayResources {
 }
 #[derive(Clone)]
 pub(in crate::manager) struct ChildDisplay {
+    manager: std::sync::Weak<super::super::Manager>,
     config: Config,
     owner: String,
     root: String,
@@ -32,6 +33,7 @@ impl ChildDisplay {
         reason = "Construction accepts the same canonical owner-root-child Journal registry rather than introducing an alias owner"
     )]
     pub(in crate::manager) fn new(
+        manager: std::sync::Weak<super::super::Manager>,
         config: Config,
         owner: String,
         root: String,
@@ -42,6 +44,7 @@ impl ChildDisplay {
         >,
     ) -> Self {
         Self {
+            manager,
             config,
             owner,
             root,
@@ -61,6 +64,31 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         let mut captured = self.clone();
         captured.routing = self.routing.frozen_for_epoch(epoch);
         Some(Arc::new(captured))
+    }
+    async fn for_request(
+        &self,
+        epoch: u64,
+        model_id: Option<&str>,
+    ) -> Result<Option<Arc<dyn microcrab_creator::delegate::ChildDisplayFactory>>, Error> {
+        let Some(raw) = model_id else {
+            return Ok(self.for_epoch(epoch));
+        };
+        let selection = super::super::model::parse_model_id(raw)?;
+        let manager = self.manager.upgrade().ok_or(Error::Closed)?;
+        let target = super::super::model::target(
+            &manager,
+            &self.owner,
+            &selection,
+            self.hub.clone(),
+        )
+        .await?;
+        let mut routing = super::super::model::Routing::new(target);
+        if let Some(dashboard) = self.routing.dashboard_sink() {
+            routing = routing.with_dashboard(dashboard);
+        }
+        let mut captured = self.clone();
+        captured.routing = routing;
+        Ok(Some(Arc::new(captured)))
     }
     async fn create(
         &self,

@@ -101,6 +101,8 @@ pub(crate) struct RenameProject {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeleteProject {
     pub project_id: String,
+    #[serde(default)]
+    pub force: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +185,14 @@ pub(crate) struct Revision {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DeleteSession {
+    #[serde(default)]
+    pub(crate) expected_revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) force: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::manager) struct Direction {
     #[serde(default)]
     pub(in crate::manager) operation_id: Option<uuid::Uuid>,
@@ -213,8 +223,6 @@ pub(crate) struct Permission {
     pub(crate) expected_revision: u64,
     pub(crate) overrides: Vec<microcrab_permission::Permission>,
     pub(crate) review: bool,
-    #[serde(default)]
-    pub(crate) initialization: Option<microcrab_permission::Action>,
     #[serde(default, deserialize_with = "review_model_update")]
     pub(crate) review_model: Option<Option<microcrab_permission::ReviewModelSelection>>,
 }
@@ -278,7 +286,7 @@ pub(in crate::manager) async fn reconcile(
 }
 
 /// Project the same restart outcome for durable reconciliation and read-only observation.
-pub(super) fn project_restart_interruption(instance: &str, operation: &mut OperationRecord) -> bool {
+pub(in crate::manager) fn project_restart_interruption(instance: &str, operation: &mut OperationRecord) -> bool {
     if !matches!(operation.status.as_str(), "accepted" | "running")
         || operation
             .result
@@ -293,6 +301,9 @@ pub(super) fn project_restart_interruption(instance: &str, operation: &mut Opera
     let mut result = json!({"error":{"code":"process_restarted","message":"Operation interrupted by server restart"}});
     if let Some(previous) = &operation.result {
         copy_retry_link(previous, &mut result);
+        if operation.method == super::SESSION_CREATE && let Some(component) = previous["component"].as_str() {
+            result["component"] = json!(component);
+        }
     }
     operation.result = Some(result);
     true
@@ -341,23 +352,35 @@ pub(in crate::manager) async fn list_item(
         .unwrap_or_else(|error| error.into_inner())
         .get(&record.id)
         .cloned();
-    // A slot that is activating holds its lock through assembly; the list uses
-    // the directory view instead of waiting for it.
-    let current = slot.and_then(|slot| {
-        slot.active.try_lock().ok().and_then(|active| {
-            active
-                .as_ref()
-                .map(|managed| managed.hub.snapshot()["session"].clone())
-        })
-    });
-    let mut item = current.unwrap_or_else(|| {
-        view::session(
-            manager,
-            &record,
-            &manager.config.provider.model,
-            if record.archived { "closed" } else { "idle" },
-        )
-    });
+    // A slot that is activating holds its lock through assembly; do not treat
+    // an in-flight activation as an interrupted dormant resolution.
+    let (current, activating) = match slot {
+        Some(slot) => match slot.active.try_lock() {
+            Ok(active) => (
+                active
+                    .as_ref()
+                    .map(|managed| managed.hub.snapshot()["session"].clone()),
+                false,
+            ),
+            Err(_) => (None, true),
+        },
+        None => (None, false),
+    };
+    let mut item = match current {
+        Some(session) => session,
+        None => {
+            let mut value = view::session(
+                manager,
+                &record,
+                &manager.config.provider.model,
+                if record.archived { "closed" } else { "idle" },
+            );
+            if !activating {
+                view::project_pending_resolution(manager, &record, &mut value).await?;
+            }
+            value
+        }
+    };
     if let Some(pin) = manager.pins.session(&record.id).await.map_err(safe)? {
         item["component"] = json!(pin.component_digest);
     }

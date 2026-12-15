@@ -47,7 +47,8 @@ async fn start_with(config: AuthConfig) -> Fixture {
         auth,
         provider,
         base: format!("http://{address}"),
-        client: microcrab_transport::http::client_builder()
+        client: microcrab_generate_transport::http::client_builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
@@ -122,7 +123,7 @@ impl Fixture {
 #[tokio::test]
 async fn same_listener_bootstrap_login_state_logout_and_stable_isolated_owners() {
     let fixture = start().await;
-    let document: Value = fixture
+    let response = fixture
         .client
         .get(format!(
             "{}/api/dev/oidc/.well-known/openid-configuration",
@@ -131,10 +132,9 @@ async fn same_listener_bootstrap_login_state_logout_and_stable_isolated_owners()
         .header(header::HOST, "attacker.invalid")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let document: Value = response.json().await.unwrap();
     assert_eq!(document, fixture.provider.metadata());
     assert_eq!(document["issuer"], format!("{}/api/dev/oidc", fixture.base));
     let (target, binding) = fixture.begin("alice").await;
@@ -449,4 +449,94 @@ fn logout_hint_preserves_expired_and_future_issue_time_policy() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin() {
+    let mut cfg = config();
+    cfg.allowed_origins = vec![
+        "http://127.0.0.1:5173".into(),
+        "https://not-loopback.example".into(),
+    ];
+    let fixture = start_with(cfg).await;
+    assert_eq!(
+        fixture.auth.inner.config.allowed_origins,
+        vec![fixture.base.clone(), "http://127.0.0.1:5173".to_owned()]
+    );
+
+    let login = fixture
+        .client
+        .get(format!(
+            "{}/api/auth/login?login_hint=alice&return_origin=http%3A%2F%2F127.0.0.1%3A5173",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("SameSite=Lax")
+    );
+    let binding = set_cookie(&login, super::super::LOGIN_COOKIE);
+    let authorize = fixture
+        .client
+        .get(login.headers()[header::LOCATION].to_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authorize.status(), StatusCode::TEMPORARY_REDIRECT);
+    let callback = authorize.headers()[header::LOCATION].to_str().unwrap();
+    let done = fixture.callback(callback, &binding).await;
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    assert_eq!(done.headers()[header::LOCATION], "http://127.0.0.1:5173/");
+    let session = set_cookie(&done, super::super::SESSION_COOKIE);
+    let session_cookie = done
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(super::super::SESSION_COOKIE))
+        .unwrap();
+    assert!(session_cookie.contains("SameSite=Lax"));
+    assert!(!session_cookie.contains("; Secure"));
+
+    let logout = fixture
+        .client
+        .post(format!("{}/api/auth/logout", fixture.base))
+        .header(header::ORIGIN, "http://127.0.0.1:5173")
+        .header(
+            header::COOKIE,
+            format!("{}={session}", super::super::SESSION_COOKIE),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::OK);
+    let payload: Value = logout.json().await.unwrap();
+    let end = fixture
+        .client
+        .get(payload["redirect"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(end.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(end.headers()[header::LOCATION], "http://127.0.0.1:5173/login");
+
+    let userinfo_logout = fixture
+        .client
+        .get(format!("{}/api/dev/oidc/logout", fixture.base))
+        .query(&[
+            ("client_id", fixture.auth.inner.config.client_id.as_str()),
+            (
+                "post_logout_redirect_uri",
+                "http://user:pass@127.0.0.1:5173/login",
+            ),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(userinfo_logout.status(), StatusCode::BAD_REQUEST);
 }

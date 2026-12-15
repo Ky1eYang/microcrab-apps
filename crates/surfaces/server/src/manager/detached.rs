@@ -18,6 +18,7 @@ const DORMANT_NODE_BYTES: u64 = 16 * 1024 * 1024;
 /// an entry current without opening (restoring, hashing and projecting) the
 /// journal again. Undo/redo availability also depends only on those nodes and
 /// the manifest's redo stack; it is filled lazily.
+#[derive(Default)]
 pub(super) struct Dormant {
     session_id: String,
     manifest: Option<(Vec<u8>, Option<Vec<u8>>)>,
@@ -138,6 +139,12 @@ impl Manager {
             && slot.active.lock().await.is_some()
         {
             return Err(WireError::new("stale_history", "The Session activated while reading history"));
+        }
+        if record.pending_resolution.is_some() {
+            let current = self.record(&record.owner, &record.id).await?;
+            if current.pending_resolution != record.pending_resolution {
+                return Err(WireError::new("stale_history", "Session opened while reading history"));
+            }
         }
         let cursor = self.inspect_detached_cursor(&record.id).await.map_err(safe)?;
         if lineage != detached_lineage(&self.instance, cursor.as_ref())
@@ -291,6 +298,15 @@ impl Manager {
         record: &SessionRecord,
         history: bool,
     ) -> Result<Arc<Dormant>, Error> {
+        // A crash between the first Journal commit and directory publication
+        // leaves a real head. Only synthesize an empty view when it is absent.
+        if record.pending_resolution.is_some() && self.inspect_detached_cursor(&record.id).await?.is_none() {
+            return Ok(Arc::new(Dormant {
+                session_id: record.id.clone(),
+                model_selection: record.model_selection.clone(),
+                ..Default::default()
+            }));
+        }
         let manifest = self.dormant_manifest(&record.id).await;
         let cached = manifest.as_ref().and_then(|manifest| {
             let mut views = self
@@ -437,6 +453,18 @@ impl Manager {
         let _journal_open = self.journal_open_gate(&record.id).lock_owned().await;
         self.inspect_locked(record).await
     }
+    /// A failed first resolution can change retry eligibility or consume the
+    /// revision without publishing a runtime to refresh existing subscribers.
+    pub(super) async fn publish_pending_failure(&self, record: &SessionRecord) {
+        let _gate = self.journal_open_gate(&record.id).lock_owned().await;
+        let hub = self.read_hubs.lock().unwrap_or_else(|error| error.into_inner())
+            .get(&record.id).and_then(std::sync::Weak::upgrade);
+        let Some(hub) = hub else { return; };
+        match self.inspect_view(record, true).await {
+            Ok(snapshot) => { hub.replace(snapshot); }
+            Err(error) => tracing::warn!(code = %error.code, "Unable to publish pending Agent failure"),
+        }
+    }
     /// Caller owns journal-open admission through inspection and any read-Hub
     /// publication. A subscription must not recursively acquire the same gate.
     async fn inspect_locked(&self, record: &SessionRecord) -> Result<Value, WireError> {
@@ -518,6 +546,7 @@ impl Manager {
                     "faulted"
                 };
                 let mut session = view::session(self, record, &self.config.provider.model, status);
+                view::project_pending_resolution(self, record, &mut session).await?;
                 session["accepts_user_input"] = json!(false);
                 let lineage = format!("unavailable:{}:{}", self.instance, record.id);
                 return Ok(view::complete_snapshot(json!({
@@ -562,7 +591,11 @@ impl Manager {
             &self.config.provider.model,
             if record.archived { "closed" } else { "idle" },
         );
-        session["mode"] = json!(recover.and_then(|recover| recover.state.selected_mode.as_deref()));
+        session["mode"] = if record.pending_resolution.is_some() {
+            json!(record.mode)
+        } else {
+            json!(recover.and_then(|recover| recover.state.selected_mode.as_deref()))
+        };
         view::communication_identity(
             &mut session,
             recover
@@ -572,10 +605,12 @@ impl Manager {
         if let Some(kind) = recover.and_then(|recover| recover.state.session_kind.as_ref()) {
             session["kind"] = json!(kind);
         }
-        session["component"] = json!(
-            pin.and_then(|pin| pin.component_digest)
-                .or_else(|| conversation_pin.and_then(|pin| pin.component_digest))
-        );
+        session["component"] = if self.embedded && record.pending_resolution.is_some() {
+            json!(self.pins.component(&record.id).await.map_err(safe)?.and_then(|pin| pin.component_digest))
+        } else {
+            json!(pin.and_then(|pin| pin.component_digest)
+                .or_else(|| conversation_pin.and_then(|pin| pin.component_digest)))
+        };
         let executions: Vec<_> = recover
             .as_ref()
             .map(|recover| {
@@ -656,10 +691,17 @@ impl Manager {
         let agent_initialization_pending = recover
             .as_ref()
             .is_some_and(|recover| recover.state.agent_initialization_pending);
-        session["agent_initialization_deferred"] = json!(false);
-        session["agent_init_pending"] = json!(false);
-        session["agent_init_retry_required"] =
-            json!(agent_initialization_pending || super::agent_init::blocked(&agent_init));
+        let rebuild = super::assembly::resolution::interrupted(self, record).await?;
+        let first_start = !rebuild && (record.pending_resolution.is_some()
+            || recover.as_ref().is_some_and(|point| point.state.unstarted_agent_fork()));
+        session["agent_initialization_deferred"] = json!(first_start);
+        session["agent_init_pending"] = json!(first_start);
+        session["agent_init_retry_required"] = json!(rebuild || (!first_start && recover.as_ref().is_some_and(|point| {
+            point.state.agent_startup() != microcrab_session::state::AgentStartup::Published
+        })));
+        if rebuild {
+            session["accepts_user_input"] = json!(false);
+        }
         let mut page = view::page(messages.clone(), None, 64);
         if let Some(items) = page["items"].as_array_mut() {
             super::statistics::Statistics::new(&self.config, &record.id)
@@ -694,7 +736,7 @@ impl Manager {
                 None => json!({"high_water":0,"coverage":"missing"}),
             })
             .unwrap_or_else(|_| json!({"high_water":0,"coverage":"unavailable"}));
-        let mut state = dormant_current_state(recover).map_err(safe)?;
+        let mut state = dormant_current_state(recover, false).map_err(safe)?;
         state["agent_init"] = json!(agent_init);
         state["agent_initialization_pending"] = json!(agent_initialization_pending);
         Ok(view::complete_snapshot(
@@ -726,6 +768,49 @@ impl Manager {
             return Err(Error::protocol("Journal cursor belongs to another Session"));
         }
         Ok(cursor)
+    }
+
+    /// Owner inspection never admits a Guest or manufactures a live edit witness.
+    pub(super) async fn inspect_state(&self, owner: &str, id: &str, method: &str) -> Result<Value, WireError> {
+        use super::commands::{STATE_GET, STATE_METADATA};
+        let _gate = self.journal_open_gate(id).lock_owned().await;
+        let record = self.visible_record(owner, id).await?;
+        if let Some(managed) = super::settings::active(self, &record.id).await
+            && managed.session.agent_initialization_complete()
+            && !managed.flags.suspended.load(std::sync::atomic::Ordering::Acquire)
+            && !managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+            && !managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let state = managed.session.state_handle();
+            return match method {
+                STATE_GET => state.view_all().map_err(safe),
+                STATE_METADATA => state.variable_metadata().map_err(safe),
+                _ => Ok(json!(state.inspection().map_err(safe)?)),
+            };
+        }
+        let point = self.inspect_detached_head(&record.id).await.map_err(safe)?
+            .ok_or_else(|| WireError::new("history_unavailable", "No saved Session State is available"))?;
+        if point.cursor.session_id != record.id || point.checkpoint.session_id != record.id {
+            return Err(WireError::new("storage_unavailable", "Saved State belongs to another Session"));
+        }
+        let recover = &point.checkpoint.recover;
+        let metadata = recover.state.inspection_metadata().map_err(safe)?;
+        if method == STATE_METADATA { return Ok(metadata); }
+        let mut values = dormant_current_state(Some(recover), true).map_err(safe)?;
+        values["agent_init"] = json!(recover.state.agent_init);
+        values["agent_initialization_pending"] = json!(recover.state.agent_initialization_pending);
+        if method == STATE_GET { return Ok(values); }
+        let mut descriptors = serde_json::Map::new();
+        for name in values.as_object().expect("State projection is an object").keys() {
+            let custom = metadata.get(name).is_some() && !matches!(name.as_str(), "agent_init" | "agent_initialization_pending");
+            descriptors.insert(name.clone(), json!({
+                "kind": if custom { "custom" } else { "framework" },
+                "editable": false, "owner_editable": false, "deletable": false,
+                "reason": "Saved Session State is read-only",
+            }));
+        }
+        Ok(json!({"values":values, "metadata":metadata, "descriptors":descriptors,
+            "witness":{"checkpoint_id":point.cursor.checkpoint_id}}))
     }
 
     /// Inspect a selected head without opening or creating a journal. Callers
@@ -1066,28 +1151,14 @@ fn view_lineage(snapshot: &Value) -> Option<String> {
 /// A dormant Session has no live resource producer. Reuse execution recovery's
 /// delivery semantics to distinguish retained buffered output from Final history;
 /// this creates no Session, starts no effects and never calls reference/Host code.
-fn dormant_current_state(recover: Option<&microcrab_session::Recover>) -> Result<Value, Error> {
+fn dormant_current_state(recover: Option<&microcrab_session::Recover>, owner_inspection: bool) -> Result<Value, Error> {
     let Some(recover) = recover else {
         return Ok(json!({}));
     };
-    let mut values = recover.state.variables.as_value();
-    for key in [
-        "subagents",
-        "delegatable_agents",
-        "permission",
-        "jobs",
-        "tool_tasks",
-        "executions",
-        "mode",
-        "mode_prompt",
-        "session",
-        "time",
-    ] {
-        values
-            .as_object_mut()
-            .expect("Variables is an object")
-            .remove(key);
-    }
+    let mut values = if owner_inspection { recover.state.variables.all_values() } else { recover.state.variables.as_value() };
+    values.as_object_mut().expect("Variables is an object").retain(|key, _| {
+        key != "references" && !microcrab_protocol::is_system_reserved_state_key(key)
+    });
     let registry =
         microcrab_session::runtime::execution::ExecutionRegistry::new(recover.state.limits.clone());
     registry.restore(&recover.state.executions)?;

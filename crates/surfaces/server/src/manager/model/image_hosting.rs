@@ -6,7 +6,7 @@ use microcrab_auditor::{Auditor, VariableView};
 use microcrab_creator::RetryingClient;
 use microcrab_protocol::Response;
 use microcrab_storage::ModelSelection;
-use microcrab_transport::{
+use microcrab_generate_transport::{
     Content, Error, ImageHostingConfig, ImageHostingGrant, ImageHostingScope, ImageUrlResolver,
     ModelEvent, Protocol, ToolImagePosition,
 };

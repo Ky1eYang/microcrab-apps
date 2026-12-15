@@ -2,6 +2,7 @@
 //! Source admission stays locked through capture; durable receipts precede effects.
 use super::{Manager, commands, now, safe, unavailable, view};
 use microcrab_protocol::application::{Command, WireError};
+use microcrab_session::Journal;
 use microcrab_storage::{ModelSelection, OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -51,6 +52,12 @@ async fn replay(
         ));
     }
     let operation = commands::reconcile(manager, operation).await?;
+    if operation.status == "failed" {
+        let error = operation.result.and_then(|mut result| result.get_mut("error").map(Value::take))
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_else(|| WireError::new("operation_failed", "Fork failure receipt unavailable"));
+        return Err(error);
+    }
     if operation.status != "completed" {
         return Err(WireError::new(
             "operation_interrupted",
@@ -102,6 +109,7 @@ pub(super) async fn execute(
         return Ok(value);
     }
     if record.archived
+        || !source.session.agent_initialization_complete()
         || source.flags.closing.load(Ordering::Acquire)
         || source.flags.faulted.load(Ordering::Acquire)
         || source.flags.suspended.load(Ordering::Acquire)
@@ -142,6 +150,10 @@ pub(super) async fn execute(
                 .await
                 .get(project)
                 .is_some_and(settled)
+        } else if source.host_flavor == Some(super::conversation_flavors::HostFlavor::ChatOnly) {
+            // session_host verified the Server-owned grant and pin above. There
+            // is no remote route with an operation ledger for this Host.
+            true
         } else {
             manager
                 .conversation_routes
@@ -178,13 +190,6 @@ pub(super) async fn execute(
     let _project = manager
         .reserve_project_catalog_operation(&source_record)
         .await?;
-    let context = source.session.context_snapshot().map_err(safe)?;
-    super::external_speakers::admission::check_retired(&context.tools)?;
-    let catalog = source
-        .client_tools
-        .fork_catalog(&context.tools)
-        .await
-        .map_err(safe)?;
     let destination_binding = if source_record.project_id.is_none() {
         let id = params.conversation_id.as_deref().ok_or_else(|| {
             WireError::new(
@@ -230,6 +235,23 @@ pub(super) async fn execute(
             "Fork destination requires reconciliation",
         ));
     }
+    // No destination runtime exists until its own executor admits Resolve.
+    // Hold the writer gate from before directory visibility through the receipt.
+    let pending = if source.component.is_some() {
+        Some(source.session.prepare_fork(selected_mode.as_deref()).await.map_err(safe)?
+            .into_pending_agent_fork(&id).map_err(safe)?)
+    } else {
+        None
+    };
+    let _writer = if pending.is_some() {
+        Some(manager.journal_open_gate(&id).lock_owned().await)
+    } else {
+        None
+    };
+    let snapshot = pending.is_none().then(|| source.session.context_snapshot()).transpose().map_err(safe)?;
+    let context = pending.as_ref().map(|point| &point.context).or(snapshot.as_ref()).ok_or_else(busy)?;
+    super::external_speakers::admission::check_retired(&context.tools)?;
+    let catalog = source.client_tools.fork_catalog(&context.tools).await.map_err(safe)?;
     let timestamp = now();
     let mut destination = source_record.clone();
     destination.id = id.clone();
@@ -262,6 +284,7 @@ pub(super) async fn execute(
         .await
         .map_err(safe)?;
     let result = async {
+        let context = pending.as_ref().map(|point| &point.context).or(snapshot.as_ref()).ok_or_else(busy)?;
         if manager.embedded {
             let mut pin = manager
                 .pins
@@ -310,7 +333,7 @@ pub(super) async fn execute(
             .await
             .map_err(safe)?;
         let display_error =
-            super::display::fork::record_fork(manager, owner, source, &id, &context)
+            super::display::fork::record_fork(manager, owner, source, &id, context)
                 .await
                 .err();
         manager
@@ -318,6 +341,12 @@ pub(super) async fn execute(
             .copy_session_mounts(owner, source_id, &id)
             .await
             .map_err(super::library::library_wire_error)?;
+        if let Some(settings) = manager.configuration.get(owner, "session_effective", source_id)
+            .await.map_err(safe)?.and_then(|entry| entry.value)
+        {
+            manager.configuration.compare_exchange(owner, "session_effective", &id, 0, Some(settings))
+                .await.map_err(safe)?;
+        }
         if manager
             .configuration
             .get(owner, "session_prompt_provenance", &id)
@@ -337,6 +366,25 @@ pub(super) async fn execute(
                 .await
                 .map_err(safe)?;
         }
+        if let Some(point) = pending {
+            let mut value = view::session(manager, &destination, &manager.config.provider.model, "idle");
+            value["mode"] = json!(point.state.selected_mode);
+            value["component"] = json!(source.component);
+            view::communication_identity(&mut value, point.state.communication.as_ref().map(|c| &c.identity));
+            view::project_deferred(&mut value);
+            if let Some(error) = display_error {
+                value["display"] = json!({"coverage":"unavailable","error":error});
+            }
+            let directory = manager.config.data_dir.join("sessions").join(&id);
+            let (journal, _) = super::assembly::open_session_journal(manager, &destination, &directory, false)
+                .await.map_err(safe)?;
+            journal.prepare_model_route(source.routing.selection(), Some(source.routing.witness())).await;
+            let saved = journal.commit(point).await;
+            let closed = journal.close().await;
+            saved.map_err(safe)?;
+            closed.map_err(safe)?;
+            return Ok(value);
+        }
         let managed = manager
             .activate(
                 destination,
@@ -352,6 +400,7 @@ pub(super) async fn execute(
         let record = managed.record.lock().await.clone();
         let mut value = view::session(manager, &record, &manager.config.provider.model, "idle");
         view::project_live_session(&mut value, &managed.session).map_err(safe)?;
+        view::project_initialization(&mut value, &managed);
         value["component"] = json!(managed.component);
         if let Some(error) = display_error {
             managed.hub.display_failed(error.message.clone());
@@ -377,10 +426,10 @@ pub(super) async fn execute(
         Err(error) => {
             operation.status = "failed".into();
             operation.result = Some(json!({"error":error}));
-            let _ = manager
+            manager
                 .directory
                 .replace_operation(owner, 0, operation)
-                .await;
+                .await.map_err(safe)?;
             Err(error)
         }
     }

@@ -43,7 +43,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_input_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         submissions: &[(usize, String)],
     ) {
         self.client
@@ -53,7 +53,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         producer: Option<&str>,
     ) {
         // The callback precedes provider issuance and follows actual Context
@@ -86,9 +86,9 @@ impl microcrab_session::Client for Admission {
     async fn observe_response_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
-        attempt: Option<&microcrab_transport::ModelAttempt>,
+        attempt: Option<&microcrab_generate_transport::ModelAttempt>,
     ) {
         self.client
             .observe_response_admitted(epoch, items, assistant_index, attempt)
@@ -97,7 +97,7 @@ impl microcrab_session::Client for Admission {
     async fn observe_tool_result_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         call_index: usize,
         execution_id: u64,
@@ -116,47 +116,47 @@ impl microcrab_session::Client for Admission {
     }
     async fn complete(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.client
             .complete(content, auditor, variables, cancellation)
             .await
     }
     async fn stream(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.client
             .stream(content, auditor, variables, cancellation, events)
             .await
     }
     async fn stream_admitted(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.stream_admitted_outcome(content, auditor, variables, cancellation, events)
             .await
             .map(|outcome| outcome.response)
     }
     async fn stream_admitted_outcome(
         &self,
-        content: &microcrab_transport::Content,
+        content: &microcrab_generate_transport::Content,
         auditor: &dyn microcrab_auditor::Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<tokio::sync::mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<microcrab_transport::ResponseOutcome, microcrab_transport::Error> {
+        events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<microcrab_generate_transport::ResponseOutcome, microcrab_generate_transport::Error> {
         let managed = self
             .managed
             .lock()
@@ -469,6 +469,174 @@ impl AutoNamingStore for Store {
             .map_err(|_| Error::protocol("naming title owner failed"))?
     }
 }
+pub(super) const CHILD_TITLE_KIND: &str = "child_title";
+
+/// Independent of `auto_rename`. Runs `rename_with_model` after turn settlement
+/// and installs the validated title like a user-initiated rename, abandoning
+/// cleanly on narrow active lock/rename races or CAS conflicts.
+pub(super) fn start_guest_rename(managed: Arc<Managed>, manager: Arc<super::Manager>) {
+    if managed.flags.closing.load(Ordering::Acquire)
+        || managed.naming.token.is_cancelled()
+        || managed
+            .naming
+            .guest_rename_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let cancellation = managed.naming.token.child_token();
+    tokio::spawn(async move {
+        struct ActiveGuard(Arc<Managed>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0
+                    .naming
+                    .guest_rename_active
+                    .store(false, Ordering::Release);
+            }
+        }
+        let _guard = ActiveGuard(managed.clone());
+        let Some(prompt_text) = managed.session.latest_user_text_for_rename() else {
+            return;
+        };
+        let generated = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return,
+            res = managed.session.rename_with_model(prompt_text) => match res {
+                Ok(response) => response.content,
+                Err(_) => return,
+            },
+        };
+        let title = generated.trim().to_owned();
+        if title.is_empty() || title.len() > 4096 {
+            return;
+        }
+        // Narrow lock/rename race: if a user command or rename holds the gate,
+        // abandon cleanly rather than contending or overwriting a live command.
+        let Ok(_gate) = managed.commands.try_lock() else {
+            return;
+        };
+        if managed.flags.closing.load(Ordering::Acquire) || cancellation.is_cancelled() {
+            return;
+        }
+        let mut record = managed.record.lock().await;
+        if record.archived {
+            return;
+        }
+        let revision = record.revision;
+        let Some(next_revision) = revision.checked_add(1) else {
+            return;
+        };
+        let mut next = record.clone();
+        next.title = title;
+        next.revision = next_revision;
+        next.updated_at_ms = now().max(record.updated_at_ms);
+        match manager
+            .directory
+            .replace(&record.owner, revision, next)
+            .await
+        {
+            Ok(saved) => {
+                *record = saved;
+                drop(record);
+                let _ = super::view::refresh(
+                    manager.directory.as_ref(),
+                    &managed,
+                    &manager.config.provider.model,
+                )
+                .await;
+            }
+            Err(_) => {
+                // CAS conflict or storage race: abandon cleanly.
+            }
+        }
+    });
+}
+
+/// Watch a delegated child's settled turns and fulfill staged `session::rename()`
+/// requests by persisting the validated title to the child's own metadata record.
+pub(super) fn spawn_child_rename_watcher(
+    child: microcrab_session::Session,
+    owner: String,
+    configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
+) {
+    let mut turns = child.subscribe_turns();
+    let child_id = child.process_control().session_id().to_owned();
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(async move {
+        loop {
+            match turns.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if !child.take_pending_rename() {
+                        continue;
+                    }
+                    if active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let child = child.clone();
+                    let owner = owner.clone();
+                    let child_id = child_id.clone();
+                    let configuration = configuration.clone();
+                    let active = active.clone();
+                    tokio::spawn(async move {
+                        struct ChildGuard(Arc<std::sync::atomic::AtomicBool>);
+                        impl Drop for ChildGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _guard = ChildGuard(active);
+                        let Some(prompt_text) = child.latest_user_text_for_rename() else {
+                            return;
+                        };
+                        let Ok(response) = child.rename_with_model(prompt_text).await else {
+                            return;
+                        };
+                        let title = response.content.trim().to_owned();
+                        if title.is_empty() || title.len() > 4096 {
+                            return;
+                        }
+                        let expected_revision = configuration
+                            .get(&owner, CHILD_TITLE_KIND, &child_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map_or(0, |record| record.revision);
+                        let _ = configuration
+                            .compare_exchange(
+                                &owner,
+                                CHILD_TITLE_KIND,
+                                &child_id,
+                                expected_revision,
+                                Some(json!({ "title": title })),
+                            )
+                            .await;
+                    });
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+pub(super) async fn load_child_title(
+    configuration: &dyn microcrab_storage::configuration::Configuration,
+    owner: &str,
+    child_id: &str,
+) -> Option<String> {
+    configuration
+        .get(owner, CHILD_TITLE_KIND, child_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|record| record.value)
+        .and_then(|value| value.get("title").and_then(|t| t.as_str()).map(str::to_owned))
+}
+
 #[cfg(test)]
 pub(super) async fn run(
     managed: Arc<Managed>,

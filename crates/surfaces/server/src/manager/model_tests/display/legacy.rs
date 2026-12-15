@@ -2,7 +2,7 @@
 use super::*;
 use microcrab_creator::display::DisplayRecorder;
 use microcrab_storage::display::ArchiveRecord;
-use microcrab_transport::{ModelObservation, ModelRecording, ObservationState};
+use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 
 async fn mixed_legacy(storage: Storage) {
     let root = tempfile::tempdir().unwrap();

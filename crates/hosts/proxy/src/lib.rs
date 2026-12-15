@@ -526,7 +526,7 @@ impl HostProxy {
             .route_lost();
         self.files.clear_remote();
         self.net.clear_all();
-        self.processes.notify_route_change();
+        self.processes.retire_controller();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         self.transfers
             .lock()

@@ -206,7 +206,7 @@ impl Client for QueueModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -249,7 +249,9 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
         .map(ToolRegistration::Wasm)
         .collect();
     registrations.push(ToolRegistration::Builtin(BuiltinTool::Job));
-    let runtime = Runtime::new(registrations, Arc::new(AllowTools::new([shell, "job"]))).unwrap();
+    let runtime = Runtime::new(registrations, Arc::new(AllowTools::new([shell, "job"]))).unwrap()
+        .with_agent_binding(agent.lifecycle())
+        .unwrap();
     let queue = Arc::new(QueueModel(Mutex::new(VecDeque::new())));
     let maximum = 1024;
     let session = Session::builder_arc(queue.clone(), runtime)
@@ -257,7 +259,6 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
         .host(bridge.remote.clone())
         .agent(agent.agents()[0].clone())
         .permissions(PermissionConfig {
-            initialization: Action::Allow,
             overrides: vec![
                 Permission {
                     agent: None,

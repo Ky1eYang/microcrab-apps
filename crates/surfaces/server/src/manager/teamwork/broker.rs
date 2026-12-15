@@ -21,6 +21,7 @@ pub(in crate::manager) struct ActiveDialogueEntry {
     pub(crate) dialogue_id: String,
     pub(crate) admitted_turn: Option<u64>,
     pub(crate) chunks_received: usize,
+    pub(crate) forwarding_error: Option<String>,
     pub(crate) closed: bool,
     pub(crate) cancel: CancellationToken,
 }
@@ -45,10 +46,13 @@ impl BrokerState {
     }
 
     pub(in crate::manager) fn insert(&self, entry: ActiveDialogueEntry) {
-        self.dialogues.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            (entry.teamwork_id.clone(), entry.dialogue_id.clone()),
-            entry,
-        );
+        self.dialogues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (entry.teamwork_id.clone(), entry.dialogue_id.clone()),
+                entry,
+            );
     }
 
     pub(in crate::manager) fn update_progress(
@@ -61,9 +65,17 @@ impl BrokerState {
         let mut map = self.dialogues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&(teamwork_id.to_owned(), dialogue_id.to_owned())) {
             entry.chunks_received = chunks_received;
+            entry.forwarding_error = None;
             if closed {
                 entry.closed = true;
             }
+        }
+    }
+
+    fn forwarding_error(&self, teamwork: &str, dialogue: &str, reason: &str) {
+        let mut map = self.dialogues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(teamwork.to_owned(), dialogue.to_owned())) {
+            entry.forwarding_error = Some(reason.to_owned());
         }
     }
 
@@ -125,6 +137,30 @@ pub(crate) struct DispatchOutcome {
     pub(crate) pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) next_step: Option<&'static str>,
+}
+
+fn reply_status(
+    is_final: bool,
+    terminal: Option<microcrab_session::state::communication::reply::DialogueTerminalReason>,
+) -> &'static str {
+    use microcrab_session::state::communication::reply::DialogueTerminalReason::*;
+    match terminal {
+        Some(Cancelled) => "cancelled",
+        Some(Interrupted) => "interrupted",
+        Some(Completed) => "completed",
+        None if is_final => "completed",
+        None => "open",
+    }
+}
+
+#[test]
+fn teamwork_reply_terminal_without_final_chunk_stops_observation() {
+    use microcrab_session::state::communication::reply::DialogueTerminalReason::*;
+    assert_eq!(reply_status(false, None), "open");
+    assert_eq!(reply_status(true, None), "completed");
+    assert_eq!(reply_status(false, Some(Completed)), "completed");
+    assert_eq!(reply_status(false, Some(Interrupted)), "interrupted");
+    assert_eq!(reply_status(false, Some(Cancelled)), "cancelled");
 }
 
 pub(crate) async fn dispatch(
@@ -242,8 +278,16 @@ pub(crate) async fn dispatch(
     };
     let dialogue_id = dialogue.dialogue_id.clone();
 
-    // 3. Hold internal peer liveness open so cross-turn +1 replies remain valid until closed.
+    // Reserve the reader before registering a subscriber that must be released.
+    let reader =
+        manager.external_reply_reader(member.session_id.clone(), bearer, dialogue_id.clone())?;
     manager.register_internal_dialogue_subscriber(&member.session_id, &dialogue_id);
+    let subscriber = ReplySubscriber {
+        manager: manager.clone(),
+        session: member.session_id.clone(),
+        dialogue: dialogue_id.clone(),
+        initial_teamwork: Some(record.id.clone()),
+    };
     let cancel = CancellationToken::new();
     manager.teamwork_broker.insert(ActiveDialogueEntry {
         teamwork_id: record.id.clone(),
@@ -252,26 +296,24 @@ pub(crate) async fn dispatch(
         dialogue_id: dialogue_id.clone(),
         admitted_turn: Some(dialogue.receipt.ordinal),
         chunks_received: 0,
+        forwarding_error: None,
         closed: false,
         cancel: cancel.clone(),
     });
 
     // 4. Observe committed reply chunks up to `yield_ms`.
-    let reader = manager.external_reply_reader(
-        member.session_id.clone(),
-        bearer,
-        dialogue_id.clone(),
-    )?;
     let bounded_yield = Duration::from_millis(u64::from(yield_ms.min(30_000)));
     let deadline = Instant::now() + bounded_yield;
     let mut chunks = Vec::new();
     let mut is_final = false;
+    let mut status = "open";
 
     loop {
         if cancel.is_cancelled() {
+            status = "cancelled";
             break;
         }
-        if let Ok(Some((observed_chunks, reached_final, has_terminal))) = reader
+        if let Ok(Some((observed_chunks, reached_final, terminal))) = reader
             .observe(|snapshot| {
                 snapshot.reply.map(|reply| {
                     let mapped: Vec<DispatchedChunk> = reply
@@ -285,15 +327,19 @@ pub(crate) async fn dispatch(
                         })
                         .collect();
                     let reached_final = mapped.iter().any(|chunk| chunk.is_final);
-                    let has_terminal = reply.terminal().is_some();
-                    (mapped, reached_final, has_terminal)
+                    (
+                        mapped,
+                        reached_final,
+                        reply.terminal().map(|end| end.reason()),
+                    )
                 })
             })
             .await
         {
             chunks = observed_chunks;
             is_final = reached_final;
-            if is_final || (has_terminal && !chunks.is_empty()) {
+            status = reply_status(is_final, terminal);
+            if status != "open" {
                 break;
             }
         }
@@ -301,30 +347,23 @@ pub(crate) async fn dispatch(
             break;
         }
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => { status = "cancelled"; break; },
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
 
+    let pending = status == "open";
     let next_expected_index: u64 = chunks.last().map_or(0, |c| c.index + 1);
-    manager.teamwork_broker.update_progress(
-        &record.id,
-        &dialogue_id,
-        chunks.len(),
-        is_final,
-    );
+    manager
+        .teamwork_broker
+        .update_progress(&record.id, &dialogue_id, chunks.len(), !pending);
 
-    if is_final {
-        manager.unregister_internal_dialogue_subscriber(&member.session_id, &dialogue_id);
-        manager.teamwork_broker.take_dialogue(&record.id, &dialogue_id);
-    } else {
+    if pending {
         // 5. Keep watching asynchronously for cross-turn +1 replies and forward them to Teamwork session.
         spawn_reply_forwarder(
-            manager.clone(),
+            subscriber,
             record,
             member.alias.clone(),
-            member.session_id.clone(),
-            dialogue_id.clone(),
             reader,
             next_expected_index,
             cancel,
@@ -332,7 +371,7 @@ pub(crate) async fn dispatch(
     }
 
     Ok(DispatchOutcome {
-        status: if is_final { "completed" } else { "open" },
+        status,
         alias: member.alias,
         project_id: member.project_id,
         session_id: member.session_id,
@@ -340,8 +379,8 @@ pub(crate) async fn dispatch(
         mounted_references: ref_ids.to_vec(),
         chunks,
         is_final,
-        pending: !is_final,
-        next_step: if !is_final {
+        pending,
+        next_step: if pending {
             Some("end_turn_to_receive_async_reply")
         } else {
             None
@@ -349,34 +388,128 @@ pub(crate) async fn dispatch(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Background reply watcher owns independent Manager, Teamwork identity, Reader, cursor and cancellation handles"
-)]
-fn spawn_reply_forwarder(
+struct ReplySubscriber {
     manager: Arc<Manager>,
+    session: String,
+    dialogue: String,
+    initial_teamwork: Option<String>,
+}
+
+impl Drop for ReplySubscriber {
+    fn drop(&mut self) {
+        if let Some(id) = &self.initial_teamwork {
+            self.manager
+                .teamwork_broker
+                .take_dialogue(id, &self.dialogue);
+        }
+        self.manager
+            .unregister_internal_dialogue_subscriber(&self.session, &self.dialogue);
+    }
+}
+
+enum Forwarding<'a> {
+    Admitted,
+    Wait(&'a str),
+    Stop(&'a str),
+}
+
+fn forwarding(result: &Result<Value, WireError>) -> Forwarding<'_> {
+    match result {
+        Ok(receipt)
+            if receipt["status"] == "completed" && receipt["result"]["admitted"] == true =>
+        {
+            Forwarding::Admitted
+        }
+        Ok(receipt) => Forwarding::Stop(
+            receipt["result"]["error"]["code"]
+                .as_str()
+                .unwrap_or("admission_unconfirmed"),
+        ),
+        Err(error) => match error.code.as_str() {
+            code @ ("host_detached"
+            | "agent_init_pending"
+            | "host_not_ready"
+            | "busy"
+            | "host_transport_unavailable"
+            | "resume_rejected"
+            | "binding_mismatch") => Forwarding::Wait(code),
+            code if code.starts_with("ssh_") => Forwarding::Wait(code),
+            code => Forwarding::Stop(code),
+        },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn teamwork_reply_forwarding_requires_confirmed_admission() {
+    for code in [
+        "host_detached",
+        "agent_init_pending",
+        "host_transport_unavailable",
+        "resume_rejected",
+        "ssh_auth_failed",
+        "busy",
+    ] {
+        assert!(
+            matches!(forwarding(&Err(WireError::new(code, "waiting"))), Forwarding::Wait(reason) if reason == code)
+        );
+    }
+    assert!(matches!(
+        forwarding(&Err(WireError::new("outcome_unknown", "lost"))),
+        Forwarding::Stop("outcome_unknown")
+    ));
+    assert!(matches!(
+        forwarding(&Ok(
+            json!({"status":"failed","result":{"error":{"code":"busy"}}})
+        )),
+        Forwarding::Stop("busy")
+    ));
+    for status in ["accepted", "running", "interrupted", "completed"] {
+        assert!(matches!(
+            forwarding(&Ok(json!({"status":status}))),
+            Forwarding::Stop(_)
+        ));
+    }
+    assert!(matches!(
+        forwarding(&Ok(
+            json!({"status":"completed","result":{"admitted":true}})
+        )),
+        Forwarding::Admitted
+    ));
+}
+
+fn spawn_reply_forwarder(
+    mut subscriber: ReplySubscriber,
     record: TeamworkRecord,
     alias: String,
-    member_session_id: String,
-    dialogue_id: String,
     reader: super::super::external_inbox::reply::ReplyReader,
     mut next_index: u64,
     cancel: CancellationToken,
 ) {
     let stop = reader.stop();
-    let tracked_manager = manager.clone();
+    let manager = subscriber.manager.clone();
     let _ = manager.track(async move {
-        let manager = tracked_manager;
+        // Only the forwarder retains stalled dialogues for explicit inspection.
+        subscriber.initial_teamwork = None;
+        let manager = &subscriber.manager;
+        let dialogue_id = &subscriber.dialogue;
+        let mut operation = uuid::Uuid::new_v4().to_string();
+        let mut delay = Duration::from_millis(120);
+        let mut awaiting_host = false;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
             if cancel.is_cancelled() || stop.is_cancelled() {
                 break;
             }
-            let Ok(observation) = reader
+            if awaiting_host && manager.project_host(&record.owner, &record.host_project_id).await.is_err() {
+                delay = (delay * 2).min(Duration::from_secs(10));
+                continue;
+            }
+            let observation = reader
                 .observe(|snapshot| {
                     snapshot.reply.map(|reply| {
                         let new_chunks: Vec<DispatchedChunk> = reply
@@ -391,41 +524,57 @@ fn spawn_reply_forwarder(
                             })
                             .collect();
                         let total_chunks = reply.chunks().len();
-                        let reached_final = reply.chunks().iter().any(|c| c.is_final());
-                        (new_chunks, total_chunks, reached_final)
+                        let settled = reply.terminal().is_some() || reply.chunks().iter().any(|c| c.is_final());
+                        (new_chunks, total_chunks, settled)
                     })
                 })
-                .await
-            else {
-                break;
-            };
-            if let Some((new_chunks, total_chunks, reached_final)) = observation {
-                if !new_chunks.is_empty() {
-                    next_index = new_chunks.last().map_or(next_index, |c| c.index + 1);
-                    manager.teamwork_broker.update_progress(
-                        &record.id,
-                        &dialogue_id,
-                        total_chunks,
-                        reached_final,
-                    );
-                    for chunk in &new_chunks {
-                        let update = format!(
-                            "[Teamwork Reply Update | member={alias} | dialogue_id={dialogue_id} | chunk_index={} | is_final={}]\n{}",
-                            chunk.index, chunk.is_final, chunk.message
-                        );
-                        let _ = super::super::commands::enqueue_teamwork_update(
-                            &manager,
-                            &record.owner,
-                            &record.teamwork_session_id,
-                            super::teamwork_reply_source_identity(&alias),
-                            update,
-                        )
-                        .await;
-                    }
+                .await;
+            let observation = match observation {
+                Ok(observation) => observation,
+                Err(error) => {
+                    manager.teamwork_broker.forwarding_error(&record.id, dialogue_id, &error.code);
+                    break;
                 }
-                if reached_final {
-                    manager.unregister_internal_dialogue_subscriber(&member_session_id, &dialogue_id);
-                    manager.teamwork_broker.take_dialogue(&record.id, &dialogue_id);
+            };
+            if let Some((new_chunks, total_chunks, settled)) = observation {
+                let mut delivered = total_chunks - new_chunks.len();
+                for chunk in &new_chunks {
+                    if cancel.is_cancelled() || stop.is_cancelled() { return; }
+                    let update = format!(
+                        "[Teamwork Reply Update | member={alias} | dialogue_id={dialogue_id} | chunk_index={} | is_final={}]\n{}",
+                        chunk.index, chunk.is_final, chunk.message
+                    );
+                    let result = super::super::commands::enqueue_teamwork_update(
+                        manager,
+                        &record.owner,
+                        &record.teamwork_session_id,
+                        &operation,
+                        super::teamwork_reply_source_identity(&alias),
+                        update,
+                    )
+                    .await;
+                    match forwarding(&result) {
+                        Forwarding::Admitted => awaiting_host = false,
+                        Forwarding::Wait(reason) => {
+                            manager.teamwork_broker.forwarding_error(&record.id, dialogue_id, reason);
+                            awaiting_host = reason != "busy" && !manager.embedded;
+                            delay = (delay * 2).min(Duration::from_secs(10));
+                            break;
+                        }
+                        Forwarding::Stop(reason) => {
+                            manager.teamwork_broker.forwarding_error(&record.id, dialogue_id, reason);
+                            tracing::warn!(%operation, reason, "Teamwork reply admission not confirmed; retaining dialogue progress");
+                            return;
+                        }
+                    }
+                    delivered += 1;
+                    next_index = chunk.index + 1;
+                    manager.teamwork_broker.update_progress(&record.id, dialogue_id, delivered, chunk.is_final);
+                    operation = uuid::Uuid::new_v4().to_string();
+                    delay = Duration::from_millis(120);
+                }
+                if settled && delivered == total_chunks {
+                    manager.teamwork_broker.take_dialogue(&record.id, dialogue_id);
                     break;
                 }
             }
@@ -447,7 +596,9 @@ pub(crate) async fn close_dialogue(
         .map_err(safe)?
         .ok_or_else(|| WireError::new("not_found", "Teamwork record unavailable"))?;
 
-    let target = if let Some(entry) = manager.teamwork_broker.take_dialogue(&record.id, dialogue_id)
+    let target = if let Some(entry) = manager
+        .teamwork_broker
+        .take_dialogue(&record.id, dialogue_id)
     {
         if let Some(expected_alias) = alias
             && entry.alias != expected_alias

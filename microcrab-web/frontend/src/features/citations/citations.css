@@ -1,0 +1,45 @@
+.file-citation {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  vertical-align: baseline;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  padding: 0 var(--sp-1);
+  cursor: pointer;
+}
+.file-citation > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-citation-error { color: var(--danger); margin-inline-start: var(--sp-2); }
+.citation-lightbox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: var(--sp-4);
+  overflow: auto;
+}
+.citation-lightbox[data-kind="markdown"],
+.citation-lightbox[data-kind="code"] {
+  align-items: stretch;
+  justify-content: flex-start;
+  padding: var(--sp-3);
+}
+.citation-lightbox[data-kind="markdown"] > .payload,
+.citation-lightbox[data-kind="code"] > .payload {
+  flex: 1;
+  min-height: 0;
+}
+.citation-lightbox[data-kind="markdown"] .payload-body,
+.citation-lightbox[data-kind="code"] .payload-body {
+  max-height: none;
+}
+.citation-lightbox > img { display: block; max-width: 100%; max-height: 75vh; object-fit: contain; }

@@ -3,7 +3,7 @@
 use microcrab_host_api::Host;
 use microcrab_session::{
     Error,
-    runtime::wasm::{WasmAgent, WasmLimits},
+    runtime::wasm::{PreparedSelection, ResolveBootstrap, WasmAgent, WasmLimits},
 };
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path, sync::Arc};
@@ -26,6 +26,58 @@ pub fn load_with_limits(
     let (bytes, digest) = read_snapshot(path, limits.max_component_bytes)?;
     let agent = WasmAgent::load(&bytes, limits, host)?;
     Ok((agent, digest))
+}
+
+/// Compare the exact pin before compiling or executing any candidate code.
+/// Never reopen a path after verification: the selected bytes may have changed.
+pub fn load_if_pinned(
+    path: &Path,
+    expected: &str,
+    host: Arc<dyn Host>,
+    selection: Option<(&str, &str)>,
+    bootstrap: Option<&ResolveBootstrap>,
+) -> Result<Option<WasmAgent>, Error> {
+    if let Some(selection) = selection {
+        return prepare_if_pinned(path, expected, host, selection, bootstrap)?
+            .map(PreparedSelection::discover).transpose();
+    }
+    let limits = WasmLimits::default();
+    let (bytes, digest) = read_snapshot(path, limits.max_component_bytes)?;
+    if digest != expected {
+        return Ok(None);
+    }
+    if bootstrap.is_some() {
+        return Err(Error::config("Restored Agent requires an explicit selection"));
+    }
+    WasmAgent::load(&bytes, limits, host).map(Some)
+}
+
+/// Prepare the pinned bytes without invoking any Guest export. The caller
+/// supplies execution authority only after recording its resolution intent.
+pub fn prepare_if_pinned(
+    path: &Path,
+    expected: &str,
+    host: Arc<dyn Host>,
+    (agent, mode): (&str, &str),
+    bootstrap: Option<&ResolveBootstrap>,
+) -> Result<Option<PreparedSelection>, Error> {
+    let limits = WasmLimits::default();
+    let (bytes, digest) = read_snapshot(path, limits.max_component_bytes)?;
+    if digest != expected {
+        return Ok(None);
+    }
+    match bootstrap {
+        Some(view) => WasmAgent::prepare_restored(&bytes, limits, host, agent, mode, view),
+        None => WasmAgent::prepare_selected(&bytes, limits, host, agent, mode),
+    }.map(Some)
+}
+
+/// Read the identity and digest from the same bounded snapshot. No Host is needed.
+pub fn catalog(path: &Path) -> Result<(microcrab_agent_types::catalog::StaticCatalog, String), Error> {
+    let limits = WasmLimits::default();
+    let (bytes, digest) = read_snapshot(path, limits.max_component_bytes)?;
+    let catalog = microcrab_session::runtime::wasm::static_catalog(&bytes, limits)?;
+    Ok((catalog, digest))
 }
 
 fn read_snapshot(path: &Path, max_component_bytes: usize) -> Result<(Vec<u8>, String), Error> {
@@ -55,6 +107,34 @@ mod tests {
     impl ShellApi for FixtureHost {}
     impl HostAPI for FixtureHost {}
     impl Host for FixtureHost {}
+
+    #[test]
+    fn catalog_reads_an_exportless_component_without_guest_admission() {
+        use microcrab_agent_types::catalog::StaticCatalog;
+        let identity = StaticCatalog::from_json(br#"[{"name":"fixture","modes":[{"name":"chat","description":"","prompt":"","role":"both"}]}]"#).unwrap();
+        let mut bytes = b"\0asm\x0d\0\x01\0".to_vec();
+        identity.append_to(&mut bytes).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &bytes).unwrap();
+        let (found, digest) = catalog(file.path()).unwrap();
+        assert_eq!(found, identity);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(load(file.path(), Arc::new(FixtureHost)).is_err());
+    }
+
+    #[test]
+    fn mismatch_skips_guest_compilation_and_never_accepts_a_prefix() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = b"not a component";
+        std::fs::write(file.path(), bytes).unwrap();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        for other in [&digest[..16], &digest.to_uppercase(), &"0".repeat(64)] {
+            for selection in [None, Some(("fixture", "chat"))] {
+                assert!(load_if_pinned(file.path(), other, Arc::new(FixtureHost), selection, None).unwrap().is_none());
+            }
+        }
+        assert!(load_if_pinned(file.path(), &digest, Arc::new(FixtureHost), None, None).is_err());
+    }
 
     #[test]
     fn snapshot_hashes_exact_binary_bytes() {

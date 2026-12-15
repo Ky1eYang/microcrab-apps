@@ -124,3 +124,35 @@ async fn dashboard_file_durability_and_owner_isolation() {
 async fn dashboard_sqlite_durability_and_owner_isolation() {
     projection_restarts_and_isolates_owners(Storage::Sqlite).await;
 }
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn session_auditor_forwards_lifecycle_observation_when_enabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config: Config =
+        serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+    config.data_dir = directory.path().into();
+    config.storage = Storage::File;
+    let dashboard = Dashboard::open(&config).await.unwrap();
+    let route = Model {
+        provider_id: "openai".into(),
+        model: "gpt-example".into(),
+        protocol: Some(Protocol::OpenaiCompatible),
+    };
+    let sink = SessionSink::new(dashboard.clone(), "owner", "session");
+
+    let disabled = sink.wrap(&microcrab_auditor::NoopAuditor, &route);
+    assert!(!disabled.observes_lifecycle());
+
+    let (collector, mut rx) = microcrab_auditor::LifecycleCollector::new(4);
+    let enabled = sink.wrap(&collector, &route);
+    assert!(enabled.observes_lifecycle());
+    let span = microcrab_auditor::LifecycleSpan::new(
+        microcrab_auditor::next_span_id(),
+        microcrab_auditor::LifecycleSpanKind::Turn,
+        microcrab_auditor::LifecycleEventPhase::Started,
+    );
+    enabled.publish_lifecycle(span.clone());
+    assert_eq!(rx.drain(), vec![span]);
+    dashboard.close().await.unwrap();
+}

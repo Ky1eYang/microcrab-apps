@@ -288,22 +288,21 @@ pub(super) async fn relay_exchange(
 impl Manager {
     pub(super) async fn preflight_candidate(
         &self,
-        principal: &Principal,
+        authority: Authority<'_>,
         params: &Connect,
         descriptor: &HostDescriptor,
-    ) -> Result<Option<Value>, WireError> {
+    ) -> Result<(), WireError> {
         let project = params.project_id.as_str();
         let _identity = self.identity_gate.lock().await;
-        if principal.expires_at <= super::super::now() / 1000 {
-            return Err(WireError::new(
-                "unauthenticated",
-                "Authentication expired before Host admission",
-            ));
-        }
-        if self.shutdown.closed.load(std::sync::atomic::Ordering::Acquire) {
+        let owner = authority.authorize(project)?;
+        if self
+            .shutdown
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
-        let registered = self.editable_project(&principal.owner, project).await?;
+        let registered = self.editable_project(owner, project).await?;
         let pin = self
             .pins
             .project(project)
@@ -325,25 +324,18 @@ impl Manager {
                 Some(descriptor),
             ));
         }
-        if let Some(existing) = self
-            .canonical_project(&principal.owner, project, descriptor)
-            .await?
-        {
-            return Ok(Some(
-                json!({"status":"existing_project","existing_project_id":existing,
-                "project_id":project,"connected":false,"ready":false,
-                "pairing_token_consumed":false,"descriptor":descriptor}),
-            ));
-        }
+        self.require_unique_workspace(owner, project, descriptor, false)
+            .await?;
         if pin.is_none() {
-            crate::manager::Manager::validate_unbound_project(Some(&registered))
-                .map_err(|mut error| {
+            crate::manager::Manager::validate_unbound_project(Some(&registered)).map_err(
+                |mut error| {
                     let details = error.details.get_or_insert_with(|| Box::new(json!({})));
                     details["phase"] = json!("pre_auth");
                     details["pairing_token_consumed"] = json!(false);
                     error
-                })?;
+                },
+            )?;
         }
-        Ok(None)
+        Ok(())
     }
 }

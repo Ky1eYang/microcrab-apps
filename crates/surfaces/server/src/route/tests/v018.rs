@@ -3,16 +3,16 @@ use super::*;
 
 #[tokio::test]
 async fn client_catalog_epoch_and_closed_audit_use_versioned_http() {
-    struct Capture(tokio::sync::mpsc::UnboundedSender<microcrab_transport::Content>);
+    struct Capture(tokio::sync::mpsc::UnboundedSender<microcrab_generate_transport::Content>);
     #[async_trait::async_trait]
     impl microcrab_session::Client for Capture {
         async fn complete(
             &self,
-            content: &microcrab_transport::Content,
+            content: &microcrab_generate_transport::Content,
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             self.0.send(content.clone()).unwrap();
             Ok(microcrab_protocol::Response {
                 content: "catalog boundary answer".into(),
@@ -46,8 +46,8 @@ async fn client_catalog_epoch_and_closed_audit_use_versioned_http() {
     async fn submit(
         fixture: &Fixture,
         id: &str,
-        requests: &mut tokio::sync::mpsc::UnboundedReceiver<microcrab_transport::Content>,
-    ) -> microcrab_transport::Content {
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<microcrab_generate_transport::Content>,
+    ) -> microcrab_generate_transport::Content {
         let command = serde_json::from_value(json!({"v":1,"type":"command","request_id":uuid::Uuid::new_v4().to_string(),"method":"turn.submit","session_id":id,"params":{"operation_id":uuid::Uuid::new_v4().to_string(),"input":microcrab_session::SessionInput::text("catalog boundary")}})).unwrap();
         fixture
             .state

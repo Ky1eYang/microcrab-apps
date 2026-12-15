@@ -50,7 +50,7 @@ pub struct Bridge {
     pub(crate) egress: Mutex<()>,
     /// One owner orders O(1) log/WAL publication; effect dispatch releases this lock.
     pub(crate) receipts: Arc<Mutex<receipts::ReceiptStore>>,
-    pub(crate) processes: processes::Processes,
+    pub(crate) processes: Arc<processes::Processes>,
     pub(crate) handles: handles::LeaseHandles,
     file_read_slots: Arc<tokio::sync::Semaphore>,
     _workspace_lock: std::fs::File,
@@ -309,7 +309,7 @@ impl Bridge {
             admission: Mutex::new(()),
             egress: Mutex::new(()),
             receipts: Arc::new(Mutex::new(receipts)),
-            processes: processes::Processes::default(),
+            processes: Arc::new(processes::Processes::default()),
             handles: handles::LeaseHandles::default(),
             file_read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REQUESTS)),
             _workspace_lock: workspace_lock,
@@ -336,8 +336,8 @@ impl Bridge {
                 return Err(WireError::new(ErrorCode::PairingDenied, "pairing denied"));
             }
             HostFrame::Resume {
-                credential, scope, ..
-            } if auth.pairing_mode.requires_token()
+                credential, scope, expected_idle_instance, ..
+            } if (auth.pairing_mode.requires_token() || expected_idle_instance.is_some())
                 && (auth.credential.as_ref() != Some(credential)
                     || auth.scope.as_ref() != Some(scope)
                     || Instant::now() >= auth.credential_deadline) =>
@@ -360,6 +360,14 @@ impl Bridge {
     ) -> Result<HostFrame, WireError> {
         let mut auth = self.authority.lock().await;
         Self::authorize(&auth, &frame)?;
+        if let HostFrame::Resume { expected_idle_instance: Some(instance), .. } = &frame {
+            if *instance != self.descriptor.bridge_instance_id {
+                return Err(WireError::new(ErrorCode::BindingMismatch, "Original workspace instance changed"));
+            }
+            if Instant::now() < auth.lease_deadline && !auth.lease_stop.is_cancelled() {
+                return Err(WireError::new(ErrorCode::Conflict, "Workspace controller is still connected"));
+            }
+        }
         let (expected_host, expected_workspace, expected_digest, expected_root) = match &frame {
             HostFrame::Pair {
                 expected_host_id,
@@ -436,9 +444,9 @@ impl Bridge {
                 auth.bound_host_id = Some(descriptor.host_id.clone());
             }
             HostFrame::Resume {
-                credential, scope, ..
+                credential, scope, expected_idle_instance, ..
             } => {
-                if !auth.pairing_mode.requires_token() {
+                if !auth.pairing_mode.requires_token() && expected_idle_instance.is_none() {
                     auth.credential = Some(credential);
                     auth.scope = Some(scope);
                     auth.bound_host_id = Some(descriptor.host_id.clone());
@@ -461,7 +469,11 @@ impl Bridge {
             .clone()
             .ok_or_else(|| WireError::new(ErrorCode::Denied, "missing credential"))?;
         drop(auth);
-        self.handles.release_all(&self.host).await;
+        if generation > 1 {
+            let previous = (generation - 1).to_string();
+            self.release_controller_processes(&previous).await;
+            self.handles.release_generation(&self.host, &previous).await;
+        }
         Ok(HostFrame::Hello {
             descriptor,
             credential,

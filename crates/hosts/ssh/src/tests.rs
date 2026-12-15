@@ -1019,7 +1019,29 @@ async fn multihop_proxy_jump_and_full_bootstrap_grpc_inspect_and_reconnect() {
     };
     assert_eq!(desc_b.bridge_instance_id, result.daemon.bridge_instance_id);
 
+    // A restarted Server has no SSH channel. Open a new one without bootstrap.
     result.session.close().await;
+    let session = connect_session(&cfg, &dirs).await.unwrap();
+    let probe = crate::SshExecConnector::new(
+        session.target_handle().clone(), result.remote_binary, result.state_dir, false,
+    );
+    assert!(!probe.try_proxy_command().unwrap().contains("--ensure-daemon"));
+    let inspect = || async {
+        let channel = endpoint.connect_with_connector(probe.clone()).await.map_err(|_| "connect")?;
+        let mut req = tonic::Request::new(frame_to_proto(&inspect_frame).unwrap());
+        req.metadata_mut().insert("origin", result.daemon.origin.parse().unwrap());
+        let response = HostBridgeClient::new(channel).inspect(req).await.map_err(|_| "inspect")?;
+        frame_from_proto(response.into_inner()).map_err(|_| "decode")
+    };
+    let HostFrame::Inspected { result: Ok(resumed), .. } = inspect().await.unwrap() else {
+        panic!("expected the original daemon over a new SSH session");
+    };
+    assert_eq!(resumed.bridge_instance_id, result.daemon.bridge_instance_id);
+    target_server._grpc_task.abort();
+    let _ = target_server._grpc_task.await;
+    let missing = tokio::time::timeout(std::time::Duration::from_secs(5), inspect()).await.unwrap();
+    assert!(matches!(missing, Err("connect" | "inspect")));
+    session.close().await;
 }
 
 #[test]

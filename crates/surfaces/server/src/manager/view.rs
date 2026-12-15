@@ -110,12 +110,38 @@ pub(super) fn session(
     {
         let _ = project_live_session(&mut value, &managed.session);
     }
+    if record.pending_resolution.is_some() {
+        project_deferred(&mut value);
+    }
     if record.project_id.is_none()
         && let Some(flavor) = manager.conversation_flavors.get(&record.owner, &record.id)
     {
         value["host_flavor"] = json!(flavor);
     }
     value
+}
+pub(super) fn project_deferred(value: &mut Value) {
+    value["agent_initialization_deferred"] = json!(true);
+    value["agent_init_pending"] = json!(true);
+    value["agent_init_retry_required"] = json!(false);
+}
+pub(super) async fn project_pending_resolution(
+    manager: &super::Manager,
+    record: &SessionRecord,
+    value: &mut Value,
+) -> Result<(), microcrab_protocol::application::WireError> {
+    if record.pending_resolution.is_none() {
+        return Ok(());
+    }
+    if super::assembly::resolution::interrupted(manager, record).await? {
+        value["agent_initialization_deferred"] = json!(false);
+        value["agent_init_pending"] = json!(false);
+        value["agent_init_retry_required"] = json!(true);
+        value["accepts_user_input"] = json!(false);
+    } else {
+        project_deferred(value);
+    }
+    Ok(())
 }
 pub(super) fn communication_identity(
     value: &mut Value,
@@ -139,6 +165,19 @@ pub(super) fn communication_session(
     value["accepts_user_input"] = json!(targeted.unwrap_or_else(|| session.accepts_user_input()));
     Ok(())
 }
+pub(super) fn project_initialization(projection: &mut Value, managed: &super::Managed) {
+    let deferred = super::agent_init::deferred(managed);
+    let pending = deferred
+        || managed.slot.upgrade().is_some_and(|slot| {
+            slot.initializing.load(std::sync::atomic::Ordering::Acquire)
+        })
+        || super::agent_init::pending(&managed.session);
+    projection["agent_initialization_deferred"] = json!(deferred);
+    projection["agent_init_pending"] = json!(pending);
+    projection["agent_init_retry_required"] =
+        json!(!pending && super::agent_init::failure(&managed.session).is_some());
+}
+
 pub(super) fn project_live_session(
     value: &mut Value,
     session: &microcrab_session::Session,
@@ -281,7 +320,7 @@ pub(super) fn messages(items: Vec<ContentItem>, epoch: u64, session_id: &str) ->
         let id = match &item {
             ContentItem::State(frame) => {
                 let mut value = Value::Object(std::mem::take(&mut projection));
-                microcrab_transport::apply_state_patch(&mut value, frame)
+                microcrab_generate_transport::apply_state_patch(&mut value, frame)
                     .expect("published Context State frames are validated");
                 let Value::Object(state) = value else {
                     unreachable!("State is an object")
@@ -555,12 +594,7 @@ pub(super) async fn snapshot(
     projection["auto_compaction_retry_available"] =
         json!(managed.session.auto_compaction_retry_available());
     projection["retry_operation_id"] = json!(retry_operation);
-    let init_deferred = super::agent_init::deferred(managed);
-    let init_pending = init_deferred || super::agent_init::pending(&managed.session);
-    projection["agent_initialization_deferred"] = json!(init_deferred);
-    projection["agent_init_pending"] = json!(init_pending);
-    projection["agent_init_retry_required"] =
-        json!(!init_pending && super::agent_init::failure(&managed.session).is_some());
+    project_initialization(&mut projection, managed);
     let mut state = managed.session.state_view()?;
     state["agent_initialization_pending"] = json!(active_state.agent_initialization_pending);
     state["agent_init"] = json!(active_state.agent_init);
@@ -739,7 +773,7 @@ mod tests {
         let projected = messages(
             vec![
                 user(None),
-                user(Some(microcrab_transport::UserSource::Framework)),
+                user(Some(microcrab_generate_transport::UserSource::Framework)),
             ],
             0,
             "session",
@@ -750,7 +784,7 @@ mod tests {
     }
     #[test]
     fn communication_sources_preserve_identity_without_state_conversation_blocks() {
-        use microcrab_transport::{CarrierEnvelopeVersion, StateFrame, UserSource};
+        use microcrab_generate_transport::{CarrierEnvelopeVersion, StateFrame, UserSource};
         let source = |source| ContentItem::User {
             source: Some(source),
             envelope: Some(CarrierEnvelopeVersion::V1),
@@ -791,7 +825,7 @@ mod tests {
     }
     #[test]
     fn messages_keep_recorded_positions_across_tool_rounds_and_epochs() {
-        use microcrab_transport::StateFrame;
+        use microcrab_generate_transport::StateFrame;
         let items = vec![
             ContentItem::User {
                 envelope: None,

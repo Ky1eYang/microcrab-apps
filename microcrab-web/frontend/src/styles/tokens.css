@@ -1,0 +1,259 @@
+/* microcrab design tokens (beautify 0.1.6 + 0.1.8 timeline).
+   The only file allowed to contain literal colours. Every other stylesheet and
+   component references these custom properties without fallbacks.
+   <html data-theme> always carries the resolved scheme (light | dark);
+   <html data-theme-pref> carries the stored preference (system | light | dark). */
+:root,
+[data-theme="dark"] {
+  /* neutral surfaces: drafting-ui matte charcoal depth ladder */
+  --bg: #09090b;
+  --bg-subtle: #0f0f12;
+  --surface: #121215;
+  --surface-hover: #1d1d23;
+  --bg-muted: #1b1b21;
+  --border: #25252c;
+  --border-strong: #3d3d48;
+  /* Boundary of controls whose outline identifies them (WCAG 1.4.11 >=3:1). */
+  --control-border: #6f7582;
+  /* text and ink */
+  --text: #f4f4f5;
+  --text-2: #a1a1aa;
+  --text-3: #8a8a96;
+  --ink: #ffffff;
+  --ink-contrast: #09090b;
+  /* Restrained source syntax only; never interface/status chrome. */
+  --syntax-key: #b4c7da;
+  --inspector-key: #b4c7da;
+  --inspector-string: #d6b797;
+  --inspector-literal: #a0cbbb;
+  --syntax-string: #bdcbb7;
+  --syntax-literal: #d4c0ae;
+  --syntax-muted: #aaaaaa;
+  --syntax-added: #bdcbb7;
+  --syntax-removed: #d5aaa7;
+  /* functional status: never decorative */
+  --success: #4ade80;
+  --danger: #f87171;
+  --on-danger: #09090b;
+  --warn: #fbbf24;
+  --info: #93c5fd;
+  /* accent & isolated plugin focus (plugins keep fixed light/dark focus) */
+  --accent: #60a5fa;
+  --plugin-focus: #60a5fa;
+  --swatch-cobalt: #60a5fa;
+  --swatch-terracotta: #f08066;
+  --swatch-pine: #34d399;
+  --swatch-monochrome: #e4e4e7;
+  /* timeline segments (beautify 0.1.8) */
+  --timeline-track: var(--bg-muted);
+  --timeline-seg: color-mix(in oklab, var(--text-2) 55%, transparent);
+  --timeline-seg-hover: color-mix(in oklab, var(--text-2) 75%, transparent);
+  --timeline-seg-current: var(--text);
+  --timeline-seg-error: var(--danger);
+  --timeline-seg-error-muted: color-mix(
+    in oklab,
+    var(--danger) 55%,
+    transparent
+  );
+  /* chart-only categorical palette (dashboard charts) */
+  --chart-1: #8fb5a6;
+  --chart-2: #8fa5c4;
+  --chart-3: #b3a3c9;
+  --chart-4: #c9b48f;
+  --chart-5: #c49a9a;
+  --chart-6: #9ab9c4;
+  /* elevation */
+  --shadow-color: #000000;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.58);
+  --overlay: rgba(0, 0, 0, 0.58);
+  /* thin translucent scrollbars */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(161, 161, 170, 0.35);
+  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.58);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg: #f6f4ee;
+  --bg-subtle: #efece3;
+  --surface: #fbfaf6;
+  --surface-hover: #eae5d9;
+  --bg-muted: #e7e3d8;
+  --border: #ddd7c8;
+  --border-strong: #b9b09e;
+  /* Boundary of controls whose outline identifies them (WCAG 1.4.11 >=3:1). */
+  --control-border: #7d838e;
+  --text: #1a1916;
+  --text-2: #524d45;
+  --text-3: #686258;
+  --ink: #1a1916;
+  --ink-contrast: #fbfaf6;
+  /* Document structure stays neutral; values carry restrained type cues.
+     Shared by pretty text and editing, never by controls or operation status. */
+  --syntax-key: #32383e;
+  --inspector-key: #28567e;
+  --inspector-string: #854c27;
+  --inspector-literal: #296354;
+  --syntax-string: #35624d;
+  --syntax-literal: #4b5f82;
+  --syntax-muted: #686868;
+  --syntax-added: #35624d;
+  --syntax-removed: #954a4a;
+  --success: #15803d;
+  --danger: #dc2626;
+  --on-danger: #fbfaf6;
+  --warn: #b45309;
+  --info: #1d4ed8;
+  /* accent & isolated plugin focus (plugins keep fixed light/dark focus) */
+  --accent: #2563eb;
+  --plugin-focus: #2563eb;
+  --swatch-cobalt: #2563eb;
+  --swatch-terracotta: #c84b31;
+  --swatch-pine: #1f6f54;
+  --swatch-monochrome: #1a1916;
+  --timeline-track: var(--bg-muted);
+  --timeline-seg: color-mix(in oklab, var(--text-2) 55%, transparent);
+  --timeline-seg-hover: color-mix(in oklab, var(--text-2) 75%, transparent);
+  --timeline-seg-current: var(--text);
+  --timeline-seg-error: var(--danger);
+  --timeline-seg-error-muted: color-mix(
+    in oklab,
+    var(--danger) 55%,
+    transparent
+  );
+  --chart-1: #4f7d6c;
+  --chart-2: #4f6a91;
+  --chart-3: #75629a;
+  --chart-4: #94783f;
+  --chart-5: #9a5c5c;
+  --chart-6: #4f8494;
+  --shadow-color: #000000;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-composer: 0 6px 24px rgba(15, 23, 42, 0.06);
+  --shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.1);
+  --shadow-modal: 0 24px 60px rgba(15, 23, 42, 0.16);
+  --overlay: rgba(15, 23, 42, 0.32);
+  /* thin translucent scrollbars */
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(82, 77, 69, 0.30);
+  --scrollbar-thumb-hover: rgba(82, 77, 69, 0.52);
+  color-scheme: light;
+}
+
+/* User-selected accent presets (Settings -> Appearance). */
+[data-theme="dark"][data-accent="cobalt"] {
+  --accent: #60a5fa;
+}
+[data-theme="dark"][data-accent="terracotta"] {
+  --accent: #f08066;
+}
+[data-theme="dark"][data-accent="pine"] {
+  --accent: #34d399;
+}
+[data-theme="dark"][data-accent="monochrome"] {
+  --accent: #e4e4e7;
+}
+[data-theme="light"][data-accent="cobalt"] {
+  --accent: #2563eb;
+}
+[data-theme="light"][data-accent="terracotta"] {
+  --accent: #c84b31;
+}
+[data-theme="light"][data-accent="pine"] {
+  --accent: #1f6f54;
+}
+[data-theme="light"][data-accent="monochrome"] {
+  --accent: #1a1916;
+}
+
+:root {
+  interpolate-size: allow-keywords;
+  /* type: system fonts only, no bundled webfonts */
+  --font-sans:
+    system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono:
+    ui-monospace, SFMono-Regular, "Cascadia Mono", "JetBrains Mono", Menlo,
+    Consolas, "Noto Sans Mono CJK SC", monospace;
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --lh-body: 22px;
+  --lh-code: 19px;
+  /* shape: sharp drafting-ui geometry */
+  --radius: 1px;
+  --r-sm: 1px;
+  --r-md: 1px;
+  --r-lg: 1px;
+  --r-frame: 0;
+  --stroke: 1px;
+  --stroke-accent: 2px;
+  --r-full: 999px;
+  --ease-draft: cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* spacing */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  /* layers */
+  --z-sticky: 10;
+  --z-rail: 20;
+  --z-header: 30;
+  --z-dropdown: 40;
+  --z-popover: 50;
+  --z-backdrop: 60;
+  --z-drawer: 65;
+  --z-modal: 70;
+  --z-toast: 80;
+  --z-fatal: 90;
+  /* motion */
+  --dur-fast: 120ms;
+  --dur: 160ms;
+  --dur-draw: 360ms;
+  --ease-draw: cubic-bezier(0.22, 1, 0.36, 1);
+  /* layout values that components overwrite inline at runtime */
+  --right-rail-width: 320px;
+  --left-rail-width: 260px;
+  --main-min-width: 640px;
+  --chat-content-width: 820px;
+  --pointer-y: 50%;
+  --turn-preview-center: 50%;
+}
+
+/* Dashboard aliases: the dashboard keeps its own token names (decision 6:
+   colour only), mapped onto the neutral palette. */
+:root,
+[data-theme] {
+  --primary: var(--ink);
+  --primary-contrast: var(--ink-contrast);
+  --focus: var(--accent);
+  --dash-bg: var(--bg);
+  --dash-sidebar: var(--bg-subtle);
+  --dash-card: var(--surface);
+  --dash-card-hover: var(--bg-muted);
+  --dash-line: var(--border);
+  --dash-soft: var(--bg-muted);
+  --dash-terminal: var(--bg-muted);
+  --dash-text: var(--text);
+  --dash-muted: var(--text-2);
+  --dash-faint: var(--text-3);
+  --dash-accent: var(--ink);
+}
+
+@media (forced-colors: active) {
+  :root,
+  [data-theme] {
+    --control-border: ButtonText;
+    --focus: Highlight;
+    --accent: Highlight;
+    --plugin-focus: Highlight;
+  }
+}

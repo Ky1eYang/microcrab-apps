@@ -223,13 +223,22 @@ async fn relay_digest_mismatch_and_canonical_duplicate_reject_before_pair() {
     );
     assert_eq!(pairs, 0);
     let (result, pairs) = relay_attempt(&manager, "b", upgraded, false, None).await;
-    let result = result.unwrap();
-    assert_eq!(result["status"], "existing_project");
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "existing_project");
+    let result = error.details.unwrap();
+    assert_eq!(result["phase"], "pre_auth");
     assert_eq!(result["existing_project_id"], "a");
     assert_eq!(result["pairing_token_consumed"], false);
     assert!(result["descriptor"].is_object());
     assert_eq!(pairs, 0);
     assert!(manager.pins.project("b").await.unwrap().is_none());
+    assert!(!manager.routes.lock().await.contains_key("a"));
+    let pinned = manager.pins.project("a").await.unwrap().unwrap();
+    assert_eq!(pinned.descriptor_digest, original.descriptor_digest);
+    let (result, pairs) = relay_attempt(&manager, "a", original, false, None).await;
+    assert_eq!(result.unwrap()["ready"], true);
+    assert_eq!(pairs, 1);
+    assert_eq!(manager.pins.project("a").await.unwrap().unwrap(), pinned);
     manager.close().await.unwrap();
 }
 #[tokio::test]
@@ -264,16 +273,14 @@ async fn concurrent_relay_candidates_pair_only_the_canonical_winner() {
         relay_attempt(&manager, "a", candidate.clone(), false, None),
         relay_attempt(&manager, "b", candidate, false, None),
     );
-    let left = left.unwrap();
-    let right = right.unwrap();
     assert_eq!(left_pairs + right_pairs, 1);
-    let (winner, duplicate) = if left["ready"] == true {
-        (&left, &right)
-    } else {
-        (&right, &left)
+    let (winner, duplicate) = match (left, right) {
+        (Ok(winner), Err(duplicate)) | (Err(duplicate), Ok(winner)) => (winner, duplicate),
+        other => panic!("expected exactly one admitted route: {other:?}"),
     };
     assert_eq!(winner["ready"], true);
-    assert_eq!(duplicate["status"], "existing_project");
+    assert_eq!(duplicate.code, "existing_project");
+    let duplicate = duplicate.details.unwrap();
     assert_eq!(duplicate["existing_project_id"], winner["project_id"]);
     assert_eq!(duplicate["pairing_token_consumed"], false);
     manager.close().await.unwrap();

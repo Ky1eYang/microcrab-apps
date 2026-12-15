@@ -160,7 +160,6 @@ fn live_controller(
 fn inherited_summary(snapshot: Option<&PolicySnapshot>) -> Value {
     match snapshot {
         Some(snap) => json!({
-            "initialization": snap.config.initialization,
             "defaults": snap.config.defaults,
             "agent": snap.config.agent,
             "mode": snap.config.mode,

@@ -27,6 +27,7 @@ pub fn router(auth: Auth) -> Router {
 #[serde(deny_unknown_fields)]
 struct LoginQuery {
     login_hint: Option<String>,
+    return_origin: Option<String>,
 }
 #[derive(Deserialize)]
 struct CallbackQuery {
@@ -63,6 +64,15 @@ async fn login(
     {
         return Err(AuthError::InvalidRequest);
     }
+    let return_origin = match query.return_origin {
+        Some(origin) => {
+            if !auth.is_origin_allowed(&origin) {
+                return Err(AuthError::Forbidden);
+            }
+            Some(origin)
+        }
+        None => None,
+    };
     let client = auth.oauth_client()?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let nonce = CsrfToken::new_random().secret().to_owned();
@@ -93,6 +103,7 @@ async fn login(
                 verifier: verifier.secret().to_owned(),
                 nonce,
                 binding: binding.clone(),
+                return_origin,
                 expires: current.checked_add(300).ok_or(AuthError::Unavailable)?,
             },
         );
@@ -179,7 +190,11 @@ async fn callback(
         } else {
             "authentication_failed"
         };
-        let mut response = Redirect::to(&format!("/login?auth_error={reason}")).into_response();
+        let target = match pending.return_origin.as_deref() {
+            Some(origin) => format!("{origin}/login?auth_error={reason}"),
+            None => format!("/login?auth_error={reason}"),
+        };
+        let mut response = Redirect::to(&target).into_response();
         add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
         secure_response(&mut response);
         return Ok(response);
@@ -191,7 +206,11 @@ async fn callback(
         .exchange(code, pending.verifier, &pending.nonce)
         .await?;
     let token = auth.issue_identity(identity)?;
-    let mut response = Redirect::to(&auth.inner.config.post_login_redirect).into_response();
+    let success_target = match pending.return_origin.as_deref() {
+        Some(origin) => format!("{origin}{}", auth.inner.config.post_login_redirect),
+        None => auth.inner.config.post_login_redirect.clone(),
+    };
+    let mut response = Redirect::to(&success_target).into_response();
     add_cookie(
         &mut response,
         &auth,
@@ -218,7 +237,29 @@ async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response
     };
     // RP-Initiated Logout: the browser must visit the IdP so its SSO session
     // cookie is cleared; otherwise the next login silently signs back in.
-    let mut response = match end_session_url(&auth, id_token.as_deref())? {
+    let dev_post_logout = {
+        #[cfg(feature = "dev")]
+        {
+            if auth.inner.provider.is_some() {
+                headers
+                    .get(header::ORIGIN)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|origin| auth.is_cross_origin_allowed(origin))
+                    .map(|origin| format!("{origin}/login"))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            None::<String>
+        }
+    };
+    let mut response = match end_session_url_with_target(
+        &auth,
+        id_token.as_deref(),
+        dev_post_logout.as_deref(),
+    )? {
         Some(redirect) => Json(json!({ "redirect": redirect })).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     };
@@ -242,12 +283,10 @@ async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<Respons
     secure_response(&mut response);
     Ok(response)
 }
-/// Build `end_session_endpoint?id_token_hint&post_logout_redirect_uri&client_id`.
-/// Without a hint (expired local session) AuthPortal still ends its own session
-/// and validates the return URI through `client_id`.
-pub(super) fn end_session_url(
+fn end_session_url_with_target(
     auth: &Auth,
     id_token: Option<&str>,
+    override_post_logout_redirect_uri: Option<&str>,
 ) -> Result<Option<String>, AuthError> {
     let Some(endpoint) = &auth.inner.endpoints.end_session else {
         return Ok(None);
@@ -259,7 +298,9 @@ pub(super) fn end_session_url(
         if let Some(token) = id_token {
             query.append_pair("id_token_hint", token);
         }
-        if let Some(target) = &config.post_logout_redirect_uri {
+        if let Some(target) =
+            override_post_logout_redirect_uri.or(config.post_logout_redirect_uri.as_deref())
+        {
             query.append_pair("post_logout_redirect_uri", target);
         }
         query.append_pair("client_id", &config.client_id);
@@ -274,13 +315,18 @@ fn add_cookie(
     path: &str,
     lifetime: u64,
 ) -> Result<(), AuthError> {
+    let cross_origin_session = name == SESSION_COOKIE
+        && auth.inner.config.cookie_secure
+        && auth.has_cross_origin_allowed_origin();
+    let same_site = if cross_origin_session { "None" } else { "Lax" };
     let secure = if auth.inner.config.cookie_secure {
         "; Secure"
     } else {
         ""
     };
-    let value =
-        format!("{name}={value}; Path={path}; Max-Age={lifetime}; HttpOnly; SameSite=Lax{secure}");
+    let value = format!(
+        "{name}={value}; Path={path}; Max-Age={lifetime}; HttpOnly; SameSite={same_site}{secure}"
+    );
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&value).map_err(|_| AuthError::Unavailable)?,

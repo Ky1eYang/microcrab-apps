@@ -170,34 +170,53 @@ async fn read_only_rejects_effects_before_receipts_but_keeps_lease_and_reads() {
     )
     .unwrap();
     let (_, lease) = pair(&bridge, token.unwrap()).await;
-    for method in [
-        HostRequest::Write(WriteRequest {
-            path: "blocked.txt".into(),
-            content: "no".into(),
-            precondition: WritePrecondition::Missing,
-        }),
-        HostRequest::ShellLaunch(ShellRequest {
-            command: "echo blocked".into(),
-            cwd: None,
-            output_bytes: 4096,
-        }),
-    ] {
-        let error = bridge
-            .execute(
-                Uuid::new_v4().to_string(),
-                lease.clone(),
-                5000,
-                method,
-                CancellationToken::new(),
-            )
-            .await
-            .0
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::Denied);
-        assert!(error.message.contains("bridge"));
-    }
+    let write_err = bridge
+        .execute(
+            Uuid::new_v4().to_string(),
+            lease.clone(),
+            5000,
+            HostRequest::Write(WriteRequest {
+                path: "blocked.txt".into(),
+                content: "no".into(),
+                precondition: WritePrecondition::Missing,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(write_err.code, ErrorCode::Denied);
+    assert!(write_err.message.contains("bridge"));
     assert!(!dir.path().join("blocked.txt").exists());
     assert_eq!(bridge.receipts.lock().await.len(), 0);
+
+    let launch_op = Uuid::new_v4().to_string();
+    let launch_err = bridge
+        .execute(
+            launch_op.clone(),
+            lease.clone(),
+            5000,
+            HostRequest::ShellLaunch(ShellRequest {
+                command: "echo blocked".into(),
+                cwd: None,
+                output_bytes: 4096,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(launch_err.code, ErrorCode::Denied);
+    assert!(launch_err.message.contains("bridge"));
+    {
+        let mut receipts = bridge.receipts.lock().await;
+        assert_eq!(receipts.len(), 1);
+        let receipt = receipts.get(&launch_op).unwrap().unwrap();
+        assert!(matches!(
+            receipt.state,
+            ReceiptState::Completed(Err(ref err)) if err.code == ErrorCode::Denied
+        ));
+    }
     assert!(bridge.check_lease(&lease).await.is_ok());
     assert!(
         bridge
@@ -681,6 +700,7 @@ async fn bridge_executes_full_fs_and_net_primitives_and_cleans_up_on_lease_repla
         ..
     } = bridge
         .authenticate(HostFrame::Resume {
+            expected_idle_instance: None,
             directory: None,
             expected_host_id: None,
             expected_workspace_id: None,
@@ -694,6 +714,17 @@ async fn bridge_executes_full_fs_and_net_primitives_and_cleans_up_on_lease_repla
     else {
         panic!("expected Resume Hello");
     };
+    let successor: FileHandle = serde_json::from_value(bridge.execute(
+        "successor-open".into(), lease2.clone(), 5000,
+        HostRequest::FsOpen {
+            path: "successor.bin".into(),
+            options: OpenOptions { write: true, create: true, ..Default::default() },
+        },
+        CancellationToken::new(),
+    ).await.0.unwrap()).unwrap();
+    bridge.handles.release_generation(&bridge.host, &lease1).await;
+    bridge.handles.check_file(successor, &crate::tests::scope(), &lease2).unwrap();
+    bridge.handles.release_generation(&bridge.host, &lease2).await;
     let closed_err = bridge
         .execute(
             "net-after-resume".into(),

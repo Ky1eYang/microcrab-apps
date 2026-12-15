@@ -219,7 +219,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     let canonical = parameters("a", Some(descriptor.workspace_root.clone()));
     assert!(
         manager
-            .matching_credential(&owner, &canonical, url)
+            .matching_credential(&owner.owner, &canonical, url)
             .await
             .unwrap()
             .is_none(),
@@ -227,7 +227,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     );
     assert!(
         manager
-            .matching_credential(&owner, &parameters("a", Some(".".into())), url)
+            .matching_credential(&owner.owner, &parameters("a", Some(".".into())), url)
             .await
             .unwrap()
             .is_some(),
@@ -244,21 +244,21 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     manager.pins.pin_project(pin.clone()).await.unwrap();
     assert!(
         manager
-            .matching_credential(&owner, &canonical, url)
+            .matching_credential(&owner.owner, &canonical, url)
             .await
             .unwrap()
             .is_some()
     );
     assert!(
         manager
-            .matching_credential(&Principal::for_test("intruder"), &canonical, url)
+            .matching_credential("intruder", &canonical, url)
             .await
             .unwrap()
             .is_none()
     );
     assert!(
         manager
-            .matching_credential(&owner, &canonical, "http://127.0.0.1:8790")
+            .matching_credential(&owner.owner, &canonical, "http://127.0.0.1:8790")
             .await
             .unwrap()
             .is_none()
@@ -270,7 +270,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     ] {
         assert!(
             manager
-                .matching_credential(&owner, &parameters("a", directory), url)
+                .matching_credential(&owner.owner, &parameters("a", directory), url)
                 .await
                 .unwrap()
                 .is_none(),
@@ -280,7 +280,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     let other_project = parameters("b", canonical.directory.clone());
     assert!(
         manager
-            .matching_credential(&owner, &other_project, url)
+            .matching_credential(&owner.owner, &other_project, url)
             .await
             .unwrap()
             .is_none(),
@@ -297,7 +297,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
         .unwrap();
     assert!(
         manager
-            .matching_credential(&owner, &other_project, url)
+            .matching_credential(&owner.owner, &other_project, url)
             .await
             .unwrap()
             .is_none(),
@@ -910,6 +910,8 @@ mod grpc_fixture {
 
     #[derive(Clone)]
     struct Mock {
+        idle_resume: bool,
+        inspections: Arc<AtomicUsize>,
         attempts: Arc<AtomicUsize>,
         detaches: Arc<AtomicUsize>,
         inspected_scope: Arc<std::sync::Mutex<Option<microcrab_host_protocol::BindingScope>>>,
@@ -933,6 +935,7 @@ mod grpc_fixture {
             else {
                 panic!("Inspect required")
             };
+            self.inspections.fetch_add(1, Ordering::SeqCst);
             let attempt = self.attempts.load(Ordering::SeqCst);
             match request.authentication {
                 InspectAuthentication::Pair { token } => {
@@ -941,7 +944,15 @@ mod grpc_fixture {
                         (0, "native-pair") | (3, "")
                     ));
                 }
-                InspectAuthentication::Resume { credential } => {
+                InspectAuthentication::Resume {
+                    credential,
+                    expected_idle_instance,
+                } => {
+                    assert_eq!(
+                        expected_idle_instance.as_deref(),
+                        self.idle_resume
+                            .then_some(native_descriptor().bridge_instance_id.as_str())
+                    );
                     assert!(matches!(attempt, 1 | 2));
                     assert_eq!(credential, "private-native-resume");
                 }
@@ -1024,7 +1035,8 @@ mod grpc_fixture {
             } else {
                 assert!(matches!(
                     handshake,
-                    HostFrame::Resume { credential, .. } if credential == "private-native-resume"
+                    HostFrame::Resume { credential, expected_idle_instance, .. }
+                        if credential == "private-native-resume" && expected_idle_instance == self.idle_resume.then(|| native_descriptor().bridge_instance_id)
                 ));
             }
             let (outbound, inbound_rx) = mpsc::channel(8);
@@ -1248,10 +1260,14 @@ mod grpc_fixture {
     pub(super) async fn start(
         attempts: Arc<AtomicUsize>,
         detaches: Arc<AtomicUsize>,
+        inspections: Arc<AtomicUsize>,
+        idle_resume: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mock = Mock {
+            idle_resume,
+            inspections,
             attempts,
             detaches,
             inspected_scope: Arc::default(),
@@ -1279,7 +1295,8 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
     let configuration = config(root.path());
     let attempts = Arc::new(AtomicUsize::new(0));
     let detaches = Arc::new(AtomicUsize::new(0));
-    let (url, server) = grpc_fixture::start(attempts.clone(), detaches.clone()).await;
+    let (url, server) =
+        grpc_fixture::start(attempts.clone(), detaches.clone(), Arc::default(), false).await;
     let owner = Principal::for_test("owner");
     let manager = Manager::new(configuration.clone()).await.unwrap();
     let (old_relay_release, old_relay_task) = attach_relay_fixture(&manager, "old-browser").await;
@@ -1542,11 +1559,9 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
     let root = tempfile::tempdir().unwrap();
     let mut configuration = config(root.path());
     configuration.storage = crate::config::Storage::File;
-    configuration.session_defaults.initialization = Some(microcrab_permission::Action::Allow);
     let catalog = r#"[{"name":"cold-open","modes":[{"name":"execute","role":"both"}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
     let source = host_shell_fixture::shell_component_source(false, catalog, 0);
-    let bytes =
-        typed_agent_fixture::component_with_init(&source, typed_agent_fixture::READY_INIT_BODY);
+    let bytes = typed_agent_fixture::component(&source, catalog);
     let component = microcrab_host_protocol::sha256(&bytes);
     let path = root.path().join("cold-open.wasm");
     std::fs::write(&path, bytes).unwrap();
@@ -1575,7 +1590,9 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
         tokio::spawn(async move { axum::serve(provider_listener, router).await.unwrap() })
     };
     let attempts = Arc::new(AtomicUsize::new(0));
-    let (url, bridge) = grpc_fixture::start(attempts.clone(), Arc::default()).await;
+    let inspections = Arc::new(AtomicUsize::new(0));
+    let (url, bridge) =
+        grpc_fixture::start(attempts.clone(), Arc::default(), inspections.clone(), true).await;
     let owner = Principal::for_test("owner");
     let descriptor = native_descriptor();
     let connect = |token, directory: &str| super::super::direct::Connect {
@@ -1673,13 +1690,24 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
     let directory = configuration.data_dir.join("sessions").join(id);
     let saved = FileJournal::inspect_head(directory).await.unwrap().unwrap();
     configuration.agent.as_mut().unwrap().restore_only = true;
-    let manager = Manager::new(configuration).await.unwrap();
-    let resumed = manager
-        .connect_direct_host(&owner, connect(None, &project.workspace_root))
+    let manager = Manager::new(configuration.clone()).await.unwrap();
+    let inspection = manager
+        .command(
+            &owner,
+            &command(commands::STATE_INSPECTION, Some(id), json!({})),
+        )
         .await
         .unwrap();
-    assert_eq!(resumed["ready"], true);
-    assert_eq!(resumed["transport"], "grpc");
+    assert_eq!(
+        inspection["witness"]["checkpoint_id"],
+        saved.cursor.checkpoint_id
+    );
+    assert_eq!(inspections.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(super::super::settings::active(&manager, id).await.is_none());
+    let record = manager.record("owner", id).await.unwrap();
+    let restored = Box::pin(manager.activate_delivery(record)).await.unwrap();
+    assert!(restored.session.agent_initialization_complete());
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(
         manager.binding_scope(&owner.owner, "a").await.unwrap(),
@@ -1693,7 +1721,6 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
         .await
         .unwrap();
     assert_eq!(catalog["items"], json!([]));
-    assert!(super::super::settings::active(&manager, id).await.is_none());
     assert_eq!(provider_requests.load(Ordering::SeqCst), 0);
 
     let opened = manager
@@ -1724,6 +1751,29 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
         Some(&project)
     );
     assert_eq!(provider_requests.load(Ordering::SeqCst), 0);
+    manager
+        .disconnect_direct_host(
+            &owner,
+            super::super::direct::Disconnect {
+                project_id: "a".into(),
+                revoke: false,
+                relay_release: None,
+            },
+        )
+        .await
+        .unwrap();
+    manager.close().await.unwrap();
+    drop((restored, manager));
+    let manager = Manager::new(configuration).await.unwrap();
+    let record = manager.record("owner", id).await.unwrap();
+    let refused = Box::pin(manager.activate_delivery(record))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, "host_detached");
+    assert_eq!(inspections.load(Ordering::SeqCst), 2);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(super::super::settings::active(&manager, id).await.is_none());
     manager.close().await.unwrap();
     provider.abort();
     bridge.abort();

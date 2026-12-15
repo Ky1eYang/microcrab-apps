@@ -252,6 +252,8 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }];
     struct DelegateModel(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
@@ -262,7 +264,7 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
             _: &dyn microcrab_session::Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             Ok(microcrab_protocol::Response {
                 content: "host fixture".into(),
                 tool_calls: if self.0.swap(false, Ordering::AcqRel) {
@@ -295,6 +297,7 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
         aggregate: UsageLedger::open(None).unwrap(),
         client: Arc::new(DelegateModel(std::sync::atomic::AtomicBool::new(false))),
         host: first.host.clone(),
+        agent_binding: None,
         wasm: vec![],
         external: vec![],
         catalog: child_catalog.clone(),
@@ -708,6 +711,15 @@ async fn restore_refuses_pinned_component_and_project_root_mismatch() {
     };
     // Restoring a remote Session starts from its existing durable identity. A
     // legacy unbound Session must never acquire a new identity during attach.
+    let mut conversation = record.clone();
+    conversation.project_id = None;
+    for (candidate, cause) in [(&record, "no execution identity"), (&conversation, "execution pin missing")] {
+        let missing = super::safe(remote.session_host(candidate).await.err().unwrap());
+        assert!(missing.message.contains(cause));
+        assert!(!missing.message.contains("Fork"));
+    }
+    assert!(remote.pins.session(&record.id).await.unwrap().is_none());
+    assert!(remote.pins.conversation_session(&record.id).await.unwrap().is_none());
     remote.pins.pin_project(project.clone()).await.unwrap();
     remote
         .pins
@@ -746,7 +758,10 @@ async fn restore_refuses_pinned_component_and_project_root_mismatch() {
         Some(digest)
     );
     record.project_root = "/another-root".into();
-    assert!(remote.session_host(&record).await.is_err());
+    let mismatch = remote.session_host(&record).await.err().unwrap();
+    let message = super::safe(mismatch).message;
+    assert!(message.contains("Connect the original Host and workspace"));
+    assert!(!message.contains("Fork"));
     remote.detach_socket("socket", None).await;
     responder.abort();
     let _ = responder.await;

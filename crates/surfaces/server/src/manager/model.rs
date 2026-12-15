@@ -12,7 +12,7 @@ use microcrab_creator::{RetryPolicy, RetryingClient};
 use microcrab_protocol::{Response, application::WireError};
 use microcrab_session::{Client, Error};
 use microcrab_storage::{ModelSelection, SessionRecord};
-use microcrab_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
+use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -157,6 +157,9 @@ impl Routing {
     ) -> Self {
         self.dashboard = Some(dashboard);
         self
+    }
+    pub(in crate::manager) fn dashboard_sink(&self) -> Option<super::dashboard::SessionSink> {
+        self.dashboard.clone()
     }
     pub(in crate::manager) fn for_child(&self, session_id: &str) -> Self {
         let mut routing = self.frozen();
@@ -339,7 +342,7 @@ impl Client for RoutedClient {
     async fn observe_input_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         submissions: &[(usize, String)],
     ) {
         let anchors = if self.main {
@@ -358,7 +361,7 @@ impl Client for RoutedClient {
     async fn observe_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         producer: Option<&str>,
     ) {
         let anchors = if self.main {
@@ -377,7 +380,7 @@ impl Client for RoutedClient {
     async fn observe_response_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         attempt: Option<&ModelAttempt>,
     ) {
@@ -407,7 +410,7 @@ impl Client for RoutedClient {
     async fn observe_tool_result_admitted(
         &self,
         epoch: u64,
-        items: &[microcrab_transport::ContentItem],
+        items: &[microcrab_generate_transport::ContentItem],
         assistant_index: usize,
         call_index: usize,
         execution_id: u64,
@@ -442,7 +445,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.stream_admitted_outcome(content, auditor, variables, cancellation, events)
             .await
             .map(|outcome| outcome.response)
@@ -454,7 +457,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<ResponseOutcome, microcrab_transport::Error> {
+    ) -> Result<ResponseOutcome, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(true);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -479,7 +482,7 @@ impl Client for RoutedClient {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(false);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -505,7 +508,7 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let (client, target) = self.snapshot(false);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -524,6 +527,46 @@ impl Client for RoutedClient {
             .stream(content, auditor, variables, cancellation, events)
             .await
     }
+}
+
+pub(super) fn parse_model_id(raw: &str) -> Result<ModelSelection, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(Error::tool(
+            "invalid model_id; expected 'provider/model[@variant]' or 'user:provider/model[@variant]'",
+        ));
+    }
+    let Some((provider_id, rest)) = trimmed.split_once('/') else {
+        return Err(Error::tool(
+            "invalid model_id; expected 'provider/model[@variant]' or 'user:provider/model[@variant]'",
+        ));
+    };
+    if provider_id.is_empty() || provider_id == "user:" || rest.is_empty() {
+        return Err(Error::tool(
+            "invalid model_id; expected 'provider/model[@variant]' or 'user:provider/model[@variant]'",
+        ));
+    }
+    let (model, variant) = match rest.rsplit_once('@') {
+        Some((m, v)) => {
+            if m.is_empty() || v.is_empty() {
+                return Err(Error::tool(
+                    "invalid model_id; model and @variant must be non-empty",
+                ));
+            }
+            (m, Some(v.to_owned()))
+        }
+        None => (rest, None),
+    };
+    Ok(normalize(ModelSelection {
+        provider_id: provider_id.to_owned(),
+        model: model.to_owned(),
+        variant,
+    }))
 }
 
 pub(super) fn normalize(mut selection: ModelSelection) -> ModelSelection {
@@ -568,7 +611,7 @@ fn retry_policy() -> RetryPolicy {
 struct PreparedModelRoute {
     witness: String,
     legacy_witness: Option<String>,
-    protocol: microcrab_transport::Protocol,
+    protocol: microcrab_generate_transport::Protocol,
     endpoint: url::Url,
     client: RetryingClient,
     context_window_tokens: Option<u64>,
@@ -873,4 +916,46 @@ pub(super) fn project_route(
         };
     value["pending_model_change"] =
         serde_json::json!(record.model_selection.as_ref() != Some(&applied));
+}
+
+#[cfg(test)]
+mod parse_model_id_tests {
+    use super::*;
+
+    #[test]
+    fn parses_provider_model_and_optional_variant() {
+        let s1 = parse_model_id("openai/gpt-4o").unwrap();
+        assert_eq!(s1.provider_id, "openai");
+        assert_eq!(s1.model, "gpt-4o");
+        assert_eq!(s1.variant, None);
+
+        let s2 = parse_model_id("openai/gpt-4o@high").unwrap();
+        assert_eq!(s2.provider_id, "openai");
+        assert_eq!(s2.model, "gpt-4o");
+        assert_eq!(s2.variant.as_deref(), Some("high"));
+
+        let s3 = parse_model_id("user:my-prov/anthropic/claude-3.5-sonnet@low").unwrap();
+        assert_eq!(s3.provider_id, "user:my-prov");
+        assert_eq!(s3.model, "anthropic/claude-3.5-sonnet");
+        assert_eq!(s3.variant.as_deref(), Some("low"));
+
+        let s4 = parse_model_id("openai/gpt-4o@default").unwrap();
+        assert_eq!(s4.variant, None);
+    }
+
+    #[test]
+    fn rejects_malformed_model_ids() {
+        for bad in [
+            "",
+            "gpt-4o",
+            "/gpt-4o",
+            "user:/gpt-4o",
+            "openai/",
+            "openai/gpt-4o@",
+            "openai/@high",
+            "openai/gpt 4o",
+        ] {
+            assert!(parse_model_id(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
 }

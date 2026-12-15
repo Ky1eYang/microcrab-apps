@@ -29,6 +29,21 @@ async fn attach(
     descriptor: HostDescriptor,
     fail_first: bool,
 ) -> (Value, u64, tokio::task::JoinHandle<()>) {
+    let (result, generation, responder) =
+        try_attach(manager, owner, project, descriptor, fail_first).await;
+    (result.unwrap(), generation, responder)
+}
+async fn try_attach(
+    manager: &Arc<Manager>,
+    owner: &Principal,
+    project: &str,
+    descriptor: HostDescriptor,
+    fail_first: bool,
+) -> (
+    Result<Value, microcrab_protocol::application::WireError>,
+    u64,
+    tokio::task::JoinHandle<()>,
+) {
     let generation = manager.next_connection_generation();
     let socket = format!("socket-{generation}");
     let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
@@ -95,7 +110,6 @@ async fn attach(
         ),
     )
     .await
-    .unwrap()
     .unwrap();
     (result, generation, responder)
 }
@@ -441,20 +455,20 @@ async fn concurrent_same_owner_canonical_identity_deduplicates_before_route_publ
     provisional(&manager, &owner, "first").await;
     provisional(&manager, &owner, "second").await;
     let (left, right) = tokio::join!(
-        attach(&manager, &owner, "first", descriptor("host"), false),
-        attach(&manager, &owner, "second", descriptor("host"), false)
+        try_attach(&manager, &owner, "first", descriptor("host"), false),
+        try_attach(&manager, &owner, "second", descriptor("host"), false)
     );
-    let (winner, loser) = if left.0["connected"] == true {
-        (&left, &right)
-    } else {
-        (&right, &left)
+    let (winner, loser) = match (left.0, right.0) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        other => panic!("expected exactly one admitted route: {other:?}"),
     };
-    assert_eq!(winner.0["ready"], true);
-    assert_eq!(loser.0["status"], "existing_project");
-    assert_eq!(loser.0["existing_project_id"], winner.0["project_id"]);
-    assert_eq!(loser.0["connected"], false);
-    let winner_id = winner.0["project_id"].as_str().unwrap();
-    let loser_id = loser.0["project_id"].as_str().unwrap();
+    assert_eq!(winner["ready"], true);
+    assert_eq!(loser.code, "existing_project");
+    let details = loser.details.unwrap();
+    assert_eq!(details["existing_project_id"], winner["project_id"]);
+    assert_eq!(details["phase"], "post_auth");
+    let winner_id = winner["project_id"].as_str().unwrap();
+    let loser_id = details["project_id"].as_str().unwrap();
     assert!(!manager.projects.find(winner_id).await.unwrap().provisional);
     assert!(manager.projects.find(loser_id).await.unwrap().provisional);
     assert!(manager.pins.project(loser_id).await.unwrap().is_none());
@@ -501,6 +515,30 @@ async fn deleted_project_pin_does_not_block_a_new_project_for_the_same_workspace
 }
 
 #[tokio::test]
+async fn project_deletion_keeps_a_retry_path_when_credential_cleanup_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let path = config.data_dir.join("host-connections.json");
+    let manager = Manager::new(config).await.unwrap();
+    let owner = Principal::for_test("owner");
+    provisional(&manager, &owner, "first").await;
+    let delete = command("project.delete", json!({"project_id":"first"}));
+    std::fs::write(&path, b"{").unwrap();
+    let err = commands::execute(&manager, &owner, &delete)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "host_credentials_unavailable");
+    manager.editable_project("owner", "first").await.unwrap();
+    let entry = json!({"owner":"owner", "url":"grpc://localhost", "credential":"fixture"});
+    std::fs::write(&path, json!({"first":entry,"other":entry}).to_string()).unwrap();
+    commands::execute(&manager, &owner, &delete).await.unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(saved.get("first").is_none());
+    assert_eq!(saved["other"]["credential"], "fixture");
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn same_host_distinct_directories_and_other_owner_are_not_duplicates() {
     let root = tempfile::tempdir().unwrap();
     let manager = Manager::new(config(root.path())).await.unwrap();
@@ -528,6 +566,25 @@ async fn same_host_distinct_directories_and_other_owner_are_not_duplicates() {
     .await;
     assert_eq!(foreign["ready"], true);
     assert!(manager.host_state(&second_owner, "first").await.is_err());
+    commands::execute(
+        &manager,
+        &owner,
+        &command("project.delete", json!({"project_id":"first"})),
+    )
+    .await
+    .unwrap();
+    assert!(!manager.routes.lock().await.contains_key("first"));
+    for (principal, id, original) in [
+        (&owner, "second", second),
+        (&second_owner, "foreign-user", foreign),
+    ] {
+        let state = manager.host_state(principal, id).await.unwrap();
+        assert_eq!(state["ready"], true);
+        assert_eq!(
+            state["connection_generation"],
+            original["connection_generation"]
+        );
+    }
     manager.close().await.unwrap();
     first_responder.abort();
     second_responder.abort();
@@ -541,7 +598,10 @@ async fn same_host_distinct_directories_and_other_owner_are_not_duplicates() {
 async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit_compatibility() {
     let root = tempfile::tempdir().unwrap();
     let configuration = config(root.path());
-    crate::project::seed_test_projects(&configuration.data_dir, serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]));
+    crate::project::seed_test_projects(
+        &configuration.data_dir,
+        serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]),
+    );
     let embedding = Manager::with_host(configuration.clone(), Arc::new(TestHost))
         .await
         .unwrap();
@@ -569,7 +629,11 @@ async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit
         .await
         .unwrap_err();
     assert_eq!(error.code, "binding_mismatch");
-    assert!(error.message.contains("cannot adopt a new execution identity"));
+    assert!(
+        error
+            .message
+            .contains("cannot adopt a new execution identity")
+    );
     assert!(manager.pins.project("a").await.unwrap().is_none());
     assert!(manager.pins.session(&record.id).await.unwrap().is_none());
     assert!(!manager.routes.lock().await.contains_key("a"));
@@ -581,7 +645,10 @@ async fn unbound_legacy_sessions_cannot_adopt_remote_identity_even_with_explicit
 async fn provisional_cleanup_preserves_grants_and_refuses_pins_routes_sessions_or_old_metadata() {
     let root = tempfile::tempdir().unwrap();
     let configuration = config(root.path());
-    crate::project::seed_test_projects(&configuration.data_dir, serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]));
+    crate::project::seed_test_projects(
+        &configuration.data_dir,
+        serde_json::json!([{"id":"a","name":"Project A","root":root.path().join("project-a"),"owners":["owner"]}]),
+    );
     let manager = Manager::new(configuration).await.unwrap();
     let owner = Principal::for_test("owner");
     provisional(&manager, &owner, "discard").await;

@@ -10,7 +10,7 @@ impl microcrab_session::Client for CitationModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             content: "[report](report.txt) ![picture](picture.svg) [big](big.bin)".into(),
             tool_calls: vec![],

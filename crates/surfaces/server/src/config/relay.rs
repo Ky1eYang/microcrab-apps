@@ -1,7 +1,7 @@
 //! Stateless model relay policy. Allows owner-scoped `user:*` providers and
 //! Server shared providers while enforcing destination and concurrency bounds.
 use super::{Config, ConfigError};
-use microcrab_transport::{Protocol, TransportConfig};
+use microcrab_generate_transport::{Protocol, TransportConfig};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::IpAddr;

@@ -358,7 +358,7 @@ fn normalize_api_base(raw: Option<&str>) -> Result<Option<String>, WireError> {
 }
 
 fn http_client() -> Result<reqwest::Client, ReferenceError> {
-    microcrab_transport::http::client_builder()
+    microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
         .user_agent("microcrab-server")

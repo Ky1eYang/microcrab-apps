@@ -13,14 +13,14 @@ mod validation_tests;
 
 pub(super) use lifecycle::{archive_managed, close_session, create, settle_for_delete};
 pub(crate) use params::{
-    Compact, Files, Messages, Mode, ModelSetting, Operation, Rename, Revision,
+    Compact, DeleteSession, Files, Messages, Mode, ModelSetting, Operation, Rename, Revision,
 };
 #[cfg(test)]
 use params::Create;
 pub(super) use params::{
     Direction, Empty, EmptySettings, ResumePending, Retry, Submit, browser_input_resolver,
-    copy_retry_link, hash, idle, invalid, list_item, operation_id, parse, reconcile, replay,
-    serialization, validate_input, validate_text,
+    hash, idle, invalid, list_item, operation_id, parse, reconcile, replay,
+    project_restart_interruption, serialization, validate_input, validate_text,
 };
 pub(crate) use permissions::{PermissionProjection, PermissionQuery};
 #[cfg(test)]
@@ -33,11 +33,10 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
     manager: &Manager,
     owner: &str,
     session_id: &str,
+    operation_id: &str,
     source_identity: String,
     text: String,
 ) -> Result<Value, WireError> {
-    let record = manager.record(owner, session_id).await?;
-    let managed = manager.active(record, true).await?;
     let command = Command {
         v: microcrab_protocol::application::VERSION,
         kind: microcrab_protocol::application::CommandKind::Command,
@@ -45,12 +44,20 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
         method: TURN_QUEUE.into(),
         session_id: Some(session_id.to_owned()),
         params: json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "operation_id": operation_id,
             "input": microcrab_protocol::SessionInput::text(text),
             "activate_if_idle": true,
         }),
     };
-    inbox::insert_sourced(
+    if let Some(operation) = manager.directory.get_operation(owner, operation_id).await.map_err(safe)? {
+        return replay(reconcile(manager, operation).await?, &command, &hash(&command)?);
+    }
+    let record = manager.record(owner, session_id).await?;
+    let managed = manager.activate_delivery(record).await?;
+    let _lifecycle = manager.journal_open_gate(session_id).lock_owned().await;
+    let current = manager.visible_record(owner, session_id).await?;
+    manager.validate_delivery(&current, &managed).await?;
+    let result = inbox::insert_sourced(
         manager,
         managed,
         &command,
@@ -58,7 +65,16 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
             identity: source_identity,
         },
     )
-    .await
+    .await;
+    // A failed terminal write may still have reached storage. Observe once;
+    // never enter admission again on an unknown mutation outcome.
+    if matches!(&result, Err(error) if error.code == "outcome_unknown")
+        && let Ok(Some(receipt)) = manager.directory.get_operation(owner, operation_id).await
+        && matches!(receipt.status.as_str(), "completed" | "failed")
+    {
+        return replay(receipt, &command, &hash(&command)?);
+    }
+    result
 }
 
 use super::{Managed, Manager, now, safe, unavailable, view};
@@ -433,8 +449,18 @@ pub(super) async fn execute_with_sender(
     if command.method == SESSION_DELETE {
         // Deletion answers retries from its tombstone, so it runs before the
         // live-record lookup that would report an already deleted session.
-        let expected_revision = parse::<Revision>(command)?.expected_revision;
-        return super::deletion::delete_session(manager, owner, id, Some(expected_revision)).await;
+        let params = parse::<DeleteSession>(command)?;
+        if !params.force && params.expected_revision.is_none() {
+            return Err(invalid("expected_revision is required unless force is true"));
+        }
+        return super::deletion::delete_session_with_policy(
+            manager,
+            owner,
+            id,
+            params.expected_revision,
+            params.force,
+        )
+        .await;
     }
     if command.method == EXECUTIONS_LIST {
         let params = parse(command)?;
@@ -442,6 +468,10 @@ pub(super) async fn execute_with_sender(
     }
     if command.method == PERMISSION_GET && parse::<PermissionQuery>(command)?.view == Some(PermissionProjection::Current) {
         return permissions::current_permissions(manager, owner, id).await;
+    }
+    if matches!(command.method.as_str(), STATE_GET | STATE_METADATA | STATE_INSPECTION) {
+        let _: Empty = parse(command)?;
+        return manager.inspect_state(owner, id, &command.method).await;
     }
     let record = manager.record(owner, id).await?;
     match command.method.as_str() {
@@ -669,9 +699,6 @@ pub(super) async fn execute_with_sender(
     }
     if command.method == SESSION_OPEN {
         let _: Empty = parse(command)?;
-        if let Some(managed) = super::agent_init::open_deferred(manager, &record).await? {
-            return manager.refresh(&managed).await.map_err(safe);
-        }
     }
     if command.method == SESSION_RETRY_AUTO_COMPACTION {
         return Box::pin(super::auto_compaction::retry(manager, owner, record, command)).await;
@@ -701,12 +728,14 @@ pub(super) async fn execute_with_sender(
             manager.warm_dormant(record.clone());
             return Ok(closed);
         } else {
-            return Ok(view::session(
+            let mut closed = view::session(
                 manager,
                 &record,
                 &manager.config.provider.model,
                 "closed",
-            ));
+            );
+            view::project_pending_resolution(manager, &record, &mut closed).await?;
+            return Ok(closed);
         }
     }
     if command.method == SESSION_INTERRUPT && manager.record_allowed(&record) {
@@ -737,13 +766,36 @@ pub(super) async fn execute_with_sender(
     {
         return Ok(renamed);
     }
-    let managed = if matches!(
+    if record.pending_resolution.is_some() && matches!(command.method.as_str(), PERMISSION_GET | PERMISSION_SET) {
+        return Box::pin(permissions::pending(manager, owner, id, command)).await;
+    }
+    let managed = if command.method == SESSION_OPEN {
+        let activation = if record.pending_resolution.is_some() {
+            super::agent_init::Activation::Ordinary
+        } else {
+            super::agent_init::Activation::Open
+        };
+        let opened = match Box::pin(manager.activate_with_agent(record.clone(), true, None, false, None, activation)).await {
+            Err(error) if error.code == "agent_init_deferred" => {
+                match Box::pin(super::agent_init::open_deferred(manager, &record)).await {
+                    Ok(Some(managed)) => return manager.refresh(&managed).await.map_err(safe),
+                    Ok(None) => Err(error),
+                    Err(cause) => Err(cause),
+                }
+            }
+            result => result,
+        };
+        match opened {
+            Ok(managed) => managed,
+            Err(mut error) => {
+                super::agent_init::mark_interrupted(manager, owner, id, &mut error).await;
+                return Err(error);
+            }
+        }
+    } else if matches!(
         command.method.as_str(),
         PERMISSION_GET
             | PERMISSION_SET
-            | STATE_GET
-            | STATE_METADATA
-            | STATE_INSPECTION
             | "session.interrupt"
     ) {
         Box::pin(manager.activate(record, true, None, true)).await?
@@ -757,23 +809,6 @@ pub(super) async fn execute_with_sender(
             .interrupt_with_reason(microcrab_session::InterruptReason::UserRequested);
         managed.hub.interrupt_operation();
         return Ok(json!({"requested":true}));
-    }
-    if command.method == STATE_INSPECTION {
-        let _: Empty = parse(command)?;
-        let inspection = managed.session.state_handle().inspection().map_err(safe)?;
-        return serde_json::to_value(inspection).map_err(|_| serialization());
-    }
-    if command.method == STATE_METADATA {
-        let _: Empty = parse(command)?;
-        return managed
-            .session
-            .state_handle()
-            .variable_metadata()
-            .map_err(safe);
-    }
-    if command.method == STATE_GET {
-        let _: Empty = parse(command)?;
-        return managed.session.state_handle().view_all().map_err(safe);
     }
     let _gate = managed.commands.lock().await;
     if command.method != PERMISSION_GET && super::agent_init::running(manager, id) {

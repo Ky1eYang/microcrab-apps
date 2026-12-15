@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node", "vite/client"],
+    "paths": {
+      "/src/*": ["./src/*"],
+      "/tests/*": ["./tests/*"],
+      "/@react-refresh": ["./tests/shims/react-refresh.d.ts"],
+      "/node_modules/.vite/deps/react.js": ["./tests/shims/react.d.ts"],
+      "/node_modules/.vite/deps/react-dom_client.js": ["./tests/shims/react-dom-client.d.ts"],
+      "/node_modules/.vite/deps/react-dom.js": ["./tests/shims/react-dom.d.ts"],
+      "/node_modules/.vite/deps/echarts_core.js": ["./tests/shims/echarts-core.d.ts"]
+    }
+  },
+  "include": ["tests", "fixture"]
+}

@@ -7,7 +7,7 @@ fn config() -> Config {
     serde_json::from_value(json!({"storage":"file","data_dir":".data","provider":{"endpoint":"http://127.0.0.1:1/chat/completions","model":"test"},"available_models":[{"id":"test","name":"Test","provider_id":"configured","context_window_tokens":1000}],"auth":{"issuer":"http://127.0.0.1","authorization_endpoint":"http://127.0.0.1/authorize","token_endpoint":"http://127.0.0.1/token","jwks_uri":"http://127.0.0.1/jwks","client_id":"test","redirect_uri":"http://127.0.0.1/callback","allowed_origins":["http://127.0.0.1"],"jwt_secret":"test-key-at-least-thirty-two-characters"}})).unwrap()
 }
 fn record(config: &Config) -> SessionRecord {
-    serde_json::from_value(json!({"version":1,"id":"s","owner":"owner","title":"Test","project_id":"project","project_root":".","agent":null,"mode":null,"model_selection":model::default_selection(config),"permissions":[],"initialization":"ask","review":false,"revision":1,"archived":false,"created_at_ms":10,"updated_at_ms":10})).unwrap()
+    serde_json::from_value(json!({"version":1,"id":"s","owner":"owner","title":"Test","project_id":"project","project_root":".","agent":null,"mode":null,"model_selection":model::default_selection(config),"permissions":[],"review":false,"revision":1,"archived":false,"created_at_ms":10,"updated_at_ms":10})).unwrap()
 }
 fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAttempt {
     let directory = tempfile::tempdir().unwrap();

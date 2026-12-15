@@ -679,3 +679,262 @@ async fn auth_loss_after_admission_marks_only_mutations_as_unknown() {
     assert_eq!(body(admission).await["error"]["code"], "unauthenticated");
     fixture.state.manager.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bundled_or_inbox() {
+    let root = tempfile::tempdir().unwrap();
+    let mut value: Value =
+        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    value["agent"] = Value::Null;
+    value["auto_rename"] = json!(false);
+    value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
+    value["auth"]["dev_oidc"] = json!(false);
+    value["auth"]["discovery"] = json!(false);
+    value["auth"]["issuer"] = json!("http://127.0.0.1:19091");
+    value["auth"]["authorization_endpoint"] = json!("http://127.0.0.1:19091/authorize");
+    value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
+    value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
+    value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
+    value["auth"]["allowed_origins"] = json!(["http://127.0.0.1:4096", "http://127.0.0.1:5173"]);
+    let mut config: crate::config::Config = serde_json::from_value(value).unwrap();
+    config.resolve(root.path()).unwrap();
+    let (router, state) = crate::application(config).await.unwrap();
+    let token = state.auth.login_for_test("owner");
+
+    // Preflight from allowed standalone SPA origin reflects exact origin + credentials.
+    let preflight = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "content-type, x-client-tab-id, x-request-id",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers()["access-control-allow-origin"],
+        "http://127.0.0.1:5173"
+    );
+    assert_eq!(
+        preflight.headers()["access-control-allow-credentials"],
+        "true"
+    );
+
+    // Preflight with disallowed origin or header is rejected without CORS allow headers.
+    let bad_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions")
+                .header("origin", "http://127.0.0.1:9999")
+                .header("access-control-request-method", "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !bad_origin
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+
+    let bad_header = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "x-unrecognized")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_header.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !bad_header
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+
+    // Authenticated GET from localhost backend with standalone Origin does not 307 redirect and returns CORS headers.
+    let session_get = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header("host", "localhost:4096")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("cookie", format!("microcrab_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_get.status(), StatusCode::OK);
+    assert_eq!(
+        session_get.headers()["access-control-allow-origin"],
+        "http://127.0.0.1:5173"
+    );
+    assert_eq!(
+        session_get.headers()["access-control-allow-credentials"],
+        "true"
+    );
+    assert_eq!(
+        session_get.headers()["access-control-expose-headers"],
+        "x-request-id, x-microcrab-export-truncated"
+    );
+
+    // Bundled server_origin OPTIONS remains 405 without CORS credentials, and inbox bearer CORS stays untouched.
+    let same_origin_preflight = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/projects/workspace/external-speakers")
+                .header("origin", "http://127.0.0.1:4096")
+                .header("access-control-request-method", "PUT")
+                .header("access-control-request-headers", "content-type")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_preflight.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        !same_origin_preflight
+            .headers()
+            .contains_key("access-control-allow-credentials")
+    );
+
+    // Non-OPTIONS GET with an unauthorized Origin must not reflect Access-Control-Allow-Origin.
+    let unauthorized_get = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header("origin", "http://127.0.0.1:9999")
+                .header("cookie", format!("microcrab_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !unauthorized_get
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+
+    let inbox_preflight = router
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions/absent/inbox")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "Authorization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inbox_preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        inbox_preflight.headers()["access-control-allow-origin"],
+        "http://127.0.0.1:5173"
+    );
+    assert!(
+        !inbox_preflight
+            .headers()
+            .contains_key("access-control-allow-credentials")
+    );
+
+    state.manager.close().await.unwrap();
+
+    // Bundled-only configuration keeps owner-API CORS completely inactive.
+    let bundled_root = tempfile::tempdir().unwrap();
+    let mut bundled_value: Value =
+        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    bundled_value["agent"] = Value::Null;
+    bundled_value["auto_rename"] = json!(false);
+    bundled_value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
+    bundled_value["auth"]["dev_oidc"] = json!(false);
+    bundled_value["auth"]["discovery"] = json!(false);
+    bundled_value["auth"]["issuer"] = json!("http://127.0.0.1:19091");
+    bundled_value["auth"]["authorization_endpoint"] = json!("http://127.0.0.1:19091/authorize");
+    bundled_value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
+    bundled_value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
+    bundled_value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
+    bundled_value["auth"]["allowed_origins"] = json!(["http://127.0.0.1:4096"]);
+    let mut bundled_config: crate::config::Config = serde_json::from_value(bundled_value).unwrap();
+    bundled_config.resolve(bundled_root.path()).unwrap();
+    let (bundled_router, bundled_state) = crate::application(bundled_config).await.unwrap();
+    let bundled_token = bundled_state.auth.login_for_test("owner");
+
+    let bundled_get = bundled_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/session")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("cookie", format!("microcrab_session={bundled_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bundled_get.status(), StatusCode::OK);
+    assert!(
+        !bundled_get
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+    assert!(
+        !bundled_get
+            .headers()
+            .get_all("vary")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.split(',').any(|item| item.trim().eq_ignore_ascii_case("origin")))
+    );
+
+    let bundled_options = bundled_router
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("access-control-request-method", "POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bundled_options.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        bundled_options
+            .headers()
+            .keys()
+            .all(|name| !name.as_str().starts_with("access-control-"))
+    );
+
+    bundled_state.manager.close().await.unwrap();
+}
