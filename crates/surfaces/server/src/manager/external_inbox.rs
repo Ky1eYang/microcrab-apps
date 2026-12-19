@@ -12,8 +12,16 @@ use std::{path::Path, sync::Arc};
 
 pub(crate) mod reply;
 
+#[derive(Debug, Clone)]
+pub(crate) struct A2aSessionAuth {
+    pub(crate) session_id: String,
+    pub(crate) project_name: String,
+    pub(crate) witness: Option<[u8; 32]>,
+}
+
 #[derive(Debug)]
 pub(crate) enum ExternalInboxReceipt {
+    #[allow(dead_code)]
     Legacy(QueuedReceipt),
     Dialogue(ExternalDialogueReceipt),
 }
@@ -69,6 +77,62 @@ fn enqueue_error(error: microcrab_session::Error, operation: &str) -> WireError 
 }
 
 impl Manager {
+    /// Verify Bearer capability, Session existence, Project external-messaging toggle,
+    /// and eligible root-Session invariants under the canonical owner/lifecycle fences.
+    /// Does not start or activate the Session.
+    pub(crate) async fn authenticate_a2a_session(
+        &self,
+        session_id: &str,
+        bearer: &str,
+        usage: CredentialUse,
+    ) -> Result<A2aSessionAuth, WireError> {
+        if !crate::config::valid_id(session_id) {
+            return Err(denied());
+        }
+        let _lifecycle = self.journal_open_gate(session_id).lock_owned().await;
+        let (record, _speaker) = self
+            .lock_external_speaker_session(session_id)
+            .await
+            .map_err(auth_error)?;
+        if record.archived || !self.record_allowed(&record) {
+            return Err(denied());
+        }
+        let project_id = record.project_id.as_deref().ok_or_else(denied)?;
+        if super::deletion::tombstone::read(self, session_id)
+            .await
+            .is_some()
+        {
+            return Err(denied());
+        }
+        let _speaker = self
+            .authenticate_external_speaker_at(&record.owner, Some(project_id), &record.id, bearer)
+            .await
+            .map_err(auth_error)?;
+        let path = self.config.data_dir.join("sessions").join(session_id);
+        if let Some(point) = self.child_checkpoint(&path, session_id).await?
+            && let Some(comm) = point.checkpoint.recover.state.communication
+            && (comm.identity.interaction
+                != microcrab_session::state::communication::SessionInteraction::Persistent
+                || comm.identity.parent_session_id.is_some())
+        {
+            return Err(denied());
+        }
+        let credential = self
+            .external_speaker_credential_locked(&record, bearer, usage)
+            .await
+            .map_err(auth_error)?;
+        let project_name = self
+            .editable_project(&record.owner, project_id)
+            .await
+            .map(|project| project.name)
+            .unwrap_or_else(|_| project_id.to_owned());
+        Ok(A2aSessionAuth {
+            session_id: record.id,
+            project_name,
+            witness: credential.map(|c| *c.witness()),
+        })
+    }
+
     async fn inspect_external_inbox(&self, id: &str) -> Result<Option<DurableInbox>, WireError> {
         let path = self.config.data_dir.join("sessions").join(id);
         let Some(point) = self.child_checkpoint(&path, id).await? else {
@@ -147,7 +211,8 @@ impl Manager {
         body: Option<String>,
     ) -> Result<ExternalInboxReceipt, WireError> {
         let permit = self
-            .permits.session
+            .permits
+            .session
             .clone()
             .acquire_owned()
             .await
@@ -214,7 +279,10 @@ impl Manager {
         if current.owner != record.owner
             || current.project_id != record.project_id
             || current.archived
-            || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+            || managed
+                .flags
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(denied());
         }

@@ -222,9 +222,8 @@ fn assert_redacted_unknown_field(
 ) {
     let error = error.downcast_ref::<ConfigError>().unwrap();
     let expected_fields = vec!["[redacted]"; known_fields].join(", ");
-    let cause = format!(
-        "unknown field [redacted], expected one of {expected_fields} (line 0, column 0)"
-    );
+    let cause =
+        format!("unknown field [redacted], expected one of {expected_fields} (line 0, column 0)");
     assert_eq!(error.stage, stage);
     assert_eq!(error.code, code);
     assert_eq!(error.cause, cause);
@@ -333,7 +332,6 @@ fn single_and_additional_agents_use_trusted_paths_and_preserve_defaults() {
     value["agent"]["path"] = serde_json::to_value(public).unwrap();
     let mut invalid: Config = serde_json::from_value(value).unwrap();
     assert!(invalid.resolve(root.path()).is_err());
-
 }
 
 #[test]
@@ -752,6 +750,33 @@ fn startup_settings_reject_retired_agent_budget_fields() {
         let mut raw = example();
         raw[field] = 10_000_000.into();
         let error = serde_json::from_value::<Config>(raw).err().unwrap();
-        assert!(error.to_string().contains(&format!("unknown field `{field}`")));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unknown field `{field}`"))
+        );
+    }
+}
+
+#[test]
+fn public_origin_validates_canonical_origin_and_falls_back_safely() {
+    let mut cfg: Config = serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    assert_eq!(cfg.public_origin(), "http://127.0.0.1:4096");
+    cfg.public_origin = Some("https://agent.example.com:8443".into());
+    assert!(cfg.validate_public_origin().is_ok());
+    assert_eq!(cfg.public_origin(), "https://agent.example.com:8443");
+
+    for bad in [
+        "https://agent.example.com/",
+        "https://agent.example.com/api",
+        "https://agent.example.com?x=1",
+        "ftp://agent.example.com",
+        "not-a-url",
+    ] {
+        cfg.public_origin = Some(bad.into());
+        assert!(
+            cfg.validate_public_origin().is_err(),
+            "expected error for {bad}"
+        );
     }
 }

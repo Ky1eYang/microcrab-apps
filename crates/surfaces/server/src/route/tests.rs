@@ -1,9 +1,8 @@
 //! Transport regression checks: owner isolation, browser mutation admission,
 //! durable create reconciliation and logical deletion remain Manager contracts.
 mod attachments;
-mod library;
-mod citations;
 mod children;
+mod citations;
 #[path = "dashboard_tests.rs"]
 mod dashboard;
 mod execution_history;
@@ -11,6 +10,7 @@ mod external_reply;
 mod external_speakers;
 mod host_connection;
 mod images;
+mod library;
 mod model_metadata;
 mod permission_ask;
 mod prompt_history;
@@ -296,7 +296,10 @@ async fn api_errors_are_json_and_unsafe_requests_require_cookie_origin_json_and_
         (
             Some("http://127.0.0.1:4096"),
             "application/json",
-            format!("{}[]", " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1)),
+            format!(
+                "{}[]",
+                " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1)
+            ),
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
@@ -428,7 +431,10 @@ async fn create_operation_lookup_http_observes_owner_receipts_without_replaying(
     let fixture = Fixture::new(true).await;
     let capabilities = body(fixture.request("GET", "/api/v1/capabilities", None).await).await;
     assert!(
-        capabilities["methods"].as_array().unwrap().iter()
+        capabilities["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|method| method == crate::manager::commands::SESSION_CREATE_OPERATION)
     );
     let operation = uuid::Uuid::new_v4().to_string();
@@ -683,8 +689,7 @@ async fn auth_loss_after_admission_marks_only_mutations_as_unknown() {
 #[tokio::test]
 async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bundled_or_inbox() {
     let root = tempfile::tempdir().unwrap();
-    let mut value: Value =
-        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    let mut value: Value = serde_json::from_str(include_str!("../../config.example.json")).unwrap();
     value["agent"] = Value::Null;
     value["auto_rename"] = json!(false);
     value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
@@ -815,7 +820,10 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
         )
         .await
         .unwrap();
-    assert_eq!(same_origin_preflight.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        same_origin_preflight.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
     assert!(
         !same_origin_preflight
             .headers()
@@ -846,10 +854,13 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
         .oneshot(
             Request::builder()
                 .method("OPTIONS")
-                .uri("/api/v1/sessions/absent/inbox")
+                .uri("/api/v1/a2a/sessions/absent")
                 .header("origin", "http://127.0.0.1:5173")
-                .header("access-control-request-method", "GET")
-                .header("access-control-request-headers", "Authorization")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "Authorization, Content-Type",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -913,7 +924,9 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
             .get_all("vary")
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .any(|v| v.split(',').any(|item| item.trim().eq_ignore_ascii_case("origin")))
+            .any(|v| v
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case("origin")))
     );
 
     let bundled_options = bundled_router

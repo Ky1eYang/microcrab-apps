@@ -112,6 +112,9 @@ impl PersonalLibraryConfig {
 pub struct Config {
     #[serde(default = "listen")]
     pub listen: String,
+    /// Public external origin (scheme + host + optional port) used for A2A AgentCard URLs.
+    #[serde(default)]
+    pub public_origin: Option<String>,
     /// Maximum encoded bytes in one application WebSocket frame.
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: usize,
@@ -512,14 +515,12 @@ impl Config {
         }
         config.provider.validate_media_capability()?;
         if config.provider_catalog.is_none() || !config.provider.model.is_empty() {
-            microcrab_generate_transport::TransportClient::new(config.provider.client_transport_config())
-                .map_err(|error| {
-                    ConfigError::with_cause(
-                        "provider",
-                        "invalid_options",
-                        &error.diagnostic_reason(),
-                    )
-                })?;
+            microcrab_generate_transport::TransportClient::new(
+                config.provider.client_transport_config(),
+            )
+            .map_err(|error| {
+                ConfigError::with_cause("provider", "invalid_options", &error.diagnostic_reason())
+            })?;
         }
         config.resolve(startup).map_err(|error| {
             ConfigError::with_cause(
@@ -601,6 +602,48 @@ impl Config {
         }
         Ok(())
     }
+    pub(crate) fn validate_public_origin(&self) -> Result<(), ConfigError> {
+        let Some(raw) = self.public_origin.as_deref() else {
+            return Ok(());
+        };
+        let url = url::Url::parse(raw).map_err(|_| {
+            ConfigError::with_cause(
+                "configuration",
+                "invalid_public_origin",
+                "public_origin must be a valid http:// or https:// origin",
+            )
+        })?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.origin().ascii_serialization() != raw
+        {
+            return Err(ConfigError::with_cause(
+                "configuration",
+                "invalid_public_origin",
+                "public_origin must be a canonical http(s) origin without path, query, or trailing slash",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn public_origin(&self) -> String {
+        if let Some(origin) = self.public_origin.as_deref() {
+            return origin.to_owned();
+        }
+        if let Some(origin) = self.auth.server_origin() {
+            return origin;
+        }
+        if let Some(origin) = self.auth.allowed_origins.first() {
+            return origin.clone();
+        }
+        format!("http://{}", self.listen)
+    }
+
     pub(crate) fn validate_frame_bytes(&self) -> Result<(), ConfigError> {
         if self.max_frame_bytes < MIN_FRAME_BYTES {
             return Err(ConfigError::with_cause(
@@ -614,6 +657,7 @@ impl Config {
 
     pub fn resolve(&mut self, startup: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.validate_frame_bytes()?;
+        self.validate_public_origin()?;
         self.personal_library.validate()?;
         self.relay.validate()?;
         self.auto_compaction

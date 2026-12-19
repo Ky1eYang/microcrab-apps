@@ -31,28 +31,7 @@ pub(crate) fn all_endpoints() -> impl Iterator<Item = &'static Endpoint> {
 }
 
 pub(super) fn router(state: Arc<Application>) -> Router<Arc<Application>> {
-    use super::external_inbox as inbox;
-    let bearer_routes = Router::new()
-        .route(
-            "/api/v1/sessions/{session_id}/inbox",
-            axum::routing::post(inbox::enqueue)
-                .get(inbox::reply::by_header)
-                .options(inbox::inbox_preflight),
-        )
-        .route(
-            "/api/v1/sessions/{session_id}/inbox/operations/{operation_id}",
-            get(inbox::observe).options(inbox::observe_preflight),
-        )
-        .route(
-            "/api/v1/sessions/{session_id}/inbox/dialogues/{dialogue_id}/reply",
-            get(inbox::reply::by_path).options(inbox::observe_preflight),
-        )
-        .route(
-            "/api/v1/sessions/{session_id}/inbox/replies/{dialogue_id}/close",
-            axum::routing::post(inbox::reply::close_by_path).options(inbox::observe_preflight),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(state, inbox::cors));
-    let mut router = bearer_routes
+    let mut router = super::a2a::router(state)
         .route(
             "/api/v1/sessions/{session_id}/attachments",
             axum::routing::post(super::attachment::upload),
@@ -133,7 +112,11 @@ pub(super) fn body_error(error: ReadJsonError) -> Error {
         }
         ReadJsonError::Worker(error) => {
             tracing::error!(error = %error, "HTTP JSON reader stopped");
-            Error::new(StatusCode::INTERNAL_SERVER_ERROR, "body_reader_failed", "Request body reader stopped")
+            Error::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "body_reader_failed",
+                "Request body reader stopped",
+            )
         }
     }
 }

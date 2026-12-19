@@ -155,6 +155,7 @@ pub(in crate::manager) fn store_factory(
 /// Private input to the wire projector; do not serialize Core records or bindings.
 pub(crate) struct ReplySnapshot {
     pub(crate) consumed: bool,
+    #[allow(dead_code)]
     pub(crate) speaker_identity: String,
     pub(crate) reply: Option<DurableDialogueReply>,
 }
@@ -198,11 +199,7 @@ fn backend(_: Error) -> WireError {
 }
 
 impl Manager {
-    pub(crate) fn register_sse_listener(
-        &self,
-        session_id: &str,
-        alias: &str,
-    ) -> SseListenerGuard {
+    pub(crate) fn register_sse_listener(&self, session_id: &str, alias: &str) -> SseListenerGuard {
         let mut liveness = self
             .external_messaging
             .dialogue_liveness
@@ -269,11 +266,7 @@ impl Manager {
         }
     }
 
-    pub(in crate::manager) async fn close_internal_dialogue(
-        &self,
-        session_id: &str,
-        alias: &str,
-    ) {
+    pub(in crate::manager) async fn close_internal_dialogue(&self, session_id: &str, alias: &str) {
         {
             let mut liveness = self
                 .external_messaging
@@ -317,6 +310,7 @@ impl Manager {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn mark_dialogue_disconnected_for_test(
         &self,
         session_id: &str,
@@ -366,66 +360,6 @@ impl Manager {
         }
     }
 
-    pub(crate) async fn close_external_dialogue_by_bearer(
-        &self,
-        session_id: &str,
-        bearer: &str,
-        alias: &str,
-    ) -> Result<(), WireError> {
-        if !crate::config::valid_id(session_id) {
-            return Err(denied());
-        }
-        {
-            let _lifecycle = self.journal_open_gate(session_id).lock_owned().await;
-            let (record, _speaker) = self
-                .lock_external_speaker_session(session_id)
-                .await
-                .map_err(auth_error)?;
-            let credential = self
-                .external_speaker_credential_locked(&record, bearer, super::CredentialUse::Observe)
-                .await
-                .map_err(auth_error)?
-                .ok_or_else(missing)?;
-            if crate::manager::deletion::tombstone::read(self, session_id)
-                .await
-                .is_some()
-            {
-                return Err(denied());
-            }
-            let path = self.config.data_dir.join("sessions").join(session_id);
-            let identity = self
-                .child_checkpoint(&path, session_id)
-                .await?
-                .and_then(|point| point.checkpoint.recover.state.communication)
-                .map(|state| state.identity)
-                .filter(|identity| identity.interaction == SessionInteraction::Persistent)
-                .ok_or_else(missing)?;
-            let inbox = self
-                .inspect_communication(&path, session_id, identity.agent_id.clone())
-                .await?
-                .ok_or_else(missing)?;
-            let proof = ExternalCredentialIncarnation::new(*credential.witness());
-            let _ = inbox
-                .authenticated_external_dialogue(alias, &credential.identity, &proof)
-                .map_err(backend)?
-                .ok_or_else(missing)?;
-            {
-                let mut liveness = self
-                    .external_messaging
-                    .dialogue_liveness
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let entry = liveness
-                    .entry((session_id.to_owned(), alias.to_owned()))
-                    .or_default();
-                entry.closed = true;
-            }
-        }
-        self.settle_session_external_dialogue(session_id, alias)
-            .await;
-        Ok(())
-    }
-
     /// End HTTP reply observers before the server waits on graceful connection drain.
     pub fn stop_external_reply_reads(&self) {
         self.permits.external_reply_stop.cancel();
@@ -441,7 +375,8 @@ impl Manager {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
         let permit = self
-            .permits.external_reply
+            .permits
+            .external_reply
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireError::new("capacity", "External dialogue read capacity reached"))?;

@@ -1,21 +1,47 @@
 use super::*;
 const BASE: &str = "/api/v1/projects/workspace/external-speakers";
+
+fn a2a_rpc_body(id: Value, method: &str, params: Value) -> Body {
+    Body::from(
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        })
+        .to_string(),
+    )
+}
+
+fn a2a_text_message(message_id: &str, text: &str, context_id: Option<&str>) -> Value {
+    let mut msg = json!({
+        "kind": "message",
+        "role": "user",
+        "messageId": message_id,
+        "parts": [{ "kind": "text", "text": text }]
+    });
+    if let Some(ctx) = context_id {
+        msg["contextId"] = json!(ctx);
+    }
+    msg
+}
+
 #[tokio::test]
-async fn external_inbox_checks_supplied_origin_for_enqueue_and_observation() {
+async fn a2a_checks_supplied_origin_before_bearer_and_returns_404_on_auth_failure() {
     let fixture = Fixture::new(false).await;
-    let operation = uuid::Uuid::new_v4().to_string();
     let key = "a".repeat(43);
-    for method in ["POST", "GET"] {
+    for (method, uri) in [
+        (
+            "GET",
+            "/api/v1/a2a/sessions/absent/.well-known/agent-card.json",
+        ),
+        ("POST", "/api/v1/a2a/sessions/absent"),
+    ] {
         for origin in [
             None,
             Some("http://127.0.0.1:4096"),
             Some("https://untrusted.example"),
         ] {
-            let uri = if method == "POST" {
-                "/api/v1/sessions/absent/inbox".to_owned()
-            } else {
-                format!("/api/v1/sessions/absent/inbox/operations/{operation}")
-            };
             let mut request = Request::builder()
                 .method(method)
                 .uri(uri)
@@ -24,10 +50,10 @@ async fn external_inbox_checks_supplied_origin_for_enqueue_and_observation() {
                 request = request.header("origin", origin);
             }
             let request = if method == "POST" {
+                // Intentionally malformed JSON to prove auth/404 runs BEFORE body parsing.
                 request
-                    .header("idempotency-key", &operation)
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"body":"hello"}"#))
+                    .body(Body::from("{malformed"))
                     .unwrap()
             } else {
                 request.body(Body::empty()).unwrap()
@@ -36,8 +62,8 @@ async fn external_inbox_checks_supplied_origin_for_enqueue_and_observation() {
             let expected = if origin == Some("https://untrusted.example") {
                 StatusCode::FORBIDDEN
             } else {
-                // Absent/allowed Origin reaches bearer authorization for the absent Session.
-                StatusCode::UNAUTHORIZED
+                // Absent/allowed Origin reaches bearer/session gate -> unified 404 anti-enumeration.
+                StatusCode::NOT_FOUND
             };
             assert_eq!(response.status(), expected, "{method} Origin={origin:?}");
             let response = body(response).await;
@@ -46,7 +72,7 @@ async fn external_inbox_checks_supplied_origin_for_enqueue_and_observation() {
                 if expected == StatusCode::FORBIDDEN {
                     "origin_not_allowed"
                 } else {
-                    "unauthenticated"
+                    "not_found"
                 },
                 "{method} Origin={origin:?}"
             );
@@ -75,7 +101,7 @@ impl microcrab_session::Client for InboxClient {
 }
 
 #[tokio::test]
-async fn external_inbox_http_exposes_only_authorized_operation_metadata() {
+async fn a2a_card_rpc_idempotency_security_and_retired_routes() {
     let fixture = Fixture::with_client(true, Some(Arc::new(InboxClient))).await;
     let session = body(
         fixture
@@ -83,7 +109,8 @@ async fn external_inbox_http_exposes_only_authorized_operation_metadata() {
                 "POST",
                 "/api/v1/sessions",
                 Some(json!({
-                    "project_id":"workspace", "operation_id":uuid::Uuid::new_v4().to_string()
+                    "project_id": "workspace",
+                    "operation_id": uuid::Uuid::new_v4().to_string()
                 })),
             )
             .await,
@@ -92,83 +119,424 @@ async fn external_inbox_http_exposes_only_authorized_operation_metadata() {
     let id = session["id"].as_str().unwrap();
     let key = "a".repeat(43);
     let other = "b".repeat(43);
-    let set = async |revision| {
-        let response = fixture.request("PUT", BASE, Some(json!({
-            "operation_id":uuid::Uuid::new_v4().to_string(), "expected_revision":revision, "enabled":true,
-            "speakers":{
-                "monitor":{"action":"set","key":{"kind":"custom","value":key}},
-                "other":{"action":"set","key":{"kind":"custom","value":other}}
-            }
-        }))).await;
+    let set = async |revision: u64, enabled: bool| {
+        let response = fixture
+            .request(
+                "PUT",
+                BASE,
+                Some(json!({
+                    "operation_id": uuid::Uuid::new_v4().to_string(),
+                    "expected_revision": revision,
+                    "enabled": enabled,
+                    "speakers": {
+                        "monitor": {"action": "set", "key": {"kind": "custom", "value": key}},
+                        "other": {"action": "set", "key": {"kind": "custom", "value": other}}
+                    }
+                })),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
     };
-    let operation = uuid::Uuid::new_v4().to_string();
-    let inbox = format!("/api/v1/sessions/{id}/inbox");
-    let get = format!("{inbox}/operations/{operation}");
-    let request = async |method: &str, bearer: &str| {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(if method == "POST" { &inbox } else { &get })
-            .header("authorization", format!("Bearer {bearer}"));
-        let input = if method == "POST" {
-            request = request
-                .header("idempotency-key", &operation)
-                .header("content-type", "application/json");
-            Body::from(r#"{"body":"sensitive external text"}"#)
-        } else {
-            Body::empty()
-        };
-        fixture
+
+    let card_uri = format!("/api/v1/a2a/sessions/{id}/.well-known/agent-card.json");
+    let rpc_uri = format!("/api/v1/a2a/sessions/{id}");
+
+    // 1. Project toggle disabled -> unified 404 for card & rpc (even with valid bearer or owner cookie).
+    let unauth_card = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&card_uri)
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_card.status(), StatusCode::NOT_FOUND);
+
+    // Enable project external messaging.
+    set(0, true).await;
+
+    // 2. Owner cookie alone is NEVER accepted on A2A routes -> unified 404.
+    let cookie_card = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&card_uri)
+                .header("cookie", format!("microcrab_session={}", fixture.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_card.status(), StatusCode::NOT_FOUND);
+
+    // 3. Valid speaker Bearer retrieves standard A2A v0.3.0 AgentCard.
+    let card_resp = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&card_uri)
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    let card = body(card_resp).await;
+    assert_eq!(card["protocolVersion"], "0.3.0");
+    assert_eq!(card["preferredTransport"], "JSONRPC");
+    assert_eq!(card["supportsAuthenticatedExtendedCard"], false);
+    assert_eq!(card["capabilities"]["streaming"], true);
+    assert_eq!(card["capabilities"]["pushNotifications"], false);
+    assert_eq!(card["capabilities"]["stateTransitionHistory"], false);
+    assert_eq!(card["defaultInputModes"], json!(["text/plain"]));
+    assert_eq!(card["defaultOutputModes"], json!(["text/plain"]));
+    assert_eq!(
+        card["url"],
+        format!("http://127.0.0.1:4096/api/v1/a2a/sessions/{id}")
+    );
+
+    // 4. All 4 retired /inbox* routes return HTTP 404.
+    let op = uuid::Uuid::new_v4().to_string();
+    for (method, retired_uri) in [
+        ("POST", format!("/api/v1/sessions/{id}/inbox")),
+        ("GET", format!("/api/v1/sessions/{id}/inbox")),
+        (
+            "GET",
+            format!("/api/v1/sessions/{id}/inbox/operations/{op}"),
+        ),
+        (
+            "GET",
+            format!("/api/v1/sessions/{id}/inbox/dialogues/0123abcd/reply"),
+        ),
+        (
+            "POST",
+            format!("/api/v1/sessions/{id}/inbox/replies/0123abcd/close"),
+        ),
+    ] {
+        let resp = fixture
             .router
             .clone()
-            .oneshot(request.body(input).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(&retired_uri)
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .unwrap()
-    };
-    assert_eq!(
-        request("POST", &key).await.status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        request("GET", &key).await.status(),
-        StatusCode::UNAUTHORIZED
-    );
-    set(0).await;
-    let created = request("POST", &key).await;
-    assert_eq!(created.status(), StatusCode::ACCEPTED);
-    let created = body(created).await;
-    let alias = created["dialogue_id"].as_str().unwrap();
-    assert_eq!(alias.len(), 8);
-    assert!(
-        alias
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    );
-    let fields = created.as_object().unwrap();
-    assert_eq!(fields.len(), 4);
-    assert!(
-        ["dialogue_id", "operation_id", "ordinal", "status"]
-            .iter()
-            .all(|key| fields.contains_key(*key))
-    );
-    assert_eq!(created["operation_id"], operation);
-    for method in ["POST", "GET"] {
-        let response = request(method, &key).await;
-        assert!(response.status().is_success());
-        let response = body(response).await;
-        assert_eq!(response["dialogue_id"], alias);
-        assert_eq!(response["ordinal"], created["ordinal"]);
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "retired {method} {retired_uri}"
+        );
     }
-    assert_eq!(request("GET", &other).await.status(), StatusCode::NOT_FOUND);
+
+    let post_rpc = |bearer: &str, req_body: Body| {
+        let router = fixture.router.clone();
+        let uri = rpc_uri.clone();
+        let auth = format!("Bearer {bearer}");
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("authorization", auth)
+                        .header("content-type", "application/json")
+                        .body(req_body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 5. JSON-RPC error code matrix (-32700, -32600, -32601, -32602, -32001, -32002, -32003, -32004, -32005).
+    let parse_err = body(post_rpc(&key, Body::from("{not-json")).await).await;
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    let invalid_req = body(
+        post_rpc(
+            &key,
+            Body::from(r#"{"jsonrpc":"1.0","id":1,"method":"tasks/get"}"#),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(invalid_req["error"]["code"], -32600);
+
+    let no_method =
+        body(post_rpc(&key, a2a_rpc_body(json!(2), "unknown/method", json!({}))).await).await;
+    assert_eq!(no_method["error"]["code"], -32601);
+
+    let wrong_ctx = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(3),
+                "message/send",
+                json!({ "message": a2a_text_message("m-ctx", "hello", Some("other-session")) }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(wrong_ctx["error"]["code"], -32602);
+
+    let non_text = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(4),
+                "message/send",
+                json!({
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": "m-file",
+                        "parts": [{ "kind": "file", "file": { "uri": "https://example.com/a.bin" } }]
+                    }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(non_text["error"]["code"], -32005);
+
+    let empty_parts = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(5),
+                "message/send",
+                json!({
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": "m-empty",
+                        "parts": []
+                    }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(empty_parts["error"]["code"], -32005);
+
+    let bad_output_mode = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(6),
+                "message/send",
+                json!({
+                    "message": a2a_text_message("m-mode", "hello", Some(id)),
+                    "configuration": { "acceptedOutputModes": ["image/png"] }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bad_output_mode["error"]["code"], -32005);
+
+    let with_task_id = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(7),
+                "message/send",
+                json!({
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": "m-tid",
+                        "taskId": "0123abcd",
+                        "parts": [{ "kind": "text", "text": "hello" }]
+                    }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(with_task_id["error"]["code"], -32004);
+
+    let with_push = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!(8),
+                "message/send",
+                json!({
+                    "message": a2a_text_message("m-push", "hello", Some(id)),
+                    "configuration": { "pushNotificationConfig": { "url": "https://example.com/hook" } }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(with_push["error"]["code"], -32003);
+
+    let push_method = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(json!(9), "tasks/pushNotificationConfig/set", json!({})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(push_method["error"]["code"], -32003);
+
+    let cancel_err = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(json!(10), "tasks/cancel", json!({ "id": "0123abcd" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancel_err["error"]["code"], -32002);
+
+    let missing_task = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(json!(11), "tasks/get", json!({ "id": "0123abcd" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(missing_task["error"]["code"], -32001);
+
+    // 6. message/send with blocking=true settles and exposes no_reply_invoked; deterministic UUIDv5 replay returns same Task.id.
+    let sent = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!("send-1"),
+                "message/send",
+                json!({
+                    "message": a2a_text_message("msg-deterministic-1", "sensitive external text", Some(id)),
+                    "configuration": { "blocking": true }
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(sent["jsonrpc"], "2.0");
+    assert_eq!(sent["id"], "send-1");
+    let task = &sent["result"];
+    assert_eq!(task["kind"], "task");
+    assert_eq!(task["contextId"], id);
+    let task_id = task["id"].as_str().unwrap();
+    assert_eq!(task_id.len(), 8);
+    assert_eq!(task["status"]["state"], "completed");
     assert_eq!(
-        request("GET", &"c".repeat(43)).await.status(),
-        StatusCode::UNAUTHORIZED
+        task["status"]["metadata"]["microcrab_reason"],
+        "no_reply_invoked"
     );
-    set(1).await; // literal bytes unchanged, but not the original credential incarnation
-    assert_eq!(request("GET", &key).await.status(), StatusCode::NOT_FOUND);
-    let replay = request("POST", &key).await;
-    assert_eq!(replay.status(), StatusCode::CONFLICT);
-    assert!(body(replay).await.get("dialogue_id").is_none());
+    assert_eq!(task["artifacts"], json!([]));
+
+    // Idempotent replay with same messageId returns the exact same Task.id.
+    let replayed = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!("send-1-replay"),
+                "message/send",
+                json!({
+                    "message": a2a_text_message("msg-deterministic-1", "sensitive external text", Some(id))
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(replayed["result"]["id"], task_id);
+
+    // Same messageId with different text -> idempotency conflict (-32602).
+    let conflict = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(
+                json!("send-1-conflict"),
+                "message/send",
+                json!({
+                    "message": a2a_text_message("msg-deterministic-1", "different text", Some(id))
+                }),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(conflict["error"]["code"], -32602);
+
+    // 7. tasks/get succeeds for initiating speaker, returns -32001 for other speaker, 404 for unknown bearer.
+    let got = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(json!("get-1"), "tasks/get", json!({ "id": task_id })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(got["result"]["id"], task_id);
+    assert_eq!(got["result"]["status"]["state"], "completed");
+
+    let cross_speaker = body(
+        post_rpc(
+            &other,
+            a2a_rpc_body(json!("get-2"), "tasks/get", json!({ "id": task_id })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cross_speaker["error"]["code"], -32001);
+
+    let bad_bearer = post_rpc(
+        &"c".repeat(43),
+        a2a_rpc_body(json!("get-3"), "tasks/get", json!({ "id": task_id })),
+    )
+    .await;
+    assert_eq!(bad_bearer.status(), StatusCode::NOT_FOUND);
+
+    // 8. Rotating key (even with identical literal bytes) creates a new credential incarnation -> -32001 on old task.
+    set(1, true).await;
+    let rotated = body(
+        post_rpc(
+            &key,
+            a2a_rpc_body(json!("get-4"), "tasks/get", json!({ "id": task_id })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(rotated["error"]["code"], -32001);
+
+    // 9. Disabling project toggle immediately rejects Card and RPC with 404.
+    set(2, false).await;
+    let disabled_rpc = post_rpc(
+        &key,
+        a2a_rpc_body(json!("get-5"), "tasks/get", json!({ "id": task_id })),
+    )
+    .await;
+    assert_eq!(disabled_rpc.status(), StatusCode::NOT_FOUND);
+
     fixture.state.manager.close().await.unwrap();
 }
 
@@ -301,11 +669,11 @@ async fn speaker_http_management_is_owner_authenticated_redacted_and_reconcilabl
         .await
         .unwrap();
     assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
-    // The dedicated inbox now uses the canonical Core port and rejects ambient owner cookies.
-    let inbox = fixture
-        .request("POST", "/api/v1/sessions/absent/inbox", Some(json!({})))
+    // The A2A endpoint rejects ambient owner cookies with unified HTTP 404.
+    let a2a = fixture
+        .request("POST", "/api/v1/a2a/sessions/absent", Some(json!({})))
         .await;
-    assert_eq!(inbox.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(a2a.status(), StatusCode::NOT_FOUND);
     fixture.state.manager.close().await.unwrap();
 }
 

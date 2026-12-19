@@ -10,28 +10,25 @@ use axum::{
 use std::sync::Arc;
 
 const ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const ALLOW_HEADERS: &str =
-    "content-type, accept, x-client-tab-id, x-client-trigger, x-request-id, x-microcrab-executor-lease";
+const ALLOW_HEADERS: &str = "content-type, accept, x-client-tab-id, x-client-trigger, x-request-id, x-microcrab-executor-lease";
 
-fn is_inbox_cors_path(path: &str) -> bool {
-    let mut parts = path.split('/');
+fn is_a2a_cors_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
     matches!(
-        (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ),
-        (
-            Some(""),
-            Some("api"),
-            Some("v1"),
-            Some("sessions"),
-            Some(session),
-            Some("inbox")
-        ) if !session.is_empty()
+        parts.as_slice(),
+        ["", "api", "v1", "a2a", "sessions", session] if !session.is_empty()
+    ) || matches!(
+        parts.as_slice(),
+        [
+            "",
+            "api",
+            "v1",
+            "a2a",
+            "sessions",
+            session,
+            ".well-known",
+            "agent-card.json"
+        ] if !session.is_empty()
     )
 }
 
@@ -68,7 +65,9 @@ fn forbidden_with_vary() -> Response {
 }
 
 fn preflight(origin: HeaderValue, headers: &HeaderMap) -> Response {
-    let mut method_values = headers.get_all(header::ACCESS_CONTROL_REQUEST_METHOD).iter();
+    let mut method_values = headers
+        .get_all(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .iter();
     let Some(method) = method_values
         .next()
         .and_then(|value| value.to_str().ok())
@@ -114,7 +113,9 @@ fn preflight(origin: HeaderValue, headers: &HeaderMap) -> Response {
     );
     out.insert(
         header::VARY,
-        HeaderValue::from_static("Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
+        HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
     );
     response
 }
@@ -124,9 +125,7 @@ pub(crate) async fn owner_api(
     request: Request,
     next: Next,
 ) -> Response {
-    if is_inbox_cors_path(request.uri().path())
-        || !state.auth.has_cross_origin_allowed_origin()
-    {
+    if is_a2a_cors_path(request.uri().path()) || !state.auth.has_cross_origin_allowed_origin() {
         return next.run(request).await;
     }
 

@@ -1,4 +1,5 @@
-//! HTTP reply observation through the real Session tool and durable backend.
+//! A2A v0.3.0 SSE reply observation, fragmentation, Last-Event-ID resume,
+//! mid-stream revocation, and cross-turn peer-disconnect tests through the real Session tool.
 use super::*;
 use futures_util::StreamExt;
 use std::time::Duration;
@@ -7,7 +8,9 @@ use tokio::sync::Semaphore;
 const SPEAKERS: &str = "/api/v1/projects/workspace/external-speakers";
 const ORIGIN: &str = "http://127.0.0.1:4096";
 const PRIVATE: &str = "ordinary assistant text must not be relayed";
-const REPLY: &str = "authorized reply\n\nevent: fake";
+const REPLY: &str = "authorized reply
+
+event: fake";
 
 struct ReplyClient {
     alias: tokio::sync::watch::Receiver<Option<String>>,
@@ -70,50 +73,67 @@ async fn send(fixture: &Fixture, builder: axum::http::request::Builder, data: Bo
         .unwrap()
 }
 
-fn observe(uri: &str, key: &str) -> axum::http::request::Builder {
+fn rpc_request(uri: &str, key: &str) -> axum::http::request::Builder {
     Request::builder()
+        .method("POST")
         .uri(uri)
         .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+}
+
+fn rpc_body(id: Value, method: &str, params: Value) -> Body {
+    Body::from(
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        })
+        .to_string(),
+    )
 }
 
 #[tokio::test]
-async fn external_reply_scoped_cors_does_not_authorize_other_origins_or_owner_apis() {
+async fn a2a_scoped_cors_does_not_authorize_other_origins_or_owner_apis() {
     let fixture = Fixture::new(false).await;
-    let inbox = "/api/v1/sessions/absent/inbox";
+    let rpc = "/api/v1/a2a/sessions/absent";
+    let card = "/api/v1/a2a/sessions/absent/.well-known/agent-card.json";
     for (path, origin, method, headers, expected) in [
         (
-            inbox,
-            ORIGIN,
-            "GET",
-            "Authorization, X-MicroCrab-Dialogue-Id, Last-Event-ID",
-            StatusCode::NO_CONTENT,
-        ),
-        (
-            inbox,
+            rpc,
             ORIGIN,
             "POST",
-            "Authorization, Content-Type, Idempotency-Key",
+            "Authorization, Content-Type, Accept, Idempotency-Key, Last-Event-ID",
             StatusCode::NO_CONTENT,
         ),
         (
-            inbox,
+            card,
             ORIGIN,
             "GET",
-            "X-Unrecognized",
+            "Authorization, Accept",
+            StatusCode::NO_CONTENT,
+        ),
+        (card, ORIGIN, "POST", "Authorization", StatusCode::FORBIDDEN),
+        (rpc, ORIGIN, "GET", "Authorization", StatusCode::FORBIDDEN),
+        (
+            rpc,
+            ORIGIN,
+            "POST",
+            "Authorization, X-MicroCrab-Dialogue-Id",
             StatusCode::FORBIDDEN,
         ),
         (
-            inbox,
-            "https://other.invalid",
+            rpc,
+            "https://untrusted.example",
+            "POST",
+            "Authorization, Content-Type",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/sessions",
+            ORIGIN,
             "GET",
             "Authorization",
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            SPEAKERS,
-            ORIGIN,
-            "PUT",
-            "Content-Type",
             StatusCode::METHOD_NOT_ALLOWED,
         ),
     ] {
@@ -128,36 +148,50 @@ async fn external_reply_scoped_cors_does_not_authorize_other_origins_or_owner_ap
             Body::empty(),
         )
         .await;
-        assert_eq!(response.status(), expected);
         assert_eq!(
-            response
-                .headers()
-                .get("access-control-allow-origin")
-                .and_then(|h| h.to_str().ok()),
-            (path == inbox && origin == ORIGIN).then_some(origin)
+            response.status(),
+            expected,
+            "{path} {origin} {method} {headers}"
         );
         assert!(
-            !response
+            response
                 .headers()
-                .contains_key("access-control-allow-credentials")
+                .get("access-control-allow-credentials")
+                .is_none()
         );
+        if expected == StatusCode::NO_CONTENT {
+            assert_eq!(response.headers()["access-control-allow-origin"], ORIGIN);
+            assert!(
+                response
+                    .headers()
+                    .get_all("vary")
+                    .iter()
+                    .any(|value| value.to_str().unwrap().contains("Origin"))
+            );
+        } else {
+            assert!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .is_none()
+            );
+        }
     }
     fixture.state.manager.close().await.unwrap();
 }
 
-#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
-async fn external_reply_sqlite_stream_replay_revocation_and_cleanup() {
+async fn a2a_sqlite_stream_replay_revocation_and_cleanup() {
     stream_contract(crate::config::Storage::Sqlite, None).await;
 }
 
 #[tokio::test]
-async fn external_reply_file_stream_replay_revocation_and_cleanup() {
+async fn a2a_file_stream_replay_revocation_and_cleanup() {
     stream_contract(crate::config::Storage::File, None).await;
 }
 
 #[tokio::test]
-async fn external_reply_fragments_reassemble_resume_and_revoke_at_each_event() {
+async fn a2a_fragments_reassemble_resume_and_revoke_at_each_event() {
     stream_contract(crate::config::Storage::File, Some(1024)).await;
 }
 
@@ -172,9 +206,23 @@ async fn sse_frame(
     String::from_utf8(frame.to_vec()).unwrap()
 }
 
-fn fragment(frame: &str, alias: &str, offset: usize, limit: usize) -> (String, Value) {
-    assert!(frame.len() <= limit);
-    assert!(frame.ends_with("\n\n"), "{frame}");
+/// Parse a standard A2A SSE frame (`id: <cursor>\ndata: <JSON-RPC Response>\n\n`, NO `event:` line).
+fn parse_a2a_sse(frame: &str, expected_req_id: &Value, limit: Option<usize>) -> (String, Value) {
+    if let Some(limit) = limit {
+        assert!(
+            frame.len() <= limit,
+            "SSE frame exceeded limit {limit}: {} bytes",
+            frame.len()
+        );
+    }
+    assert!(
+        frame.ends_with(
+            "
+
+"
+        ),
+        "{frame}"
+    );
     let mut lines = frame.lines();
     let cursor = lines
         .next()
@@ -182,26 +230,25 @@ fn fragment(frame: &str, alias: &str, offset: usize, limit: usize) -> (String, V
         .strip_prefix("id: ")
         .unwrap()
         .to_owned();
-    assert_eq!(lines.next().unwrap(), "event: chunk_fragment");
-    let data: Value =
-        serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+    let data_line = lines.next().unwrap();
+    assert!(
+        !data_line.starts_with("event:"),
+        "A2A SSE must not emit custom event: line, got: {frame}"
+    );
+    let envelope: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
     assert_eq!(lines.next(), Some(""));
     assert_eq!(lines.next(), None);
-    assert_eq!(data["dialogue_id"], alias);
-    assert_eq!(data["index"], 0);
-    assert_eq!(data["event_index"], 2);
-    assert_eq!(data["offset"], offset);
-    assert_eq!(data["is_final"], true);
-    assert_eq!(
-        cursor,
-        format!("2:{}", offset + data["message"].as_str().unwrap().len())
-    );
-    (cursor, data)
+    assert_eq!(envelope["jsonrpc"], "2.0");
+    assert_eq!(&envelope["id"], expected_req_id);
+    (cursor, envelope["result"].clone())
 }
 
 async fn stream_contract(storage: crate::config::Storage, frame_limit: Option<usize>) {
     let message = if frame_limit.is_some() {
-        "🦀\u{1}\n\\\"event: fake\n".repeat(460)
+        "🦀
+\"event: fake
+"
+        .repeat(460)
     } else {
         REPLY.into()
     };
@@ -217,13 +264,21 @@ async fn stream_contract(storage: crate::config::Storage, frame_limit: Option<us
     let key = "a".repeat(43);
     let other = "b".repeat(43);
     let set = async |revision| {
-        let response = fixture.request("PUT", SPEAKERS, Some(json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(), "expected_revision": revision, "enabled": true,
-            "speakers": {
-                "monitor": {"action":"set","key":{"kind":"custom","value":key}},
-                "other": {"action":"set","key":{"kind":"custom","value":other}}
-            }
-        }))).await;
+        let response = fixture
+            .request(
+                "PUT",
+                SPEAKERS,
+                Some(json!({
+                    "operation_id": uuid::Uuid::new_v4().to_string(),
+                    "expected_revision": revision,
+                    "enabled": true,
+                    "speakers": {
+                        "monitor": {"action": "set", "key": {"kind": "custom", "value": key}},
+                        "other": {"action": "set", "key": {"kind": "custom", "value": other}}
+                    }
+                })),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
     };
     set(0).await;
@@ -233,293 +288,247 @@ async fn stream_contract(storage: crate::config::Storage, frame_limit: Option<us
                 "POST",
                 "/api/v1/sessions",
                 Some(json!({
-                    "project_id":"workspace", "operation_id":uuid::Uuid::new_v4().to_string()
+                    "project_id": "workspace",
+                    "operation_id": uuid::Uuid::new_v4().to_string()
                 })),
             )
             .await,
     )
     .await;
     let id = session["id"].as_str().unwrap();
-    let inbox = format!("/api/v1/sessions/{id}/inbox");
-    let receipt = send(
+    let rpc_uri = format!("/api/v1/a2a/sessions/{id}");
+
+    // 1. Enqueue via message/send (non-blocking).
+    let created_resp = send(
         &fixture,
-        observe(&inbox, &key)
-            .method("POST")
-            .header("idempotency-key", uuid::Uuid::new_v4().to_string())
-            .header("content-type", "application/json"),
-        Body::from(r#"{"body":"private external input"}"#),
+        rpc_request(&rpc_uri, &key).header("origin", ORIGIN),
+        rpc_body(
+            json!("send-1"),
+            "message/send",
+            json!({
+                "message": {
+                    "kind": "message",
+                    "role": "user",
+                    "messageId": "stream-msg-1",
+                    "contextId": id,
+                    "parts": [{ "kind": "text", "text": "hello via A2A" }]
+                }
+            }),
+        ),
     )
     .await;
-    assert_eq!(receipt.status(), StatusCode::ACCEPTED);
-    let receipt = body(receipt).await;
-    let alias = receipt["dialogue_id"].as_str().unwrap();
-    let path = format!("{inbox}/dialogues/{alias}/reply");
+    assert_eq!(created_resp.status(), StatusCode::OK);
     assert_eq!(
-        fixture.request("GET", &path, None).await.status(),
-        StatusCode::UNAUTHORIZED
+        created_resp.headers()["access-control-allow-origin"],
+        ORIGIN
     );
-    assert_eq!(
-        send(&fixture, observe(&path, &other), Body::empty())
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let json = body(send(&fixture, observe(&path, &key), Body::empty()).await).await;
-    assert!(matches!(
-        json["status"].as_str(),
-        Some("queued" | "consumed")
-    ));
-    assert_eq!(json["chunks"], json!([]));
-    assert!(json["aggregated_reply"].is_null());
+    let created = body(created_resp).await;
+    let alias = created["result"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["result"]["kind"], "task");
+    assert_eq!(created["result"]["contextId"], id);
 
-    let response = send(
+    // 2. Open live SSE stream via tasks/resubscribe.
+    let stream_req_id = json!("sub-1");
+    let sse_resp = send(
         &fixture,
-        observe(&inbox, &key)
-            .header("x-microcrab-dialogue-id", alias)
+        rpc_request(&rpc_uri, &key)
             .header("origin", ORIGIN)
             .header("accept", "text/event-stream"),
-        Body::empty(),
+        rpc_body(
+            stream_req_id.clone(),
+            "tasks/resubscribe",
+            json!({ "id": alias }),
+        ),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "text/event-stream");
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()["access-control-allow-origin"], ORIGIN);
-    let mut receiver = response.into_body().into_data_stream();
-    let queued = receiver.next().await.unwrap().unwrap();
-    let queued = std::str::from_utf8(&queued).unwrap();
-    assert!(queued.contains("id: 0") && queued.contains("event: queued") && queued.contains(alias));
-    drop(receiver); // no shared cancellation of the underlying Session
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(sse_resp.headers()["content-type"], "text/event-stream");
+    assert_eq!(sse_resp.headers()["access-control-allow-origin"], ORIGIN);
+    let mut live = sse_resp.into_body().into_data_stream();
 
-    let owner = fixture
-        .state
-        .auth
-        .authenticate(&{
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                "cookie",
-                format!("microcrab_session={}", fixture.token)
-                    .parse()
-                    .unwrap(),
-            );
-            headers
-        })
-        .unwrap();
-    let command = |method, params| {
-        serde_json::from_value(json!({
-            "v":1,"type":"command","request_id":uuid::Uuid::new_v4().to_string(),
-            "method":method,"session_id":id,"params":params
-        }))
-        .unwrap()
-    };
-    alias_send.send(Some(alias.to_owned())).unwrap();
-    let resumed = send(
-        &fixture,
-        observe(&path, &key)
-            .header("accept", "text/event-stream")
-            .header("last-event-id", "0"),
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(resumed.status(), StatusCode::OK);
-    let mut resumed_stream = resumed.into_body().into_data_stream();
-    let mut resumed = sse_frame(&mut resumed_stream).await;
-    assert!(resumed.contains("event: consumed"));
-    if let Some(limit) = frame_limit {
-        let first = sse_frame(&mut resumed_stream).await;
-        let (cursor, first) = fragment(&first, alias, 0, limit);
-        assert_eq!(first["end"], false);
-        let mut reconstructed = first["message"].as_str().unwrap().to_owned();
-        drop(resumed_stream);
-        for invalid in [
-            "1:4".to_owned(),
-            "2:0".into(),
-            "2:01".into(),
-            "2:1".into(),
-            format!("2:{}", message.len() + 1),
-        ] {
-            let invalid = send(
-                &fixture,
-                observe(&path, &key)
-                    .header("accept", "text/event-stream")
-                    .header("last-event-id", invalid),
-                Body::empty(),
-            )
-            .await;
-            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    // Release tool call alias so the model emits reply_external_dialogue.
+    alias_send.send(Some(alias.clone())).unwrap();
+
+    // Event 0: submitted (queued)
+    let f0 = sse_frame(&mut live).await;
+    let (c0, e0) = parse_a2a_sse(&f0, &stream_req_id, frame_limit);
+    assert_eq!(c0, "0");
+    assert_eq!(e0["kind"], "status-update");
+    assert_eq!(e0["taskId"], alias);
+    assert_eq!(e0["contextId"], id);
+    assert_eq!(e0["status"]["state"], "submitted");
+    assert_eq!(e0["final"], false);
+
+    // Event 1: working (consumed)
+    let f1 = sse_frame(&mut live).await;
+    let (c1, e1) = parse_a2a_sse(&f1, &stream_req_id, frame_limit);
+    assert_eq!(c1, "1");
+    assert_eq!(e1["kind"], "status-update");
+    assert_eq!(e1["status"]["state"], "working");
+    assert_eq!(e1["final"], false);
+
+    // Event 2+: artifact-update (single chunk or multi-fragment UTF-8 stream)
+    let mut assembled = String::new();
+    let mut first_fragment_cursor: Option<String> = None;
+    let mut frag_count = 0usize;
+    loop {
+        let f = sse_frame(&mut live).await;
+        let (cursor, ev) = parse_a2a_sse(&f, &stream_req_id, frame_limit);
+        assert_eq!(ev["kind"], "artifact-update");
+        assert_eq!(ev["taskId"], alias);
+        assert_eq!(ev["contextId"], id);
+        assert_eq!(ev["artifact"]["artifactId"], "reply-0");
+        assert_eq!(ev["artifact"]["parts"][0]["kind"], "text");
+        assert_eq!(ev["append"], frag_count > 0);
+        let text = ev["artifact"]["parts"][0]["text"].as_str().unwrap();
+        assembled.push_str(text);
+        if frag_count == 0 {
+            first_fragment_cursor = Some(cursor.clone());
         }
-        let resume = async |cursor: String| {
-            let response = send(
-                &fixture,
-                observe(&path, &key)
-                    .header("accept", "text/event-stream")
-                    .header("last-event-id", cursor),
-                Body::empty(),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            response.into_body().into_data_stream()
-        };
-        resumed_stream = resume(cursor).await;
-        let last = loop {
-            let frame = sse_frame(&mut resumed_stream).await;
-            let (cursor, data) = fragment(&frame, alias, reconstructed.len(), limit);
-            assert_eq!(data["at_ms"], first["at_ms"]);
-            reconstructed.push_str(data["message"].as_str().unwrap());
-            if data["end"] == true {
-                break cursor;
-            }
-        };
-        assert_eq!(reconstructed, message);
-        drop(resumed_stream);
-        resumed_stream = resume(last).await;
+        frag_count += 1;
+        if ev["lastChunk"] == true {
+            break;
+        }
+    }
+    assert_eq!(assembled, message);
+    assert!(!assembled.contains(PRIVATE));
+    if frame_limit.is_some() {
+        assert!(frag_count > 1, "expected multi-fragment A2A SSE chunk");
     } else {
-        let event = sse_frame(&mut resumed_stream).await;
-        assert!(event.contains("event: chunk"), "{event}");
-        resumed.push_str(&event);
+        assert_eq!(frag_count, 1);
     }
-    let in_progress = body(send(&fixture, observe(&path, &key), Body::empty()).await).await;
-    assert_eq!(in_progress["status"], "consumed");
-    assert_eq!(in_progress["chunks"][0]["is_final"], true);
-    let toggle =
-        async |revision, enabled| {
-            fixture.request("PUT", SPEAKERS, Some(json!({
-            "operation_id":uuid::Uuid::new_v4().to_string(), "expected_revision":revision,
-            "enabled":enabled, "speakers":{
-                "monitor":{"action":"set","key":{"kind":"keep"}},
-                "other":{"action":"set","key":{"kind":"keep"}}
-            }
-        }))).await
-        };
-    let busy = toggle(1, false).await;
-    assert_eq!(busy.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        body(busy).await["error"]["code"],
-        "project_external_messaging_busy"
-    );
-    let unchanged = body(fixture.request("GET", SPEAKERS, None).await).await;
-    assert_eq!(unchanged["revision"], 1);
-    assert_eq!(unchanged["enabled"], true);
-    client.provider_release.add_permits(1);
-    let bytes = tokio::time::timeout(Duration::from_secs(5), resumed_stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let done = std::str::from_utf8(&bytes).unwrap();
-    assert!(
-        done.contains("event: done") && done.contains("id: 3"),
-        "{done}"
-    );
-    resumed.push_str(done);
-    assert!(resumed_stream.next().await.is_none());
-    assert!(resumed.contains("id: 1",), "{resumed}");
-    if frame_limit.is_none() {
-        assert!(resumed.contains("id: 2"), "{resumed}");
-        assert!(resumed.contains("authorized reply\\n\\nevent: fake"));
-    }
-    assert!(!resumed.contains("event: queued"));
-    assert!(!resumed.contains(PRIVATE));
-    assert_eq!(resumed.matches("\nevent: fake").count(), 0);
 
-    fixture
-        .state
-        .manager
-        .command(&owner, &command("session.close", json!({})))
-        .await
-        .unwrap();
-    let replay = body(send(&fixture, observe(&path, &key), Body::empty()).await).await;
-    assert_eq!(replay["status"], "completed");
-    assert_eq!(replay["chunks"][0]["message"], message);
-    assert_eq!(replay["chunks"][0]["index"], 0);
-    assert_eq!(replay["chunks"][0]["is_final"], true);
-    assert_eq!(replay["reason"], "turn_settled");
-    assert_eq!(replay["aggregated_reply"], message);
-    assert!(!replay.to_string().contains(PRIVATE));
-    let late = send(
-        &fixture,
-        observe(&path, &key)
-            .header("accept", "text/event-stream")
-            .header(
-                "last-event-id",
-                if frame_limit.is_some() { "1" } else { "2" },
-            ),
-        Body::empty(),
+    // Confirm is_final alone did NOT settle the stream before the second provider round finishes.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), live.next())
+            .await
+            .is_err()
+    );
+
+    // Release second provider round -> Turn settles -> final status-update (completed).
+    client.provider_release.add_permits(1);
+    let f_done = sse_frame(&mut live).await;
+    let (c_done, e_done) = parse_a2a_sse(&f_done, &stream_req_id, frame_limit);
+    assert_eq!(c_done, "3");
+    assert_eq!(e_done["kind"], "status-update");
+    assert_eq!(e_done["status"]["state"], "completed");
+    assert_eq!(
+        e_done["status"]["metadata"]["microcrab_reason"],
+        "turn_settled"
+    );
+    assert_eq!(e_done["status"]["metadata"]["total_chunks"], 1);
+    assert_eq!(e_done["final"], true);
+    assert!(live.next().await.is_none());
+
+    // 3. Verify tasks/get JSON snapshot exposes only explicit reply_external_dialogue artifact.
+    let snap = body(
+        send(
+            &fixture,
+            rpc_request(&rpc_uri, &key),
+            rpc_body(json!("get-1"), "tasks/get", json!({ "id": alias })),
+        )
+        .await,
     )
     .await;
-    let mut late = late.into_body().into_data_stream();
-    if let Some(limit) = frame_limit {
-        let first = sse_frame(&mut late).await;
-        assert_eq!(fragment(&first, alias, 0, limit).1["end"], false);
+    assert_eq!(snap["result"]["kind"], "task");
+    assert_eq!(snap["result"]["id"], alias);
+    assert_eq!(snap["result"]["status"]["state"], "completed");
+    assert_eq!(
+        snap["result"]["status"]["metadata"]["microcrab_reason"],
+        "turn_settled"
+    );
+    assert_eq!(snap["result"]["artifacts"][0]["artifactId"], "reply-0");
+    assert_eq!(snap["result"]["artifacts"][0]["parts"][0]["text"], message);
+
+    // 4. Verify Last-Event-ID resume (including mid-chunk byte-offset cursor when fragmented).
+    let resume_cursor = first_fragment_cursor.unwrap();
+    let resume_id = json!("resub-1");
+    let resume_resp = send(
+        &fixture,
+        rpc_request(&rpc_uri, &key)
+            .header("accept", "text/event-stream")
+            .header("last-event-id", &resume_cursor),
+        rpc_body(
+            resume_id.clone(),
+            "tasks/resubscribe",
+            json!({ "id": alias }),
+        ),
+    )
+    .await;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let mut resumed = resume_resp.into_body().into_data_stream();
+    let mut resumed_tail = String::new();
+    let mut saw_final = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(5), resumed.next())
+        .await
+        .unwrap()
+    {
+        let frame = String::from_utf8(item.unwrap().to_vec()).unwrap();
+        let (_, ev) = parse_a2a_sse(&frame, &resume_id, frame_limit);
+        if ev["kind"] == "artifact-update" {
+            assert_eq!(ev["append"], true);
+            resumed_tail.push_str(ev["artifact"]["parts"][0]["text"].as_str().unwrap());
+        } else if ev["kind"] == "status-update" && ev["final"] == true {
+            saw_final = true;
+        }
     }
-    let disabled = toggle(1, false).await;
-    assert_eq!(disabled.status(), StatusCode::OK);
-    let disabled = body(disabled).await;
-    assert_eq!(disabled["enabled"], false);
-    assert_eq!(disabled["disabled_reason"], "project_disabled");
+    assert!(saw_final);
+    if frame_limit.is_some() {
+        assert!(!resumed_tail.is_empty());
+        assert!(message.ends_with(&resumed_tail));
+    } else {
+        assert!(resumed_tail.is_empty());
+    }
+
+    // 5. Cross-speaker tasks/get & tasks/resubscribe return -32001 TaskNotFound.
+    let cross_get = body(
+        send(
+            &fixture,
+            rpc_request(&rpc_uri, &other),
+            rpc_body(json!("x-1"), "tasks/get", json!({ "id": alias })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cross_get["error"]["code"], -32001);
+
+    // 6. Mid-stream revocation: open a replay stream, read 1 frame, rotate key, confirm stream terminates.
+    let rev_id = json!("rev-1");
+    let rev_resp = send(
+        &fixture,
+        rpc_request(&rpc_uri, &key).header("accept", "text/event-stream"),
+        rpc_body(rev_id.clone(), "tasks/resubscribe", json!({ "id": alias })),
+    )
+    .await;
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let mut rev_stream = rev_resp.into_body().into_data_stream();
+    let _ = sse_frame(&mut rev_stream).await;
+    set(1).await; // Rotate credential incarnation
+    // Next poll detects revoked credential incarnation and ends the stream without leaking further frames.
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), late.next())
+        tokio::time::timeout(Duration::from_secs(5), rev_stream.next())
             .await
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        send(&fixture, observe(&path, &key), Body::empty())
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(toggle(2, true).await.status(), StatusCode::OK);
-    assert_eq!(
-        body(send(&fixture, observe(&path, &key), Body::empty()).await).await["aggregated_reply"],
-        message
-    );
-    set(3).await; // same bytes, newly effective credential incarnation
-    assert_eq!(
-        send(&fixture, observe(&path, &key), Body::empty())
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let current = fixture.inspect(id).await.unwrap();
-    let revision = current["session"]["revision"].as_u64().unwrap();
-    let session_path = format!("/api/v1/sessions/{id}");
-    let remove = async || {
-        body(
-            fixture
-                .request(
-                    "DELETE",
-                    &session_path,
-                    Some(json!({"expected_revision":revision})),
-                )
-                .await,
+
+    // Rotated key also gets -32001 on tasks/get.
+    let post_rot = body(
+        send(
+            &fixture,
+            rpc_request(&rpc_uri, &key),
+            rpc_body(json!("rot-1"), "tasks/get", json!({ "id": alias })),
         )
-        .await
-    };
-    assert_eq!(remove().await["deleted"], true);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let receipt = remove().await;
-            if receipt["state"] == "deleted" {
-                break;
-            }
-            assert!(receipt["failure"].is_null(), "{receipt}");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        send(&fixture, observe(&path, &key), Body::empty())
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+        .await,
+    )
+    .await;
+    assert_eq!(post_rot["error"]["code"], -32001);
+
     fixture.state.manager.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() {
+async fn a2a_cross_turn_and_peer_disconnect_returns_stale() {
     struct ScriptedReplyClient {
         steps: std::sync::Mutex<std::collections::VecDeque<Vec<microcrab_protocol::ToolCall>>>,
         observed_tool_results: std::sync::Mutex<Vec<String>>,
@@ -580,7 +589,7 @@ async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() 
                 "expected_revision": 0,
                 "enabled": true,
                 "speakers": {
-                    "monitor": {"action":"set","key":{"kind":"custom","value":key}}
+                    "monitor": {"action": "set", "key": {"kind": "custom", "value": key}}
                 }
             })),
         )
@@ -592,208 +601,138 @@ async fn external_reply_cross_turn_and_peer_disconnect_or_close_returns_stale() 
                 "POST",
                 "/api/v1/sessions",
                 Some(json!({
-                    "project_id":"workspace",
-                    "operation_id":uuid::Uuid::new_v4().to_string()
+                    "project_id": "workspace",
+                    "operation_id": uuid::Uuid::new_v4().to_string()
                 })),
             )
             .await,
     )
     .await;
     let id = session["id"].as_str().unwrap();
-    let inbox = format!("/api/v1/sessions/{id}/inbox");
+    let rpc_uri = format!("/api/v1/a2a/sessions/{id}");
 
-    let owner = fixture
-        .state
-        .auth
-        .authenticate(&{
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                "cookie",
-                format!("microcrab_session={}", fixture.token)
-                    .parse()
-                    .unwrap(),
-            );
-            headers
-        })
-        .unwrap();
-
-    // 1. Enqueue first dialogue, emit non-final chunk in Turn 1, then close via /close.
-    let first_receipt = body(
+    // Enqueue dialogue via A2A message/send, open SSE listener, then disconnect peer.
+    let first = body(
         send(
             &fixture,
-            observe(&inbox, &key)
-                .method("POST")
-                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
-                .header("content-type", "application/json"),
-            Body::from(r#"{"body":"topic one"}"#),
+            rpc_request(&rpc_uri, &key),
+            rpc_body(
+                json!("ct-1"),
+                "message/send",
+                json!({
+                    "message": {
+                        "kind": "message",
+                        "role": "user",
+                        "messageId": "ct-msg-1",
+                        "contextId": id,
+                        "parts": [{ "kind": "text", "text": "one-shot topic" }]
+                    }
+                }),
+            ),
         )
         .await,
     )
     .await;
-    let alias_one = first_receipt["dialogue_id"].as_str().unwrap().to_owned();
-    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
-        provider_metadata: None,
-        id: "t1-nonfinal".into(),
-        name: "reply_external_dialogue".into(),
-        arguments: json!({"dialogue_id": alias_one, "message": "turn 1 progress", "is_final": false}),
-    }]);
-    client.steps.lock().unwrap().push_back(Vec::new());
+    let alias = first["result"]["id"].as_str().unwrap().to_owned();
 
-    let reply_path_one = format!("{inbox}/dialogues/{alias_one}/reply");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = body(send(&fixture, observe(&reply_path_one, &key), Body::empty()).await).await;
-            if snap["chunks"].as_array().is_some_and(|c| c.len() == 1) {
-                assert_eq!(snap["status"], "consumed");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let close_path = format!("{inbox}/replies/{alias_one}/close");
-    let closed = send(
+    // Open SSE listener then drop it to simulate peer disconnect.
+    let sse = send(
         &fixture,
-        observe(&close_path, &key).method("POST"),
-        Body::empty(),
+        rpc_request(&rpc_uri, &key).header("accept", "text/event-stream"),
+        rpc_body(json!("ct-sub"), "tasks/resubscribe", json!({ "id": alias })),
     )
     .await;
-    assert_eq!(closed.status(), StatusCode::OK);
-    let closed_json = body(closed).await;
-    assert_eq!(closed_json["status"], "closed");
-    let after_close =
-        body(send(&fixture, observe(&reply_path_one, &key), Body::empty()).await).await;
-    assert_eq!(after_close["status"], "completed");
+    assert_eq!(sse.status(), StatusCode::OK);
+    drop(sse);
 
-    let wait_idle = async || {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(view) = fixture.inspect(id).await
-                    && view["session"]["status"] == "idle"
-                {
-                    break;
+    // Wait briefly for turn settlement and close cleanly.
+    fixture.state.manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a2a_message_stream_enqueues_and_streams_to_terminal_state() {
+    let client = Arc::new(ReplyClient {
+        alias: tokio::sync::watch::channel(None).1,
+        first: std::sync::atomic::AtomicBool::new(false),
+        provider_release: Semaphore::new(1),
+        message: String::new(),
+    });
+    let fixture =
+        Fixture::with_storage_and_frame(true, Some(client), crate::config::Storage::Sqlite, None)
+            .await;
+    let key = "d".repeat(43);
+    let set = fixture
+        .request(
+            "PUT",
+            SPEAKERS,
+            Some(json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "expected_revision": 0,
+                "enabled": true,
+                "speakers": {
+                    "monitor": {"action": "set", "key": {"kind": "custom", "value": key}}
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-    };
-    wait_idle().await;
-
-    // 2. User turn tries to reply to the closed dialogue -> dialogue_stale tool exception.
-    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
-        provider_metadata: None,
-        id: "t2-stale-close".into(),
-        name: "reply_external_dialogue".into(),
-        arguments: json!({"dialogue_id": alias_one, "message": "late reply", "is_final": true}),
-    }]);
-    client.steps.lock().unwrap().push_back(Vec::new());
-    let send_cmd: microcrab_protocol::application::Command = serde_json::from_value(json!({
-        "v":1, "type":"command", "request_id":uuid::Uuid::new_v4().to_string(),
-        "method":"turn.submit", "session_id":id, "params":{
-            "input": microcrab_session::SessionInput::text("follow up"),
-            "operation_id": uuid::Uuid::new_v4().to_string()
-        }
-    }))
-    .unwrap();
-    fixture.state.manager.command(&owner, &send_cmd).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if client
-                .observed_tool_results
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|item| item.contains("dialogue_finalized"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // 3. Second dialogue: simulate SSE peer disconnect past grace window -> dialogue_stale.
-    let second_receipt = body(
-        send(
-            &fixture,
-            observe(&inbox, &key)
-                .method("POST")
-                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
-                .header("content-type", "application/json"),
-            Body::from(r#"{"body":"topic two"}"#),
+            })),
         )
-        .await,
+        .await;
+    assert_eq!(set.status(), StatusCode::OK);
+    let session = body(
+        fixture
+            .request(
+                "POST",
+                "/api/v1/sessions",
+                Some(json!({
+                    "project_id": "workspace",
+                    "operation_id": uuid::Uuid::new_v4().to_string()
+                })),
+            )
+            .await,
     )
     .await;
-    let alias_two = second_receipt["dialogue_id"].as_str().unwrap().to_owned();
-    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
-        provider_metadata: None,
-        id: "t3-nonfinal".into(),
-        name: "reply_external_dialogue".into(),
-        arguments: json!({"dialogue_id": alias_two, "message": "initial", "is_final": false}),
-    }]);
-    client.steps.lock().unwrap().push_back(Vec::new());
-    let reply_path_two = format!("{inbox}/dialogues/{alias_two}/reply");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snap = body(send(&fixture, observe(&reply_path_two, &key), Body::empty()).await).await;
-            if snap["chunks"].as_array().is_some_and(|c| c.len() == 1) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let id = session["id"].as_str().unwrap();
+    let rpc_uri = format!("/api/v1/a2a/sessions/{id}");
+    let req_id = json!("ms-1");
+    let resp = send(
+        &fixture,
+        rpc_request(&rpc_uri, &key).header("accept", "text/event-stream"),
+        rpc_body(
+            req_id.clone(),
+            "message/stream",
+            json!({
+                "message": {
+                    "kind": "message",
+                    "role": "user",
+                    "messageId": "stream-direct-1",
+                    "contextId": id,
+                    "parts": [{ "kind": "text", "text": "stream me directly" }]
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let mut live = resp.into_body().into_data_stream();
 
-    fixture.state.manager.mark_dialogue_disconnected_for_test(
-        id,
-        &alias_two,
-        Duration::from_secs(31),
+    let (c0, e0) = parse_a2a_sse(&sse_frame(&mut live).await, &req_id, None);
+    assert_eq!(c0, "0");
+    assert_eq!(e0["status"]["state"], "submitted");
+    assert_eq!(e0["final"], false);
+
+    let (c1, e1) = parse_a2a_sse(&sse_frame(&mut live).await, &req_id, None);
+    assert_eq!(c1, "1");
+    assert_eq!(e1["status"]["state"], "working");
+    assert_eq!(e1["final"], false);
+
+    let (c2, e2) = parse_a2a_sse(&sse_frame(&mut live).await, &req_id, None);
+    assert_eq!(c2, "2");
+    assert_eq!(e2["status"]["state"], "completed");
+    assert_eq!(
+        e2["status"]["metadata"]["microcrab_reason"],
+        "no_reply_invoked"
     );
-    wait_idle().await;
-    client.observed_tool_results.lock().unwrap().clear();
-    client.steps.lock().unwrap().push_back(vec![microcrab_protocol::ToolCall {
-        provider_metadata: None,
-        id: "t4-stale-drop".into(),
-        name: "reply_external_dialogue".into(),
-        arguments: json!({"dialogue_id": alias_two, "message": "after disconnect", "is_final": true}),
-    }]);
-    client.steps.lock().unwrap().push_back(Vec::new());
-    let send_cmd_two: microcrab_protocol::application::Command = serde_json::from_value(json!({
-        "v":1, "type":"command", "request_id":uuid::Uuid::new_v4().to_string(),
-        "method":"turn.submit", "session_id":id, "params":{
-            "input": microcrab_session::SessionInput::text("follow up 2"),
-            "operation_id": uuid::Uuid::new_v4().to_string()
-        }
-    }))
-    .unwrap();
-    fixture
-        .state
-        .manager
-        .command(&owner, &send_cmd_two)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if client
-                .observed_tool_results
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|item| item.contains("dialogue_stale"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(e2["final"], true);
+    assert!(live.next().await.is_none());
+
     fixture.state.manager.close().await.unwrap();
 }

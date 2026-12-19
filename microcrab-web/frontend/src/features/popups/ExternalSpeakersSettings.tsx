@@ -404,6 +404,43 @@ export function SpeakerSettingsDocument({
         </p>
       )}
       <p className="settings-row-sub">{t("speakers.secretsHint")}</p>
+      {scope.kind === "session" && (
+        <div className="settings-row-info" data-testid="a2a-endpoints">
+          <p className="settings-row-label">{t("speakers.a2aTitle")}</p>
+          <p className="settings-row-sub">
+            {t("speakers.a2aCard")}:{" "}
+            <code>{`${window.location.origin}/api/v1/a2a/sessions/${scope.id}/.well-known/agent-card.json`}</code>{" "}
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(
+                  `${window.location.origin}/api/v1/a2a/sessions/${scope.id}/.well-known/agent-card.json`,
+                );
+                setStatus(t("speakers.a2aCopied"));
+              }}
+            >
+              {t("speakers.copy")}
+            </button>
+          </p>
+          <p className="settings-row-sub">
+            {t("speakers.a2aRpc")}:{" "}
+            <code>{`${window.location.origin}/api/v1/a2a/sessions/${scope.id}`}</code>{" "}
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(
+                  `${window.location.origin}/api/v1/a2a/sessions/${scope.id}`,
+                );
+                setStatus(t("speakers.a2aCopied"));
+              }}
+            >
+              {t("speakers.copy")}
+            </button>
+          </p>
+        </div>
+      )}
       {error && (
         <p role="alert" className="settings-field-error">
           {error}

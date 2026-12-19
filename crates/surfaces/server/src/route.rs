@@ -1,5 +1,6 @@
 //! Central transport assembly. Business effects stay owned by Manager; routes own
 //! HTTP authentication and socket delivery, with one API fallback/error vocabulary.
+mod a2a;
 mod attachment;
 mod body_frames;
 mod children;
@@ -8,7 +9,6 @@ mod cors;
 mod dashboard;
 mod endpoint;
 pub(crate) mod error;
-mod external_inbox;
 mod external_speakers;
 mod guard;
 mod host;
@@ -28,9 +28,9 @@ mod skills;
 mod socket;
 pub(crate) mod system;
 mod teamwork;
-mod user_agents;
 #[cfg(all(test, feature = "storage-file"))]
 mod tests;
+mod user_agents;
 
 use crate::{Application, auth};
 use axum::{Router, middleware, routing::get};
@@ -83,7 +83,10 @@ pub(crate) fn router(state: Arc<Application>, frontend: &Path) -> Router {
         .route("/api", axum::routing::any(error::not_found))
         .route("/api/{*path}", axum::routing::any(error::not_found))
         .method_not_allowed_fallback(error::method_not_allowed)
-        .layer(middleware::from_fn_with_state(state.clone(), cors::owner_api))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            cors::owner_api,
+        ))
         .layer(middleware::from_fn(error::no_store));
     #[cfg(feature = "dev")]
     let api = api.merge(provider);

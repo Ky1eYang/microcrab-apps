@@ -135,68 +135,59 @@ execution reservation can label only its own live event. This field is for displ
 only: it does not change arguments, tool output, retained audit evidence, execution
 identity, or permission checks.
 
-### External Speaker replies
+### External Speaker A2A (v0.3.0)
 
 In **Project → External Messaging**, explicitly enable **Allow external messaging**
 for the bound Project. Projects start off, including upgrades with retained sender
-keys; projectless Sessions cannot opt in. Disabled Projects reject new submissions
-and all new receipt or reply observations, and keys cannot be revealed while off.
-Disabling keeps keys, admitted inputs, and committed reply bytes. Re-enabling
-resumes access only for still-effective credential incarnations; remove or rotate
-keys for permanent revocation. A flag change is rejected without writing if an
-affected Turn or activation is busy. Configuration acknowledgement is separate
-from Session catalog application.
+keys; projectless Sessions cannot opt in. Disabled Projects reject all A2A requests
+(AgentCard, JSON-RPC, and SSE), and keys cannot be revealed while off. Disabling
+keeps keys, admitted inputs, and committed reply bytes. Re-enabling resumes access
+only for still-effective credential incarnations; remove or rotate keys for
+permanent revocation. A flag change is rejected without writing if an affected Turn
+or activation is busy. Configuration acknowledgement is separate from Session
+catalog application.
 
 Only an enabled Project's eligible root Session advertises `reply_external_dialogue`.
 Sessions with a live `reply_external_speaker` catalog cannot reopen; start a new
 Session. A retained continuation whose catalog no longer matches the Project needs
 explicit settlement or recovery, not replay under a different catalog.
 
-Submit once to `POST /api/v1/sessions/{session_id}/inbox` with a speaker Bearer,
-canonical UUID `Idempotency-Key`, and JSON `{ "body": "…" }`. Use the
-acknowledged eight-hex `dialogue_id` to observe replies at either:
+Each eligible root Session exposes a strict, Session-scoped **A2A v0.3.0**
+(JSON-RPC 2.0 + SSE) interface under `/api/v1/a2a/sessions/{session_id}` (no
+global agent directory is exposed):
 
-- `GET /api/v1/sessions/{session_id}/inbox` with `X-MicroCrab-Dialogue-Id`;
-- `GET /api/v1/sessions/{session_id}/inbox/dialogues/{dialogue_id}/reply`.
+- `GET /api/v1/a2a/sessions/{session_id}/.well-known/agent-card.json` — returns
+  the Session's A2A v0.3.0 `AgentCard` (using the configured `public_origin`,
+  falling back to `auth.redirect_uri` origin or `auth.allowed_origins[0]`).
+- `POST /api/v1/a2a/sessions/{session_id}` — A2A JSON-RPC 2.0 endpoint supporting:
+  - `message/send` (`application/json`): validates `role: "user"` and `text/plain`
+    `Part` (`kind: "text"`), derives a deterministic UUIDv5 idempotency key from
+    `(session_id, credential_incarnation, messageId)` (or uses an explicit UUID
+    `Idempotency-Key` header), enqueues the input, and returns a `Task`
+    (`Task.id = dialogue_id`, `contextId = session_id`). When
+    `configuration.blocking` is `true`, waits up to the server timeout for
+    terminal settlement before returning the current `Task`.
+  - `message/stream` (`text/event-stream`): idempotently enqueues and streams
+    standard A2A JSON-RPC 2.0 SSE responses (`id: <cursor>\ndata: {...}\n\n`,
+    default `message` event with no custom `event:` line).
+  - `tasks/get` (`application/json`): side-effect-free snapshot read by
+    `params.id` (`dialogue_id`), returning the `Task` with explicit
+    `reply_external_dialogue` `artifacts` and terminal `status.metadata.microcrab_reason`.
+  - `tasks/resubscribe` (`text/event-stream`): side-effect-free SSE stream
+    subscription with `Last-Event-ID` cursor replay and UTF-8 byte-level
+    `TaskArtifactUpdateEvent` fragmentation (`artifactId: "reply-<index>"`,
+    `append`, `lastChunk`).
+  - `tasks/cancel` returns JSON-RPC `-32002 TaskNotCancelable`; push notification
+    methods return `-32003 PushNotificationNotSupported`.
 
-Both require the exact, still-effective initiating speaker credential. An owner
-cookie is insufficient. A replacement credential, even with identical bearer
-bytes, cannot read earlier replies. A currently valid speaker whose credential
-does not match the dialogue receives the same 404 as a missing dialogue. The GET
-never starts a Session or resends input. For browser requests, only exact
-`auth.allowed_origins` are accepted and granted route-local CORS; no wildcard
-origin or ambient browser credentials are allowed. Native clients may omit Origin.
-
-`Accept: text/event-stream` selects SSE. Each event includes `dialogue_id`.
-
-| Event | SSE ID | Other payload fields |
-| --- | --- | --- |
-| `queued` | `0` | `status: "queued"` |
-| `consumed` | `1` | `status: "consumed"` |
-| `chunk` | `index + 2` | zero-based `index`, `message`, `is_final`, `at_ms` (Unix milliseconds) |
-| `chunk_fragment` | `<index + 2>:<next UTF-8 byte offset>` | `index`, `message`, `is_final`, `at_ms`, `event_index`, `offset`, `end` |
-| `done` | `total_chunks + 2` | `status`, `reason`, `total_chunks`, `settled_turn` |
-
-When a chunk exceeds `max_frame_bytes` after SSE encoding, the Server emits
-`chunk_fragment` events for that chunk. Concatenate each fragment's `message` in
-UTF-8 byte order starting at `offset`. The fragment with `end: true` completes
-the chunk. `done` reflects the durable Turn terminal independently of the
-`is_final` chunk flag. The feed carries only explicit reply-tool messages.
-
-To resume, pass the exact last received SSE ID in `Last-Event-ID`. The Server
-returns the remaining fragments or events. A GET without a cursor starts at ID
-0 and reads retained events without replaying mutations. The stream ends on
-terminal settlement, authorization loss, deletion or shutdown. EOF without
-`done` leaves the Turn outcome unknown. Disconnecting cancels only the read.
-
-Without `Accept: text/event-stream`, GET returns an immediate JSON snapshot with
-`dialogue_id`, `speaker_identity`, `status`, `settled_turn`, `chunks`,
-`aggregated_reply`, and `reason`; it does not wait for settlement. `settled_turn`
-and `reason` are null before settlement and `aggregated_reply` is null with no
-chunks. Terminal status/reason pairs are `completed`/`turn_settled`,
-`completed`/`no_reply_invoked`, `cancelled`/`cancelled`, and
-`interrupted`/`interrupted`. Legacy inbox receipts without an alias remain
-observable as operation receipts but gain no reply association.
+All A2A routes require a valid speaker Bearer token; owner cookies are never
+accepted. Missing Sessions, disabled Projects, ineligible Sessions, or invalid
+Bearers all return unified HTTP `404` before JSON-RPC body parsing (anti-enumeration).
+`tasks/get` and `tasks/resubscribe` require the exact initiating credential
+incarnation; cross-speaker or rotated-key reads return JSON-RPC
+`-32001 TaskNotFound`. For browser requests, only exact `auth.allowed_origins`
+are accepted and granted route-local CORS without `Access-Control-Allow-Credentials`
+or wildcards. Native clients may omit `Origin`.
 
 Optional acceptance tooling uses `npm install` and
 `python -m pip install -r dev/requirements.txt`. Its browser fixtures require
