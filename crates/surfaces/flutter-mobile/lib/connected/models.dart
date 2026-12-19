@@ -1,0 +1,568 @@
+import 'dart:math';
+
+/// Cryptographically random UUID v4 generator (no external package required).
+String generateUuidV4([Random? random]) {
+  final rng = random ?? Random.secure();
+  final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  String hex(int b) => b.toRadixString(16).padLeft(2, '0');
+  final h = bytes.map(hex).join();
+  return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-'
+      '${h.substring(16, 20)}-${h.substring(20, 32)}';
+}
+
+/// Client tool definitions sent during session creation so microcrab v0.6.19
+/// enables interactive ask_user_question and request_secret cards on mobile.
+const List<Map<String, dynamic>> kMobileClientToolDefinitions = [
+  {
+    'name': 'ask_user_question',
+    'description':
+        'Ask the user questions with stable question and option IDs, multiple selection, custom answers and dismissal.',
+    'permissions': [
+      {
+        'tool': {'kind': 'exact', 'value': 'ask_user_question'},
+        'action': 'allow',
+      },
+    ],
+    'reclaimable': true,
+    'interaction': {'mode_pointer': '/blocking_mode', 'wait_timeout_ms': 300000},
+    'parameters': {
+      'type': 'object',
+      'additionalProperties': false,
+      'required': ['questions'],
+      'properties': {
+        'blocking_mode': {
+          'type': 'string',
+          'enum': ['blocking', 'deferred'],
+          'default': 'blocking',
+        },
+        'questions': {
+          'type': 'array',
+          'minItems': 1,
+          'maxItems': 20,
+          'items': {
+            'type': 'object',
+            'additionalProperties': false,
+            'required': ['id', 'question'],
+            'properties': {
+              'id': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+              'header': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+              'question': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+              'multiple': {'type': 'boolean', 'default': false},
+              'custom': {'type': 'boolean', 'default': true},
+              'options': {
+                'type': 'array',
+                'maxItems': 100,
+                'items': {
+                  'type': 'object',
+                  'additionalProperties': false,
+                  'required': ['id', 'label'],
+                  'properties': {
+                    'id': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+                    'label': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+                    'description': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+                    'recommended': {'type': 'boolean', 'default': false},
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    'name': 'request_secret',
+    'description': 'Request sensitive secret values from the user without logging them.',
+    'permissions': [
+      {
+        'tool': {'kind': 'exact', 'value': 'request_secret'},
+        'action': 'allow',
+      },
+    ],
+    'reclaimable': true,
+    'interaction': {
+      'mode_pointer': '/blocking_mode',
+      'wait_timeout_ms': 300000,
+      'secret_writes': {'keys_pointer': '/secrets/*/key', 'max_keys': 8},
+    },
+    'parameters': {
+      'type': 'object',
+      'additionalProperties': false,
+      'required': ['reason', 'secrets'],
+      'properties': {
+        'blocking_mode': {
+          'type': 'string',
+          'enum': ['blocking'],
+          'default': 'blocking',
+        },
+        'reason': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+        'secrets': {
+          'type': 'array',
+          'minItems': 1,
+          'maxItems': 8,
+          'items': {
+            'type': 'object',
+            'additionalProperties': false,
+            'required': ['key', 'label'],
+            'properties': {
+              'key': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+              'label': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+              'description': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+            },
+          },
+        },
+      },
+    },
+  },
+];
+
+class NativeProject {
+  const NativeProject({
+    required this.id,
+    required this.name,
+    required this.root,
+    this.hostId,
+    this.workspaceId,
+    this.hostConnected = false,
+    this.status,
+  });
+
+  final String id;
+  final String name;
+  final String root;
+  final String? hostId;
+  final String? workspaceId;
+  final bool hostConnected;
+  final String? status;
+
+  factory NativeProject.fromJson(Map<String, dynamic> json) {
+    return NativeProject(
+      id: (json['id'] ?? '').toString(),
+      name: (json['name'] ?? json['id'] ?? 'Project').toString(),
+      root: (json['root'] ?? '').toString(),
+      hostId: json['host_id']?.toString(),
+      workspaceId: json['workspace_id']?.toString(),
+      hostConnected: json['host_connected'] == true,
+      status: json['status']?.toString(),
+    );
+  }
+}
+
+class NativeSession {
+  const NativeSession({
+    required this.id,
+    required this.title,
+    this.projectId,
+    this.status = 'idle',
+    this.agent,
+    this.mode,
+    this.model,
+    this.revision = 0,
+    this.archived = false,
+    this.createdAtMs = 0,
+    this.updatedAtMs = 0,
+    this.hostFlavor,
+    this.awaitingInteraction = false,
+  });
+
+  final String id;
+  final String title;
+  final String? projectId;
+  final String status;
+  final String? agent;
+  final String? mode;
+  final String? model;
+  final int revision;
+  final bool archived;
+  final int createdAtMs;
+  final int updatedAtMs;
+  final String? hostFlavor;
+  final bool awaitingInteraction;
+
+  bool get isChatOnly => projectId == null || hostFlavor == 'chat_only';
+  bool get isRunning => status == 'running';
+
+  String get displayTitle => title.trim().isEmpty ? 'Untitled session' : title.trim();
+
+  NativeSession copyWith({
+    String? title,
+    String? status,
+    String? agent,
+    String? mode,
+    String? model,
+    int? revision,
+    bool? archived,
+    int? updatedAtMs,
+    String? hostFlavor,
+    bool? awaitingInteraction,
+  }) {
+    return NativeSession(
+      id: id,
+      title: title ?? this.title,
+      projectId: projectId,
+      status: status ?? this.status,
+      agent: agent ?? this.agent,
+      mode: mode ?? this.mode,
+      model: model ?? this.model,
+      revision: revision ?? this.revision,
+      archived: archived ?? this.archived,
+      createdAtMs: createdAtMs,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      hostFlavor: hostFlavor ?? this.hostFlavor,
+      awaitingInteraction: awaitingInteraction ?? this.awaitingInteraction,
+    );
+  }
+
+  factory NativeSession.fromJson(Map<String, dynamic> json) {
+    return NativeSession(
+      id: (json['id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      projectId: json['project_id']?.toString(),
+      status: (json['status'] ?? 'idle').toString(),
+      agent: json['agent']?.toString(),
+      mode: json['mode']?.toString(),
+      model: json['model']?.toString(),
+      revision: (json['revision'] as num?)?.toInt() ?? 0,
+      archived: json['archived'] == true,
+      createdAtMs: (json['created_at_ms'] as num?)?.toInt() ?? 0,
+      updatedAtMs: (json['updated_at_ms'] as num?)?.toInt() ?? 0,
+      hostFlavor: json['host_flavor']?.toString(),
+      awaitingInteraction: json['awaiting_interaction'] == true,
+    );
+  }
+}
+
+class MessagePart {
+  const MessagePart({
+    required this.type,
+    this.text,
+    this.mediaType,
+    this.sourceOmitted = false,
+  });
+
+  final String type;
+  final String? text;
+  final String? mediaType;
+  final bool sourceOmitted;
+
+  factory MessagePart.fromJson(Map<String, dynamic> json) {
+    return MessagePart(
+      type: (json['type'] ?? 'text').toString(),
+      text: json['text']?.toString(),
+      mediaType: json['media_type']?.toString(),
+      sourceOmitted: json['source_omitted'] == true,
+    );
+  }
+}
+
+class ToolCallRecord {
+  const ToolCallRecord({
+    required this.id,
+    required this.name,
+    this.arguments,
+    this.executionId,
+    this.executionStatus,
+  });
+
+  final String id;
+  final String name;
+  final dynamic arguments;
+  final String? executionId;
+  final String? executionStatus;
+
+  factory ToolCallRecord.fromJson(Map<String, dynamic> json) {
+    return ToolCallRecord(
+      id: (json['id'] ?? '').toString(),
+      name: (json['name'] ?? 'tool').toString(),
+      arguments: json['arguments'],
+      executionId: json['execution_id']?.toString(),
+      executionStatus: json['execution_status']?.toString(),
+    );
+  }
+}
+
+class NativeMessage {
+  const NativeMessage({
+    required this.id,
+    required this.role,
+    required this.text,
+    this.parts = const [],
+    this.toolCalls = const [],
+    this.callId,
+    this.toolName,
+    this.position,
+  });
+
+  final String id;
+  final String role;
+  final String text;
+  final List<MessagePart> parts;
+  final List<ToolCallRecord> toolCalls;
+  final String? callId;
+  final String? toolName;
+  final int? position;
+
+  String get renderedText {
+    if (text.isNotEmpty) return text;
+    return parts
+        .where((p) => p.type == 'text' && p.text != null)
+        .map((p) => p.text!)
+        .join('\n');
+  }
+
+  factory NativeMessage.fromJson(Map<String, dynamic> json) {
+    final rawParts = json['parts'];
+    final parts = rawParts is List
+        ? rawParts.whereType<Map<String, dynamic>>().map(MessagePart.fromJson).toList()
+        : const <MessagePart>[];
+    final rawCalls = json['tool_calls'];
+    final calls = rawCalls is List
+        ? rawCalls.whereType<Map<String, dynamic>>().map(ToolCallRecord.fromJson).toList()
+        : const <ToolCallRecord>[];
+    return NativeMessage(
+      id: (json['id'] ?? '').toString(),
+      role: (json['role'] ?? 'assistant').toString(),
+      text: (json['text'] ?? '').toString(),
+      parts: parts,
+      toolCalls: calls,
+      callId: json['call_id']?.toString(),
+      toolName: json['tool_name']?.toString(),
+      position: (json['position'] as num?)?.toInt(),
+    );
+  }
+}
+
+class PermissionRequest {
+  const PermissionRequest({
+    required this.requestId,
+    required this.tool,
+    this.sessionId,
+    this.agent,
+    this.mode,
+    this.summary,
+    this.arguments,
+  });
+
+  final String requestId;
+  final String tool;
+  final String? sessionId;
+  final String? agent;
+  final String? mode;
+  final String? summary;
+  final dynamic arguments;
+
+  factory PermissionRequest.fromJson(Map<String, dynamic> json) {
+    return PermissionRequest(
+      requestId: (json['request_id'] ?? '').toString(),
+      tool: (json['tool'] ?? 'unknown_tool').toString(),
+      sessionId: json['session_id']?.toString(),
+      agent: json['agent']?.toString(),
+      mode: json['mode']?.toString(),
+      summary: (json['summary'] ?? json['reason'] ?? json['description'])?.toString(),
+      arguments: json['arguments'] ?? json['input'],
+    );
+  }
+}
+
+class RoundLimitRequest {
+  const RoundLimitRequest({
+    required this.requestId,
+    this.sessionId,
+    this.roundsCompleted,
+    this.maxRounds,
+    this.reason,
+  });
+
+  final String requestId;
+  final String? sessionId;
+  final int? roundsCompleted;
+  final int? maxRounds;
+  final String? reason;
+
+  factory RoundLimitRequest.fromJson(Map<String, dynamic> json) {
+    return RoundLimitRequest(
+      requestId: (json['request_id'] ?? '').toString(),
+      sessionId: json['session_id']?.toString(),
+      roundsCompleted: (json['rounds_completed'] as num?)?.toInt(),
+      maxRounds: (json['max_rounds'] as num?)?.toInt(),
+      reason: json['reason']?.toString(),
+    );
+  }
+}
+
+class QuestionOption {
+  const QuestionOption({
+    required this.id,
+    required this.label,
+    this.description,
+    this.recommended = false,
+  });
+
+  final String id;
+  final String label;
+  final String? description;
+  final bool recommended;
+
+  factory QuestionOption.fromJson(Map<String, dynamic> json) {
+    return QuestionOption(
+      id: (json['id'] ?? '').toString(),
+      label: (json['label'] ?? '').toString(),
+      description: json['description']?.toString(),
+      recommended: json['recommended'] == true,
+    );
+  }
+}
+
+class QuestionItem {
+  const QuestionItem({
+    required this.id,
+    required this.question,
+    this.header,
+    this.options = const [],
+    this.multiple = false,
+    this.custom = true,
+  });
+
+  final String id;
+  final String question;
+  final String? header;
+  final List<QuestionOption> options;
+  final bool multiple;
+  final bool custom;
+
+  factory QuestionItem.fromJson(Map<String, dynamic> json) {
+    final rawOpts = json['options'];
+    final opts = rawOpts is List
+        ? rawOpts.whereType<Map<String, dynamic>>().map(QuestionOption.fromJson).toList()
+        : const <QuestionOption>[];
+    return QuestionItem(
+      id: (json['id'] ?? '').toString(),
+      question: (json['question'] ?? '').toString(),
+      header: json['header']?.toString(),
+      options: opts,
+      multiple: json['multiple'] == true,
+      custom: json['custom'] != false,
+    );
+  }
+}
+
+class SecretField {
+  const SecretField({
+    required this.key,
+    required this.label,
+    this.description,
+  });
+
+  final String key;
+  final String label;
+  final String? description;
+
+  factory SecretField.fromJson(Map<String, dynamic> json) {
+    return SecretField(
+      key: (json['key'] ?? '').toString(),
+      label: (json['label'] ?? json['key'] ?? '').toString(),
+      description: json['description']?.toString(),
+    );
+  }
+}
+
+class ClientToolCall {
+  const ClientToolCall({
+    required this.invocationId,
+    required this.tool,
+    required this.status,
+    required this.arguments,
+  });
+
+  final String invocationId;
+  final String tool;
+  final String status;
+  final Map<String, dynamic> arguments;
+
+  bool get isAskUserQuestion => tool == 'ask_user_question';
+  bool get isRequestSecret => tool == 'request_secret';
+
+  List<QuestionItem> get questions {
+    final raw = arguments['questions'];
+    if (raw is! List) return const [];
+    return raw.whereType<Map<String, dynamic>>().map(QuestionItem.fromJson).toList();
+  }
+
+  String get secretReason => (arguments['reason'] ?? 'Secret required').toString();
+
+  List<SecretField> get secretFields {
+    final raw = arguments['secrets'];
+    if (raw is! List) return const [];
+    return raw.whereType<Map<String, dynamic>>().map(SecretField.fromJson).toList();
+  }
+
+  factory ClientToolCall.fromJson(Map<String, dynamic> json) {
+    final rawArgs = json['arguments'];
+    return ClientToolCall(
+      invocationId: (json['invocation_id'] ?? '').toString(),
+      tool: (json['tool'] ?? '').toString(),
+      status: (json['status'] ?? 'requested').toString(),
+      arguments: rawArgs is Map<String, dynamic> ? rawArgs : const <String, dynamic>{},
+    );
+  }
+}
+
+class ConversationBindingResult {
+  const ConversationBindingResult({
+    required this.conversationId,
+    required this.hostFlavor,
+    required this.serverOwned,
+    this.scopeVersion,
+    this.scopeKind,
+  });
+
+  final String conversationId;
+  final String hostFlavor;
+  final bool serverOwned;
+  final int? scopeVersion;
+  final String? scopeKind;
+
+  factory ConversationBindingResult.fromJson(
+    String conversationId,
+    Map<String, dynamic> json,
+  ) {
+    final scope = json['scope'];
+    final scopeMap = scope is Map<String, dynamic> ? scope : const <String, dynamic>{};
+    return ConversationBindingResult(
+      conversationId: (json['conversation_id'] ?? conversationId).toString(),
+      hostFlavor: (json['host_flavor'] ?? 'chat_only').toString(),
+      serverOwned: json['server_owned'] == true,
+      scopeVersion: (scopeMap['scope_version'] ?? json['scope_version']) as int?,
+      scopeKind: (scopeMap['scope_kind'] ?? json['scope_kind'])?.toString(),
+    );
+  }
+}
+
+class ClientToolBindResult {
+  const ClientToolBindResult({
+    required this.role,
+    required this.canInteract,
+    this.leaseId,
+    this.pending = const [],
+  });
+
+  final String role;
+  final bool canInteract;
+  final String? leaseId;
+  final List<ClientToolCall> pending;
+
+  factory ClientToolBindResult.fromJson(Map<String, dynamic> json) {
+    final rawPending = json['pending'] ?? json['calls'];
+    final pending = rawPending is List
+        ? rawPending.whereType<Map<String, dynamic>>().map(ClientToolCall.fromJson).toList()
+        : const <ClientToolCall>[];
+    return ClientToolBindResult(
+      role: (json['role'] ?? 'observer').toString(),
+      canInteract: json['can_interact'] == true,
+      leaseId: json['lease_id']?.toString(),
+      pending: pending,
+    );
+  }
+}

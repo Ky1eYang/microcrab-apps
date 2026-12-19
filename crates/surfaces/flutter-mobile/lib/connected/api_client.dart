@@ -1,0 +1,339 @@
+import 'dart:convert';
+import 'dart:io';
+
+import '../auth/cookie_extractor.dart';
+import '../auth/server_profile.dart';
+import 'models.dart';
+
+class HttpResponseData {
+  const HttpResponseData({
+    required this.statusCode,
+    required this.body,
+    this.headers = const {},
+  });
+
+  final int statusCode;
+  final String body;
+  final Map<String, String> headers;
+}
+
+/// Injectable HTTP transport so REST calls can be verified without sockets.
+abstract class HttpTransport {
+  Future<HttpResponseData> send({
+    required String method,
+    required Uri uri,
+    required Map<String, String> headers,
+    String? body,
+    Duration timeout,
+  });
+
+  void close();
+}
+
+/// Pure-Dart `dart:io` transport ensuring a single `Origin` header and single
+/// `Cookie: microcrab_session=<token>` header on every request.
+class DartIoHttpTransport implements HttpTransport {
+  DartIoHttpTransport({HttpClient? client}) : _client = client ?? HttpClient();
+
+  final HttpClient _client;
+
+  @override
+  Future<HttpResponseData> send({
+    required String method,
+    required Uri uri,
+    required Map<String, String> headers,
+    String? body,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final request = await _client.openUrl(method, uri).timeout(timeout);
+    request.followRedirects = false;
+    headers.forEach((key, value) {
+      request.headers.set(key, value);
+    });
+    if (body != null) {
+      final bytes = utf8.encode(body);
+      request.headers.set(HttpHeaders.contentLengthHeader, bytes.length);
+      request.add(bytes);
+    }
+    final response = await request.close().timeout(timeout);
+    final responseBody = await utf8.decoder.bind(response).join().timeout(timeout);
+    final responseHeaders = <String, String>{};
+    response.headers.forEach((name, values) {
+      responseHeaders[name.toLowerCase()] = values.join(', ');
+    });
+    return HttpResponseData(
+      statusCode: response.statusCode,
+      body: responseBody,
+      headers: responseHeaders,
+    );
+  }
+
+  @override
+  void close() {
+    _client.close(force: true);
+  }
+}
+
+/// microcrab v0.6.19 REST API client.
+class MicrocrabApiClient {
+  MicrocrabApiClient({
+    required this.profile,
+    this.sessionCookie,
+    HttpTransport? transport,
+  }) : _transport = transport ?? DartIoHttpTransport();
+
+  final ServerProfile profile;
+  String? sessionCookie;
+  final HttpTransport _transport;
+
+  void close() => _transport.close();
+
+  Map<String, String> buildHeaders({
+    bool includeJsonContentType = false,
+    String? overrideCookie,
+  }) {
+    final headers = <String, String>{
+      'Origin': profile.normalizedOrigin,
+      'Accept': 'application/json',
+    };
+    final token = overrideCookie ?? sessionCookie;
+    if (token != null && token.isNotEmpty) {
+      headers['Cookie'] = '$kMicrocrabSessionCookieName=$token';
+    }
+    if (includeJsonContentType) {
+      headers['Content-Type'] = 'application/json';
+    }
+    return headers;
+  }
+
+  Future<IdentityInfo> getIdentity({String? overrideCookie}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/identity',
+      overrideCookie: overrideCookie,
+    );
+    return IdentityInfo.fromJson(data is Map<String, dynamic> ? data : const {});
+  }
+
+  /// Logs out on the server (`POST /api/auth/logout`) with `Origin` + `Cookie`.
+  /// Returns an optional IdP end_session redirect URL if the server returned 200.
+  Future<String?> logout() async {
+    final response = await _sendRaw('POST', '/api/auth/logout');
+    if (response.statusCode == 204) {
+      return null;
+    }
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      if (response.body.trim().isEmpty) return null;
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) {
+        return decoded['redirect']?.toString();
+      }
+      return null;
+    }
+    throw _parseError(response);
+  }
+
+  Future<List<NativeProject>> listProjects() async {
+    final data = await _requestJson('GET', '/api/v1/projects');
+    final list = data is List
+        ? data
+        : (data is Map<String, dynamic> && data['projects'] is List ? data['projects'] as List : const []);
+    return list.whereType<Map<String, dynamic>>().map(NativeProject.fromJson).toList();
+  }
+
+  Future<List<NativeSession>> listSessions() async {
+    final data = await _requestJson('GET', '/api/v1/sessions');
+    final list = data is List
+        ? data
+        : (data is Map<String, dynamic> && data['sessions'] is List ? data['sessions'] as List : const []);
+    return list.whereType<Map<String, dynamic>>().map(NativeSession.fromJson).toList();
+  }
+
+  /// Creates either a Remote Host project session (`projectId != null`) or a
+  /// server-owned Chat Only session (`projectId == null` + `conversationId`).
+  ///
+  /// Handles the v0.6.19 Chat Only fallback where an error response carries
+  /// `error.details.creation_session_id == conversationId`.
+  Future<NativeSession> createSession({
+    String? projectId,
+    String? conversationId,
+    String? title,
+    String? mode,
+    String? operationId,
+    List<Map<String, dynamic>> clientTools = kMobileClientToolDefinitions,
+  }) async {
+    final payload = <String, dynamic>{
+      'project_id': projectId,
+      'operation_id': operationId ?? generateUuidV4(),
+      'client_tools': clientTools,
+      'conversation_id': ?conversationId,
+      if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+      if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
+    };
+
+    try {
+      final data = await _requestJson('POST', '/api/v1/sessions', body: payload);
+      if (data is Map<String, dynamic>) {
+        final sessionJson = data['session'] is Map<String, dynamic>
+            ? data['session'] as Map<String, dynamic>
+            : data;
+        return NativeSession.fromJson(sessionJson);
+      }
+      throw const ApiException(
+        statusCode: 500,
+        code: 'invalid_response',
+        message: 'Unexpected createSession response payload',
+        kind: AuthFailureKind.serverError,
+      );
+    } on ApiException catch (e) {
+      final createdId = e.details?['creation_session_id']?.toString();
+      if (conversationId != null && createdId == conversationId) {
+        return NativeSession(
+          id: createdId!,
+          title: title ?? 'Chat',
+          projectId: null,
+          hostFlavor: 'chat_only',
+          status: 'idle',
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> openRuntime(String sessionId) async {
+    await _requestJson(
+      'PUT',
+      '/api/v1/sessions/$sessionId/runtime',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 150),
+    );
+  }
+
+  Future<void> closeRuntime(String sessionId) async {
+    await _requestJson(
+      'DELETE',
+      '/api/v1/sessions/$sessionId/runtime',
+      body: const <String, dynamic>{},
+    );
+  }
+
+  Future<NativeSession> renameSession(
+    String sessionId, {
+    required String title,
+    required int expectedRevision,
+  }) async {
+    final data = await _requestJson(
+      'PATCH',
+      '/api/v1/sessions/$sessionId',
+      body: {'title': title, 'expected_revision': expectedRevision},
+    );
+    return NativeSession.fromJson(data is Map<String, dynamic> ? data : const {});
+  }
+
+  Future<void> archiveSession(String sessionId, {required int expectedRevision}) async {
+    await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sessionId/archive',
+      body: {'expected_revision': expectedRevision},
+    );
+  }
+
+  Future<dynamic> _requestJson(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    String? overrideCookie,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final response = await _sendRaw(
+      method,
+      path,
+      body: body,
+      overrideCookie: overrideCookie,
+      timeout: timeout,
+    );
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      if (response.body.trim().isEmpty) return null;
+      return jsonDecode(response.body);
+    }
+    throw _parseError(response);
+  }
+
+  Future<HttpResponseData> _sendRaw(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    String? overrideCookie,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final includeJson = method != 'GET' && body != null;
+    try {
+      return await _transport.send(
+        method: method,
+        uri: profile.endpointUri(path),
+        headers: buildHeaders(
+          includeJsonContentType: includeJson,
+          overrideCookie: overrideCookie,
+        ),
+        body: body != null ? jsonEncode(body) : null,
+        timeout: timeout,
+      );
+    } on ApiException {
+      rethrow;
+    } catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        code: 'network_error',
+        message: 'Network error: $e',
+        kind: AuthFailureKind.network,
+        retryable: true,
+      );
+    }
+  }
+
+  ApiException _parseError(HttpResponseData response) {
+    String code = 'http_${response.statusCode}';
+    String message = 'Request failed with HTTP ${response.statusCode}';
+    bool retryable = response.statusCode >= 500;
+    Map<String, dynamic>? details;
+
+    if (response.body.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic>) {
+          final err = decoded['error'];
+          if (err is Map<String, dynamic>) {
+            code = (err['code'] ?? code).toString();
+            message = (err['message'] ?? message).toString();
+            retryable = err['retryable'] == true;
+            if (err['details'] is Map<String, dynamic>) {
+              details = err['details'] as Map<String, dynamic>;
+            }
+          }
+        }
+      } catch (_) {
+        // Keep fallback HTTP error details.
+      }
+    }
+
+    final AuthFailureKind kind;
+    if (response.statusCode == 403 && code == 'origin_not_allowed') {
+      kind = AuthFailureKind.originNotAllowed;
+    } else if (response.statusCode == 401 && code == 'outcome_unknown') {
+      kind = AuthFailureKind.outcomeUnknown;
+    } else if (response.statusCode == 401) {
+      kind = AuthFailureKind.unauthenticated;
+    } else {
+      kind = AuthFailureKind.serverError;
+    }
+
+    return ApiException(
+      statusCode: response.statusCode,
+      code: code,
+      message: message,
+      kind: kind,
+      retryable: retryable,
+      details: details,
+    );
+  }
+}

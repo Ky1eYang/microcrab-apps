@@ -1,0 +1,623 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../auth/cookie_extractor.dart';
+import '../auth/credential_store.dart';
+import '../auth/server_profile.dart';
+import 'api_client.dart';
+import 'global_ws_client.dart';
+import 'models.dart';
+import 'session_reducer.dart';
+import 'session_ws_client.dart';
+import 'ws_transport.dart';
+
+enum AppAuthStage {
+  loading,
+  signedOut,
+  authenticated,
+}
+
+/// Top-level application state & protocol coordinator for microcrab mobile.
+class AppController extends ChangeNotifier {
+  AppController({
+    required this.credentialStore,
+    required this.cookieExtractor,
+    HttpTransport Function()? httpTransportFactory,
+    WsConnector? wsConnector,
+  })  : _httpTransportFactory = httpTransportFactory ?? (() => DartIoHttpTransport()),
+        _wsConnector = wsConnector ?? DartIoWsConnector();
+
+  final CredentialStore credentialStore;
+  final CookieExtractor cookieExtractor;
+  final HttpTransport Function() _httpTransportFactory;
+  final WsConnector _wsConnector;
+
+  AppAuthStage _authStage = AppAuthStage.loading;
+  List<ServerProfile> _profiles = const [];
+  ServerProfile? _activeProfile;
+  String? _sessionCookie;
+  IdentityInfo? _identity;
+
+  AuthFailureKind? _authErrorKind;
+  String? _authErrorMessage;
+  String? _bannerError;
+
+  List<NativeProject> _projects = const [];
+  List<NativeSession> _sessions = const [];
+  Set<String> _pinnedSessionIds = const {};
+  Map<String, String> _drafts = const {};
+  String _searchQuery = '';
+  String? _selectedSessionId;
+  bool _busy = false;
+
+  MicrocrabApiClient? _apiClient;
+  GlobalWsClient? _globalWs;
+  SessionWsClient? _sessionWs;
+  SessionTranscriptState _transcript = const SessionTranscriptState();
+
+  AppAuthStage get authStage => _authStage;
+  List<ServerProfile> get profiles => List.unmodifiable(_profiles);
+  ServerProfile? get activeProfile => _activeProfile;
+  IdentityInfo? get identity => _identity;
+  AuthFailureKind? get authErrorKind => _authErrorKind;
+  String? get authErrorMessage => _authErrorMessage;
+  String? get bannerError => _bannerError;
+  List<NativeProject> get projects => List.unmodifiable(_projects);
+  List<NativeSession> get sessions => List.unmodifiable(_sessions);
+  Set<String> get pinnedSessionIds => Set.unmodifiable(_pinnedSessionIds);
+  String get searchQuery => _searchQuery;
+  String? get selectedSessionId => _selectedSessionId;
+  bool get busy => _busy;
+  SessionTranscriptState get transcript => _transcript;
+
+  NativeSession? get selectedSession {
+    if (_selectedSessionId == null) return null;
+    for (final s in _sessions) {
+      if (s.id == _selectedSessionId) return s;
+    }
+    return _transcript.sessionMeta;
+  }
+
+  String draftForSession(String sessionId) => _drafts[sessionId] ?? '';
+
+  /// Returns non-archived sessions filtered by [searchQuery], pinned first,
+  /// then ordered by most recently updated.
+  List<NativeSession> get filteredSessions {
+    final q = _searchQuery.trim().toLowerCase();
+    final visible = _sessions.where((s) => !s.archived).where((s) {
+      if (q.isEmpty) return true;
+      return s.displayTitle.toLowerCase().contains(q) ||
+          (s.agent?.toLowerCase().contains(q) ?? false) ||
+          (s.model?.toLowerCase().contains(q) ?? false);
+    }).toList();
+
+    visible.sort((a, b) {
+      final aPinned = _pinnedSessionIds.contains(a.id);
+      final bPinned = _pinnedSessionIds.contains(b.id);
+      if (aPinned != bPinned) return aPinned ? -1 : 1;
+      return b.updatedAtMs.compareTo(a.updatedAtMs);
+    });
+    return visible;
+  }
+
+  Future<void> initialize() async {
+    _authStage = AppAuthStage.loading;
+    notifyListeners();
+
+    _profiles = await credentialStore.loadProfiles();
+    final activeId = await credentialStore.loadActiveServerId();
+    if (_profiles.isNotEmpty) {
+      _activeProfile = _profiles.firstWhere(
+        (p) => p.id == activeId,
+        orElse: () => _profiles.first,
+      );
+      await _tryRestoreSession(_activeProfile!);
+    } else {
+      _authStage = AppAuthStage.signedOut;
+      notifyListeners();
+    }
+  }
+
+  Future<ServerProfile> upsertServerProfile({
+    String? id,
+    required String label,
+    required String serverUrl,
+    required String originHeader,
+  }) async {
+    final normalizedUrl = ServerProfile.normalizeServerUrl(serverUrl);
+    final normalizedOrigin = originHeader.trim().isEmpty
+        ? ServerProfile.deriveDefaultOrigin(normalizedUrl)
+        : ServerProfile.normalizeOrigin(originHeader);
+    final profile = ServerProfile(
+      id: id ?? generateUuidV4(),
+      label: label.trim().isEmpty ? Uri.parse(normalizedUrl).host : label.trim(),
+      serverUrl: normalizedUrl,
+      originHeader: normalizedOrigin,
+    );
+    final next = [
+      ..._profiles.where((p) => p.id != profile.id),
+      profile,
+    ];
+    _profiles = next;
+    _activeProfile = profile;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    await credentialStore.saveProfiles(next);
+    await credentialStore.saveActiveServerId(profile.id);
+    notifyListeners();
+    return profile;
+  }
+
+  /// Returns to the server endpoint picker/login screen without revoking the
+  /// current server's saved session cookie.
+  Future<void> openServerSwitcher() async {
+    await _disconnectSockets();
+    _apiClient?.close();
+    _apiClient = null;
+    _authStage = AppAuthStage.signedOut;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    notifyListeners();
+  }
+
+  Future<void> selectServerProfile(ServerProfile profile) async {
+    await _disconnectSockets();
+    _activeProfile = profile;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    await credentialStore.saveActiveServerId(profile.id);
+    await _tryRestoreSession(profile);
+  }
+
+  /// Verifies a cookie token against `GET /api/v1/identity` for [profile].
+  Future<IdentityInfo> verifyCookieForProfile(
+    ServerProfile profile,
+    String cookieToken,
+  ) async {
+    final client = MicrocrabApiClient(
+      profile: profile,
+      sessionCookie: cookieToken,
+      transport: _httpTransportFactory(),
+    );
+    try {
+      return await client.getIdentity();
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Completes authentication after WebView login extracts and verifies the cookie.
+  Future<void> completeWebViewLogin(
+    ServerProfile profile,
+    VerifiedWebViewLogin login,
+  ) async {
+    _activeProfile = profile;
+    _sessionCookie = login.cookieToken;
+    _identity = login.identity;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    await credentialStore.saveActiveServerId(profile.id);
+    await credentialStore.saveSessionCookie(profile.id, login.cookieToken);
+    await _enterAuthenticatedWorkspace();
+  }
+
+  Future<void> _tryRestoreSession(ServerProfile profile) async {
+    final savedCookie = await credentialStore.loadSessionCookie(profile.id);
+    if (savedCookie == null || savedCookie.isEmpty) {
+      _authStage = AppAuthStage.signedOut;
+      notifyListeners();
+      return;
+    }
+
+    try {
+      final identity = await verifyCookieForProfile(profile, savedCookie);
+      _sessionCookie = savedCookie;
+      _identity = identity;
+      _authErrorKind = null;
+      _authErrorMessage = null;
+      await _enterAuthenticatedWorkspace();
+    } on ApiException catch (e) {
+      _handleAuthException(e);
+      if (e.isUnauthenticated) {
+        await credentialStore.deleteSessionCookie(profile.id);
+      }
+      _authStage = AppAuthStage.signedOut;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _enterAuthenticatedWorkspace() async {
+    final profile = _activeProfile!;
+    final cookie = _sessionCookie!;
+
+    _apiClient?.close();
+    _apiClient = MicrocrabApiClient(
+      profile: profile,
+      sessionCookie: cookie,
+      transport: _httpTransportFactory(),
+    );
+
+    _pinnedSessionIds = await credentialStore.loadPinnedSessionIds(profile.id);
+    _drafts = await credentialStore.loadDrafts(profile.id);
+    _authStage = AppAuthStage.authenticated;
+    notifyListeners();
+
+    await refreshWorkspace();
+    await _connectGlobalWs();
+  }
+
+  Future<void> refreshWorkspace() async {
+    final client = _apiClient;
+    if (client == null) return;
+    _busy = true;
+    _bannerError = null;
+    notifyListeners();
+    try {
+      final results = await Future.wait([
+        client.listProjects(),
+        client.listSessions(),
+      ]);
+      _projects = results[0] as List<NativeProject>;
+      _sessions = results[1] as List<NativeSession>;
+    } on ApiException catch (e) {
+      _handleRuntimeApiError(e);
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _connectGlobalWs() async {
+    final profile = _activeProfile;
+    final cookie = _sessionCookie;
+    if (profile == null || cookie == null) return;
+
+    await _globalWs?.dispose();
+    _globalWs = GlobalWsClient(
+      profile: profile,
+      sessionCookie: cookie,
+      connector: _wsConnector,
+      onSessionsChanged: () => unawaited(refreshWorkspace()),
+      onResyncRequired: () => unawaited(refreshWorkspace()),
+    );
+    try {
+      await _globalWs!.connect();
+      await _globalWs!.watchSessions();
+    } catch (_) {
+      // Global WS is resilient; REST still works if WS fails initially.
+    }
+  }
+
+  /// Creates a server-owned **Chat Only** session:
+  /// 1. Sends `conversation.binding` with `host_flavor: "chat_only"` on `/api/v1/ws`.
+  /// 2. Calls `POST /api/v1/sessions` with `project_id: null` + `conversation_id`.
+  Future<NativeSession?> createChatOnlySession({String? title}) async {
+    final profile = _activeProfile;
+    final client = _apiClient;
+    if (profile == null || client == null) return null;
+
+    _busy = true;
+    _bannerError = null;
+    notifyListeners();
+
+    try {
+      if (_globalWs == null || !_globalWs!.isConnected) {
+        await _connectGlobalWs();
+      }
+      final conversationId = generateUuidV4();
+      final browserId = await credentialStore.getOrCreateDeviceToken(profile.id, 'browser_id');
+      final workspaceId = await credentialStore.getOrCreateDeviceToken(profile.id, 'workspace_id');
+
+      await _globalWs!.bindChatOnlyConversation(
+        conversationId: conversationId,
+        browserId: browserId,
+        workspaceId: workspaceId,
+      );
+
+      final created = await client.createSession(
+        projectId: null,
+        conversationId: conversationId,
+        title: title,
+      );
+      _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
+      await selectSession(created.id);
+      return created;
+    } on ApiException catch (e) {
+      _handleRuntimeApiError(e);
+      return null;
+    } catch (e) {
+      _bannerError = 'Failed to create Chat Only session: $e';
+      notifyListeners();
+      return null;
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Creates a new session bound to a Remote Host [projectId].
+  Future<NativeSession?> createProjectSession(
+    String projectId, {
+    String? title,
+  }) async {
+    final client = _apiClient;
+    if (client == null) return null;
+    _busy = true;
+    _bannerError = null;
+    notifyListeners();
+    try {
+      final created = await client.createSession(
+        projectId: projectId,
+        title: title,
+      );
+      _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
+      await selectSession(created.id);
+      return created;
+    } on ApiException catch (e) {
+      _handleRuntimeApiError(e);
+      return null;
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> selectSession(String? sessionId) async {
+    if (_selectedSessionId == sessionId && _sessionWs?.isConnected == true) {
+      return;
+    }
+    final previousWs = _sessionWs;
+    _sessionWs = null;
+    _selectedSessionId = sessionId;
+
+    if (sessionId == null) {
+      _transcript = const SessionTranscriptState();
+      notifyListeners();
+      await previousWs?.dispose();
+      return;
+    }
+
+    final meta = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    _transcript = SessionTranscriptState(
+      sessionId: sessionId,
+      sessionMeta: meta,
+    );
+    notifyListeners();
+
+    await previousWs?.dispose();
+    if (_selectedSessionId != sessionId) return;
+
+    final profile = _activeProfile;
+    final cookie = _sessionCookie;
+    if (profile == null || cookie == null) return;
+
+    final clientId = await credentialStore.getOrCreateDeviceToken(profile.id, 'client_id');
+    final ws = SessionWsClient(
+      profile: profile,
+      sessionCookie: cookie,
+      sessionId: sessionId,
+      clientId: clientId,
+      connector: _wsConnector,
+      onStateChanged: (next) {
+        _transcript = next;
+        if (next.sessionMeta != null) {
+          _sessions = [
+            for (final s in _sessions) s.id == next.sessionMeta!.id ? next.sessionMeta! : s,
+          ];
+        }
+        notifyListeners();
+      },
+    );
+    _sessionWs = ws;
+    try {
+      await ws.connect();
+    } catch (e) {
+      _bannerError = 'Session stream connection error: $e';
+      notifyListeners();
+    }
+  }
+
+  void setSearchQuery(String query) {
+    _searchQuery = query;
+    notifyListeners();
+  }
+
+  Future<void> togglePinSession(String sessionId) async {
+    final profile = _activeProfile;
+    if (profile == null) return;
+    final next = Set<String>.from(_pinnedSessionIds);
+    if (!next.add(sessionId)) {
+      next.remove(sessionId);
+    }
+    _pinnedSessionIds = next;
+    await credentialStore.savePinnedSessionIds(profile.id, next);
+    notifyListeners();
+  }
+
+  Future<void> updateDraft(String sessionId, String text) async {
+    final profile = _activeProfile;
+    if (profile == null) return;
+    final next = Map<String, String>.from(_drafts);
+    if (text.trim().isEmpty) {
+      next.remove(sessionId);
+    } else {
+      next[sessionId] = text;
+    }
+    _drafts = next;
+    await credentialStore.saveDraft(profile.id, sessionId, text);
+  }
+
+  Future<void> sendMessage(String text) async {
+    final sessionId = _selectedSessionId;
+    final ws = _sessionWs;
+    if (sessionId == null || ws == null || text.trim().isEmpty) return;
+
+    await updateDraft(sessionId, '');
+    try {
+      await ws.submitTurn(text.trim());
+    } catch (e) {
+      // Restore draft if send failed so user never loses text.
+      await updateDraft(sessionId, text);
+      _bannerError = 'Failed to send message: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> cancelActiveTurn() async {
+    try {
+      await _sessionWs?.cancelTurn();
+    } catch (e) {
+      _bannerError = 'Failed to interrupt turn: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> replyPermission({
+    required String requestId,
+    required bool allow,
+    String? reason,
+  }) async {
+    try {
+      await _sessionWs?.replyPermission(
+        requestId: requestId,
+        allow: allow,
+        userReason: reason,
+      );
+    } catch (e) {
+      _bannerError = 'Failed to reply to permission: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> replyRoundLimit({
+    required String requestId,
+    required bool continueRunning,
+  }) async {
+    try {
+      await _sessionWs?.replyRoundLimit(
+        requestId: requestId,
+        continueRunning: continueRunning,
+      );
+    } catch (e) {
+      _bannerError = 'Failed to reply to round limit: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> replyClientToolQuestion({
+    required String invocationId,
+    required bool dismissed,
+    List<Map<String, dynamic>> answers = const [],
+  }) async {
+    try {
+      await _sessionWs?.replyClientToolQuestion(
+        invocationId: invocationId,
+        dismissed: dismissed,
+        answers: answers,
+      );
+    } catch (e) {
+      _bannerError = 'Failed to submit answer: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> submitClientToolSecret({
+    required String invocationId,
+    required Map<String, String> values,
+  }) async {
+    try {
+      await _sessionWs?.submitClientToolSecret(
+        invocationId: invocationId,
+        values: values,
+      );
+    } catch (e) {
+      _bannerError = 'Failed to submit secret: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> declineClientToolSecret({required String invocationId}) async {
+    try {
+      await _sessionWs?.declineClientToolSecret(invocationId: invocationId);
+    } catch (e) {
+      _bannerError = 'Failed to decline secret request: $e';
+      notifyListeners();
+    }
+  }
+
+  /// Logs out via `POST /api/auth/logout` (with `Origin` + `Cookie`), clears
+  /// WebView cookies and stored token, and returns to the login screen.
+  Future<void> logout() async {
+    final profile = _activeProfile;
+    try {
+      await _apiClient?.logout();
+    } catch (_) {
+      // Proceed to clear local credentials even if server is unreachable.
+    }
+    await _disconnectSockets();
+    if (profile != null) {
+      await credentialStore.deleteSessionCookie(profile.id);
+      try {
+        await cookieExtractor.clearCookies(profile.baseUri);
+      } catch (_) {
+        // Ignore platform cookie manager errors in headless environments.
+      }
+    }
+    _apiClient?.close();
+    _apiClient = null;
+    _sessionCookie = null;
+    _identity = null;
+    _projects = const [];
+    _sessions = const [];
+    _selectedSessionId = null;
+    _transcript = const SessionTranscriptState();
+    _authStage = AppAuthStage.signedOut;
+    notifyListeners();
+  }
+
+  void clearBannerError() {
+    _bannerError = null;
+    notifyListeners();
+  }
+
+  void _handleAuthException(ApiException e) {
+    _authErrorKind = e.kind;
+    if (e.isOriginNotAllowed) {
+      _authErrorMessage =
+          '403 origin_not_allowed: Server rejected Origin "${_activeProfile?.normalizedOrigin ?? ''}". '
+          'Ensure this exact Origin is listed in auth.allowed_origins on microcrab-server.';
+    } else if (e.isUnauthenticated) {
+      _authErrorMessage = 'Session expired (401). Please sign in again.';
+    } else {
+      _authErrorMessage = e.message;
+    }
+  }
+
+  void _handleRuntimeApiError(ApiException e) {
+    if (e.isUnauthenticated || e.isOriginNotAllowed) {
+      _handleAuthException(e);
+      if (e.isUnauthenticated && _activeProfile != null) {
+        unawaited(credentialStore.deleteSessionCookie(_activeProfile!.id));
+      }
+      _authStage = AppAuthStage.signedOut;
+    } else {
+      _bannerError = e.message;
+    }
+    notifyListeners();
+  }
+
+  Future<void> _disconnectSockets() async {
+    await _sessionWs?.dispose();
+    _sessionWs = null;
+    await _globalWs?.dispose();
+    _globalWs = null;
+  }
+
+  @override
+  void dispose() {
+    unawaited(_disconnectSockets());
+    _apiClient?.close();
+    super.dispose();
+  }
+}
