@@ -548,6 +548,14 @@ class AppController extends ChangeNotifier {
     }
     final previousWs = _sessionWs;
     _sessionWs = null;
+    if (_selectedSessionId != sessionId) {
+      // Leaving a chat (back to the list) or switching sessions: drop errors
+      // raised inside the previous chat (e.g. a failed message send) so they
+      // do not linger on the session list or in the next session. Errors on
+      // the list itself (failed New Chat Only) are untouched because the
+      // selection does not change there.
+      _bannerError = null;
+    }
     _selectedSessionId = sessionId;
 
     if (sessionId == null) {

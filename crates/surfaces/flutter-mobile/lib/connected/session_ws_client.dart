@@ -6,6 +6,20 @@ import 'session_reducer.dart';
 import 'wire_fragment.dart';
 import 'ws_transport.dart';
 
+/// Builds `turn.submit` params: `input` (`parts`, `variables`) plus
+/// `operation_id`. Never includes `activate_if_idle` (only valid for `turn.queue`).
+Map<String, dynamic> buildTurnSubmitParams(String text, {String? operationId}) {
+  return <String, dynamic>{
+    'input': {
+      'parts': [
+        {'type': 'text', 'text': text},
+      ],
+      'variables': const <String, dynamic>{},
+    },
+    'operation_id': operationId ?? generateUuidV4(),
+  };
+}
+
 /// Session WebSocket client for `/api/v1/sessions/{id}/ws?protocol=2`.
 class SessionWsClient {
   SessionWsClient({
@@ -67,21 +81,18 @@ class SessionWsClient {
   }
 
   /// Submits a new user turn via `turn.submit`.
+  ///
+  /// `activate_if_idle` is deliberately never sent: the server only accepts it
+  /// (when true) for `turn.queue` and rejects `turn.submit` with
+  /// `invalid_request: Idle activation is only valid for turn.queue`.
   Future<Map<String, dynamic>> submitTurn(
     String text, {
     String? operationId,
-    bool activateIfIdle = true,
   }) {
-    return sendCommand('turn.submit', {
-      'input': {
-        'parts': [
-          {'type': 'text', 'text': text},
-        ],
-        'variables': const <String, dynamic>{},
-      },
-      'operation_id': operationId ?? generateUuidV4(),
-      'activate_if_idle': activateIfIdle,
-    });
+    return sendCommand(
+      'turn.submit',
+      buildTurnSubmitParams(text, operationId: operationId),
+    );
   }
 
   /// Cancels / interrupts the active turn via v0.6.19 `session.interrupt`.

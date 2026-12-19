@@ -57,6 +57,8 @@ class _Conn implements WsConnection {
 class _Server implements WsConnector {
   bool failGlobalConnect = false;
   bool failSessionConnect = false;
+  bool rejectTurnSubmit = false;
+  final List<Map<String, dynamic>> turnSubmits = [];
   String? bindingErrorCode;
   final List<Map<String, dynamic>> bindings = [];
   final List<Uri> uris = [];
@@ -79,6 +81,23 @@ class _Server implements WsConnector {
   void onFrame(_Conn conn, Map<String, dynamic> frame) {
     final reqId = frame['request_id'];
     if (frame['type'] != 'command' || reqId == null) return;
+    if (frame['method'] == 'turn.submit') {
+      turnSubmits.add(Map<String, dynamic>.from(frame['params'] as Map));
+      if (rejectTurnSubmit) {
+        scheduleMicrotask(() => conn.emit({
+              'type': 'result',
+              'v': 1,
+              'request_id': reqId,
+              'ok': false,
+              'error': {
+                'code': 'invalid_request',
+                'message': 'Idle activation is only valid for turn.queue',
+                'retryable': false,
+              },
+            }));
+        return;
+      }
+    }
     if (frame['method'] == 'conversation.binding') {
       bindings.add(Map<String, dynamic>.from(frame['params'] as Map));
       if (bindingErrorCode != null) {
@@ -313,6 +332,71 @@ void main() {
     await tester.pumpAndSettle();
     expect(c.selectedSessionId, isNotNull);
     expect(c.bannerError, isNull);
+    c.dispose();
+  });
+
+  test('turn.submit sent by sendMessage carries no activate_if_idle', () async {
+    final server = _Server();
+    final c = await boot(server);
+    final created = await c.createChatOnlySession();
+    expect(created, isNotNull);
+    await c.sendMessage('First_message_alpha');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(server.turnSubmits, hasLength(1));
+    final params = server.turnSubmits.single;
+    expect(params.containsKey('activate_if_idle'), isFalse);
+    expect(params.keys.toSet(), {'input', 'operation_id'});
+    expect((params['input'] as Map)['parts'], [
+      {'type': 'text', 'text': 'First_message_alpha'},
+    ]);
+    expect(c.bannerError, isNull);
+    c.dispose();
+  });
+
+  test('leaving a session (back to list) clears a chat send-failure banner', () async {
+    final server = _Server()..rejectTurnSubmit = true;
+    final c = await boot(server);
+    final created = await c.createChatOnlySession();
+    expect(created, isNotNull);
+    await c.sendMessage('hello');
+    expect(c.bannerError, contains('Failed to send message'));
+    await c.selectSession(null);
+    expect(c.selectedSessionId, isNull);
+    expect(c.bannerError, isNull);
+    // Re-entering the same session does not resurrect the error.
+    await c.selectSession(created!.id);
+    expect(c.bannerError, isNull);
+    c.dispose();
+  });
+
+  test('switching to another session clears a chat send-failure banner', () async {
+    final server = _Server();
+    final c = await boot(server);
+    final a = await c.createChatOnlySession();
+    await c.selectSession(null);
+    final b = await c.createChatOnlySession();
+    expect(a, isNotNull);
+    expect(b, isNotNull);
+    await c.selectSession(a!.id);
+    server.rejectTurnSubmit = true;
+    await c.sendMessage('hello');
+    expect(c.bannerError, contains('Failed to send message'));
+    await c.selectSession(b!.id);
+    expect(c.selectedSessionId, b.id);
+    expect(c.bannerError, isNull);
+    c.dispose();
+  });
+
+  test('New Chat Only failure banner on the list survives selectSession(null) and refresh', () async {
+    final server = _Server();
+    final c = await boot(server);
+    failCreate = true;
+    expect(await c.createChatOnlySession(), isNull);
+    expect(c.bannerError, contains('boom'));
+    await c.selectSession(null);
+    expect(c.bannerError, contains('boom'));
+    await c.refreshWorkspace();
+    expect(c.bannerError, contains('boom'));
     c.dispose();
   });
 }

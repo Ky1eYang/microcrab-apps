@@ -245,6 +245,7 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
                               hintText: 'http://192.168.x.x:4096 or https://crab.example.com',
                               helperText:
                                   'LAN IPs / localhost without a scheme default to http://; public domains default to https://.',
+                              helperMaxLines: 2,
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -259,6 +260,7 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
                               hintText: 'https://crab.example.com',
                               helperText:
                                   'Must match an entry in server auth.allowed_origins verbatim.',
+                              helperMaxLines: 2,
                             ),
                           ),
                           if (_validationError != null) ...[
