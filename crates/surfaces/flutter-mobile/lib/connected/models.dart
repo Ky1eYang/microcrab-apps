@@ -159,11 +159,13 @@ class NativeSession {
     this.agent,
     this.mode,
     this.model,
+    this.modelSelection,
     this.revision = 0,
     this.archived = false,
     this.createdAtMs = 0,
     this.updatedAtMs = 0,
     this.hostFlavor,
+    this.hostConnected,
     this.awaitingInteraction = false,
   });
 
@@ -174,11 +176,13 @@ class NativeSession {
   final String? agent;
   final String? mode;
   final String? model;
+  final ModelSelection? modelSelection;
   final int revision;
   final bool archived;
   final int createdAtMs;
   final int updatedAtMs;
   final String? hostFlavor;
+  final bool? hostConnected;
   final bool awaitingInteraction;
 
   bool get isChatOnly => projectId == null || hostFlavor == 'chat_only';
@@ -192,10 +196,12 @@ class NativeSession {
     String? agent,
     String? mode,
     String? model,
+    ModelSelection? modelSelection,
     int? revision,
     bool? archived,
     int? updatedAtMs,
     String? hostFlavor,
+    bool? hostConnected,
     bool? awaitingInteraction,
   }) {
     return NativeSession(
@@ -206,11 +212,13 @@ class NativeSession {
       agent: agent ?? this.agent,
       mode: mode ?? this.mode,
       model: model ?? this.model,
+      modelSelection: modelSelection ?? this.modelSelection,
       revision: revision ?? this.revision,
       archived: archived ?? this.archived,
       createdAtMs: createdAtMs,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
       hostFlavor: hostFlavor ?? this.hostFlavor,
+      hostConnected: hostConnected ?? this.hostConnected,
       awaitingInteraction: awaitingInteraction ?? this.awaitingInteraction,
     );
   }
@@ -224,11 +232,15 @@ class NativeSession {
       agent: json['agent']?.toString(),
       mode: json['mode']?.toString() ?? json['configured_mode']?.toString(),
       model: json['model']?.toString(),
+      modelSelection: json['model_selection'] is Map<String, dynamic>
+          ? ModelSelection.fromJson(json['model_selection'] as Map<String, dynamic>)
+          : null,
       revision: (json['revision'] as num?)?.toInt() ?? 0,
       archived: json['archived'] == true,
       createdAtMs: (json['created_at_ms'] as num?)?.toInt() ?? 0,
       updatedAtMs: (json['updated_at_ms'] as num?)?.toInt() ?? 0,
       hostFlavor: json['host_flavor']?.toString(),
+      hostConnected: json['host_connected'] is bool ? json['host_connected'] as bool : null,
       awaitingInteraction: json['awaiting_interaction'] == true,
     );
   }
@@ -684,19 +696,24 @@ class AgentCatalog {
 
 /// Effective default `agent` / `mode` from `settings.get` / `project.settings.get`.
 class SessionDefaults {
-  const SessionDefaults({this.agent, this.mode});
+  const SessionDefaults({this.agent, this.mode, this.modelSelection});
 
   final String? agent;
   final String? mode;
+  final ModelSelection? modelSelection;
 
   factory SessionDefaults.fromSettingsJson(dynamic data) {
     if (data is Map<String, dynamic> && data['effective'] is Map) {
       final eff = data['effective'] as Map;
       final agent = eff['agent'];
       final mode = eff['mode'];
+      final rawModel = eff['model_selection'];
       return SessionDefaults(
         agent: agent is String && agent.isNotEmpty ? agent : null,
         mode: mode is String && mode.isNotEmpty ? mode : null,
+        modelSelection: rawModel is Map
+            ? ModelSelection.fromJson(Map<String, dynamic>.from(rawModel))
+            : null,
       );
     }
     return const SessionDefaults();
@@ -746,4 +763,452 @@ AgentComponentSelection? selectDefaultAgentComponent(
     agent: row.name.isNotEmpty ? row.name : null,
     mode: mode,
   );
+}
+
+/// Server model selection payload: {provider_id, model, variant?}.
+class ModelSelection {
+  const ModelSelection({
+    required this.providerId,
+    required this.model,
+    this.variant,
+  });
+
+  final String providerId;
+  final String model;
+  final String? variant;
+
+  String? get normalizedVariant {
+    final v = variant?.trim();
+    if (v == null || v.isEmpty || v.toLowerCase() == 'default') return null;
+    return v;
+  }
+
+  Map<String, dynamic> toJson() {
+    final nv = normalizedVariant;
+    return <String, dynamic>{
+      'provider_id': providerId,
+      'model': model,
+      'variant': ?nv,
+    };
+  }
+
+  factory ModelSelection.fromJson(Map<String, dynamic> json) {
+    final rawVariant = json['variant']?.toString().trim();
+    return ModelSelection(
+      providerId: (json['provider_id'] ?? '').toString(),
+      model: (json['model'] ?? '').toString(),
+      variant: (rawVariant == null || rawVariant.isEmpty || rawVariant.toLowerCase() == 'default')
+          ? null
+          : rawVariant,
+    );
+  }
+
+  static String formatVariantLabel(String variant) {
+    final v = variant.trim();
+    if (v.isEmpty || v.toLowerCase() == 'default') return 'Default';
+    return v[0].toUpperCase() + v.substring(1);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ModelSelection &&
+      other.providerId == providerId &&
+      other.model == model &&
+      other.normalizedVariant == normalizedVariant;
+
+  @override
+  int get hashCode => Object.hash(providerId, model, normalizedVariant);
+}
+
+/// One row from GET /api/v1/models (items[]).
+class ModelChoice {
+  const ModelChoice({
+    required this.id,
+    required this.name,
+    required this.providerId,
+    this.protocol,
+    this.variants = const [],
+    this.contextWindowTokens,
+    this.maxOutputTokens,
+    this.providerOutputTokenLimit,
+  });
+
+  final String id;
+  final String name;
+  final String providerId;
+  final String? protocol;
+  final List<String> variants;
+  final int? contextWindowTokens;
+  final int? maxOutputTokens;
+  final int? providerOutputTokenLimit;
+
+  bool get hasNonDefaultVariants {
+    final cleaned = variants.where((v) => v.trim().isNotEmpty).toList();
+    if (cleaned.isEmpty) return false;
+    if (cleaned.length == 1 && cleaned.first.toLowerCase() == 'default') {
+      return false;
+    }
+    return true;
+  }
+
+  factory ModelChoice.fromJson(Map<String, dynamic> json) {
+    final rawVariants = json['variants'];
+    return ModelChoice(
+      id: (json['id'] ?? '').toString(),
+      name: (json['name'] ?? json['id'] ?? '').toString(),
+      providerId: (json['provider_id'] ?? '').toString(),
+      protocol: json['protocol']?.toString(),
+      variants: rawVariants is List
+          ? rawVariants.map((e) => e.toString()).where((s) => s.isNotEmpty).toList()
+          : const [],
+      contextWindowTokens: (json['context_window_tokens'] as num?)?.toInt(),
+      maxOutputTokens: (json['max_output_tokens'] as num?)?.toInt(),
+      providerOutputTokenLimit: (json['provider_output_token_limit'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// Parsed response from GET /api/v1/models.
+class ModelCatalogResponse {
+  const ModelCatalogResponse({
+    this.items = const [],
+    this.metadataStatus,
+    this.defaultModelSelection,
+  });
+
+  final List<ModelChoice> items;
+  final String? metadataStatus;
+  final ModelSelection? defaultModelSelection;
+
+  ModelChoice? findChoice(ModelSelection? selection) {
+    if (selection == null) return null;
+    for (final item in items) {
+      if (item.providerId == selection.providerId && item.id == selection.model) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  factory ModelCatalogResponse.fromJson(dynamic data) {
+    if (data is! Map<String, dynamic>) {
+      return const ModelCatalogResponse();
+    }
+    final rawItems = data['items'];
+    final rawDefault = data['default_model_selection'];
+    return ModelCatalogResponse(
+      items: rawItems is List
+          ? rawItems
+              .whereType<Map>()
+              .map((m) => ModelChoice.fromJson(Map<String, dynamic>.from(m)))
+              .toList()
+          : const [],
+      metadataStatus: data['metadata_status']?.toString(),
+      defaultModelSelection: rawDefault is Map
+          ? ModelSelection.fromJson(Map<String, dynamic>.from(rawDefault))
+          : null,
+    );
+  }
+}
+
+/// One record from POST /api/v1/sessions/{id}/display/observations/query.
+class DisplayObservationRecord {
+  const DisplayObservationRecord({
+    required this.sequence,
+    required this.attemptId,
+    required this.phase,
+    this.text = '',
+    this.arguments = '',
+    this.blockType,
+    this.epoch,
+    this.turn,
+    this.round,
+    this.timestampMs,
+  });
+
+  final int sequence;
+  final String attemptId;
+  final String phase;
+  final String text;
+  final String arguments;
+  final String? blockType;
+  final int? epoch;
+  final int? turn;
+  final int? round;
+  final int? timestampMs;
+
+  factory DisplayObservationRecord.fromJson(Map<String, dynamic> json) {
+    final event = json['event'] is Map
+        ? Map<String, dynamic>.from(json['event'] as Map)
+        : const <String, dynamic>{};
+    final displayBlock = event['display_block'] is Map
+        ? Map<String, dynamic>.from(event['display_block'] as Map)
+        : const <String, dynamic>{};
+    final pos = event['position'] is Map
+        ? Map<String, dynamic>.from(event['position'] as Map)
+        : const <String, dynamic>{};
+    return DisplayObservationRecord(
+      sequence: (json['sequence'] as num?)?.toInt() ?? 0,
+      attemptId: (json['attempt_id'] ??
+              event['attempt_id'] ??
+              displayBlock['attempt_id'] ??
+              '')
+          .toString(),
+      phase: (event['phase'] ?? '').toString(),
+      text: (event['text'] ?? '').toString(),
+      arguments: (event['arguments'] ?? '').toString(),
+      blockType: displayBlock['block_type']?.toString(),
+      epoch: (event['epoch'] as num?)?.toInt() ?? (pos['epoch'] as num?)?.toInt(),
+      turn: (event['turn'] as num?)?.toInt() ?? (pos['turn'] as num?)?.toInt(),
+      round: (event['round'] as num?)?.toInt() ?? (pos['round'] as num?)?.toInt(),
+      timestampMs: (displayBlock['timestamp_ms'] as num?)?.toInt() ??
+          (event['timestamp_ms'] as num?)?.toInt(),
+    );
+  }
+}
+
+class DisplayObservationsResponse {
+  const DisplayObservationsResponse({
+    this.records = const [],
+    this.highWater,
+    this.nextCursor,
+    this.historyLineage,
+    this.coverage = 'available',
+  });
+
+  final List<DisplayObservationRecord> records;
+  final int? highWater;
+  final int? nextCursor;
+  final String? historyLineage;
+  final String coverage;
+
+  bool get isUnavailable => coverage == 'unavailable' || coverage == 'missing';
+
+  factory DisplayObservationsResponse.fromJson(dynamic data) {
+    if (data is! Map<String, dynamic>) {
+      return const DisplayObservationsResponse(coverage: 'unavailable');
+    }
+    final rawRecords = data['records'];
+    return DisplayObservationsResponse(
+      records: rawRecords is List
+          ? rawRecords
+              .whereType<Map>()
+              .map((m) => DisplayObservationRecord.fromJson(Map<String, dynamic>.from(m)))
+              .toList()
+          : const [],
+      highWater: (data['high_water'] as num?)?.toInt(),
+      nextCursor: (data['next_cursor'] as num?)?.toInt(),
+      historyLineage: data['history_lineage']?.toString(),
+      coverage: (data['coverage'] ?? 'available').toString(),
+    );
+  }
+}
+
+/// One row from GET /api/v1/sessions/{id}/executions.
+class ExecutionSnapshotItem {
+  const ExecutionSnapshotItem({
+    required this.executionId,
+    required this.tool,
+    required this.status,
+    this.sessionId,
+    this.callId,
+    this.agent,
+    this.mode,
+    this.failure,
+    this.diagnostic,
+    this.output,
+    this.startedAtUnixMs,
+    this.elapsedMs,
+    this.result,
+    this.arguments,
+    this.argumentsAvailable = false,
+    this.resultAvailable = false,
+  });
+
+  final String executionId;
+  final String tool;
+  final String status;
+  final String? sessionId;
+  final String? callId;
+  final String? agent;
+  final String? mode;
+  final dynamic failure;
+  final dynamic diagnostic;
+  final dynamic output;
+  final int? startedAtUnixMs;
+  final int? elapsedMs;
+  final dynamic result;
+  final dynamic arguments;
+  final bool argumentsAvailable;
+  final bool resultAvailable;
+
+  bool get isActive =>
+      status == 'running' || status == 'waiting' || status == 'cancelling';
+  bool get isSucceeded => status == 'succeeded';
+  bool get isFailed => status == 'failed';
+  bool get isCancelled => status == 'cancelled' || status == 'interrupted';
+
+  factory ExecutionSnapshotItem.fromJson(Map<String, dynamic> json) {
+    return ExecutionSnapshotItem(
+      executionId: (json['execution_id'] ?? '').toString(),
+      tool: (json['tool'] ?? 'tool').toString(),
+      status: (json['status'] ?? 'running').toString().toLowerCase(),
+      sessionId: json['session_id']?.toString(),
+      callId: json['call_id']?.toString(),
+      agent: json['agent']?.toString(),
+      mode: json['mode']?.toString(),
+      failure: json['failure'],
+      diagnostic: json['diagnostic'],
+      output: json['output'],
+      startedAtUnixMs: (json['started_at_unix_ms'] as num?)?.toInt(),
+      elapsedMs: (json['elapsed_ms'] as num?)?.toInt(),
+      result: json['result'],
+      arguments: json['arguments'],
+      argumentsAvailable: json['arguments_available'] == true,
+      resultAvailable: json['result_available'] == true,
+    );
+  }
+}
+
+class ExecutionListResponse {
+  const ExecutionListResponse({
+    this.items = const [],
+    this.nextCursor,
+    this.rowsRevision,
+  });
+
+  final List<ExecutionSnapshotItem> items;
+  final String? nextCursor;
+  final String? rowsRevision;
+
+  factory ExecutionListResponse.fromJson(dynamic data) {
+    if (data is! Map<String, dynamic>) {
+      return const ExecutionListResponse();
+    }
+    final rawItems = data['items'];
+    final witness = data['witness'] is Map ? data['witness'] as Map : null;
+    return ExecutionListResponse(
+      items: rawItems is List
+          ? rawItems
+              .whereType<Map>()
+              .map((m) => ExecutionSnapshotItem.fromJson(Map<String, dynamic>.from(m)))
+              .toList()
+          : const [],
+      nextCursor: data['next_cursor']?.toString(),
+      rowsRevision: witness?['rows_revision']?.toString(),
+    );
+  }
+}
+
+/// One row from POST /api/v1/sessions/{id}/audit/requests (attempts[]).
+class AuditAttemptItem {
+  const AuditAttemptItem({
+    this.requestHash,
+    this.sequence,
+    this.callId,
+    this.epoch,
+    this.turn,
+    this.round,
+    this.status,
+    this.completion = 'pending',
+    this.responseStatus,
+    this.startedAtMs,
+    this.endedAtMs,
+    this.firstTokenMs,
+    this.generationMs,
+    this.usage = const {},
+    this.sentRequest,
+    this.response,
+    this.responseRaw,
+    this.modelName,
+  });
+
+  final String? requestHash;
+  final int? sequence;
+  final String? callId;
+  final int? epoch;
+  final int? turn;
+  final int? round;
+  final String? status;
+  final String completion;
+  final int? responseStatus;
+  final int? startedAtMs;
+  final int? endedAtMs;
+  final int? firstTokenMs;
+  final int? generationMs;
+  final Map<String, dynamic> usage;
+  final dynamic sentRequest;
+  final dynamic response;
+  final dynamic responseRaw;
+  final String? modelName;
+
+  int? get inputTokens => (usage['input_tokens'] as num?)?.toInt();
+  int? get outputTokens => (usage['output_tokens'] as num?)?.toInt();
+  int? get totalTokens => (usage['total_tokens'] as num?)?.toInt();
+  int? get cacheReadTokens => (usage['cache_read_tokens'] as num?)?.toInt();
+  int? get cacheWriteTokens => (usage['cache_write_tokens'] as num?)?.toInt();
+
+  bool get isFailed =>
+      completion == 'failed' || (responseStatus != null && responseStatus! >= 400);
+
+  factory AuditAttemptItem.fromJson(Map<String, dynamic> json) {
+    final sent = json['sent_request'];
+    String? reqModel;
+    if (sent is Map && sent['model'] != null) {
+      reqModel = sent['model'].toString();
+    }
+    return AuditAttemptItem(
+      requestHash: json['request_hash']?.toString(),
+      sequence: (json['sequence'] as num?)?.toInt(),
+      callId: json['call_id']?.toString(),
+      epoch: (json['epoch'] as num?)?.toInt(),
+      turn: (json['turn'] as num?)?.toInt(),
+      round: (json['round'] as num?)?.toInt(),
+      status: json['status']?.toString(),
+      completion: (json['completion'] ?? 'pending').toString().toLowerCase(),
+      responseStatus: (json['response_status'] as num?)?.toInt(),
+      startedAtMs: (json['started_at_ms'] as num?)?.toInt(),
+      endedAtMs: (json['ended_at_ms'] as num?)?.toInt(),
+      firstTokenMs: (json['first_token_ms'] as num?)?.toInt(),
+      generationMs: (json['generation_ms'] as num?)?.toInt(),
+      usage: json['usage'] is Map
+          ? Map<String, dynamic>.from(json['usage'] as Map)
+          : const {},
+      sentRequest: sent,
+      response: json['response'],
+      responseRaw: json['response_raw'],
+      modelName: reqModel,
+    );
+  }
+}
+
+class AuditRequestsResponse {
+  const AuditRequestsResponse({
+    this.status = 'missing',
+    this.attempts = const [],
+    this.selectedRequestHash,
+  });
+
+  final String status;
+  final List<AuditAttemptItem> attempts;
+  final String? selectedRequestHash;
+
+  bool get isMissing => status == 'missing' || status == 'omitted';
+
+  factory AuditRequestsResponse.fromJson(dynamic data) {
+    if (data is! Map<String, dynamic>) {
+      return const AuditRequestsResponse();
+    }
+    final rawAttempts = data['attempts'];
+    return AuditRequestsResponse(
+      status: (data['status'] ?? 'missing').toString().toLowerCase(),
+      attempts: rawAttempts is List
+          ? rawAttempts
+              .whereType<Map>()
+              .map((m) => AuditAttemptItem.fromJson(Map<String, dynamic>.from(m)))
+              .toList()
+          : const [],
+      selectedRequestHash: data['selected_request_hash']?.toString(),
+    );
+  }
 }

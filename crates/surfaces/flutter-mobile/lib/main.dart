@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'auth/cookie_extractor.dart';
@@ -16,7 +18,7 @@ void main() {
   runApp(MicrocrabApp(controller: controller));
 }
 
-class MicrocrabApp extends StatelessWidget {
+class MicrocrabApp extends StatefulWidget {
   const MicrocrabApp({
     super.key,
     required this.controller,
@@ -27,23 +29,47 @@ class MicrocrabApp extends StatelessWidget {
   final WebViewLoginLauncher? loginLauncher;
 
   @override
+  State<MicrocrabApp> createState() => _MicrocrabAppState();
+}
+
+class _MicrocrabAppState extends State<MicrocrabApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(widget.controller.handleAppResumed());
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: widget.controller,
       builder: (context, _) {
         return MaterialApp(
           title: 'MicroCrab',
           debugShowCheckedModeBanner: false,
           theme: McTheme.light(),
           darkTheme: McTheme.dark(),
-          themeMode: controller.themeMode,
-          home: switch (controller.authStage) {
+          themeMode: widget.controller.themeMode,
+          home: switch (widget.controller.authStage) {
             AppAuthStage.loading => const _LaunchPlaceholder(),
             AppAuthStage.signedOut => ServerLoginScreen(
-                controller: controller,
-                loginLauncher: loginLauncher,
+                controller: widget.controller,
+                loginLauncher: widget.loginLauncher,
               ),
-            AppAuthStage.authenticated => WorkspaceShell(controller: controller),
+            AppAuthStage.authenticated => WorkspaceShell(controller: widget.controller),
           },
         );
       },

@@ -58,6 +58,7 @@ class SessionWsClient {
   StreamSubscription<String>? _subscription;
   SessionTranscriptState _state;
   bool _boundClientTools = false;
+  int _lastAckedPreviewProgress = 0;
 
   SessionTranscriptState get state => _state;
   bool get isConnected => _connection != null;
@@ -233,6 +234,19 @@ class SessionWsClient {
     final next = _reducer.applyFrame(_state, frame);
     _updateState(next);
 
+    // Acknowledge preview_progress on model_observation frames so server
+    // backpressure credit (PREVIEW_IN_FLIGHT = 8) stays open during streaming.
+    if (type == 'event') {
+      final rawData = frame['data'];
+      if (rawData is Map<String, dynamic>) {
+        final progress = (rawData['preview_progress'] as num?)?.toInt();
+        if (progress != null && progress > _lastAckedPreviewProgress) {
+          _lastAckedPreviewProgress = progress;
+          _sendFireAndForgetCommand('display.ack', {'applied': progress});
+        }
+      }
+    }
+
     // Auto-bind client tools once subscribed if server advertises a catalog_digest.
     if (type == 'subscribed' &&
         !_boundClientTools &&
@@ -242,6 +256,21 @@ class SessionWsClient {
       unawaited(bindClientTools(next.catalogDigest!).catchError((_) {
         return const ClientToolBindResult(role: 'observer', canInteract: false);
       }));
+    }
+  }
+
+  void _sendFireAndForgetCommand(String method, Map<String, dynamic> params) {
+    final conn = _connection;
+    if (conn == null) return;
+    final envelope = <String, dynamic>{
+      'v': 1,
+      'type': 'command',
+      'request_id': generateUuidV4(),
+      'method': method,
+      'params': params,
+    };
+    for (final frame in _splitter.splitJson(envelope)) {
+      conn.sendText(frame);
     }
   }
 

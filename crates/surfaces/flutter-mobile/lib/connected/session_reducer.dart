@@ -22,6 +22,51 @@ class SettledInteraction {
   final bool accepted;
 }
 
+/// Ephemeral live preview accumulated from WS `model_observation` deltas
+/// (`text_delta`, `reasoning_delta`, `tool_call_delta`) before authoritative
+/// `blocks.upsert` commits the assistant message.
+class LiveStreamingPreview {
+  const LiveStreamingPreview({
+    this.attemptId,
+    this.text = '',
+    this.reasoning = '',
+    this.toolCallArgs = const {},
+    this.startedAtMs,
+    this.lastDeltaAtMs,
+  });
+
+  static const empty = LiveStreamingPreview();
+
+  final String? attemptId;
+  final String text;
+  final String reasoning;
+  final Map<int, String> toolCallArgs;
+  final int? startedAtMs;
+  final int? lastDeltaAtMs;
+
+  bool get isEmpty => text.isEmpty && reasoning.isEmpty && toolCallArgs.isEmpty;
+  bool get hasText => text.isNotEmpty;
+  bool get hasReasoning => reasoning.isNotEmpty;
+
+  LiveStreamingPreview copyWith({
+    String? attemptId,
+    String? text,
+    String? reasoning,
+    Map<int, String>? toolCallArgs,
+    int? startedAtMs,
+    int? lastDeltaAtMs,
+  }) {
+    return LiveStreamingPreview(
+      attemptId: attemptId ?? this.attemptId,
+      text: text ?? this.text,
+      reasoning: reasoning ?? this.reasoning,
+      toolCallArgs: toolCallArgs ?? this.toolCallArgs,
+      startedAtMs: startedAtMs ?? this.startedAtMs,
+      lastDeltaAtMs: lastDeltaAtMs ?? this.lastDeltaAtMs,
+    );
+  }
+}
+
 /// Immutable snapshot of an active microcrab session transcript & interactive cards.
 class SessionTranscriptState {
   const SessionTranscriptState({
@@ -34,6 +79,8 @@ class SessionTranscriptState {
     this.pendingRoundLimits = const [],
     this.pendingClientTools = const [],
     this.settledInteractions = const [],
+    this.streamingPreview = LiveStreamingPreview.empty,
+    this.executionsVersion = 0,
     this.canInteract = true,
     this.leaseId,
     this.hostDetached = false,
@@ -50,6 +97,8 @@ class SessionTranscriptState {
   final List<RoundLimitRequest> pendingRoundLimits;
   final List<ClientToolCall> pendingClientTools;
   final List<SettledInteraction> settledInteractions;
+  final LiveStreamingPreview streamingPreview;
+  final int executionsVersion;
   final bool canInteract;
   final String? leaseId;
   final bool hostDetached;
@@ -71,6 +120,8 @@ class SessionTranscriptState {
     List<RoundLimitRequest>? pendingRoundLimits,
     List<ClientToolCall>? pendingClientTools,
     List<SettledInteraction>? settledInteractions,
+    LiveStreamingPreview? streamingPreview,
+    int? executionsVersion,
     bool? canInteract,
     String? leaseId,
     bool? hostDetached,
@@ -88,6 +139,8 @@ class SessionTranscriptState {
       pendingRoundLimits: pendingRoundLimits ?? this.pendingRoundLimits,
       pendingClientTools: pendingClientTools ?? this.pendingClientTools,
       settledInteractions: settledInteractions ?? this.settledInteractions,
+      streamingPreview: streamingPreview ?? this.streamingPreview,
+      executionsVersion: executionsVersion ?? this.executionsVersion,
       canInteract: canInteract ?? this.canInteract,
       leaseId: leaseId ?? this.leaseId,
       hostDetached: hostDetached ?? this.hostDetached,
@@ -228,11 +281,28 @@ class SessionStateReducer {
         return _applyBlocksPage(state, data);
       case 'blocks.upsert':
         return _applyBlocksUpsert(state, data);
+      case 'model_observation':
+        return _applyModelObservation(state, data);
+      case 'display.dirty':
+        return state;
+      case 'executions.updated':
+        return state.copyWith(executionsVersion: state.executionsVersion + 1);
+      case 'turn':
+        final turnStatus = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        if (turnStatus == 'completed' ||
+            turnStatus == 'failed' ||
+            turnStatus == 'cancelled' ||
+            turnStatus == 'stopped' ||
+            turnStatus == 'idle') {
+          return state.copyWith(streamingPreview: LiveStreamingPreview.empty);
+        }
+        return state;
       case 'history.reset':
         final lineage = _extractLineage(data) ?? state.historyLineage;
         return state.copyWith(
           historyLineage: lineage,
           messages: const [],
+          streamingPreview: LiveStreamingPreview.empty,
           needsResync: false,
         );
       case 'session.meta':
@@ -241,7 +311,13 @@ class SessionStateReducer {
             ? data['session'] as Map<String, dynamic>
             : data;
         if (rawSession['id'] != null) {
-          return state.copyWith(sessionMeta: NativeSession.fromJson(rawSession));
+          final nextMeta = NativeSession.fromJson(rawSession);
+          return state.copyWith(
+            sessionMeta: nextMeta,
+            streamingPreview: nextMeta.isRunning
+                ? state.streamingPreview
+                : LiveStreamingPreview.empty,
+          );
         }
         return state;
       case 'permission.requested':
@@ -369,6 +445,86 @@ class SessionStateReducer {
     }
   }
 
+  SessionTranscriptState _applyModelObservation(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) {
+    final phase = (data['phase'] ?? '').toString();
+    if (phase == 'invalidated') {
+      return state.copyWith(streamingPreview: LiveStreamingPreview.empty);
+    }
+    if (phase != 'text_delta' &&
+        phase != 'reasoning_delta' &&
+        phase != 'tool_call_delta') {
+      return state;
+    }
+
+    final displayBlock = data['display_block'] is Map
+        ? Map<String, dynamic>.from(data['display_block'] as Map)
+        : const <String, dynamic>{};
+    final incomingAttemptId =
+        (data['attempt_id'] ?? displayBlock['attempt_id'])?.toString();
+    final nowMs = (displayBlock['timestamp_ms'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+
+    var preview = state.streamingPreview;
+    if (incomingAttemptId != null &&
+        incomingAttemptId.isNotEmpty &&
+        preview.attemptId != null &&
+        preview.attemptId != incomingAttemptId) {
+      // New model attempt (e.g. next round or retry) — start a fresh preview.
+      preview = LiveStreamingPreview(
+        attemptId: incomingAttemptId,
+        startedAtMs: nowMs,
+        lastDeltaAtMs: nowMs,
+      );
+    } else if (preview.isEmpty) {
+      preview = LiveStreamingPreview(
+        attemptId: incomingAttemptId ?? preview.attemptId,
+        startedAtMs: nowMs,
+        lastDeltaAtMs: nowMs,
+      );
+    }
+
+    if (phase == 'text_delta') {
+      final delta = (data['text'] ?? '').toString();
+      if (delta.isEmpty) return state;
+      return state.copyWith(
+        streamingPreview: preview.copyWith(
+          attemptId: incomingAttemptId ?? preview.attemptId,
+          text: preview.text + delta,
+          lastDeltaAtMs: nowMs,
+        ),
+      );
+    }
+
+    if (phase == 'reasoning_delta') {
+      final delta = (data['text'] ?? '').toString();
+      if (delta.isEmpty) return state;
+      return state.copyWith(
+        streamingPreview: preview.copyWith(
+          attemptId: incomingAttemptId ?? preview.attemptId,
+          reasoning: preview.reasoning + delta,
+          lastDeltaAtMs: nowMs,
+        ),
+      );
+    }
+
+    // phase == 'tool_call_delta'
+    final idx = (data['index'] as num?)?.toInt() ?? 0;
+    final argsDelta = (data['arguments'] ?? '').toString();
+    if (argsDelta.isEmpty) return state;
+    final nextArgs = Map<int, String>.from(preview.toolCallArgs);
+    nextArgs[idx] = (nextArgs[idx] ?? '') + argsDelta;
+    return state.copyWith(
+      streamingPreview: preview.copyWith(
+        attemptId: incomingAttemptId ?? preview.attemptId,
+        toolCallArgs: nextArgs,
+        lastDeltaAtMs: nowMs,
+      ),
+    );
+  }
+
   SessionTranscriptState _applyBlocksPage(
     SessionTranscriptState state,
     Map<String, dynamic> data,
@@ -381,6 +537,7 @@ class SessionStateReducer {
     return state.copyWith(
       historyLineage: lineage,
       messages: merged,
+      streamingPreview: replaceAll ? LiveStreamingPreview.empty : state.streamingPreview,
     );
   }
 
@@ -399,9 +556,18 @@ class SessionStateReducer {
       incoming,
       authoritativeIds: authoritativeIds,
     );
+    // Clear live streaming preview once authoritative assistant content or
+    // tool calls arrive so there is zero duplicate text or flicker.
+    final hasAuthoritativeAssistant = incoming.any(
+      (m) => m.role == 'assistant' && (m.renderedText.trim().isNotEmpty || m.toolCalls.isNotEmpty),
+    );
     return state.copyWith(
       historyLineage: lineage,
       messages: merged,
+      executionsVersion: state.executionsVersion + 1,
+      streamingPreview: hasAuthoritativeAssistant
+          ? LiveStreamingPreview.empty
+          : state.streamingPreview,
     );
   }
 

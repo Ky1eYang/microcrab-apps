@@ -329,8 +329,15 @@ class _SessionListPaneState extends State<SessionListPane> {
                                   session.id == widget.controller.selectedSessionId;
                               final hasDraft =
                                   widget.controller.draftForSession(session.id).trim().isNotEmpty;
+                              final project = session.projectId == null
+                                  ? null
+                                  : widget.controller.projects
+                                      .where((p) => p.id == session.projectId)
+                                      .firstOrNull;
                               return _SessionHistoryRow(
                                 session: session,
+                                projectName: project?.name,
+                                hostOnline: session.hostConnected ?? project?.hostConnected,
                                 selected: selected,
                                 hasDraft: hasDraft,
                                 onTap: () => widget.onSessionSelected(session.id),
@@ -444,6 +451,8 @@ class _HistoryEntry {
 class _SessionHistoryRow extends StatelessWidget {
   const _SessionHistoryRow({
     required this.session,
+    this.projectName,
+    this.hostOnline,
     required this.selected,
     required this.hasDraft,
     required this.onTap,
@@ -451,6 +460,8 @@ class _SessionHistoryRow extends StatelessWidget {
   });
 
   final NativeSession session;
+  final String? projectName;
+  final bool? hostOnline;
   final bool selected;
   final bool hasDraft;
   final VoidCallback onTap;
@@ -467,8 +478,8 @@ class _SessionHistoryRow extends StatelessWidget {
         onLongPress: onLongPress,
         borderRadius: BorderRadius.circular(McRadius.sm),
         child: Container(
-          height: 46,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          constraints: const BoxConstraints(minHeight: 46),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             color: selected ? t.surfacePressed : Colors.transparent,
             borderRadius: BorderRadius.circular(McRadius.sm),
@@ -484,15 +495,46 @@ class _SessionHistoryRow extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  session.displayTitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
-                    color: t.inkPrimary,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      session.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+                        color: t.inkPrimary,
+                      ),
+                    ),
+                    if (!session.isChatOnly)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            StatusDot(
+                              color: hostOnline == true ? t.success : t.inkTertiary,
+                              size: 5,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                projectName ?? session.projectId ?? 'Project',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: t.inkSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 ),
               ),
               if (session.isRunning) ...[

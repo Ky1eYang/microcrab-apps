@@ -30,6 +30,9 @@ abstract class CredentialStore {
 
   Future<String?> loadLastSessionId(String serverId);
   Future<void> saveLastSessionId(String serverId, String? sessionId);
+
+  Future<bool?> loadSidebarPinned();
+  Future<void> saveSidebarPinned(bool pinned);
 }
 
 class SecureCredentialStore implements CredentialStore {
@@ -45,6 +48,7 @@ class SecureCredentialStore implements CredentialStore {
   static const _profilesKey = 'microcrab.server_profiles.v1';
   static const _activeServerKey = 'microcrab.active_server_id.v1';
   static const _themeModeKey = 'microcrab.theme_mode.v1';
+  static const _sidebarPinnedKey = 'microcrab.sidebar_pinned.v1';
 
   String _cookieKey(String serverId) => 'microcrab.cookie.$serverId';
   String _deviceKey(String serverId, String kind) => 'microcrab.device.$kind.$serverId';
@@ -156,6 +160,18 @@ class SecureCredentialStore implements CredentialStore {
       await _storage.write(key: key, value: sessionId);
     }
   }
+
+  @override
+  Future<bool?> loadSidebarPinned() async {
+    final raw = await _storage.read(key: _sidebarPinnedKey);
+    if (raw == null) return null;
+    return raw == 'true';
+  }
+
+  @override
+  Future<void> saveSidebarPinned(bool pinned) async {
+    await _storage.write(key: _sidebarPinnedKey, value: pinned ? 'true' : 'false');
+  }
 }
 
 /// In-memory store for deterministic unit & widget tests.
@@ -163,6 +179,7 @@ class MemoryCredentialStore implements CredentialStore {
   List<ServerProfile> _profiles = [];
   String? _activeServerId;
   String? _themeMode;
+  bool? _sidebarPinned;
   final Map<String, String> _cookies = {};
   final Map<String, String> _deviceTokens = {};
   final Map<String, Set<String>> _pins = {};
@@ -245,5 +262,13 @@ class MemoryCredentialStore implements CredentialStore {
     } else {
       _lastSessions[serverId] = sessionId;
     }
+  }
+
+  @override
+  Future<bool?> loadSidebarPinned() async => _sidebarPinned;
+
+  @override
+  Future<void> saveSidebarPinned(bool pinned) async {
+    _sidebarPinned = pinned;
   }
 }

@@ -338,12 +338,14 @@ void main() {
       isTrue,
     );
 
-    // Open question sheet & submit -> sends client_tools.result
-    await tester.tap(find.text('Answer Question'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Staging (Recommended)'));
+    // Inline AskUserQuestion card -> select option & submit -> sends client_tools.result
+    final stagingFinder = find.textContaining('Staging').first;
+    await tester.ensureVisible(stagingFinder);
+    await tester.tap(stagingFinder);
     await tester.pump();
-    await tester.tap(find.text('Submit Answer'));
+    final submitFinder = find.text('Submit');
+    await tester.ensureVisible(submitFinder);
+    await tester.tap(submitFinder);
     await tester.pumpAndSettle();
     expect(
       sessionConn.sentFrames.any(
@@ -351,3 +353,5 @@ void main() {
       ),
       isTrue,
     );
+  });
+}

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -17,8 +18,10 @@ import '../widgets/assistant_status_line.dart';
 import '../widgets/composer_card.dart';
 import '../widgets/tool_call_tile.dart';
 import 'error_banner.dart';
+import 'model_picker_sheet.dart';
 import 'new_chat_empty_state.dart';
 import 'run_target_sheet.dart';
+import 'trace_inspector.dart';
 
 /// Main chat pane: renders either the draft-first empty state (when no session
 /// is selected) or the active session transcript with frameless Assistant
@@ -32,7 +35,9 @@ class ChatPane extends StatefulWidget {
     this.onOpenDrawer,
     this.showSidebarToggle = false,
     this.sidebarVisible = true,
+    this.compactComposer = false,
     this.onToggleSidebar,
+    this.onOpenTrace,
   });
 
   final AppController controller;
@@ -40,7 +45,9 @@ class ChatPane extends StatefulWidget {
   final VoidCallback? onOpenDrawer;
   final bool showSidebarToggle;
   final bool sidebarVisible;
+  final bool compactComposer;
   final VoidCallback? onToggleSidebar;
+  final void Function(TraceTurnKey? initialTurn)? onOpenTrace;
 
   @override
   State<ChatPane> createState() => _ChatPaneState();
@@ -52,9 +59,15 @@ class _ChatPaneState extends State<ChatPane> {
   final ScrollController _scrollController = ScrollController();
 
   String? _boundSessionId;
-  bool _atBottom = true;
+  bool _pinned = true;
+  bool _hasUnreadWhileFree = false;
   bool _scrolledUnderTopBar = false;
+  bool _composerExpanded = false;
   int _lastMessageCount = 0;
+  int _lastStreamTextLen = 0;
+  double? _dragStartPixels;
+  Timer? _stallCheckTimer;
+  bool _isStreamStalled = false;
 
   @override
   void initState() {
@@ -72,6 +85,7 @@ class _ChatPaneState extends State<ChatPane> {
 
   @override
   void dispose() {
+    _stallCheckTimer?.cancel();
     widget.controller.removeListener(_onControllerChanged);
     _scrollController
       ..removeListener(_onScroll)
@@ -79,6 +93,29 @@ class _ChatPaneState extends State<ChatPane> {
     _composerController.dispose();
     _composerFocus.dispose();
     super.dispose();
+  }
+
+  void _scheduleStallCheck() {
+    _stallCheckTimer?.cancel();
+    final preview = widget.controller.transcript.streamingPreview;
+    final isRunning = widget.controller.selectedSession?.isRunning ?? false;
+    if (!isRunning || !preview.hasText) {
+      if (_isStreamStalled && mounted) {
+        setState(() => _isStreamStalled = false);
+      }
+      return;
+    }
+    if (_isStreamStalled && mounted) {
+      setState(() => _isStreamStalled = false);
+    }
+    _stallCheckTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (!mounted) return;
+      final stillRunning = widget.controller.selectedSession?.isRunning ?? false;
+      final stillStreaming = widget.controller.transcript.streamingPreview.hasText;
+      if (stillRunning && stillStreaming && !_isStreamStalled) {
+        setState(() => _isStreamStalled = true);
+      }
+    });
   }
 
   void _onControllerChanged() {
@@ -89,11 +126,20 @@ class _ChatPaneState extends State<ChatPane> {
         if (mounted) showMcToast(context, toast.message);
       });
     }
-    final count = widget.controller.transcript.messages.length;
-    if (count != _lastMessageCount) {
+    final transcript = widget.controller.transcript;
+    final count = transcript.messages.length;
+    final streamLen = transcript.streamingPreview.text.length;
+    final contentChanged = count != _lastMessageCount || streamLen != _lastStreamTextLen;
+    if (streamLen != _lastStreamTextLen) {
+      _scheduleStallCheck();
+    }
+    if (contentChanged) {
       _lastMessageCount = count;
-      if (_atBottom) {
+      _lastStreamTextLen = streamLen;
+      if (_pinned) {
         WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom(animate: false));
+      } else if (!_hasUnreadWhileFree && mounted) {
+        setState(() => _hasUnreadWhileFree = true);
       }
     }
   }
@@ -101,28 +147,89 @@ class _ChatPaneState extends State<ChatPane> {
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
-    final nextAtBottom = (pos.maxScrollExtent - pos.pixels) <= 48;
+    final nearBottom = (pos.maxScrollExtent - pos.pixels) <= 48;
     final nextScrolledUnder = pos.pixels > 8;
-    if (nextAtBottom != _atBottom || nextScrolledUnder != _scrolledUnderTopBar) {
+    var nextPinned = _pinned;
+    var nextUnread = _hasUnreadWhileFree;
+    if (!_pinned && nearBottom) {
+      nextPinned = true;
+      nextUnread = false;
+    }
+    if (nextPinned != _pinned ||
+        nextUnread != _hasUnreadWhileFree ||
+        nextScrolledUnder != _scrolledUnderTopBar) {
       setState(() {
-        _atBottom = nextAtBottom;
+        _pinned = nextPinned;
+        _hasUnreadWhileFree = nextUnread;
         _scrolledUnderTopBar = nextScrolledUnder;
       });
     }
   }
 
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification is UserScrollNotification) {
+      if (notification.direction == ScrollDirection.forward) {
+        // User initiated upward scroll gesture.
+        _dragStartPixels ??= notification.metrics.pixels;
+      } else if (notification.direction == ScrollDirection.idle) {
+        _dragStartPixels = null;
+      }
+    } else if (notification is ScrollUpdateNotification && notification.dragDetails != null) {
+      if (_pinned && notification.scrollDelta != null && notification.scrollDelta! < 0) {
+        final start = _dragStartPixels ?? notification.metrics.pixels;
+        if ((start - notification.metrics.pixels) > 8) {
+          setState(() {
+            _pinned = false;
+          });
+        }
+      }
+    } else if (notification is ScrollMetricsNotification) {
+      // Content grew (e.g. live streaming tokens or keyboard resize): keep pinned.
+      if (_pinned && _scrollController.hasClients) {
+        final pos = _scrollController.position;
+        if ((pos.maxScrollExtent - pos.pixels) > 1) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (_pinned) _scrollToBottom(animate: false);
+          });
+        }
+      }
+    }
+    return false;
+  }
+
   void _scrollToBottom({bool animate = true}) {
     if (!_scrollController.hasClients) return;
     final target = _scrollController.position.maxScrollExtent;
+    if (!_pinned || _hasUnreadWhileFree) {
+      setState(() {
+        _pinned = true;
+        _hasUnreadWhileFree = false;
+      });
+    }
     if (animate) {
       _scrollController.animateTo(
         target,
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
       );
     } else {
       _scrollController.jumpTo(target);
     }
+  }
+
+  void _openTrace({TraceTurnKey? initialTurn}) {
+    final sessionId = widget.controller.selectedSessionId;
+    if (sessionId == null) return;
+    if (widget.onOpenTrace != null) {
+      widget.onOpenTrace!(initialTurn);
+      return;
+    }
+    showTraceInspectorSheet(
+      context,
+      controller: widget.controller,
+      sessionId: sessionId,
+      initialTurn: initialTurn,
+    );
   }
 
   void _syncComposerDraft() {
@@ -130,6 +237,7 @@ class _ChatPaneState extends State<ChatPane> {
     if (sessionId == _boundSessionId) return;
     _boundSessionId = sessionId;
     _lastMessageCount = widget.controller.transcript.messages.length;
+    _lastStreamTextLen = widget.controller.transcript.streamingPreview.text.length;
     final draft = sessionId == null
         ? widget.controller.draftNewSessionText
         : widget.controller.draftForSession(sessionId);
@@ -137,8 +245,12 @@ class _ChatPaneState extends State<ChatPane> {
       _composerController.text = draft;
       _composerController.selection = TextSelection.collapsed(offset: draft.length);
     }
-    _atBottom = true;
+    _pinned = true;
+    _hasUnreadWhileFree = false;
     _scrolledUnderTopBar = false;
+    _composerExpanded = false;
+    _isStreamStalled = false;
+    _stallCheckTimer?.cancel();
     WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom(animate: false));
   }
 
@@ -146,7 +258,9 @@ class _ChatPaneState extends State<ChatPane> {
     final text = _composerController.text;
     if (text.trim().isEmpty) return;
     _composerController.clear();
-    _atBottom = true;
+    if (_composerExpanded) setState(() => _composerExpanded = false);
+    _pinned = true;
+    _hasUnreadWhileFree = false;
     await widget.controller.sendMessage(text);
     final sessionId = widget.controller.selectedSessionId;
     final restored = sessionId == null
@@ -411,6 +525,8 @@ class _ChatPaneState extends State<ChatPane> {
                               widget.controller.togglePinSession(session.id);
                             case 'archive':
                               _confirmArchive(session);
+                            case 'trace':
+                              _openTrace();
                             case 'details':
                               _showSessionDetails(session);
                           }
@@ -423,6 +539,11 @@ class _ChatPaneState extends State<ChatPane> {
                             PopupMenuItem(
                               value: 'pin',
                               child: Text(pinned ? 'Unpin' : 'Pin'),
+                            ),
+                            const PopupMenuItem(
+                              key: Key('menu-view-trace'),
+                              value: 'trace',
+                              child: Text('View trace'),
                             ),
                             const PopupMenuItem(value: 'details', child: Text('Details')),
                             PopupMenuItem(
@@ -490,23 +611,34 @@ class _ChatPaneState extends State<ChatPane> {
                   isSubmitting: widget.controller.creatingSession,
                   isReadOnly: isReadOnly,
                   isConnected: isDraft || widget.controller.isSessionSocketConnected,
+                  isChatOnly: session != null
+                      ? session.isChatOnly
+                      : widget.controller.draftTarget.isChatOnly,
                   targetLabel: _targetLabel(session),
-                  agentLabel: _agentLabel(session),
+                  modelLabel: widget.controller.currentModelLabel,
+                  hasNonDefaultVariant: widget.controller.hasNonDefaultModelVariant,
+                  compactMode: widget.compactComposer,
+                  expanded: _composerExpanded,
+                  onExpandedChanged: (v) => setState(() => _composerExpanded = v),
                   onTapTarget: () => showRunTargetSheet(
                     context,
                     controller: widget.controller,
                     activeSession: session,
                   ),
-                  onTapAgent: () => showRunTargetSheet(
+                  onTapModel: () => showModelPickerSheet(
                     context,
                     controller: widget.controller,
-                    activeSession: session,
                   ),
                   inlineNotice: inlineNotice,
                   pendingInteractionNotice: transcript.hasPendingInteractions
                       ? 'Action required — tap to jump to card'
                       : null,
                   onTapPendingInteraction: () => _scrollToBottom(animate: true),
+                  onHeightChanged: (h) {
+                    if (McFloatingOverlayRegistry.composerHeight.value != h) {
+                      McFloatingOverlayRegistry.composerHeight.value = h;
+                    }
+                  },
                 ),
               ),
             ),
@@ -536,7 +668,10 @@ class _ChatPaneState extends State<ChatPane> {
       visibleMessages.add(msg);
     }
 
+    final preview = transcript.streamingPreview;
+    final hasLiveStreamText = isRunning && preview.hasText;
     final showThinking = isRunning &&
+        !hasLiveStreamText &&
         (visibleMessages.isEmpty || visibleMessages.last.role == 'user');
 
     final items = <Widget>[];
@@ -565,21 +700,61 @@ class _ChatPaneState extends State<ChatPane> {
                     _composerFocus.requestFocus();
                   },
                 )
-              : _AssistantMessageView(
-                  message: msg,
-                  toolResults: toolResults,
-                  isStreaming: isRunning && isLast,
-                  isLatestAssistant: isLast && !isRunning,
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (msg.toolCalls.isNotEmpty)
+                      _TurnTraceHint(
+                        stepCount: msg.toolCalls.length,
+                        onTap: () => _openTrace(
+                          initialTurn: msg.position != null
+                              ? TraceTurnKey(
+                                  epoch: msg.position!.epoch ?? 0,
+                                  turn: msg.position!.turn,
+                                )
+                              : null,
+                        ),
+                      ),
+                    _AssistantMessageView(
+                      message: msg,
+                      toolResults: toolResults,
+                      isStreaming: isRunning && isLast,
+                      isLatestAssistant: isLast && !isRunning,
+                    ),
+                  ],
                 ),
         ),
       );
     }
 
-    if (showThinking) {
-      items.add(const Padding(
-        padding: EdgeInsets.only(top: 16),
-        child: AssistantStatusLine(),
-      ));
+    if (hasLiveStreamText) {
+      items.add(
+        Padding(
+          key: const Key('live-streaming-preview'),
+          padding: const EdgeInsets.only(top: 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (preview.hasReasoning)
+                _TurnTraceHint(
+                  label: 'Thought · View trace',
+                  onTap: () => _openTrace(),
+                ),
+              MarkdownText(preview.text),
+              if (_isStreamStalled) const StreamingStallDot(),
+            ],
+          ),
+        ),
+      );
+    } else if (showThinking) {
+      items.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 16),
+          child: AssistantStatusLine(
+            onTap: preview.hasReasoning ? () => _openTrace() : null,
+          ),
+        ),
+      );
     }
 
     for (final settled in transcript.settledInteractions) {
@@ -656,42 +831,103 @@ class _ChatPaneState extends State<ChatPane> {
                       style: TextStyle(fontSize: 14, color: t.inkSecondary),
                     ),
                   )
-                : ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-                    itemCount: items.length,
-                    itemBuilder: (context, index) => items[index],
+                : NotificationListener<ScrollNotification>(
+                    onNotification: _handleScrollNotification,
+                    child: ListView.builder(
+                      controller: _scrollController,
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                      itemCount: items.length,
+                      itemBuilder: (context, index) => items[index],
+                    ),
                   ),
           ),
         ),
-        if (!_atBottom)
-          Positioned(
-            right: 16,
-            bottom: 12,
-            child: AnimatedOpacity(
-              opacity: _atBottom ? 0 : 1,
-              duration: const Duration(milliseconds: 160),
-              child: Material(
-                color: t.surfaceRaised,
-                shape: CircleBorder(side: BorderSide(color: t.hairline)),
-                elevation: t.isDark ? 0 : 2,
-                child: InkWell(
-                  key: const Key('scroll-to-bottom-button'),
-                  onTap: () => _scrollToBottom(animate: true),
-                  customBorder: const CircleBorder(),
-                  child: SizedBox(
-                    width: 36,
-                    height: 36,
-                    child: Icon(
-                      Icons.arrow_downward_rounded,
-                      size: 18,
-                      color: t.inkPrimary,
+        // VIS-1: Centered scroll-to-bottom button 12dp above live composer,
+        // temporarily hidden while VIS-2 floating Toast is visible.
+        ValueListenableBuilder<bool>(
+          valueListenable: McFloatingOverlayRegistry.toastVisible,
+          builder: (context, toastShowing, _) {
+            final showBtn = !_pinned && !toastShowing;
+            final disableAnim = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+            return Align(
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: IgnorePointer(
+                  ignoring: !showBtn,
+                  child: AnimatedSlide(
+                    offset: showBtn ? Offset.zero : const Offset(0, 0.12),
+                    duration: disableAnim ? Duration.zero : const Duration(milliseconds: 160),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedOpacity(
+                      opacity: showBtn ? 1 : 0,
+                      duration: disableAnim ? Duration.zero : const Duration(milliseconds: 160),
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Container(
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  boxShadow: Theme.of(context).brightness == Brightness.dark
+                                      ? const []
+                                      : const [
+                                          BoxShadow(
+                                            color: Color(0x0F000000),
+                                            blurRadius: 12,
+                                            offset: Offset(0, 2),
+                                          ),
+                                        ],
+                                ),
+                                child: Material(
+                                  color: t.surfaceRaised,
+                                  shape: CircleBorder(side: BorderSide(color: t.hairline)),
+                                  elevation: 0,
+                                  child: InkWell(
+                                    key: const Key('scroll-to-bottom-button'),
+                                    onTap: () => _scrollToBottom(animate: true),
+                                    customBorder: const CircleBorder(),
+                                    child: SizedBox(
+                                      width: 36,
+                                      height: 36,
+                                      child: Icon(
+                                        Icons.arrow_downward_rounded,
+                                        size: 18,
+                                        color: t.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (_hasUnreadWhileFree)
+                                Positioned(
+                                  top: -1,
+                                  right: -1,
+                                  child: Container(
+                                    key: const Key('scroll-unread-dot'),
+                                    width: 9,
+                                    height: 9,
+                                    decoration: BoxDecoration(
+                                      color: t.inkSecondary,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: t.canvas, width: 1.5),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
+        ),
       ],
     );
   }
@@ -838,7 +1074,7 @@ class _AssistantMessageViewState extends State<_AssistantMessageView> {
         text.trim().isNotEmpty &&
         (widget.isLatestAssistant || _showActionsTemporarily);
 
-    return GestureDetector(
+return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTap: _revealActions,
       child: Column(
@@ -921,6 +1157,48 @@ class _DetailRow extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Lightweight trace entry shown above assistant turns with tool calls or reasoning.
+class _TurnTraceHint extends StatelessWidget {
+  const _TurnTraceHint({
+    this.stepCount,
+    this.label,
+    required this.onTap,
+  });
+
+  final int? stepCount;
+  final String? label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    final text = label ??
+        (stepCount == 1 ? 'Completed · 1 step' : 'Completed · $stepCount steps');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: InkWell(
+        key: const Key('turn-trace-hint'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(McRadius.xs),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                text,
+                style: TextStyle(fontSize: 12.5, color: t.inkSecondary),
+              ),
+              const SizedBox(width: 2),
+              Icon(Icons.chevron_right_rounded, size: 15, color: t.inkTertiary),
+            ],
+          ),
+        ),
       ),
     );
   }

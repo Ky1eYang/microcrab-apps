@@ -86,12 +86,14 @@ class DraftRunTarget {
     this.agent,
     this.mode,
     this.component,
+    this.modelSelection,
   });
 
   final String? projectId;
   final String? agent;
   final String? mode;
   final String? component;
+  final ModelSelection? modelSelection;
 
   bool get isChatOnly => projectId == null;
 
@@ -104,12 +106,15 @@ class DraftRunTarget {
     bool clearMode = false,
     String? component,
     bool clearComponent = false,
+    ModelSelection? modelSelection,
+    bool clearModelSelection = false,
   }) {
     return DraftRunTarget(
       projectId: clearProject ? null : (projectId ?? this.projectId),
       agent: clearAgent ? null : (agent ?? this.agent),
       mode: clearMode ? null : (mode ?? this.mode),
       component: clearComponent ? null : (component ?? this.component),
+      modelSelection: clearModelSelection ? null : (modelSelection ?? this.modelSelection),
     );
   }
 }
@@ -161,6 +166,9 @@ class AppController extends ChangeNotifier {
 
   AppAuthStage _authStage = AppAuthStage.loading;
   ThemeMode _themeMode = ThemeMode.system;
+  bool _sidebarPinned = true;
+  ModelCatalogResponse? _modelCatalog;
+  bool _loadingModels = false;
   List<ServerProfile> _profiles = const [];
   ServerProfile? _activeProfile;
   String? _sessionCookie;
@@ -194,6 +202,9 @@ class AppController extends ChangeNotifier {
   SessionConnectionStatus _connectionStatus = SessionConnectionStatus.idle;
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
+  Timer? _globalReconnectTimer;
+  int _globalReconnectAttempt = 0;
+  bool _disposed = false;
 
   AppAuthStage get authStage => _authStage;
   ThemeMode get themeMode => _themeMode;
@@ -332,6 +343,48 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool get sidebarPinned => _sidebarPinned;
+  ModelCatalogResponse? get modelCatalog => _modelCatalog;
+  bool get loadingModels => _loadingModels;
+
+  /// Effective model selection for the active session (or draft home).
+  ModelSelection? get effectiveModelSelection {
+    final session = selectedSession;
+    if (session != null) {
+      return session.modelSelection ?? _modelCatalog?.defaultModelSelection;
+    }
+    return _draftTarget.modelSelection ?? _modelCatalog?.defaultModelSelection;
+  }
+
+  /// Human-readable label for the composer model pill (e.g. "GPT-5 · High").
+  String get currentModelLabel {
+    final sel = effectiveModelSelection;
+    if (sel != null) {
+      final choice = _modelCatalog?.findChoice(sel);
+      final base = choice?.name ?? sel.model;
+      final v = sel.normalizedVariant;
+      if (v != null) {
+        return '$base · ${ModelSelection.formatVariantLabel(v)}';
+      }
+      return base;
+    }
+    final fallback = selectedSession?.model;
+    if (fallback != null && fallback.trim().isNotEmpty) {
+      return fallback.trim();
+    }
+    return 'Default model';
+  }
+
+  bool get hasNonDefaultModelVariant =>
+      effectiveModelSelection?.normalizedVariant != null;
+
+  Future<void> setSidebarPinned(bool pinned) async {
+    if (_sidebarPinned == pinned) return;
+    _sidebarPinned = pinned;
+    notifyListeners();
+    await credentialStore.saveSidebarPinned(pinned);
+  }
+
   Future<void> setThemeMode(ThemeMode mode) async {
     if (_themeMode == mode) return;
     _themeMode = mode;
@@ -348,6 +401,170 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setDraftModelSelection(ModelSelection? selection) {
+    _draftTarget = _draftTarget.copyWith(
+      modelSelection: selection,
+      clearModelSelection: selection == null,
+    );
+    notifyListeners();
+  }
+
+  Future<ModelCatalogResponse?> loadModels({bool force = false}) async {
+    final client = _apiClient;
+    if (client == null) return null;
+    if (!force && _modelCatalog != null && _modelCatalog!.items.isNotEmpty) {
+      return _modelCatalog;
+    }
+    _loadingModels = true;
+    if (!_disposed) notifyListeners();
+    try {
+      final catalog = await client.listModels();
+      if (_disposed) return null;
+      _modelCatalog = catalog;
+      return catalog;
+    } catch (_) {
+      return _modelCatalog;
+    } finally {
+      _loadingModels = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Hot-switches the active session's primary model & reasoning variant.
+  /// Automatically refreshes session revision and retries once on 409 conflict.
+  /// Returns null on success or a friendly inline error message on failure.
+  Future<String?> updateSessionModel(ModelSelection selection) async {
+    final client = _apiClient;
+    final session = selectedSession;
+    if (client == null || session == null) {
+      return 'No active session selected.';
+    }
+
+    Future<NativeSession> applyWithRevision(int revision) {
+      return client.setSessionModel(
+        session.id,
+        expectedRevision: revision,
+        selection: selection,
+      );
+    }
+
+    try {
+      final updated = await applyWithRevision(session.revision);
+      _applyUpdatedSession(updated);
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 409 || e.code == 'revision_conflict') {
+        // Refresh session list once to pick up latest revision and retry.
+        try {
+          final latestList = await client.listSessions();
+          _sessions = latestList;
+          final refreshed = _sessions.where((s) => s.id == session.id).firstOrNull;
+          if (refreshed != null) {
+            final updated = await applyWithRevision(refreshed.revision);
+            _applyUpdatedSession(updated);
+            return null;
+          }
+        } on ApiException catch (retryErr) {
+          if (retryErr.statusCode == 409 || retryErr.code == 'revision_conflict') {
+            return 'Session was updated on another device. Please try again.';
+          }
+          return friendlyErrorMessage(retryErr, fallback: "Couldn't switch model. Try again.");
+        } catch (_) {
+          return 'Session was updated on another device. Please try again.';
+        }
+        return 'Session was updated on another device. Please try again.';
+      }
+      return friendlyErrorMessage(e, fallback: "Couldn't switch model. Try again.");
+    } catch (e) {
+      return friendlyErrorMessage(e, fallback: "Couldn't switch model. Try again.");
+    }
+  }
+
+  void _applyUpdatedSession(NativeSession updated) {
+    _sessions = [
+      for (final s in _sessions) s.id == updated.id ? updated : s,
+    ];
+    if (_transcript.sessionId == updated.id) {
+      _transcript = _transcript.copyWith(sessionMeta: updated);
+    }
+    notifyListeners();
+  }
+
+  /// Trace Inspector API delegates.
+  Future<DisplayObservationsResponse> queryDisplayObservations(
+    String sessionId, {
+    int? after,
+    int? limit,
+    String? historyLineage,
+  }) {
+    final client = _apiClient;
+    if (client == null) {
+      return Future.value(const DisplayObservationsResponse(coverage: 'unavailable'));
+    }
+    return client.queryDisplayObservations(
+      sessionId,
+      after: after,
+      limit: limit,
+      historyLineage: historyLineage,
+    );
+  }
+
+  Future<ExecutionListResponse> listExecutions(
+    String sessionId, {
+    String? cursor,
+    int limit = 64,
+    String? expectedRevision,
+  }) {
+    final client = _apiClient;
+    if (client == null) {
+      return Future.value(const ExecutionListResponse());
+    }
+    return client.listExecutions(
+      sessionId,
+      cursor: cursor,
+      limit: limit,
+      expectedRevision: expectedRevision,
+    );
+  }
+
+  Future<Map<String, dynamic>> getExecutionContent(
+    String sessionId,
+    String executionId, {
+    required String field,
+    int? cursor,
+    int? maxBytes,
+  }) {
+    final client = _apiClient;
+    if (client == null) {
+      return Future.value(const <String, dynamic>{});
+    }
+    return client.getExecutionContent(
+      sessionId,
+      executionId,
+      field: field,
+      cursor: cursor,
+      maxBytes: maxBytes,
+    );
+  }
+
+  Future<AuditRequestsResponse> queryAuditRequests(
+    String sessionId, {
+    required int epoch,
+    int? turn,
+    int? round,
+  }) {
+    final client = _apiClient;
+    if (client == null) {
+      return Future.value(const AuditRequestsResponse(status: 'missing'));
+    }
+    return client.queryAuditRequests(
+      sessionId,
+      epoch: epoch,
+      turn: turn,
+      round: round,
+    );
+  }
+
   Future<void> initialize() async {
     _authStage = AppAuthStage.loading;
     notifyListeners();
@@ -358,6 +575,7 @@ class AppController extends ChangeNotifier {
       'dark' => ThemeMode.dark,
       _ => ThemeMode.system,
     };
+    _sidebarPinned = (await credentialStore.loadSidebarPinned()) ?? true;
 
     _profiles = await credentialStore.loadProfiles();
     final activeId = await credentialStore.loadActiveServerId();
@@ -416,6 +634,7 @@ class AppController extends ChangeNotifier {
       await credentialStore.saveActiveServerId(_activeProfile?.id);
       _selectedSessionId = null;
       _transcript = const SessionTranscriptState();
+      _modelCatalog = null;
       _errors.clear();
       _canReturnToWorkspace = false;
       _authStage = AppAuthStage.signedOut;
@@ -594,22 +813,42 @@ class AppController extends ChangeNotifier {
     if (client == null) return;
     _busy = true;
     notifyListeners();
+    ApiException? authFailure;
     try {
-      final results = await Future.wait([
-        client.listProjects(),
-        client.listSessions(),
-      ]);
-      _projects = results[0] as List<NativeProject>;
-      _sessions = results[1] as List<NativeSession>;
-      for (final project in _projects) {
-        try {
-          _projectAgentCatalogs[project.id] = await client.listProjectAgents(project.id);
-        } catch (_) {
-          // Retried lazily when opening RunTargetSheet or creating a project session.
+      // Fetch projects and sessions independently so a failure in one never drops the other.
+      final projectsFuture = client.listProjects().then<List<NativeProject>?>((v) => v).catchError((Object e) {
+        if (e is ApiException && (e.isUnauthenticated || e.isOriginNotAllowed)) {
+          authFailure ??= e;
+        }
+        return null;
+      });
+      final sessionsFuture = client.listSessions().then<List<NativeSession>?>((v) => v).catchError((Object e) {
+        if (e is ApiException && (e.isUnauthenticated || e.isOriginNotAllowed)) {
+          authFailure ??= e;
+        }
+        return null;
+      });
+      final results = await Future.wait([projectsFuture, sessionsFuture]);
+      final nextProjects = results[0] as List<NativeProject>?;
+      final nextSessions = results[1] as List<NativeSession>?;
+      if (nextProjects != null) _projects = nextProjects;
+      if (nextSessions != null) _sessions = nextSessions;
+      if (authFailure != null) {
+        _handleRuntimeApiError(authFailure!);
+        return;
+      }
+      if (nextProjects != null) {
+        for (final project in nextProjects) {
+          try {
+            _projectAgentCatalogs[project.id] = await client.listProjectAgents(project.id);
+          } catch (_) {
+            // Retried lazily when opening RunTargetSheet or creating a project session.
+          }
         }
       }
-    } on ApiException catch (e) {
-      _handleRuntimeApiError(e);
+      if (_modelCatalog == null && !_loadingModels) {
+        unawaited(loadModels());
+      }
     } finally {
       _busy = false;
       notifyListeners();
@@ -622,23 +861,67 @@ class AppController extends ChangeNotifier {
     final profile = _activeProfile;
     if (profile == null || _authStage != AppAuthStage.authenticated) return;
 
+    _globalReconnectTimer?.cancel();
+    _globalReconnectTimer = null;
     await _globalWs?.dispose();
-    final ws = GlobalWsClient(
+    late final GlobalWsClient ws;
+    ws = GlobalWsClient(
       profile: profile,
       sessionCookie: _sessionCookie,
       connector: _wsConnector,
       onSessionsChanged: () => unawaited(refreshWorkspace()),
       onResyncRequired: () => unawaited(refreshWorkspace()),
+      onDisconnected: () {
+        if (_disposed || !identical(_globalWs, ws)) return;
+        _globalWs = null;
+        _scheduleGlobalReconnect();
+      },
     );
     _globalWs = ws;
     try {
       await ws.connect();
       await ws.watchSessions();
+      _globalReconnectAttempt = 0;
       _errors.remove(UiErrorScope.serverConnection);
     } catch (_) {
       if (identical(_globalWs, ws)) _globalWs = null;
       await ws.dispose();
       rethrow;
+    }
+  }
+
+  void _scheduleGlobalReconnect() {
+    if (_disposed || _authStage != AppAuthStage.authenticated || _activeProfile == null) {
+      return;
+    }
+    _globalReconnectTimer?.cancel();
+    _globalReconnectAttempt = (_globalReconnectAttempt + 1).clamp(1, 6);
+    final delaySeconds = (1 << _globalReconnectAttempt).clamp(2, 30);
+    _globalReconnectTimer = Timer(Duration(seconds: delaySeconds), () async {
+      if (_disposed || _authStage != AppAuthStage.authenticated || _activeProfile == null) {
+        return;
+      }
+      try {
+        await _connectGlobalWs();
+        await refreshWorkspace();
+      } catch (_) {
+        _scheduleGlobalReconnect();
+      }
+    });
+  }
+
+  /// Called when the app returns to the foreground (AppLifecycleState.resumed).
+  Future<void> handleAppResumed() async {
+    if (_disposed || _authStage != AppAuthStage.authenticated || _activeProfile == null) {
+      return;
+    }
+    unawaited(refreshWorkspace());
+    if (_globalWs == null || !_globalWs!.isConnected) {
+      try {
+        await _connectGlobalWs();
+      } catch (_) {
+        _scheduleGlobalReconnect();
+      }
     }
   }
 
@@ -759,6 +1042,7 @@ class AppController extends ChangeNotifier {
         component: selection.component,
         agent: selection.agent,
         mode: selection.mode,
+        modelSelection: _draftTarget.modelSelection,
       );
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
@@ -816,6 +1100,7 @@ class AppController extends ChangeNotifier {
         component: selection.component,
         agent: selection.agent,
         mode: selection.mode,
+        modelSelection: _draftTarget.modelSelection,
       );
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
@@ -934,6 +1219,30 @@ class AppController extends ChangeNotifier {
 
     await previousWs?.dispose();
     if (_selectedSessionId != sessionId) return;
+
+    // Activate/hydrate project (gRPC Host) session runtime via PUT /api/v1/sessions/{id}/runtime
+    // before attaching WS, matching microcrab-web. If the host is offline, still connect WS
+    // so history remains readable and surface an L3 notice.
+    final client = _apiClient;
+    if (client != null && meta != null && !meta.isChatOnly) {
+      try {
+        await client.openSession(sessionId);
+      } on ApiException catch (e) {
+        if (_selectedSessionId != sessionId) return;
+        _setUiError(
+          UiErrorScope.sessionStream,
+          e.code.contains('offline') || e.code.contains('host')
+              ? 'Project host is offline — viewing history only.'
+              : 'Could not open project runtime: ${friendlyErrorMessage(e)}',
+          detail: e.message,
+          sessionId: sessionId,
+        );
+        notifyListeners();
+      } catch (_) {
+        // Proceed to WS attach so transcript history is still readable.
+      }
+      if (_selectedSessionId != sessionId) return;
+    }
 
     await _connectSessionWs(sessionId);
   }
@@ -1117,8 +1426,20 @@ class AppController extends ChangeNotifier {
       await sendDraftMessage(text);
       return;
     }
-    final ws = _sessionWs;
     if (text.trim().isEmpty) return;
+    final activeMeta = selectedSession;
+    final client = _apiClient;
+    if (client != null &&
+        activeMeta != null &&
+        !activeMeta.isChatOnly &&
+        activeMeta.status == 'closed') {
+      try {
+        await client.openSession(sessionId);
+      } catch (_) {
+        // Proceed; WS submit will report any host error cleanly.
+      }
+    }
+    final ws = _sessionWs;
     if (ws == null || !ws.isConnected) {
       _failedSendText = text.trim();
       _failedSendSessionId = sessionId;
@@ -1294,6 +1615,7 @@ class AppController extends ChangeNotifier {
     _projects = const [];
     _sessions = const [];
     _projectAgentCatalogs.clear();
+    _modelCatalog = null;
     _selectedSessionId = null;
     _transcript = const SessionTranscriptState();
     _errors.clear();
@@ -1338,6 +1660,8 @@ class AppController extends ChangeNotifier {
   Future<void> _disconnectSockets() async {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _globalReconnectTimer?.cancel();
+    _globalReconnectTimer = null;
     await _sessionWs?.dispose();
     _sessionWs = null;
     await _globalWs?.dispose();
@@ -1346,6 +1670,7 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     unawaited(_disconnectSockets());
     _apiClient?.close();
     super.dispose();

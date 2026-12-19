@@ -309,7 +309,13 @@ void main() {
     await tester.tap(find.byKey(const Key('send-turn-button')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('workspace-error-banner')), findsOneWidget);
-    expect(find.textContaining('workspace_in_use'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('workspace-error-banner')),
+        matching: find.textContaining('workspace_in_use'),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.byKey(const Key('workspace-error-dismiss')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('workspace-error-banner')), findsNothing);
@@ -384,7 +390,7 @@ void main() {
     await c.selectSession(a!.id);
     server.rejectTurnSubmit = true;
     await c.sendMessage('hello');
-    expect(c.bannerError, contains('Failed to send message'));
+    expect(c.bannerError, contains("Couldn't send message"));
     await c.selectSession(b!.id);
     expect(c.selectedSessionId, b.id);
     expect(c.bannerError, isNull);

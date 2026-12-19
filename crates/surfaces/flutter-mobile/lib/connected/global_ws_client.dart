@@ -16,6 +16,7 @@ class GlobalWsClient {
     WsConnector? connector,
     this.onSessionsChanged,
     this.onResyncRequired,
+    this.onDisconnected,
   }) : _connector = connector ?? DartIoWsConnector();
 
   final ServerProfile profile;
@@ -24,6 +25,7 @@ class GlobalWsClient {
   final WsConnector _connector;
   final void Function()? onSessionsChanged;
   final void Function()? onResyncRequired;
+  final void Function()? onDisconnected;
 
   final WireFragmentReassembler _reassembler = WireFragmentReassembler();
   final WireFragmentSplitter _splitter = WireFragmentSplitter();
@@ -31,6 +33,7 @@ class GlobalWsClient {
 
   WsConnection? _connection;
   StreamSubscription<String>? _subscription;
+  bool _disposed = false;
 
   bool get isConnected => _connection != null;
 
@@ -133,15 +136,20 @@ class GlobalWsClient {
   }
 
   void _failPending(String reason) {
+    final wasConnected = _connection != null;
     final error = StateError(reason);
     for (final c in _pending.values) {
       if (!c.isCompleted) c.completeError(error);
     }
     _pending.clear();
     _connection = null;
+    if (wasConnected && !_disposed) {
+      onDisconnected?.call();
+    }
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     await _subscription?.cancel();
     _subscription = null;
     final conn = _connection;

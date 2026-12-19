@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Current mobile app semantic version (kept in sync with pubspec.yaml).
-const String kAppVersion = '0.6.21';
+const String kAppVersion = '0.6.22';
 
 /// Spacing scale (dp).
 abstract final class McSpacing {
@@ -308,14 +308,17 @@ abstract final class McTheme {
         textStyle: TextStyle(fontSize: 14, color: t.inkPrimary),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: t.surfaceRaised,
-        contentTextStyle: TextStyle(fontSize: 14, color: t.inkPrimary),
         behavior: SnackBarBehavior.floating,
-        elevation: isDark ? 0 : 3,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(McRadius.sm),
-          side: BorderSide(color: t.hairline),
+        backgroundColor: isDark ? const Color(0xFFECECEC) : const Color(0xFF242424),
+        contentTextStyle: TextStyle(
+          color: isDark ? const Color(0xFF121212) : const Color(0xFFFFFFFF),
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
         ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(McRadius.pill),
+        ),
+        elevation: 0,
       ),
       cardTheme: CardThemeData(
         color: t.surfaceRaised,

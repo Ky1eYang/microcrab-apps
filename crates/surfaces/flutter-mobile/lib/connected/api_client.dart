@@ -167,6 +167,7 @@ class MicrocrabApiClient {
     String? mode,
     String? agent,
     String? component,
+    ModelSelection? modelSelection,
     String? operationId,
     List<Map<String, dynamic>> clientTools = kMobileClientToolDefinitions,
   }) async {
@@ -181,6 +182,7 @@ class MicrocrabApiClient {
       if (agent != null && agent.trim().isNotEmpty) 'agent': agent.trim(),
       if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
       if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
+      if (modelSelection != null) 'model_selection': modelSelection.toJson(),
     };
 
     try {
@@ -246,6 +248,9 @@ class MicrocrabApiClient {
     );
   }
 
+  /// Activates/hydrates a session runtime (especially for project/gRPC-Host sessions).
+  Future<void> openSession(String sessionId) => openRuntime(sessionId);
+
   Future<void> openRuntime(String sessionId) async {
     await _requestJson(
       'PUT',
@@ -299,9 +304,133 @@ class MicrocrabApiClient {
     );
   }
 
+  /// Lists available models and default model selection (GET /api/v1/models).
+  Future<ModelCatalogResponse> listModels() async {
+    final data = await _requestJson('GET', '/api/v1/models');
+    return ModelCatalogResponse.fromJson(data);
+  }
+
+  /// Hot-switches the active session's model & reasoning variant
+  /// (PUT /api/v1/sessions/{id}/model).
+  Future<NativeSession> setSessionModel(
+    String sessionId, {
+    required int expectedRevision,
+    required ModelSelection selection,
+  }) async {
+    final nv = selection.normalizedVariant;
+    final data = await _requestJson(
+      'PUT',
+      '/api/v1/sessions/$sessionId/model',
+      body: <String, dynamic>{
+        'expected_revision': expectedRevision,
+        'provider_id': selection.providerId,
+        'model': selection.model,
+        'variant': ?nv,
+      },
+    );
+    if (data is Map<String, dynamic>) {
+      final sessionJson = data['session'] is Map<String, dynamic>
+          ? data['session'] as Map<String, dynamic>
+          : data;
+      return NativeSession.fromJson(sessionJson);
+    }
+    throw const ApiException(
+      statusCode: 500,
+      code: 'invalid_response',
+      message: 'Unexpected setSessionModel response payload',
+      kind: AuthFailureKind.serverError,
+    );
+  }
+
+  /// Queries display observations (reasoning/text/tool deltas) for a session
+  /// (POST /api/v1/sessions/{id}/display/observations/query).
+  Future<DisplayObservationsResponse> queryDisplayObservations(
+    String sessionId, {
+    int? after,
+    int? limit,
+    String? historyLineage,
+  }) async {
+    final body = <String, dynamic>{
+      'after': ?after,
+      'limit': ?limit,
+      if (historyLineage != null && historyLineage.isNotEmpty)
+        'history_lineage': historyLineage,
+    };
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sessionId/display/observations/query',
+      body: body,
+    );
+    return DisplayObservationsResponse.fromJson(data);
+  }
+
+  /// Lists tool executions for a session (GET /api/v1/sessions/{id}/executions).
+  Future<ExecutionListResponse> listExecutions(
+    String sessionId, {
+    String? cursor,
+    int limit = 64,
+    String? expectedRevision,
+  }) async {
+    final params = <String, String>{
+      'limit': limit.clamp(1, 64).toString(),
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+      if (expectedRevision != null && expectedRevision.isNotEmpty)
+        'expected_revision': expectedRevision,
+    };
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/sessions/$sessionId/executions',
+      queryParameters: params,
+    );
+    return ExecutionListResponse.fromJson(data);
+  }
+
+  /// Loads paged execution content (GET /api/v1/sessions/{id}/executions/{exec}/content).
+  Future<Map<String, dynamic>> getExecutionContent(
+    String sessionId,
+    String executionId, {
+    required String field,
+    int? cursor,
+    int? maxBytes,
+  }) async {
+    final params = <String, String>{
+      'field': field,
+      if (cursor != null) 'cursor': cursor.toString(),
+      if (maxBytes != null) 'max_bytes': maxBytes.toString(),
+    };
+    final encodedExec = Uri.encodeComponent(executionId);
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/sessions/$sessionId/executions/$encodedExec/content',
+      queryParameters: params,
+    );
+    return data is Map<String, dynamic> ? data : const <String, dynamic>{};
+  }
+
+  /// Queries per-turn model request audit (POST /api/v1/sessions/{id}/audit/requests).
+  Future<AuditRequestsResponse> queryAuditRequests(
+    String sessionId, {
+    required int epoch,
+    int? turn,
+    int? round,
+  }) async {
+    final body = <String, dynamic>{
+      'epoch': epoch,
+      'turn': ?turn,
+      'round': ?round,
+    };
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sessionId/audit/requests',
+      body: body,
+    );
+    return AuditRequestsResponse.fromJson(data);
+  }
+
   Future<dynamic> _requestJson(
     String method,
     String path, {
+    Map<String, String>? queryParameters,
     Map<String, dynamic>? body,
     String? overrideCookie,
     Duration timeout = const Duration(seconds: 30),
@@ -309,6 +438,7 @@ class MicrocrabApiClient {
     final response = await _sendRaw(
       method,
       path,
+      queryParameters: queryParameters,
       body: body,
       overrideCookie: overrideCookie,
       timeout: timeout,
@@ -323,6 +453,7 @@ class MicrocrabApiClient {
   Future<HttpResponseData> _sendRaw(
     String method,
     String path, {
+    Map<String, String>? queryParameters,
     Map<String, dynamic>? body,
     String? overrideCookie,
     Duration timeout = const Duration(seconds: 30),
@@ -331,7 +462,7 @@ class MicrocrabApiClient {
     try {
       return await _transport.send(
         method: method,
-        uri: profile.endpointUri(path),
+        uri: profile.endpointUri(path, queryParameters),
         headers: buildHeaders(
           includeJsonContentType: includeJson,
           overrideCookie: overrideCookie,
