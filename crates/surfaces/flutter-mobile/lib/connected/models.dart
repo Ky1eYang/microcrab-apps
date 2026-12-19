@@ -222,7 +222,7 @@ class NativeSession {
       projectId: json['project_id']?.toString(),
       status: (json['status'] ?? 'idle').toString(),
       agent: json['agent']?.toString(),
-      mode: json['mode']?.toString(),
+      mode: json['mode']?.toString() ?? json['configured_mode']?.toString(),
       model: json['model']?.toString(),
       revision: (json['revision'] as num?)?.toInt() ?? 0,
       archived: json['archived'] == true,
@@ -283,6 +283,54 @@ class ToolCallRecord {
   }
 }
 
+/// Canonical message position sent by microcrab-server:
+/// `{"epoch": int?, "turn": int?, "round": int?}`, or legacy integer position.
+class HistoryPosition implements Comparable<HistoryPosition> {
+  const HistoryPosition({this.epoch, this.turn, this.round});
+
+  final int? epoch;
+  final int? turn;
+  final int? round;
+
+  static HistoryPosition? tryParse(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is num) {
+      return HistoryPosition(epoch: 0, turn: raw.toInt(), round: 0);
+    }
+    if (raw is Map) {
+      final epoch = (raw['epoch'] as num?)?.toInt();
+      final turn = (raw['turn'] as num?)?.toInt();
+      final round = (raw['round'] as num?)?.toInt();
+      if (epoch == null && turn == null && round == null) return null;
+      return HistoryPosition(epoch: epoch, turn: turn, round: round);
+    }
+    return null;
+  }
+
+  @override
+  int compareTo(HistoryPosition other) {
+    final e = (epoch ?? -1).compareTo(other.epoch ?? -1);
+    if (e != 0) return e;
+    final t = (turn ?? -1).compareTo(other.turn ?? -1);
+    if (t != 0) return t;
+    return (round ?? -1).compareTo(other.round ?? -1);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryPosition &&
+          epoch == other.epoch &&
+          turn == other.turn &&
+          round == other.round;
+
+  @override
+  int get hashCode => Object.hash(epoch, turn, round);
+
+  @override
+  String toString() => 'HistoryPosition(epoch: $epoch, turn: $turn, round: $round)';
+}
+
 class NativeMessage {
   const NativeMessage({
     required this.id,
@@ -302,7 +350,7 @@ class NativeMessage {
   final List<ToolCallRecord> toolCalls;
   final String? callId;
   final String? toolName;
-  final int? position;
+  final HistoryPosition? position;
 
   String get renderedText {
     if (text.isNotEmpty) return text;
@@ -329,7 +377,7 @@ class NativeMessage {
       toolCalls: calls,
       callId: json['call_id']?.toString(),
       toolName: json['tool_name']?.toString(),
-      position: (json['position'] as num?)?.toInt(),
+      position: HistoryPosition.tryParse(json['position']),
     );
   }
 }
@@ -370,6 +418,9 @@ class RoundLimitRequest {
   const RoundLimitRequest({
     required this.requestId,
     this.sessionId,
+    this.kind,
+    this.used,
+    this.block,
     this.roundsCompleted,
     this.maxRounds,
     this.reason,
@@ -377,6 +428,10 @@ class RoundLimitRequest {
 
   final String requestId;
   final String? sessionId;
+  /// microcrab-server renewable budget kind: `rounds`, `tool_calls`, or `context_bytes`.
+  final String? kind;
+  final int? used;
+  final int? block;
   final int? roundsCompleted;
   final int? maxRounds;
   final String? reason;
@@ -385,6 +440,9 @@ class RoundLimitRequest {
     return RoundLimitRequest(
       requestId: (json['request_id'] ?? '').toString(),
       sessionId: json['session_id']?.toString(),
+      kind: json['kind']?.toString(),
+      used: (json['used'] as num?)?.toInt(),
+      block: (json['block'] as num?)?.toInt(),
       roundsCompleted: (json['rounds_completed'] as num?)?.toInt(),
       maxRounds: (json['max_rounds'] as num?)?.toInt(),
       reason: json['reason']?.toString(),
@@ -565,4 +623,127 @@ class ClientToolBindResult {
       pending: pending,
     );
   }
+}
+
+/// One row of the `agent.catalog` result (`GET /api/v1/conversations/{id}/agents`
+/// or `GET /api/v1/projects/{id}/agents`): `{component, name, modes}`.
+class AgentCatalogItem {
+  const AgentCatalogItem({
+    required this.component,
+    required this.name,
+    this.modes = const [],
+  });
+
+  /// Exact agent component digest required by `session.create` (`component`).
+  final String component;
+  final String name;
+
+  /// Mode descriptors: `{name, role, ...}` where `role == "sub_agent"` is not a main mode.
+  final List<Map<String, dynamic>> modes;
+
+  List<String> get mainModes => modes
+      .where((m) => m['role'] != 'sub_agent')
+      .map((m) => (m['name'] ?? '').toString())
+      .where((n) => n.isNotEmpty)
+      .toList();
+
+  factory AgentCatalogItem.fromJson(Map<String, dynamic> json) {
+    final rawModes = json['modes'];
+    return AgentCatalogItem(
+      component: (json['component'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      modes: rawModes is List
+          ? rawModes.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+          : const [],
+    );
+  }
+}
+
+/// Parsed agent catalog plus the number of configured-but-unavailable components.
+class AgentCatalog {
+  const AgentCatalog({required this.items, this.unavailable = 0});
+
+  final List<AgentCatalogItem> items;
+  final int unavailable;
+
+  factory AgentCatalog.fromJson(dynamic data) {
+    if (data is Map<String, dynamic>) {
+      final raw = data['items'];
+      return AgentCatalog(
+        items: raw is List
+            ? raw.whereType<Map>().map((m) => AgentCatalogItem.fromJson(Map<String, dynamic>.from(m))).toList()
+            : const [],
+        unavailable: data['unavailable'] is num
+            ? (data['unavailable'] as num).toInt()
+            : (data['unavailable'] is List ? (data['unavailable'] as List).length : 0),
+      );
+    }
+    return const AgentCatalog(items: []);
+  }
+}
+
+/// Effective default `agent` / `mode` from `settings.get` / `project.settings.get`.
+class SessionDefaults {
+  const SessionDefaults({this.agent, this.mode});
+
+  final String? agent;
+  final String? mode;
+
+  factory SessionDefaults.fromSettingsJson(dynamic data) {
+    if (data is Map<String, dynamic> && data['effective'] is Map) {
+      final eff = data['effective'] as Map;
+      final agent = eff['agent'];
+      final mode = eff['mode'];
+      return SessionDefaults(
+        agent: agent is String && agent.isNotEmpty ? agent : null,
+        mode: mode is String && mode.isNotEmpty ? mode : null,
+      );
+    }
+    return const SessionDefaults();
+  }
+}
+
+/// The agent component / agent / mode chosen for a new session.
+class AgentComponentSelection {
+  const AgentComponentSelection({required this.component, this.agent, this.mode});
+
+  final String component;
+  final String? agent;
+  final String? mode;
+}
+
+/// Mirrors microcrab-web draft agent selection (`applyDraftAgentDefaults` +
+/// `draftAgentRow`): use the default agent row when the effective defaults name
+/// one present in the catalog, otherwise the first catalog row; use the default
+/// mode when it is a main mode of that agent, otherwise its first main mode.
+/// Rows without a component digest are ignored (web rejects them as missing ids).
+AgentComponentSelection? selectDefaultAgentComponent(
+  List<AgentCatalogItem> items, {
+  SessionDefaults defaults = const SessionDefaults(),
+}) {
+  final usable = items.where((i) => i.component.trim().isNotEmpty).toList();
+  if (usable.isEmpty) return null;
+  AgentCatalogItem row = usable.first;
+  final wanted = defaults.agent;
+  if (wanted != null) {
+    for (final item in usable) {
+      if (item.name == wanted) {
+        row = item;
+        break;
+      }
+    }
+  }
+  final mainModes = row.mainModes;
+  String? mode;
+  final wantedMode = defaults.mode;
+  if (wantedMode != null && (wanted == null || wanted == row.name) && mainModes.contains(wantedMode)) {
+    mode = wantedMode;
+  } else if (mainModes.isNotEmpty) {
+    mode = mainModes.first;
+  }
+  return AgentComponentSelection(
+    component: row.component.trim(),
+    agent: row.name.isNotEmpty ? row.name : null,
+    mode: mode,
+  );
 }

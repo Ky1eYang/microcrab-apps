@@ -193,6 +193,7 @@ class SessionStateReducer {
           needsResync: false,
         );
       case 'session.meta':
+      case 'session':
         final rawSession = data['session'] is Map<String, dynamic>
             ? data['session'] as Map<String, dynamic>
             : data;
@@ -311,7 +312,15 @@ class SessionStateReducer {
   ) {
     final incoming = _parseMessages(data['messages']);
     final lineage = _extractLineage(data) ?? state.historyLineage;
-    final merged = _mergeMessages(state.messages, incoming);
+    final rawIds = data['ids'];
+    final authoritativeIds = rawIds is List
+        ? rawIds.whereType<String>().where((id) => id.isNotEmpty).toList()
+        : null;
+    final merged = _mergeMessages(
+      state.messages,
+      incoming,
+      authoritativeIds: authoritativeIds,
+    );
     return state.copyWith(
       historyLineage: lineage,
       messages: merged,
@@ -325,9 +334,12 @@ class SessionStateReducer {
 
   List<NativeMessage> _mergeMessages(
     List<NativeMessage> existing,
-    List<NativeMessage> incoming,
-  ) {
-    if (incoming.isEmpty) return existing;
+    List<NativeMessage> incoming, {
+    List<String>? authoritativeIds,
+  }) {
+    if (incoming.isEmpty && (authoritativeIds == null || authoritativeIds.isEmpty)) {
+      return existing;
+    }
     final byId = <String, NativeMessage>{
       for (final msg in existing) msg.id: msg,
     };
@@ -338,10 +350,27 @@ class SessionStateReducer {
       }
       byId[msg.id] = msg;
     }
+    // Mirror microcrab-web increments.ts: when `blocks.upsert` carries `ids`,
+    // that list is the authoritative server order.
+    if (authoritativeIds != null && authoritativeIds.isNotEmpty) {
+      return [
+        for (final id in authoritativeIds)
+          if (byId.containsKey(id)) byId[id]!,
+      ];
+    }
     final result = [for (final id in order) byId[id]!];
     final hasPositions = result.every((m) => m.position != null);
     if (hasPositions) {
-      result.sort((a, b) => a.position!.compareTo(b.position!));
+      // Stable sort: tie-break equal {epoch, turn, round} positions by arrival order
+      // so user, assistant, and tool rows in the same round never reorder.
+      final indexById = <String, int>{
+        for (var i = 0; i < result.length; i++) result[i].id: i,
+      };
+      result.sort((a, b) {
+        final cmp = a.position!.compareTo(b.position!);
+        if (cmp != 0) return cmp;
+        return (indexById[a.id] ?? 0).compareTo(indexById[b.id] ?? 0);
+      });
     }
     return result;
   }

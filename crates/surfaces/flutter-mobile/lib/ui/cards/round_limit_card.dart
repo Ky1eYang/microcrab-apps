@@ -19,9 +19,19 @@ class RoundLimitCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = EnterpriseTrustTheme.of(context);
-    final detail = request.roundsCompleted != null && request.maxRounds != null
-        ? 'Completed ${request.roundsCompleted} of ${request.maxRounds} tool rounds.'
-        : (request.reason ?? 'The assistant reached the round limit and paused.');
+    final String detail;
+    if (request.used != null && request.block != null) {
+      final unit = switch (request.kind) {
+        'tool_calls' => 'tool calls',
+        'context_bytes' => 'context bytes',
+        _ => 'rounds',
+      };
+      detail = 'Used ${request.used} $unit. Continue for ${request.block} more?';
+    } else if (request.roundsCompleted != null && request.maxRounds != null) {
+      detail = 'Completed ${request.roundsCompleted} of ${request.maxRounds} tool rounds.';
+    } else {
+      detail = request.reason ?? 'The assistant reached the round limit and paused.';
+    }
 
     return Card(
       key: ValueKey('round-limit-card-${request.requestId}'),

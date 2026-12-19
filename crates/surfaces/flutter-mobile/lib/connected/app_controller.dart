@@ -55,6 +55,7 @@ class AppController extends ChangeNotifier {
   AuthFailureKind? _authErrorKind;
   String? _authErrorMessage;
   String? _bannerError;
+  final Map<String, AgentCatalog> _projectAgentCatalogs = {};
 
   List<NativeProject> _projects = const [];
   List<NativeSession> _sessions = const [];
@@ -172,6 +173,7 @@ class AppController extends ChangeNotifier {
     await _disconnectSockets();
     _apiClient?.close();
     _apiClient = null;
+    _projectAgentCatalogs.clear();
     _authStage = AppAuthStage.signedOut;
     _authErrorKind = null;
     _authErrorMessage = null;
@@ -334,6 +336,15 @@ class AppController extends ChangeNotifier {
       ]);
       _projects = results[0] as List<NativeProject>;
       _sessions = results[1] as List<NativeSession>;
+      // Prefetch Remote Host project agent catalogs (best effort) so that
+      // creating a project session can pick the exact component digest.
+      for (final project in _projects) {
+        try {
+          _projectAgentCatalogs[project.id] = await client.listProjectAgents(project.id);
+        } catch (_) {
+          // Retried lazily in createProjectSession().
+        }
+      }
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
     } finally {
@@ -388,6 +399,46 @@ class AppController extends ChangeNotifier {
     return ws;
   }
 
+  /// Loads the agent catalog (cached from [refreshWorkspace] when available,
+  /// otherwise fetched lazily) and picks the default component digest the same
+  /// way microcrab-web does. Throws a descriptive error when no usable
+  /// component exists.
+  Future<AgentComponentSelection> _resolveAgentComponent(
+    MicrocrabApiClient client, {
+    String? conversationId,
+    String? projectId,
+  }) async {
+    AgentCatalog catalog;
+    if (conversationId != null) {
+      // Conversation catalogs are bound to one Conversation; always fetch fresh.
+      catalog = await client.listConversationAgents(conversationId);
+    } else {
+      final cached = _projectAgentCatalogs[projectId];
+      if (cached != null && cached.items.isNotEmpty) {
+        catalog = cached;
+      } else {
+        catalog = await client.listProjectAgents(projectId!);
+        _projectAgentCatalogs[projectId] = catalog;
+      }
+    }
+    SessionDefaults defaults = const SessionDefaults();
+    try {
+      defaults = projectId != null
+          ? await client.getProjectSessionDefaults(projectId)
+          : await client.getUserSessionDefaults();
+    } catch (_) {
+      // Defaults are optional; fall back to the first catalog row.
+    }
+    final selection = selectDefaultAgentComponent(catalog.items, defaults: defaults);
+    if (selection == null) {
+      final suffix = catalog.unavailable > 0
+          ? ' (${catalog.unavailable} configured component(s) unavailable)'
+          : '';
+      throw StateError('No available agent component on the server$suffix');
+    }
+    return selection;
+  }
+
   /// Creates a server-owned **Chat Only** session:
   /// 1. Sends `conversation.binding` with `host_flavor: "chat_only"` on `/api/v1/ws`.
   /// 2. Calls `POST /api/v1/sessions` with `project_id: null` + `conversation_id`.
@@ -423,10 +474,17 @@ class AppController extends ChangeNotifier {
         throw StateError('conversation.binding on $_globalWsUri failed: $e');
       }
 
+      // The server requires the exact agent component digest when more than
+      // one backend component is configured (`component_required`).
+      final selection = await _resolveAgentComponent(client, conversationId: conversationId);
+
       final created = await client.createSession(
         projectId: null,
         conversationId: conversationId,
         title: title,
+        component: selection.component,
+        agent: selection.agent,
+        mode: selection.mode,
       );
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
@@ -458,15 +516,25 @@ class AppController extends ChangeNotifier {
     _bannerError = null;
     notifyListeners();
     try {
+      final selection = await _resolveAgentComponent(client, projectId: projectId);
       final created = await client.createSession(
         projectId: projectId,
         title: title,
+        component: selection.component,
+        agent: selection.agent,
+        mode: selection.mode,
       );
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
       return created;
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
+      if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
+        _bannerError = 'Failed to create project session: ${e.code}: ${e.message}';
+      }
+      return null;
+    } catch (e) {
+      _bannerError = 'Failed to create project session: $e';
       return null;
     } finally {
       _busy = false;
@@ -690,8 +758,10 @@ class AppController extends ChangeNotifier {
     _identity = null;
     _projects = const [];
     _sessions = const [];
+    _projectAgentCatalogs.clear();
     _selectedSessionId = null;
     _transcript = const SessionTranscriptState();
+    _bannerError = null;
     _authStage = AppAuthStage.signedOut;
     notifyListeners();
   }

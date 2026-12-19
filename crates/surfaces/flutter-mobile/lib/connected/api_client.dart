@@ -135,18 +135,24 @@ class MicrocrabApiClient {
 
   Future<List<NativeProject>> listProjects() async {
     final data = await _requestJson('GET', '/api/v1/projects');
-    final list = data is List
-        ? data
-        : (data is Map<String, dynamic> && data['projects'] is List ? data['projects'] as List : const []);
+    final list = _extractList(data, fallbackKey: 'projects');
     return list.whereType<Map<String, dynamic>>().map(NativeProject.fromJson).toList();
   }
 
   Future<List<NativeSession>> listSessions() async {
     final data = await _requestJson('GET', '/api/v1/sessions');
-    final list = data is List
-        ? data
-        : (data is Map<String, dynamic> && data['sessions'] is List ? data['sessions'] as List : const []);
+    final list = _extractList(data, fallbackKey: 'sessions');
     return list.whereType<Map<String, dynamic>>().map(NativeSession.fromJson).toList();
+  }
+
+  List<dynamic> _extractList(dynamic data, {required String fallbackKey}) {
+    if (data is Map<String, dynamic>) {
+      if (data['items'] is List) return data['items'] as List;
+      if (data[fallbackKey] is List) return data[fallbackKey] as List;
+      return const [];
+    }
+    if (data is List) return data;
+    return const [];
   }
 
   /// Creates either a Remote Host project session (`projectId != null`) or a
@@ -159,6 +165,8 @@ class MicrocrabApiClient {
     String? conversationId,
     String? title,
     String? mode,
+    String? agent,
+    String? component,
     String? operationId,
     List<Map<String, dynamic>> clientTools = kMobileClientToolDefinitions,
   }) async {
@@ -167,6 +175,10 @@ class MicrocrabApiClient {
       'operation_id': operationId ?? generateUuidV4(),
       'client_tools': clientTools,
       'conversation_id': ?conversationId,
+      // Exact agent component digest; the server answers `component_required`
+      // when it is omitted and more than one component is configured.
+      if (component != null && component.trim().isNotEmpty) 'component': component.trim(),
+      if (agent != null && agent.trim().isNotEmpty) 'agent': agent.trim(),
       if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
       if (mode != null && mode.trim().isNotEmpty) 'mode': mode.trim(),
     };
@@ -198,6 +210,40 @@ class MicrocrabApiClient {
       }
       rethrow;
     }
+  }
+
+  /// Agent catalog for a bound Chat Only Conversation Host
+  /// (`GET /api/v1/conversations/{conversation_id}/agents`, i.e. `agent.catalog`).
+  Future<AgentCatalog> listConversationAgents(String conversationId) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/conversations/${Uri.encodeComponent(conversationId)}/agents',
+      timeout: const Duration(seconds: 60),
+    );
+    return AgentCatalog.fromJson(data);
+  }
+
+  /// Agent catalog for a Remote Host project
+  /// (`GET /api/v1/projects/{project_id}/agents`, i.e. `agent.catalog`).
+  Future<AgentCatalog> listProjectAgents(String projectId) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/projects/${Uri.encodeComponent(projectId)}/agents',
+      timeout: const Duration(seconds: 60),
+    );
+    return AgentCatalog.fromJson(data);
+  }
+
+  /// User-level session defaults (`GET /api/v1/settings` -> `effective.agent/mode`).
+  Future<SessionDefaults> getUserSessionDefaults() async {
+    return SessionDefaults.fromSettingsJson(await _requestJson('GET', '/api/v1/settings'));
+  }
+
+  /// Project-level session defaults (`GET /api/v1/projects/{id}/settings`).
+  Future<SessionDefaults> getProjectSessionDefaults(String projectId) async {
+    return SessionDefaults.fromSettingsJson(
+      await _requestJson('GET', '/api/v1/projects/${Uri.encodeComponent(projectId)}/settings'),
+    );
   }
 
   Future<void> openRuntime(String sessionId) async {

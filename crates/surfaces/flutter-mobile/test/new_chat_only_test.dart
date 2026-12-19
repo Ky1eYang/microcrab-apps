@@ -129,10 +129,22 @@ void main() {
           return const HttpResponseData(statusCode: 200, body: '{"id":"alice","user_id":"alice","name":"alice"}');
         }
         if (uri.path == '/api/v1/projects') {
-          return const HttpResponseData(statusCode: 200, body: '[]');
+          return const HttpResponseData(statusCode: 200, body: '{"items":[]}');
         }
         if (uri.path == '/api/v1/sessions' && method == 'GET') {
-          return const HttpResponseData(statusCode: 200, body: '[]');
+          return const HttpResponseData(statusCode: 200, body: '{"items":[],"complete":true,"unavailable":[]}');
+        }
+        if (uri.path.startsWith('/api/v1/conversations/') && uri.path.endsWith('/agents')) {
+          return const HttpResponseData(
+            statusCode: 200,
+            body: '{"items":[{"component":"sha256:test-chat-agent","name":"chat","modes":[{"name":"default","role":"main_agent"}]}],"unavailable":0}',
+          );
+        }
+        if (uri.path == '/api/v1/settings') {
+          return const HttpResponseData(
+            statusCode: 200,
+            body: '{"effective":{"agent":"chat","mode":"default"}}',
+          );
         }
         if (uri.path == '/api/v1/sessions' && method == 'POST') {
           final b = jsonDecode(body!) as Map<String, dynamic>;

@@ -364,10 +364,22 @@ void main() {
           return const HttpResponseData(statusCode: 200, body: '{"id":"u1","user_id":"u1"}');
         }
         if (req.uri.path == '/api/v1/projects') {
-          return const HttpResponseData(statusCode: 200, body: '[]');
+          return const HttpResponseData(statusCode: 200, body: '{"items":[]}');
         }
         if (req.uri.path == '/api/v1/sessions' && req.method == 'GET') {
-          return const HttpResponseData(statusCode: 200, body: '[]');
+          return const HttpResponseData(statusCode: 200, body: '{"items":[],"complete":true,"unavailable":[]}');
+        }
+        if (req.uri.path.startsWith('/api/v1/conversations/') && req.uri.path.endsWith('/agents')) {
+          return const HttpResponseData(
+            statusCode: 200,
+            body: '{"items":[{"component":"sha256:chat-digest-1","name":"coding","modes":[{"name":"chat","role":"main_agent"}]}],"unavailable":0}',
+          );
+        }
+        if (req.uri.path == '/api/v1/settings') {
+          return const HttpResponseData(
+            statusCode: 200,
+            body: '{"effective":{"agent":"coding","mode":"chat"}}',
+          );
         }
         if (req.uri.path == '/api/v1/sessions' && req.method == 'POST') {
           createBody = jsonDecode(req.body!) as Map<String, dynamic>;
@@ -435,6 +447,9 @@ void main() {
       expect(createBody!['project_id'], isNull);
       expect(createBody!['conversation_id'], isNotEmpty);
       expect(createBody!['operation_id'], isNotEmpty);
+      expect(createBody!['component'], 'sha256:chat-digest-1');
+      expect(createBody!['agent'], 'coding');
+      expect(createBody!['mode'], 'chat');
       expect(
         wsConnector.connectedUris.any((u) => u.path.endsWith('/ws') && u.queryParameters['protocol'] == '2'),
         isTrue,
