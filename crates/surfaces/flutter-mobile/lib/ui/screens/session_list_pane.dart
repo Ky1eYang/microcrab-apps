@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../connected/app_controller.dart';
 import '../../connected/models.dart';
 import '../theme.dart';
+import 'error_banner.dart';
 
 /// Left-hand master pane (tablet/foldable) or primary screen (phone) listing
 /// server-owned Chat Only CTA, Remote Host projects, and pinned/recent sessions.
@@ -63,6 +64,7 @@ class SessionListPane extends StatelessWidget {
       ),
       body: Column(
         children: [
+          ControllerErrorBanner(controller: controller),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
             child: Column(
@@ -80,7 +82,7 @@ class SessionListPane extends StatelessWidget {
                 const SizedBox(height: 10),
                 FilledButton.icon(
                   key: const Key('new-chat-only-button'),
-                  onPressed: controller.busy
+                  onPressed: (controller.busy || controller.creatingSession)
                       ? null
                       : () async {
                           final created = await controller.createChatOnlySession();
@@ -88,8 +90,15 @@ class SessionListPane extends StatelessWidget {
                             onSessionSelected(created.id);
                           }
                         },
-                  icon: const Icon(Icons.chat_bubble_outline, size: 18),
-                  label: const Text('New Chat Only'),
+                  icon: controller.creatingSession
+                      ? const SizedBox(
+                          key: Key('new-chat-only-spinner'),
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.chat_bubble_outline, size: 18),
+                  label: Text(controller.creatingSession ? 'Creating...' : 'New Chat Only'),
                 ),
               ],
             ),

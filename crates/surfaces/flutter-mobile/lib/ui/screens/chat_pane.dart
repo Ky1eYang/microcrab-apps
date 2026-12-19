@@ -7,6 +7,7 @@ import '../cards/permission_card.dart';
 import '../cards/round_limit_card.dart';
 import '../markdown_text.dart';
 import '../theme.dart';
+import 'error_banner.dart';
 
 /// Detail chat pane rendering streaming `blocks.upsert` messages, interactive
 /// approval / round-limit / client-tool cards, and a draft-preserving composer.
@@ -73,18 +74,25 @@ class _ChatPaneState extends State<ChatPane> {
 
     if (session == null) {
       return Scaffold(
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.forum_outlined, size: 44, color: tokens.inkSecondary),
-              const SizedBox(height: 12),
-              Text(
-                'Select a session or start a Chat Only conversation',
-                style: TextStyle(color: tokens.inkSecondary),
+        body: Column(
+          children: [
+            ControllerErrorBanner(controller: widget.controller),
+            Expanded(
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.forum_outlined, size: 44, color: tokens.inkSecondary),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Select a session or start a Chat Only conversation',
+                      style: TextStyle(color: tokens.inkSecondary),
+                    ),
+                  ],
+                ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       );
     }

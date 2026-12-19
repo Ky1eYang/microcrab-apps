@@ -63,6 +63,7 @@ class AppController extends ChangeNotifier {
   String _searchQuery = '';
   String? _selectedSessionId;
   bool _busy = false;
+  bool _creatingSession = false;
 
   MicrocrabApiClient? _apiClient;
   GlobalWsClient? _globalWs;
@@ -82,6 +83,9 @@ class AppController extends ChangeNotifier {
   String get searchQuery => _searchQuery;
   String? get selectedSessionId => _selectedSessionId;
   bool get busy => _busy;
+
+  /// True while a New Chat Only creation (binding + POST) is in flight.
+  bool get creatingSession => _creatingSession;
   SessionTranscriptState get transcript => _transcript;
 
   NativeSession? get selectedSession {
@@ -307,14 +311,21 @@ class AppController extends ChangeNotifier {
     notifyListeners();
 
     await refreshWorkspace();
-    await _connectGlobalWs();
+    try {
+      await _connectGlobalWs();
+    } catch (e) {
+      // REST still works; New Chat Only retries the connection and reports it.
+      _bannerError ??= 'Global WebSocket $_globalWsUri connection failed: $e';
+      notifyListeners();
+    }
   }
 
   Future<void> refreshWorkspace() async {
     final client = _apiClient;
     if (client == null) return;
     _busy = true;
-    _bannerError = null;
+    // Do not clear _bannerError here: background refreshes (sessions.changed,
+    // resync, pull-to-refresh) must not wipe an error from a failed action.
     notifyListeners();
     try {
       final results = await Future.wait([
@@ -331,25 +342,50 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Uri? get _globalWsUri => _activeProfile?.webSocketUri('/api/v1/ws');
+
+  /// Opens the global /api/v1/ws socket and subscribes to sessions.watch.
+  ///
+  /// Failures are rethrown to the caller so user actions (e.g. New Chat Only)
+  /// can surface the exact reason; background callers may choose to ignore.
   Future<void> _connectGlobalWs() async {
     final profile = _activeProfile;
     if (profile == null || _authStage != AppAuthStage.authenticated) return;
-    final cookie = _sessionCookie;
 
     await _globalWs?.dispose();
-    _globalWs = GlobalWsClient(
+    final ws = GlobalWsClient(
       profile: profile,
-      sessionCookie: cookie,
+      sessionCookie: _sessionCookie,
       connector: _wsConnector,
       onSessionsChanged: () => unawaited(refreshWorkspace()),
       onResyncRequired: () => unawaited(refreshWorkspace()),
     );
+    _globalWs = ws;
     try {
-      await _globalWs!.connect();
-      await _globalWs!.watchSessions();
+      await ws.connect();
+      await ws.watchSessions();
     } catch (_) {
-      // Global WS is resilient; REST still works if WS fails initially.
+      if (identical(_globalWs, ws)) _globalWs = null;
+      await ws.dispose();
+      rethrow;
     }
+  }
+
+  /// Ensures the global socket is connected before conversation.binding.
+  /// Throws with the WS URI and the underlying error when it cannot connect.
+  Future<GlobalWsClient> _ensureGlobalWsConnected() async {
+    final existing = _globalWs;
+    if (existing != null && existing.isConnected) return existing;
+    try {
+      await _connectGlobalWs();
+    } catch (e) {
+      throw StateError('Cannot connect global WebSocket $_globalWsUri: $e');
+    }
+    final ws = _globalWs;
+    if (ws == null || !ws.isConnected) {
+      throw StateError('Global WebSocket $_globalWsUri is not connected');
+    }
+    return ws;
   }
 
   /// Creates a server-owned **Chat Only** session:
@@ -359,24 +395,33 @@ class AppController extends ChangeNotifier {
     final profile = _activeProfile;
     final client = _apiClient;
     if (profile == null || client == null) return null;
+    if (_creatingSession) return null;
 
+    _creatingSession = true;
     _busy = true;
     _bannerError = null;
     notifyListeners();
 
     try {
-      if (_globalWs == null || !_globalWs!.isConnected) {
-        await _connectGlobalWs();
-      }
+      final globalWs = await _ensureGlobalWsConnected();
       final conversationId = generateUuidV4();
       final browserId = await credentialStore.getOrCreateDeviceToken(profile.id, 'browser_id');
-      final workspaceId = await credentialStore.getOrCreateDeviceToken(profile.id, 'workspace_id');
+      // microcrab-web stores one workspace_id per conversation; the server pins
+      // (host_id = browser_id, workspace_id) to a single Conversation and rejects
+      // reuse with workspace_in_use. Use a fresh workspace per conversation.
+      final workspaceId = generateUuidV4();
 
-      await _globalWs!.bindChatOnlyConversation(
-        conversationId: conversationId,
-        browserId: browserId,
-        workspaceId: workspaceId,
-      );
+      try {
+        await globalWs.bindChatOnlyConversation(
+          conversationId: conversationId,
+          browserId: browserId,
+          workspaceId: workspaceId,
+        );
+      } on ApiException {
+        rethrow;
+      } catch (e) {
+        throw StateError('conversation.binding on $_globalWsUri failed: $e');
+      }
 
       final created = await client.createSession(
         projectId: null,
@@ -388,12 +433,15 @@ class AppController extends ChangeNotifier {
       return created;
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
+      if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
+        _bannerError = 'Failed to create Chat Only session: ${e.code}: ${e.message}';
+      }
       return null;
     } catch (e) {
       _bannerError = 'Failed to create Chat Only session: $e';
-      notifyListeners();
       return null;
     } finally {
+      _creatingSession = false;
       _busy = false;
       notifyListeners();
     }
@@ -514,7 +562,13 @@ class AppController extends ChangeNotifier {
   Future<void> sendMessage(String text) async {
     final sessionId = _selectedSessionId;
     final ws = _sessionWs;
-    if (sessionId == null || ws == null || text.trim().isEmpty) return;
+    if (sessionId == null || text.trim().isEmpty) return;
+    if (ws == null || !ws.isConnected) {
+      _bannerError = 'Cannot send message: the session connection is not open. '
+          'Re-open the session or check the server connection.';
+      notifyListeners();
+      return;
+    }
 
     await updateDraft(sessionId, '');
     try {

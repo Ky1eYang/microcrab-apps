@@ -17,17 +17,29 @@ abstract class WsConnector {
 }
 
 class _DartIoWsConnection implements WsConnection {
-  _DartIoWsConnection(this._socket)
-      : _incoming = _socket
-            .where((event) => event is String)
-            .cast<String>()
-            .asBroadcastStream();
+  _DartIoWsConnection(WebSocket socket) : _socket = socket {
+    // Subscribe to the socket immediately and buffer into a (pausing)
+    // single-subscription controller. The previous asBroadcastStream() dropped
+    // any frame that arrived before the client attached its listener.
+    _socketSub = _socket.listen(
+      (event) {
+        if (event is String && !_incoming.isClosed) _incoming.add(event);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!_incoming.isClosed) _incoming.addError(error, stack);
+      },
+      onDone: () {
+        if (!_incoming.isClosed) _incoming.close();
+      },
+    );
+  }
 
   final WebSocket _socket;
-  final Stream<String> _incoming;
+  late final StreamSubscription<dynamic> _socketSub;
+  final StreamController<String> _incoming = StreamController<String>();
 
   @override
-  Stream<String> get incoming => _incoming;
+  Stream<String> get incoming => _incoming.stream;
 
   @override
   void sendText(String data) {
@@ -35,7 +47,11 @@ class _DartIoWsConnection implements WsConnection {
   }
 
   @override
-  Future<void> close([int? code, String? reason]) => _socket.close(code, reason);
+  Future<void> close([int? code, String? reason]) async {
+    await _socketSub.cancel();
+    if (!_incoming.isClosed) unawaited(_incoming.close());
+    await _socket.close(code, reason);
+  }
 }
 
 class DartIoWsConnector implements WsConnector {

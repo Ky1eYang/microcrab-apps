@@ -1,0 +1,306 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:microcrab_mobile/auth/cookie_extractor.dart';
+import 'package:microcrab_mobile/auth/credential_store.dart';
+import 'package:microcrab_mobile/auth/server_profile.dart';
+import 'package:microcrab_mobile/connected/api_client.dart';
+import 'package:microcrab_mobile/connected/app_controller.dart';
+import 'package:microcrab_mobile/connected/ws_transport.dart';
+import 'package:microcrab_mobile/main.dart';
+
+class _Http implements HttpTransport {
+  _Http(this.handler);
+  final Future<HttpResponseData> Function(String method, Uri uri, String? body) handler;
+
+  @override
+  Future<HttpResponseData> send({
+    required String method,
+    required Uri uri,
+    required Map<String, String> headers,
+    String? body,
+    Duration timeout = const Duration(seconds: 30),
+  }) =>
+      handler(method, uri, body);
+
+  @override
+  void close() {}
+}
+
+class _Conn implements WsConnection {
+  _Conn(this.uri, this.server);
+  final Uri uri;
+  final _Server server;
+  final StreamController<String> _incoming = StreamController<String>();
+  bool closed = false;
+
+  void emit(Map<String, dynamic> frame) {
+    if (!closed) _incoming.add(jsonEncode(frame));
+  }
+
+  @override
+  Stream<String> get incoming => _incoming.stream;
+
+  @override
+  void sendText(String data) => server.onFrame(this, jsonDecode(data) as Map<String, dynamic>);
+
+  @override
+  Future<void> close([int? code, String? reason]) async {
+    closed = true;
+    if (!_incoming.isClosed) await _incoming.close();
+  }
+}
+
+/// Scriptable fake server for global + session sockets.
+class _Server implements WsConnector {
+  bool failGlobalConnect = false;
+  bool failSessionConnect = false;
+  String? bindingErrorCode;
+  final List<Map<String, dynamic>> bindings = [];
+  final List<Uri> uris = [];
+  final List<_Conn> globalConns = [];
+
+  @override
+  Future<WsConnection> connect(Uri uri, {required Map<String, String> headers}) async {
+    uris.add(uri);
+    if (uri.path == '/api/v1/ws' && failGlobalConnect) {
+      throw Exception('Connection refused');
+    }
+    if (uri.path.startsWith('/api/v1/sessions/') && failSessionConnect) {
+      throw Exception('session socket refused');
+    }
+    final conn = _Conn(uri, this);
+    if (uri.path == '/api/v1/ws') globalConns.add(conn);
+    return conn;
+  }
+
+  void onFrame(_Conn conn, Map<String, dynamic> frame) {
+    final reqId = frame['request_id'];
+    if (frame['type'] != 'command' || reqId == null) return;
+    if (frame['method'] == 'conversation.binding') {
+      bindings.add(Map<String, dynamic>.from(frame['params'] as Map));
+      if (bindingErrorCode != null) {
+        scheduleMicrotask(() => conn.emit({
+              'type': 'result',
+              'v': 1,
+              'request_id': reqId,
+              'ok': false,
+              'error': {'code': bindingErrorCode, 'message': 'Browser workspace belongs to another Conversation'},
+            }));
+        return;
+      }
+    }
+    scheduleMicrotask(() => conn.emit({
+          'type': 'result',
+          'v': 1,
+          'request_id': reqId,
+          'ok': true,
+          'data': <String, dynamic>{
+            'host_flavor': 'chat_only',
+            'server_owned': true,
+          },
+        }));
+  }
+}
+
+class _Cookies implements CookieExtractor {
+  @override
+  Future<void> clearCookies(Uri serverUri) async {}
+
+  @override
+  Future<String?> readSessionCookie(Uri serverUri) async => null;
+}
+
+void main() {
+  const profile = ServerProfile(
+    id: 'srv-lan',
+    label: 'LAN Server',
+    serverUrl: 'http://192.168.1.50:4096',
+    originHeader: 'http://192.168.1.50:4096',
+  );
+
+  late bool failCreate;
+  late List<Map<String, dynamic>> createBodies;
+
+  _Http http() => _Http((method, uri, body) async {
+        if (uri.path == '/api/v1/identity') {
+          return const HttpResponseData(statusCode: 200, body: '{"id":"alice","user_id":"alice","name":"alice"}');
+        }
+        if (uri.path == '/api/v1/projects') {
+          return const HttpResponseData(statusCode: 200, body: '[]');
+        }
+        if (uri.path == '/api/v1/sessions' && method == 'GET') {
+          return const HttpResponseData(statusCode: 200, body: '[]');
+        }
+        if (uri.path == '/api/v1/sessions' && method == 'POST') {
+          final b = jsonDecode(body!) as Map<String, dynamic>;
+          createBodies.add(b);
+          if (failCreate) {
+            return const HttpResponseData(
+              statusCode: 500,
+              body: '{"error":{"code":"internal_error","message":"boom"}}',
+            );
+          }
+          return HttpResponseData(
+            statusCode: 200,
+            body: jsonEncode({
+              'id': b['conversation_id'],
+              'title': 'New Chat',
+              'project_id': null,
+              'host_flavor': 'chat_only',
+              'status': 'idle',
+            }),
+          );
+        }
+        return const HttpResponseData(statusCode: 404, body: '{}');
+      });
+
+  Future<AppController> boot(_Server server) async {
+    final store = MemoryCredentialStore();
+    await store.saveProfiles([profile]);
+    await store.saveActiveServerId(profile.id);
+    final c = AppController(
+      credentialStore: store,
+      cookieExtractor: _Cookies(),
+      httpTransportFactory: http,
+      wsConnector: server,
+    );
+    await c.initialize();
+    expect(c.authStage, AppAuthStage.authenticated);
+    return c;
+  }
+
+  setUp(() {
+    failCreate = false;
+    createBodies = [];
+  });
+
+  test('each createChatOnlySession uses a fresh unique workspace_id UUID', () async {
+    final server = _Server();
+    final c = await boot(server);
+    final a = await c.createChatOnlySession();
+    await c.selectSession(null);
+    final b = await c.createChatOnlySession();
+    expect(a, isNotNull);
+    expect(b, isNotNull);
+    expect(server.bindings.length, 2);
+    final w1 = server.bindings[0]['workspace_id'] as String;
+    final w2 = server.bindings[1]['workspace_id'] as String;
+    final uuid = RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+    expect(uuid.hasMatch(w1), isTrue);
+    expect(uuid.hasMatch(w2), isTrue);
+    expect(w1, isNot(w2));
+    expect(server.bindings[0]['conversation_id'], isNot(server.bindings[1]['conversation_id']));
+    expect(server.bindings[0]['browser_id'], server.bindings[1]['browser_id']);
+    expect(c.creatingSession, isFalse);
+    c.dispose();
+  });
+
+  test('successful New Chat Only creates, selects and opens the session', () async {
+    final server = _Server();
+    final c = await boot(server);
+    final created = await c.createChatOnlySession();
+    expect(created, isNotNull);
+    expect(c.selectedSessionId, created!.id);
+    expect(c.sessions.any((s) => s.id == created.id), isTrue);
+    expect(c.bannerError, isNull);
+    expect(server.uris.any((u) => u.path == '/api/v1/sessions/${created.id}/ws'), isTrue);
+    c.dispose();
+  });
+
+  test('global WS connect failure sets bannerError with URI and reason', () async {
+    final server = _Server()..failGlobalConnect = true;
+    final c = await boot(server);
+    expect(c.bannerError, contains('ws://192.168.1.50:4096/api/v1/ws'));
+    c.clearBannerError();
+    final created = await c.createChatOnlySession();
+    expect(created, isNull);
+    expect(c.bannerError, contains('Cannot connect global WebSocket ws://192.168.1.50:4096/api/v1/ws'));
+    expect(c.bannerError, contains('Connection refused'));
+    expect(server.bindings, isEmpty);
+    expect(c.creatingSession, isFalse);
+    // Server comes back: retry succeeds and reconnects the global socket.
+    server.failGlobalConnect = false;
+    final retry = await c.createChatOnlySession();
+    expect(retry, isNotNull);
+    expect(c.bannerError, isNull);
+    c.dispose();
+  });
+
+  test('conversation.binding error sets bannerError including code', () async {
+    final server = _Server()..bindingErrorCode = 'workspace_in_use';
+    final c = await boot(server);
+    final created = await c.createChatOnlySession();
+    expect(created, isNull);
+    expect(c.bannerError, contains('workspace_in_use'));
+    expect(c.creatingSession, isFalse);
+    await c.refreshWorkspace();
+    expect(c.bannerError, contains('workspace_in_use'), reason: 'refresh must not wipe the error');
+    c.dispose();
+  });
+
+  test('POST /api/v1/sessions failure sets bannerError', () async {
+    final server = _Server();
+    final c = await boot(server);
+    failCreate = true;
+    final created = await c.createChatOnlySession();
+    expect(created, isNull);
+    expect(c.bannerError, contains('boom'));
+    expect(c.selectedSessionId, isNull);
+    c.dispose();
+  });
+
+  test('sendMessage without an open session socket sets bannerError', () async {
+    final server = _Server()..failSessionConnect = true;
+    final c = await boot(server);
+    final created = await c.createChatOnlySession();
+    expect(created, isNotNull);
+    expect(c.bannerError, contains('Session stream connection error'));
+    c.clearBannerError();
+    await c.sendMessage('hello');
+    expect(c.bannerError, contains('Cannot send message'));
+    c.dispose();
+  });
+
+  testWidgets('New Chat Only failure shows dismissible banner in SessionListPane (phone)', (tester) async {
+    tester.view.physicalSize = const Size(400, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final server = _Server()..bindingErrorCode = 'workspace_in_use';
+    final c = await boot(server);
+    await tester.pumpWidget(MicrocrabApp(controller: c));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('compact-session-list')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('workspace-error-banner')), findsOneWidget);
+    expect(find.textContaining('workspace_in_use'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('workspace-error-dismiss')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('workspace-error-banner')), findsNothing);
+    c.dispose();
+  });
+
+  testWidgets('New Chat Only failure shows banner in split layout; success opens chat', (tester) async {
+    tester.view.physicalSize = const Size(1100, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final server = _Server()..bindingErrorCode = 'workspace_in_use';
+    final c = await boot(server);
+    await tester.pumpWidget(MicrocrabApp(controller: c));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('split-workspace-shell')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('workspace-error-banner')), findsWidgets);
+
+    server.bindingErrorCode = null;
+    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    await tester.pumpAndSettle();
+    expect(c.selectedSessionId, isNotNull);
+    expect(c.bannerError, isNull);
+    c.dispose();
+  });
+}
