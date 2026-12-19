@@ -1,21 +1,21 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../auth/cookie_extractor.dart';
 import '../../auth/server_profile.dart';
 import '../../auth/webview_login_page.dart';
 import '../../connected/app_controller.dart';
+import '../../auth/cookie_extractor.dart';
 import '../theme.dart';
+import 'error_banner.dart';
 
 typedef WebViewLoginLauncher = Future<VerifiedWebViewLogin?> Function(
   BuildContext context,
   ServerProfile profile,
 );
 
-/// Multi-server setup and WebView login screen.
-///
-/// Clearly distinguishes `403 origin_not_allowed` (guiding the user to check
-/// the Origin setting or server `auth.allowed_origins`) from `401` expired
-/// session prompts.
+/// Frameless server connection & authentication onboarding screen (Section 4.4)
+/// with PopScope handling: returns to workspace if opened via Switch server,
+/// otherwise requires double-back within 2s to exit.
 class ServerLoginScreen extends StatefulWidget {
   const ServerLoginScreen({
     super.key,
@@ -31,12 +31,15 @@ class ServerLoginScreen extends StatefulWidget {
 }
 
 class _ServerLoginScreenState extends State<ServerLoginScreen> {
-  final TextEditingController _labelController = TextEditingController();
-  final TextEditingController _urlController = TextEditingController();
-  final TextEditingController _originController = TextEditingController();
+  final _formKey = GlobalKey<FormState>();
+  final _labelController = TextEditingController();
+  final _urlController = TextEditingController();
+  final _originController = TextEditingController();
+
   bool _originEditedManually = false;
-  bool _signingIn = false;
-  String? _validationError;
+  bool _showAdvanced = false;
+  bool _submitting = false;
+  DateTime? _lastBackPressedAt;
 
   @override
   void initState() {
@@ -50,8 +53,10 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
       _labelController.text = active.label;
       _urlController.text = active.serverUrl;
       _originController.text = active.originHeader;
-      _originEditedManually =
-          active.originHeader != ServerProfile.deriveDefaultOrigin(active.serverUrl);
+    } else {
+      _labelController.text = 'My MicroCrab';
+      _urlController.text = 'http://';
+      _originController.text = '';
     }
   }
 
@@ -64,230 +69,277 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
   }
 
   void _onServerUrlChanged(String value) {
-    if (!_originEditedManually) {
-      _originController.text = ServerProfile.deriveDefaultOrigin(value);
+    if (_originEditedManually) return;
+    final derived = ServerProfile.deriveDefaultOrigin(value);
+    if (derived.isNotEmpty) {
+      _originController.text = derived;
     }
   }
 
-  Future<void> _handleSignIn() async {
-    final rawUrl = _urlController.text.trim();
-    if (rawUrl.isEmpty) {
-      setState(() => _validationError = 'Enter a microcrab server URL.');
+  void _handleBack(bool didPop) {
+    if (didPop) return;
+    if (widget.controller.canReturnToWorkspace) {
+      widget.controller.cancelServerSwitcher();
       return;
     }
-    final normalizedUrl = ServerProfile.normalizeServerUrl(rawUrl);
-    final uri = Uri.tryParse(normalizedUrl);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      setState(() => _validationError = 'Enter a valid http:// or https:// URL.');
+    final now = DateTime.now();
+    if (_lastBackPressedAt != null &&
+        now.difference(_lastBackPressedAt!) < const Duration(seconds: 2)) {
+      _lastBackPressedAt = null;
+      SystemNavigator.pop();
       return;
     }
+    _lastBackPressedAt = now;
+    showMcToast(context, 'Press back again to exit');
+  }
 
-    setState(() {
-      _validationError = null;
-      _signingIn = true;
-    });
-
+  Future<void> _startSignIn() async {
+    if (!_formKey.currentState!.validate() || _submitting) return;
+    setState(() => _submitting = true);
     try {
-      final existing = widget.controller.activeProfile;
       final profile = await widget.controller.upsertServerProfile(
-        id: existing != null && existing.serverUrl == normalizedUrl ? existing.id : null,
+        id: widget.controller.activeProfile?.id,
         label: _labelController.text,
-        serverUrl: normalizedUrl,
+        serverUrl: _urlController.text,
         originHeader: _originController.text,
       );
-
       if (!mounted) return;
 
-      // Probe for a no-auth server first (GET /api/v1/identity without Cookie).
       final probe = await widget.controller.tryDirectConnectWithoutCookie(profile);
-      if (probe != NoAuthProbeResult.loginRequired) {
-        // connected: workspace entered directly.
-        // failed: diagnostic is shown via controller.authErrorMessage.
-        return;
-      }
-      if (!mounted) return;
+      if (probe != NoAuthProbeResult.loginRequired || !mounted) return;
 
-      final VerifiedWebViewLogin? verified;
-      if (widget.loginLauncher != null) {
-        verified = await widget.loginLauncher!(context, profile);
-      } else {
-        verified = await Navigator.of(context).push<VerifiedWebViewLogin>(
-          MaterialPageRoute(
-            builder: (_) => WebViewLoginPage(
-              profile: profile,
-              cookieExtractor: widget.controller.cookieExtractor,
-              verifyIdentity: (cookie) =>
-                  widget.controller.verifyCookieForProfile(profile, cookie),
-            ),
-          ),
-        );
-      }
-
+      final launcher = widget.loginLauncher ?? _defaultWebViewLauncher;
+      final verified = await launcher(context, profile);
       if (verified != null && mounted) {
         await widget.controller.completeWebViewLogin(profile, verified);
       }
     } finally {
-      if (mounted) {
-        setState(() => _signingIn = false);
-      }
+      if (mounted) setState(() => _submitting = false);
     }
+  }
+
+  Future<VerifiedWebViewLogin?> _defaultWebViewLauncher(
+    BuildContext context,
+    ServerProfile profile,
+  ) {
+    final controller = widget.controller;
+    return Navigator.of(context).push<VerifiedWebViewLogin>(
+      MaterialPageRoute(
+        builder: (_) => WebViewLoginPage(
+          profile: profile,
+          cookieExtractor: controller.cookieExtractor,
+          verifyIdentity: (token) => controller.verifyCookieForProfile(profile, token),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final tokens = EnterpriseTrustTheme.of(context);
-    final authKind = widget.controller.authErrorKind;
-    final authMessage = widget.controller.authErrorMessage;
+    final t = McThemeTokens.of(context);
 
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 460),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) => _handleBack(didPop),
+      child: Scaffold(
+        appBar: widget.controller.canReturnToWorkspace
+            ? AppBar(
+                leading: IconButton(
+                  key: const Key('server-login-back-button'),
+                  tooltip: 'Back',
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: widget.controller.cancelServerSwitcher,
+                ),
+                title: const Text('Servers'),
+              )
+            : null,
+        body: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: Form(
+                  key: _formKey,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: tokens.accent.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: tokens.accent.withValues(alpha: 0.35)),
-                        ),
-                        child: Icon(Icons.hub_outlined, color: tokens.accent),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Microcrab Mobile',
-                              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                            ),
-                            Text(
-                              'Connect to microcrab-server v0.6.19',
-                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                    color: tokens.inkSecondary,
-                                  ),
-                            ),
-                          ],
+                      Text(
+                        'MicroCrab',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 22,
+                          height: 30 / 22,
+                          fontWeight: FontWeight.w600,
+                          color: t.inkPrimary,
                         ),
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  if (authMessage != null) ...[
-                    _AuthDiagnosticCard(kind: authKind, message: authMessage),
-                    const SizedBox(height: 16),
-                  ],
-                  if (widget.controller.profiles.isNotEmpty) ...[
-                    Text(
-                      'Saved Servers',
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                            color: tokens.inkSecondary,
-                            fontWeight: FontWeight.w600,
+                      const SizedBox(height: 6),
+                      Text(
+                        'Connect to microcrab-server',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 14, color: t.inkSecondary),
+                      ),
+                      const SizedBox(height: 28),
+                      Text(
+                        'Server URL',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: t.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      TextFormField(
+                        key: const Key('server-url-field'),
+                        controller: _urlController,
+                        onChanged: _onServerUrlChanged,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: kMonoFontFallback,
+                          fontSize: 14,
+                          color: t.inkPrimary,
+                        ),
+                        decoration: const InputDecoration(
+                          hintText: 'http://192.168.1.50:4096',
+                        ),
+                        validator: (v) {
+                          final trimmed = v?.trim() ?? '';
+                          if (trimmed.isEmpty || trimmed == 'https://' || trimmed == 'http://') {
+                            return 'Enter your microcrab-server URL';
+                          }
+                          final uri = Uri.tryParse(ServerProfile.normalizeServerUrl(trimmed));
+                          if (uri == null || uri.host.isEmpty) {
+                            return 'Enter a valid URL or host:port';
+                          }
+                          return null;
+                        },
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'LAN IPs default to http:// when no scheme is entered.',
+                        style: TextStyle(fontSize: 12, color: t.inkSecondary),
+                      ),
+                      const SizedBox(height: 16),
+                      InkWell(
+                        key: const Key('server-advanced-toggle'),
+                        onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+                        borderRadius: BorderRadius.circular(McRadius.xs),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _showAdvanced
+                                    ? Icons.keyboard_arrow_down
+                                    : Icons.keyboard_arrow_right,
+                                size: 18,
+                                color: t.inkSecondary,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Advanced (label, Origin header)',
+                                style: TextStyle(fontSize: 13, color: t.inkSecondary),
+                              ),
+                            ],
                           ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final p in widget.controller.profiles)
-                          ChoiceChip(
-                            label: Text(p.label),
-                            selected: widget.controller.activeProfile?.id == p.id,
-                            onSelected: (_) {
-                              setState(() {
-                                _labelController.text = p.label;
-                                _urlController.text = p.serverUrl;
-                                _originController.text = p.originHeader;
-                                _originEditedManually = true;
-                              });
-                              widget.controller.selectServerProfile(p);
-                            },
+                        ),
+                      ),
+                      if (_showAdvanced) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          'Server label',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: t.inkPrimary,
                           ),
+                        ),
+                        const SizedBox(height: 6),
+                        TextFormField(
+                          key: const Key('server-label-field'),
+                          controller: _labelController,
+                          decoration: const InputDecoration(hintText: 'Office Server'),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Origin header',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: t.inkPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        TextFormField(
+                          key: const Key('server-origin-field'),
+                          controller: _originController,
+                          onChanged: (_) => _originEditedManually = true,
+                          keyboardType: TextInputType.url,
+                          autocorrect: false,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontFamilyFallback: kMonoFontFallback,
+                            fontSize: 13,
+                            color: t.inkPrimary,
+                          ),
+                          decoration: const InputDecoration(
+                            hintText: 'https://microcrab.example.com',
+                          ),
+                        ),
                       ],
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          TextField(
-                            key: const Key('server-label-field'),
-                            controller: _labelController,
-                            decoration: const InputDecoration(
-                              labelText: 'Server Label (optional)',
-                              hintText: 'Production / Office',
-                            ),
+                      const SizedBox(height: 20),
+                      SizedBox(
+                        height: 46,
+                        child: FilledButton(
+                          key: const Key('sign-in-button'),
+                          onPressed: _submitting ? null : _startSignIn,
+                          child: _submitting
+                              ? SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: t.onActionFill,
+                                  ),
+                                )
+                              : const Text('Connect'),
+                        ),
+                      ),
+                      if (widget.controller.authErrorMessage != null) ...[
+                        const SizedBox(height: 16),
+                        _AuthErrorDiagnostic(
+                          kind: widget.controller.authErrorKind,
+                          message: widget.controller.authErrorMessage!,
+                        ),
+                      ],
+                      if (widget.controller.profiles.isNotEmpty) ...[
+                        const SizedBox(height: 28),
+                        Text(
+                          'Saved servers',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: t.inkSecondary,
                           ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('server-url-field'),
-                            controller: _urlController,
-                            keyboardType: TextInputType.url,
-                            autocorrect: false,
-                            onChanged: _onServerUrlChanged,
-                            decoration: const InputDecoration(
-                              labelText: 'Server URL',
-                              hintText: 'http://192.168.x.x:4096 or https://crab.example.com',
-                              helperText:
-                                  'LAN IPs / localhost without a scheme default to http://; public domains default to https://.',
-                              helperMaxLines: 2,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('server-origin-field'),
-                            controller: _originController,
-                            keyboardType: TextInputType.url,
-                            autocorrect: false,
-                            onChanged: (_) => _originEditedManually = true,
-                            decoration: const InputDecoration(
-                              labelText: 'Origin Header',
-                              hintText: 'https://crab.example.com',
-                              helperText:
-                                  'Must match an entry in server auth.allowed_origins verbatim.',
-                              helperMaxLines: 2,
-                            ),
-                          ),
-                          if (_validationError != null) ...[
-                            const SizedBox(height: 10),
-                            Text(
-                              _validationError!,
-                              style: TextStyle(color: tokens.danger, fontSize: 12.5),
-                            ),
-                          ],
-                          const SizedBox(height: 16),
-                          FilledButton.icon(
-                            key: const Key('sign-in-button'),
-                            onPressed: _signingIn ? null : _handleSignIn,
-                            icon: _signingIn
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(strokeWidth: 2),
-                                  )
-                                : const Icon(Icons.login),
-                            label: Text(_signingIn ? 'Connecting...' : 'Connect / Sign in'),
+                        ),
+                        const SizedBox(height: 8),
+                        for (var i = 0; i < widget.controller.profiles.length; i++) ...[
+                          if (i > 0) Divider(height: 1, color: t.hairline),
+                          _SavedServerRow(
+                            profile: widget.controller.profiles[i],
+                            onTap: () => widget.controller
+                                .selectServerProfile(widget.controller.profiles[i]),
+                            onDelete: () => widget.controller
+                                .removeServerProfile(widget.controller.profiles[i].id),
                           ),
                         ],
-                      ),
-                    ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -297,8 +349,70 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
   }
 }
 
-class _AuthDiagnosticCard extends StatelessWidget {
-  const _AuthDiagnosticCard({
+class _SavedServerRow extends StatelessWidget {
+  const _SavedServerRow({
+    required this.profile,
+    required this.onTap,
+    required this.onDelete,
+  });
+
+  final ServerProfile profile;
+  final VoidCallback onTap;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(McRadius.sm),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          children: [
+            Icon(Icons.dns_outlined, size: 18, color: t.inkSecondary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    profile.label,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: t.inkPrimary,
+                    ),
+                  ),
+                  Text(
+                    profile.serverUrl,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontFamilyFallback: kMonoFontFallback,
+                      fontSize: 12,
+                      color: t.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove server',
+              icon: Icon(Icons.delete_outline, size: 18, color: t.inkTertiary),
+              onPressed: onDelete,
+            ),
+            Icon(Icons.chevron_right, size: 18, color: t.inkTertiary),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AuthErrorDiagnostic extends StatelessWidget {
+  const _AuthErrorDiagnostic({
     required this.kind,
     required this.message,
   });
@@ -308,44 +422,56 @@ class _AuthDiagnosticCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = EnterpriseTrustTheme.of(context);
+    final t = McThemeTokens.of(context);
     final isOrigin = kind == AuthFailureKind.originNotAllowed;
-    final isNetwork = kind == AuthFailureKind.network;
-    final isServer = kind == AuthFailureKind.serverError;
-    final color = isOrigin ? tokens.danger : tokens.warning;
-    final String title;
-    if (isOrigin) {
-      title = 'Origin Not Allowed (403)';
-    } else if (isNetwork) {
-      title = 'Cannot Reach Server';
-    } else if (isServer) {
-      title = 'Server Error';
-    } else {
-      title = 'Session Expired (401)';
-    }
+    final title = switch (kind) {
+      AuthFailureKind.originNotAllowed => 'Origin Not Allowed (403)',
+      AuthFailureKind.unauthenticated => 'Sign-in Required (401)',
+      AuthFailureKind.network => 'Cannot Reach Server',
+      _ => 'Connection Failed',
+    };
+    final color = isOrigin ? t.warning : t.danger;
 
-    return Card(
-      key: ValueKey(isOrigin ? 'origin-error-banner' : 'auth-error-banner'),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: color.withValues(alpha: 0.6)),
+    return Container(
+      key: isOrigin ? const ValueKey('origin-error-banner') : const ValueKey('auth-error-banner'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: t.surface,
+        borderRadius: BorderRadius.circular(McRadius.sm),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            StatusBadge(
-              label: title,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              isOrigin ? Icons.shield_outlined : Icons.error_outline,
+              size: 18,
               color: color,
-              icon: isOrigin
-                  ? Icons.shield_outlined
-                  : (isNetwork ? Icons.wifi_off_outlined : Icons.lock_clock_outlined),
             ),
-            const SizedBox(height: 8),
-            Text(message, style: Theme.of(context).textTheme.bodySmall),
-          ],
-        ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: color,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  message,
+                  style: TextStyle(fontSize: 13, height: 19 / 13, color: t.inkPrimary),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -334,7 +334,7 @@ void main() {
       ));
       await tester.pumpAndSettle();
 
-      expect(find.text('Connect / Sign in'), findsOneWidget);
+      expect(find.text('Connect'), findsOneWidget);
       await tester.enterText(find.byKey(const Key('server-url-field')), '192.168.1.50:4096');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('sign-in-button')));

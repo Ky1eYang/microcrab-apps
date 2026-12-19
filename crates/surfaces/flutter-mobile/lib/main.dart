@@ -28,29 +28,46 @@ class MicrocrabApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Microcrab',
-      debugShowCheckedModeBanner: false,
-      theme: EnterpriseTrustTheme.light(),
-      darkTheme: EnterpriseTrustTheme.dark(),
-      themeMode: ThemeMode.system,
-      home: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) {
-          switch (controller.authStage) {
-            case AppAuthStage.loading:
-              return const Scaffold(
-                body: Center(child: CircularProgressIndicator()),
-              );
-            case AppAuthStage.signedOut:
-              return ServerLoginScreen(
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        return MaterialApp(
+          title: 'MicroCrab',
+          debugShowCheckedModeBanner: false,
+          theme: McTheme.light(),
+          darkTheme: McTheme.dark(),
+          themeMode: controller.themeMode,
+          home: switch (controller.authStage) {
+            AppAuthStage.loading => const _LaunchPlaceholder(),
+            AppAuthStage.signedOut => ServerLoginScreen(
                 controller: controller,
                 loginLauncher: loginLauncher,
-              );
-            case AppAuthStage.authenticated:
-              return WorkspaceShell(controller: controller);
-          }
-        },
+              ),
+            AppAuthStage.authenticated => WorkspaceShell(controller: controller),
+          },
+        );
+      },
+    );
+  }
+}
+
+class _LaunchPlaceholder extends StatelessWidget {
+  const _LaunchPlaceholder();
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    return Scaffold(
+      backgroundColor: t.canvas,
+      body: Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: t.inkSecondary,
+          ),
+        ),
       ),
     );
   }

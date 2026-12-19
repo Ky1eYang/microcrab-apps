@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../auth/cookie_extractor.dart';
 import '../auth/credential_store.dart';
@@ -20,15 +20,126 @@ enum AppAuthStage {
 
 /// Outcome of probing a server with GET /api/v1/identity and no Cookie.
 enum NoAuthProbeResult {
-  /// Server answered 200 without credentials: entered the workspace directly.
   connected,
-
-  /// Server answered 401: the user must sign in (open the WebView login).
   loginRequired,
-
-  /// Origin rejected (403), network failure, or other error. A diagnostic
-  /// message is exposed via authErrorMessage; do not open the WebView.
   failed,
+}
+
+/// 4-tier error scopes matching the non-intrusive error hierarchy.
+enum UiErrorScope {
+  /// L1: inline composer or message-send error.
+  composer,
+
+  /// L1: inline interactive card submission error.
+  card,
+
+  /// L2: transient 3-second floating toast.
+  toast,
+
+  /// L3: single-line session stream notice at top of transcript.
+  sessionStream,
+
+  /// L4: subtle 28dp server connection micro-bar below top bar.
+  serverConnection,
+}
+
+enum SessionConnectionStatus {
+  idle,
+  connected,
+  reconnecting,
+  disconnected,
+}
+
+/// Scoped, user-friendly error entry with optional raw detail for diagnostics.
+class UiError {
+  const UiError({
+    required this.scope,
+    required this.message,
+    this.detail,
+    this.sessionId,
+    this.cardId,
+    this.count = 1,
+  });
+
+  final UiErrorScope scope;
+  final String message;
+  final String? detail;
+  final String? sessionId;
+  final String? cardId;
+  final int count;
+
+  UiError increment() => UiError(
+        scope: scope,
+        message: message,
+        detail: detail,
+        sessionId: sessionId,
+        cardId: cardId,
+        count: count + 1,
+      );
+}
+
+/// Draft run-target preset used on the draft-first home screen before the
+/// first message lazily creates a server session.
+class DraftRunTarget {
+  const DraftRunTarget({
+    this.projectId,
+    this.agent,
+    this.mode,
+    this.component,
+  });
+
+  final String? projectId;
+  final String? agent;
+  final String? mode;
+  final String? component;
+
+  bool get isChatOnly => projectId == null;
+
+  DraftRunTarget copyWith({
+    String? projectId,
+    bool clearProject = false,
+    String? agent,
+    bool clearAgent = false,
+    String? mode,
+    bool clearMode = false,
+    String? component,
+    bool clearComponent = false,
+  }) {
+    return DraftRunTarget(
+      projectId: clearProject ? null : (projectId ?? this.projectId),
+      agent: clearAgent ? null : (agent ?? this.agent),
+      mode: clearMode ? null : (mode ?? this.mode),
+      component: clearComponent ? null : (component ?? this.component),
+    );
+  }
+}
+
+/// Converts raw exceptions (including ApiException) into concise, user-friendly
+/// messages without exposing raw `ApiException(...)` strings.
+String friendlyErrorMessage(Object error, {String? fallback}) {
+  if (error is ApiException) {
+    if (error.isOriginNotAllowed) {
+      return 'Server rejected this app origin (403). Check allowed_origins on the server.';
+    }
+    if (error.isUnauthenticated) {
+      return 'Session expired. Please sign in again.';
+    }
+    if (error.kind == AuthFailureKind.network) {
+      return 'Cannot reach the server. Check your connection and try again.';
+    }
+    final cleanMsg = error.message.trim();
+    if (cleanMsg.isNotEmpty) {
+      return error.code.isNotEmpty && !cleanMsg.contains(error.code)
+          ? '$cleanMsg (${error.code})'
+          : cleanMsg;
+    }
+    return fallback ?? 'Server request failed (HTTP ${error.statusCode}).';
+  }
+  final raw = error.toString();
+  if (raw.startsWith('Bad state: ')) {
+    return raw.substring('Bad state: '.length);
+  }
+  return fallback ?? raw;
 }
 
 /// Top-level application state & protocol coordinator for microcrab mobile.
@@ -41,21 +152,28 @@ class AppController extends ChangeNotifier {
   })  : _httpTransportFactory = httpTransportFactory ?? (() => DartIoHttpTransport()),
         _wsConnector = wsConnector ?? DartIoWsConnector();
 
+  static const draftNewSessionKey = '__draft_new__';
+
   final CredentialStore credentialStore;
   final CookieExtractor cookieExtractor;
   final HttpTransport Function() _httpTransportFactory;
   final WsConnector _wsConnector;
 
   AppAuthStage _authStage = AppAuthStage.loading;
+  ThemeMode _themeMode = ThemeMode.system;
   List<ServerProfile> _profiles = const [];
   ServerProfile? _activeProfile;
   String? _sessionCookie;
   IdentityInfo? _identity;
+  bool _canReturnToWorkspace = false;
 
   AuthFailureKind? _authErrorKind;
   String? _authErrorMessage;
-  String? _bannerError;
+  final Map<UiErrorScope, UiError> _errors = {};
+  UiError? _pendingToast;
+
   final Map<String, AgentCatalog> _projectAgentCatalogs = {};
+  DraftRunTarget _draftTarget = const DraftRunTarget();
 
   List<NativeProject> _projects = const [];
   List<NativeSession> _sessions = const [];
@@ -65,29 +183,74 @@ class AppController extends ChangeNotifier {
   String? _selectedSessionId;
   bool _busy = false;
   bool _creatingSession = false;
+  bool _sendingDraft = false;
+  String? _failedSendText;
+  String? _failedSendSessionId;
 
   MicrocrabApiClient? _apiClient;
   GlobalWsClient? _globalWs;
   SessionWsClient? _sessionWs;
   SessionTranscriptState _transcript = const SessionTranscriptState();
+  SessionConnectionStatus _connectionStatus = SessionConnectionStatus.idle;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
 
   AppAuthStage get authStage => _authStage;
+  ThemeMode get themeMode => _themeMode;
   List<ServerProfile> get profiles => List.unmodifiable(_profiles);
   ServerProfile? get activeProfile => _activeProfile;
   IdentityInfo? get identity => _identity;
+  bool get isNoAuthMode => _authStage == AppAuthStage.authenticated && (_sessionCookie == null || _sessionCookie!.isEmpty);
+  bool get canReturnToWorkspace => _canReturnToWorkspace;
   AuthFailureKind? get authErrorKind => _authErrorKind;
   String? get authErrorMessage => _authErrorMessage;
-  String? get bannerError => _bannerError;
+  DraftRunTarget get draftTarget => _draftTarget;
+  SessionConnectionStatus get connectionStatus => _connectionStatus;
+
+  /// Backward-compatible summary error getter (reads L1 composer, L3 sessionStream, or L4 serverConnection).
+  String? get bannerError {
+    final comp = uiErrorFor(UiErrorScope.composer);
+    if (comp != null) return comp.message;
+    final stream = uiErrorFor(UiErrorScope.sessionStream);
+    if (stream != null) return stream.message;
+    final conn = uiErrorFor(UiErrorScope.serverConnection);
+    if (conn != null) return conn.message;
+    return null;
+  }
+
+  UiError? uiErrorFor(UiErrorScope scope, {String? cardId}) {
+    final err = _errors[scope];
+    if (err == null) return null;
+    if ((scope == UiErrorScope.composer || scope == UiErrorScope.sessionStream || scope == UiErrorScope.card) &&
+        err.sessionId != null &&
+        err.sessionId != _selectedSessionId) {
+      return null;
+    }
+    if (cardId != null && err.cardId != null && err.cardId != cardId) {
+      return null;
+    }
+    return err;
+  }
+
+  UiError? get pendingToast => _pendingToast;
+
+  UiError? consumePendingToast() {
+    final t = _pendingToast;
+    _pendingToast = null;
+    return t;
+  }
+
   List<NativeProject> get projects => List.unmodifiable(_projects);
   List<NativeSession> get sessions => List.unmodifiable(_sessions);
   Set<String> get pinnedSessionIds => Set.unmodifiable(_pinnedSessionIds);
   String get searchQuery => _searchQuery;
   String? get selectedSessionId => _selectedSessionId;
   bool get busy => _busy;
-
-  /// True while a New Chat Only creation (binding + POST) is in flight.
-  bool get creatingSession => _creatingSession;
+  bool get creatingSession => _creatingSession || _sendingDraft;
+  bool get isSessionSocketConnected => _sessionWs?.isConnected == true;
   SessionTranscriptState get transcript => _transcript;
+  String? get failedSendText =>
+      _failedSendSessionId == _selectedSessionId ? _failedSendText : null;
 
   NativeSession? get selectedSession {
     if (_selectedSessionId == null) return null;
@@ -97,7 +260,10 @@ class AppController extends ChangeNotifier {
     return _transcript.sessionMeta;
   }
 
+  AgentCatalog? cachedProjectCatalog(String projectId) => _projectAgentCatalogs[projectId];
+
   String draftForSession(String sessionId) => _drafts[sessionId] ?? '';
+  String get draftNewSessionText => _drafts[draftNewSessionKey] ?? '';
 
   /// Returns non-archived sessions filtered by [searchQuery], pinned first,
   /// then ordered by most recently updated.
@@ -119,9 +285,79 @@ class AppController extends ChangeNotifier {
     return visible;
   }
 
+  void _setUiError(
+    UiErrorScope scope,
+    String message, {
+    String? detail,
+    String? sessionId,
+    String? cardId,
+  }) {
+    final existing = _errors[scope];
+    if (existing != null &&
+        existing.message == message &&
+        existing.sessionId == sessionId &&
+        existing.cardId == cardId) {
+      _errors[scope] = existing.increment();
+    } else {
+      _errors[scope] = UiError(
+        scope: scope,
+        message: message,
+        detail: detail,
+        sessionId: sessionId,
+        cardId: cardId,
+      );
+    }
+    if (scope == UiErrorScope.toast) {
+      _pendingToast = _errors[scope];
+    }
+  }
+
+  void clearUiError(UiErrorScope scope) {
+    if (_errors.remove(scope) != null) {
+      notifyListeners();
+    }
+  }
+
+  void clearBannerError() {
+    _errors.remove(UiErrorScope.composer);
+    _errors.remove(UiErrorScope.sessionStream);
+    _errors.remove(UiErrorScope.serverConnection);
+    _failedSendText = null;
+    _failedSendSessionId = null;
+    notifyListeners();
+  }
+
+  void showToast(String message) {
+    _setUiError(UiErrorScope.toast, message);
+    notifyListeners();
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    if (_themeMode == mode) return;
+    _themeMode = mode;
+    notifyListeners();
+    await credentialStore.saveThemeMode(switch (mode) {
+      ThemeMode.light => 'light',
+      ThemeMode.dark => 'dark',
+      ThemeMode.system => 'system',
+    });
+  }
+
+  void setDraftTarget(DraftRunTarget target) {
+    _draftTarget = target;
+    notifyListeners();
+  }
+
   Future<void> initialize() async {
     _authStage = AppAuthStage.loading;
     notifyListeners();
+
+    final savedTheme = await credentialStore.loadThemeMode();
+    _themeMode = switch (savedTheme) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
 
     _profiles = await credentialStore.loadProfiles();
     final activeId = await credentialStore.loadActiveServerId();
@@ -167,14 +403,42 @@ class AppController extends ChangeNotifier {
     return profile;
   }
 
-  /// Returns to the server endpoint picker/login screen without revoking the
-  /// current server's saved session cookie.
+  Future<void> removeServerProfile(String profileId) async {
+    final wasActive = _activeProfile?.id == profileId;
+    _profiles = _profiles.where((p) => p.id != profileId).toList();
+    await credentialStore.saveProfiles(_profiles);
+    await credentialStore.deleteSessionCookie(profileId);
+    if (wasActive) {
+      await _disconnectSockets();
+      _apiClient?.close();
+      _apiClient = null;
+      _activeProfile = _profiles.isNotEmpty ? _profiles.first : null;
+      await credentialStore.saveActiveServerId(_activeProfile?.id);
+      _selectedSessionId = null;
+      _transcript = const SessionTranscriptState();
+      _errors.clear();
+      _canReturnToWorkspace = false;
+      _authStage = AppAuthStage.signedOut;
+    }
+    notifyListeners();
+  }
+
+  /// Opens the server endpoint picker/login screen. Remembers whether we were
+  /// already authenticated so pressing Android Back can return to the workspace.
   Future<void> openServerSwitcher() async {
-    await _disconnectSockets();
-    _apiClient?.close();
-    _apiClient = null;
-    _projectAgentCatalogs.clear();
+    _canReturnToWorkspace = _authStage == AppAuthStage.authenticated && _activeProfile != null;
     _authStage = AppAuthStage.signedOut;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    notifyListeners();
+  }
+
+  /// Returns from the server switcher back to the active authenticated workspace
+  /// when the user presses Back without choosing a new server.
+  void cancelServerSwitcher() {
+    if (!_canReturnToWorkspace || _activeProfile == null || _apiClient == null) return;
+    _canReturnToWorkspace = false;
+    _authStage = AppAuthStage.authenticated;
     _authErrorKind = null;
     _authErrorMessage = null;
     notifyListeners();
@@ -183,14 +447,19 @@ class AppController extends ChangeNotifier {
   Future<void> selectServerProfile(ServerProfile profile) async {
     await _disconnectSockets();
     _activeProfile = profile;
+    _selectedSessionId = null;
+    _transcript = const SessionTranscriptState();
+    _draftTarget = const DraftRunTarget();
+    _errors.clear();
+    _failedSendText = null;
+    _failedSendSessionId = null;
+    _canReturnToWorkspace = false;
     _authErrorKind = null;
     _authErrorMessage = null;
     await credentialStore.saveActiveServerId(profile.id);
     await _tryRestoreSession(profile);
   }
 
-  /// Verifies a cookie token against `GET /api/v1/identity` for [profile].
-  /// A null/empty [cookieToken] sends no Cookie header (no-auth probe).
   Future<IdentityInfo> verifyCookieForProfile(
     ServerProfile profile,
     String? cookieToken,
@@ -207,7 +476,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Completes authentication after WebView login extracts and verifies the cookie.
   Future<void> completeWebViewLogin(
     ServerProfile profile,
     VerifiedWebViewLogin login,
@@ -215,6 +483,7 @@ class AppController extends ChangeNotifier {
     _activeProfile = profile;
     _sessionCookie = login.cookieToken;
     _identity = login.identity;
+    _canReturnToWorkspace = false;
     _authErrorKind = null;
     _authErrorMessage = null;
     await credentialStore.saveActiveServerId(profile.id);
@@ -222,12 +491,6 @@ class AppController extends ChangeNotifier {
     await _enterAuthenticatedWorkspace();
   }
 
-  /// Probes whether [profile] is a no-auth server by calling
-  /// GET /api/v1/identity without any Cookie (Origin is still sent).
-  ///
-  /// On 200 the workspace is entered directly with a null session cookie.
-  /// On 401 [NoAuthProbeResult.loginRequired] is returned so the caller can
-  /// fall back to the WebView login. Other failures set authErrorMessage.
   Future<NoAuthProbeResult> tryDirectConnectWithoutCookie(ServerProfile profile) async {
     final IdentityInfo identity;
     try {
@@ -253,10 +516,10 @@ class AppController extends ChangeNotifier {
     _activeProfile = profile;
     _sessionCookie = null;
     _identity = identity;
+    _canReturnToWorkspace = false;
     _authErrorKind = null;
     _authErrorMessage = null;
     await credentialStore.saveActiveServerId(profile.id);
-    // Drop any stale cookie so later restarts use the no-auth probe again.
     await credentialStore.deleteSessionCookie(profile.id);
     await _enterAuthenticatedWorkspace();
     return NoAuthProbeResult.connected;
@@ -265,8 +528,6 @@ class AppController extends ChangeNotifier {
   Future<void> _tryRestoreSession(ServerProfile profile) async {
     final savedCookie = await credentialStore.loadSessionCookie(profile.id);
     if (savedCookie == null || savedCookie.isEmpty) {
-      // No saved cookie: the server may be a no-auth LAN deployment. Probe once
-      // so restarting the app reconnects seamlessly.
       final probe = await tryDirectConnectWithoutCookie(profile);
       if (probe == NoAuthProbeResult.connected) return;
       if (probe == NoAuthProbeResult.loginRequired) {
@@ -297,7 +558,6 @@ class AppController extends ChangeNotifier {
 
   Future<void> _enterAuthenticatedWorkspace() async {
     final profile = _activeProfile!;
-    // Null in no-auth mode: requests are then sent without a Cookie header.
     final cookie = _sessionCookie;
 
     _apiClient?.close();
@@ -307,17 +567,24 @@ class AppController extends ChangeNotifier {
       transport: _httpTransportFactory(),
     );
 
+    _errors.clear();
+    _selectedSessionId = null;
+    _transcript = const SessionTranscriptState();
     _pinnedSessionIds = await credentialStore.loadPinnedSessionIds(profile.id);
     _drafts = await credentialStore.loadDrafts(profile.id);
     _authStage = AppAuthStage.authenticated;
+    _canReturnToWorkspace = false;
     notifyListeners();
 
     await refreshWorkspace();
     try {
       await _connectGlobalWs();
     } catch (e) {
-      // REST still works; New Chat Only retries the connection and reports it.
-      _bannerError ??= 'Global WebSocket $_globalWsUri connection failed: $e';
+      _setUiError(
+        UiErrorScope.serverConnection,
+        'Real-time updates unavailable. Retrying…',
+        detail: 'Global WebSocket $_globalWsUri: $e',
+      );
       notifyListeners();
     }
   }
@@ -326,8 +593,6 @@ class AppController extends ChangeNotifier {
     final client = _apiClient;
     if (client == null) return;
     _busy = true;
-    // Do not clear _bannerError here: background refreshes (sessions.changed,
-    // resync, pull-to-refresh) must not wipe an error from a failed action.
     notifyListeners();
     try {
       final results = await Future.wait([
@@ -336,13 +601,11 @@ class AppController extends ChangeNotifier {
       ]);
       _projects = results[0] as List<NativeProject>;
       _sessions = results[1] as List<NativeSession>;
-      // Prefetch Remote Host project agent catalogs (best effort) so that
-      // creating a project session can pick the exact component digest.
       for (final project in _projects) {
         try {
           _projectAgentCatalogs[project.id] = await client.listProjectAgents(project.id);
         } catch (_) {
-          // Retried lazily in createProjectSession().
+          // Retried lazily when opening RunTargetSheet or creating a project session.
         }
       }
     } on ApiException catch (e) {
@@ -355,10 +618,6 @@ class AppController extends ChangeNotifier {
 
   Uri? get _globalWsUri => _activeProfile?.webSocketUri('/api/v1/ws');
 
-  /// Opens the global /api/v1/ws socket and subscribes to sessions.watch.
-  ///
-  /// Failures are rethrown to the caller so user actions (e.g. New Chat Only)
-  /// can surface the exact reason; background callers may choose to ignore.
   Future<void> _connectGlobalWs() async {
     final profile = _activeProfile;
     if (profile == null || _authStage != AppAuthStage.authenticated) return;
@@ -375,6 +634,7 @@ class AppController extends ChangeNotifier {
     try {
       await ws.connect();
       await ws.watchSessions();
+      _errors.remove(UiErrorScope.serverConnection);
     } catch (_) {
       if (identical(_globalWs, ws)) _globalWs = null;
       await ws.dispose();
@@ -382,8 +642,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Ensures the global socket is connected before conversation.binding.
-  /// Throws with the WS URI and the underlying error when it cannot connect.
   Future<GlobalWsClient> _ensureGlobalWsConnected() async {
     final existing = _globalWs;
     if (existing != null && existing.isConnected) return existing;
@@ -399,18 +657,16 @@ class AppController extends ChangeNotifier {
     return ws;
   }
 
-  /// Loads the agent catalog (cached from [refreshWorkspace] when available,
-  /// otherwise fetched lazily) and picks the default component digest the same
-  /// way microcrab-web does. Throws a descriptive error when no usable
-  /// component exists.
   Future<AgentComponentSelection> _resolveAgentComponent(
     MicrocrabApiClient client, {
     String? conversationId,
     String? projectId,
+    String? preferredAgent,
+    String? preferredMode,
+    String? preferredComponent,
   }) async {
     AgentCatalog catalog;
     if (conversationId != null) {
-      // Conversation catalogs are bound to one Conversation; always fetch fresh.
       catalog = await client.listConversationAgents(conversationId);
     } else {
       final cached = _projectAgentCatalogs[projectId];
@@ -421,15 +677,29 @@ class AppController extends ChangeNotifier {
         _projectAgentCatalogs[projectId] = catalog;
       }
     }
+    if (preferredComponent != null &&
+        preferredComponent.isNotEmpty &&
+        preferredAgent != null &&
+        preferredAgent.isNotEmpty) {
+      return AgentComponentSelection(
+        component: preferredComponent,
+        agent: preferredAgent,
+        mode: preferredMode,
+      );
+    }
     SessionDefaults defaults = const SessionDefaults();
     try {
       defaults = projectId != null
           ? await client.getProjectSessionDefaults(projectId)
           : await client.getUserSessionDefaults();
     } catch (_) {
-      // Defaults are optional; fall back to the first catalog row.
+      // Defaults are optional.
     }
-    final selection = selectDefaultAgentComponent(catalog.items, defaults: defaults);
+    final effectiveDefaults = SessionDefaults(
+      agent: preferredAgent ?? defaults.agent,
+      mode: preferredMode ?? defaults.mode,
+    );
+    final selection = selectDefaultAgentComponent(catalog.items, defaults: effectiveDefaults);
     if (selection == null) {
       final suffix = catalog.unavailable > 0
           ? ' (${catalog.unavailable} configured component(s) unavailable)'
@@ -439,10 +709,13 @@ class AppController extends ChangeNotifier {
     return selection;
   }
 
-  /// Creates a server-owned **Chat Only** session:
-  /// 1. Sends `conversation.binding` with `host_flavor: "chat_only"` on `/api/v1/ws`.
-  /// 2. Calls `POST /api/v1/sessions` with `project_id: null` + `conversation_id`.
-  Future<NativeSession?> createChatOnlySession({String? title}) async {
+  /// Creates a server-owned **Chat Only** session.
+  Future<NativeSession?> createChatOnlySession({
+    String? title,
+    String? agent,
+    String? mode,
+    String? component,
+  }) async {
     final profile = _activeProfile;
     final client = _apiClient;
     if (profile == null || client == null) return null;
@@ -450,16 +723,13 @@ class AppController extends ChangeNotifier {
 
     _creatingSession = true;
     _busy = true;
-    _bannerError = null;
+    _errors.remove(UiErrorScope.composer);
     notifyListeners();
 
     try {
       final globalWs = await _ensureGlobalWsConnected();
       final conversationId = generateUuidV4();
       final browserId = await credentialStore.getOrCreateDeviceToken(profile.id, 'browser_id');
-      // microcrab-web stores one workspace_id per conversation; the server pins
-      // (host_id = browser_id, workspace_id) to a single Conversation and rejects
-      // reuse with workspace_in_use. Use a fresh workspace per conversation.
       final workspaceId = generateUuidV4();
 
       try {
@@ -474,9 +744,13 @@ class AppController extends ChangeNotifier {
         throw StateError('conversation.binding on $_globalWsUri failed: $e');
       }
 
-      // The server requires the exact agent component digest when more than
-      // one backend component is configured (`component_required`).
-      final selection = await _resolveAgentComponent(client, conversationId: conversationId);
+      final selection = await _resolveAgentComponent(
+        client,
+        conversationId: conversationId,
+        preferredAgent: agent ?? _draftTarget.agent,
+        preferredMode: mode ?? _draftTarget.mode,
+        preferredComponent: component ?? _draftTarget.component,
+      );
 
       final created = await client.createSession(
         projectId: null,
@@ -492,11 +766,21 @@ class AppController extends ChangeNotifier {
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
       if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
-        _bannerError = 'Failed to create Chat Only session: ${e.code}: ${e.message}';
+        _setUiError(
+          UiErrorScope.composer,
+          'Could not start chat: ${friendlyErrorMessage(e)}',
+          detail: 'Failed to create Chat Only session: ${e.code}: ${e.message}',
+          sessionId: _selectedSessionId,
+        );
       }
       return null;
     } catch (e) {
-      _bannerError = 'Failed to create Chat Only session: $e';
+      _setUiError(
+        UiErrorScope.composer,
+        'Could not start chat: ${friendlyErrorMessage(e)}',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+      );
       return null;
     } finally {
       _creatingSession = false;
@@ -509,14 +793,23 @@ class AppController extends ChangeNotifier {
   Future<NativeSession?> createProjectSession(
     String projectId, {
     String? title,
+    String? agent,
+    String? mode,
+    String? component,
   }) async {
     final client = _apiClient;
     if (client == null) return null;
     _busy = true;
-    _bannerError = null;
+    _errors.remove(UiErrorScope.composer);
     notifyListeners();
     try {
-      final selection = await _resolveAgentComponent(client, projectId: projectId);
+      final selection = await _resolveAgentComponent(
+        client,
+        projectId: projectId,
+        preferredAgent: agent ?? _draftTarget.agent,
+        preferredMode: mode ?? _draftTarget.mode,
+        preferredComponent: component ?? _draftTarget.component,
+      );
       final created = await client.createSession(
         projectId: projectId,
         title: title,
@@ -530,11 +823,21 @@ class AppController extends ChangeNotifier {
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
       if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
-        _bannerError = 'Failed to create project session: ${e.code}: ${e.message}';
+        _setUiError(
+          UiErrorScope.composer,
+          'Could not start project chat: ${friendlyErrorMessage(e)}',
+          detail: 'Failed to create project session: ${e.code}: ${e.message}',
+          sessionId: _selectedSessionId,
+        );
       }
       return null;
     } catch (e) {
-      _bannerError = 'Failed to create project session: $e';
+      _setUiError(
+        UiErrorScope.composer,
+        'Could not start project chat: ${friendlyErrorMessage(e)}',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+      );
       return null;
     } finally {
       _busy = false;
@@ -542,24 +845,76 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// Draft-first lazy session creation: creates a session for [_draftTarget]
+  /// when the user sends their first message, then immediately submits the turn.
+  Future<void> sendDraftMessage(String text) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || _sendingDraft) return;
+    _sendingDraft = true;
+    _errors.remove(UiErrorScope.composer);
+    notifyListeners();
+
+    try {
+      final summaryTitle = trimmed.length > 48 ? '${trimmed.substring(0, 48)}…' : trimmed;
+      final NativeSession? created;
+      if (_draftTarget.projectId != null) {
+        created = await createProjectSession(
+          _draftTarget.projectId!,
+          title: summaryTitle,
+          agent: _draftTarget.agent,
+          mode: _draftTarget.mode,
+          component: _draftTarget.component,
+        );
+      } else {
+        created = await createChatOnlySession(
+          title: summaryTitle,
+          agent: _draftTarget.agent,
+          mode: _draftTarget.mode,
+          component: _draftTarget.component,
+        );
+      }
+      if (created == null) {
+        // Keep draft text so the user never loses their prompt.
+        await updateDraftNewSession(text);
+        return;
+      }
+      await updateDraftNewSession('');
+      await sendMessage(trimmed);
+    } finally {
+      _sendingDraft = false;
+      notifyListeners();
+    }
+  }
+
+  /// Switches to the draft-first empty state without creating an empty server session.
+  Future<void> startNewDraftSession() async {
+    await selectSession(null);
+  }
+
   Future<void> selectSession(String? sessionId) async {
-    if (_selectedSessionId == sessionId && _sessionWs?.isConnected == true) {
+    if (_selectedSessionId == sessionId &&
+        (sessionId == null || _sessionWs?.isConnected == true)) {
       return;
     }
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
+
     final previousWs = _sessionWs;
     _sessionWs = null;
     if (_selectedSessionId != sessionId) {
-      // Leaving a chat (back to the list) or switching sessions: drop errors
-      // raised inside the previous chat (e.g. a failed message send) so they
-      // do not linger on the session list or in the next session. Errors on
-      // the list itself (failed New Chat Only) are untouched because the
-      // selection does not change there.
-      _bannerError = null;
+      // Auto-clear session-scoped L1 and L3 errors on session switch.
+      _errors.remove(UiErrorScope.composer);
+      _errors.remove(UiErrorScope.card);
+      _errors.remove(UiErrorScope.sessionStream);
+      _failedSendText = null;
+      _failedSendSessionId = null;
     }
     _selectedSessionId = sessionId;
 
     if (sessionId == null) {
       _transcript = const SessionTranscriptState();
+      _connectionStatus = SessionConnectionStatus.idle;
       notifyListeners();
       await previousWs?.dispose();
       return;
@@ -570,21 +925,31 @@ class AppController extends ChangeNotifier {
       sessionId: sessionId,
       sessionMeta: meta,
     );
+    _connectionStatus = SessionConnectionStatus.idle;
     notifyListeners();
+
+    if (_activeProfile != null) {
+      unawaited(credentialStore.saveLastSessionId(_activeProfile!.id, sessionId));
+    }
 
     await previousWs?.dispose();
     if (_selectedSessionId != sessionId) return;
 
+    await _connectSessionWs(sessionId);
+  }
+
+  Future<void> _connectSessionWs(String sessionId) async {
     final profile = _activeProfile;
     if (profile == null || _authStage != AppAuthStage.authenticated) return;
-    final cookie = _sessionCookie;
+    if (_selectedSessionId != sessionId) return;
 
     final clientId = await credentialStore.getOrCreateDeviceToken(profile.id, 'client_id');
     final ws = SessionWsClient(
       profile: profile,
-      sessionCookie: cookie,
+      sessionCookie: _sessionCookie,
       sessionId: sessionId,
       clientId: clientId,
+      initialHistoryLineage: _transcript.historyLineage,
       connector: _wsConnector,
       onStateChanged: (next) {
         _transcript = next;
@@ -593,16 +958,70 @@ class AppController extends ChangeNotifier {
             for (final s in _sessions) s.id == next.sessionMeta!.id ? next.sessionMeta! : s,
           ];
         }
+        if (next.lastError != null && next.lastError!.isNotEmpty) {
+          _setUiError(
+            UiErrorScope.sessionStream,
+            next.lastError!,
+            sessionId: sessionId,
+          );
+        } else {
+          _errors.remove(UiErrorScope.sessionStream);
+        }
         notifyListeners();
+      },
+      onDisconnected: () {
+        if (_selectedSessionId != sessionId) return;
+        _connectionStatus = SessionConnectionStatus.reconnecting;
+        _setUiError(
+          UiErrorScope.serverConnection,
+          'Disconnected, reconnecting…',
+        );
+        notifyListeners();
+        _scheduleSessionReconnect(sessionId);
       },
     );
     _sessionWs = ws;
     try {
       await ws.connect();
+      if (_selectedSessionId != sessionId) return;
+      _reconnectAttempt = 0;
+      _connectionStatus = SessionConnectionStatus.connected;
+      _errors.remove(UiErrorScope.sessionStream);
+      _errors.remove(UiErrorScope.serverConnection);
+      notifyListeners();
     } catch (e) {
-      _bannerError = 'Session stream connection error: $e';
+      if (_selectedSessionId != sessionId) return;
+      _connectionStatus = SessionConnectionStatus.disconnected;
+      _setUiError(
+        UiErrorScope.sessionStream,
+        'Session stream disconnected. Tap retry to reconnect.',
+        detail: e.toString(),
+        sessionId: sessionId,
+      );
       notifyListeners();
     }
+  }
+
+  void _scheduleSessionReconnect(String sessionId) {
+    _reconnectTimer?.cancel();
+    final delaySeconds = (1 << _reconnectAttempt).clamp(1, 15);
+    _reconnectAttempt = (_reconnectAttempt + 1).clamp(0, 5);
+    _reconnectTimer = Timer(Duration(seconds: delaySeconds), () {
+      if (_selectedSessionId != sessionId || _authStage != AppAuthStage.authenticated) {
+        return;
+      }
+      unawaited(_connectSessionWs(sessionId));
+    });
+  }
+
+  Future<void> retrySessionConnection() async {
+    final id = _selectedSessionId;
+    if (id == null) return;
+    _reconnectTimer?.cancel();
+    _reconnectAttempt = 0;
+    await _sessionWs?.dispose();
+    _sessionWs = null;
+    await _connectSessionWs(id);
   }
 
   void setSearchQuery(String query) {
@@ -622,6 +1041,60 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> renameSession(String sessionId, String newTitle) async {
+    final client = _apiClient;
+    if (client == null || newTitle.trim().isEmpty) return;
+    final existing = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    final rev = existing?.revision ?? _transcript.sessionMeta?.revision ?? 0;
+    try {
+      final updated = await client.renameSession(
+        sessionId,
+        title: newTitle.trim(),
+        expectedRevision: rev,
+      );
+      _sessions = [
+        for (final s in _sessions) s.id == sessionId ? updated : s,
+      ];
+      if (_transcript.sessionId == sessionId) {
+        _transcript = _transcript.copyWith(sessionMeta: updated);
+      }
+      notifyListeners();
+    } catch (e) {
+      showToast('Could not rename chat: ${friendlyErrorMessage(e)}');
+    }
+  }
+
+  Future<void> archiveSession(String sessionId) async {
+    final client = _apiClient;
+    if (client == null) return;
+    final existing = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    final rev = existing?.revision ?? _transcript.sessionMeta?.revision ?? 0;
+    try {
+      await client.archiveSession(sessionId, expectedRevision: rev);
+      _sessions = _sessions.where((s) => s.id != sessionId).toList();
+      if (_selectedSessionId == sessionId) {
+        await selectSession(null);
+      } else {
+        notifyListeners();
+      }
+    } catch (e) {
+      showToast('Could not archive chat: ${friendlyErrorMessage(e)}');
+    }
+  }
+
+  Future<void> setSessionMode(String sessionId, String mode) async {
+    final client = _apiClient;
+    if (client == null || mode.trim().isEmpty) return;
+    final existing = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    final rev = existing?.revision ?? _transcript.sessionMeta?.revision;
+    try {
+      await client.setSessionMode(sessionId, mode: mode.trim(), expectedRevision: rev);
+      await refreshWorkspace();
+    } catch (e) {
+      showToast('Could not switch mode: ${friendlyErrorMessage(e)}');
+    }
+  }
+
   Future<void> updateDraft(String sessionId, String text) async {
     final profile = _activeProfile;
     if (profile == null) return;
@@ -635,34 +1108,60 @@ class AppController extends ChangeNotifier {
     await credentialStore.saveDraft(profile.id, sessionId, text);
   }
 
+  Future<void> updateDraftNewSession(String text) =>
+      updateDraft(draftNewSessionKey, text);
+
   Future<void> sendMessage(String text) async {
     final sessionId = _selectedSessionId;
+    if (sessionId == null) {
+      await sendDraftMessage(text);
+      return;
+    }
     final ws = _sessionWs;
-    if (sessionId == null || text.trim().isEmpty) return;
+    if (text.trim().isEmpty) return;
     if (ws == null || !ws.isConnected) {
-      _bannerError = 'Cannot send message: the session connection is not open. '
-          'Re-open the session or check the server connection.';
+      _failedSendText = text.trim();
+      _failedSendSessionId = sessionId;
+      _setUiError(
+        UiErrorScope.composer,
+        'Not connected to server yet. Check your connection and try again.',
+        sessionId: sessionId,
+      );
       notifyListeners();
       return;
     }
 
+    _errors.remove(UiErrorScope.composer);
+    _failedSendText = null;
+    _failedSendSessionId = null;
     await updateDraft(sessionId, '');
     try {
       await ws.submitTurn(text.trim());
     } catch (e) {
-      // Restore draft if send failed so user never loses text.
       await updateDraft(sessionId, text);
-      _bannerError = 'Failed to send message: $e';
+      _failedSendText = text.trim();
+      _failedSendSessionId = sessionId;
+      _setUiError(
+        UiErrorScope.composer,
+        'Couldn\'t send message. ${friendlyErrorMessage(e)}',
+        detail: e.toString(),
+        sessionId: sessionId,
+      );
       notifyListeners();
     }
+  }
+
+  Future<void> retryFailedSend() async {
+    final text = failedSendText;
+    if (text == null || text.isEmpty) return;
+    await sendMessage(text);
   }
 
   Future<void> cancelActiveTurn() async {
     try {
       await _sessionWs?.cancelTurn();
     } catch (e) {
-      _bannerError = 'Failed to interrupt turn: $e';
-      notifyListeners();
+      showToast('Could not stop generation: ${friendlyErrorMessage(e)}');
     }
   }
 
@@ -671,6 +1170,7 @@ class AppController extends ChangeNotifier {
     required bool allow,
     String? reason,
   }) async {
+    _errors.remove(UiErrorScope.card);
     try {
       await _sessionWs?.replyPermission(
         requestId: requestId,
@@ -678,7 +1178,13 @@ class AppController extends ChangeNotifier {
         userReason: reason,
       );
     } catch (e) {
-      _bannerError = 'Failed to reply to permission: $e';
+      _setUiError(
+        UiErrorScope.card,
+        'Submission failed. Please try again.',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+        cardId: requestId,
+      );
       notifyListeners();
     }
   }
@@ -687,13 +1193,20 @@ class AppController extends ChangeNotifier {
     required String requestId,
     required bool continueRunning,
   }) async {
+    _errors.remove(UiErrorScope.card);
     try {
       await _sessionWs?.replyRoundLimit(
         requestId: requestId,
         continueRunning: continueRunning,
       );
     } catch (e) {
-      _bannerError = 'Failed to reply to round limit: $e';
+      _setUiError(
+        UiErrorScope.card,
+        'Submission failed. Please try again.',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+        cardId: requestId,
+      );
       notifyListeners();
     }
   }
@@ -703,6 +1216,7 @@ class AppController extends ChangeNotifier {
     required bool dismissed,
     List<Map<String, dynamic>> answers = const [],
   }) async {
+    _errors.remove(UiErrorScope.card);
     try {
       await _sessionWs?.replyClientToolQuestion(
         invocationId: invocationId,
@@ -710,7 +1224,13 @@ class AppController extends ChangeNotifier {
         answers: answers,
       );
     } catch (e) {
-      _bannerError = 'Failed to submit answer: $e';
+      _setUiError(
+        UiErrorScope.card,
+        'Submission failed. Please try again.',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+        cardId: invocationId,
+      );
       notifyListeners();
     }
   }
@@ -719,46 +1239,53 @@ class AppController extends ChangeNotifier {
     required String invocationId,
     required Map<String, String> values,
   }) async {
+    _errors.remove(UiErrorScope.card);
     try {
       await _sessionWs?.submitClientToolSecret(
         invocationId: invocationId,
         values: values,
       );
     } catch (e) {
-      _bannerError = 'Failed to submit secret: $e';
+      _setUiError(
+        UiErrorScope.card,
+        'Submission failed. Please try again.',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+        cardId: invocationId,
+      );
       notifyListeners();
     }
   }
 
   Future<void> declineClientToolSecret({required String invocationId}) async {
+    _errors.remove(UiErrorScope.card);
     try {
       await _sessionWs?.declineClientToolSecret(invocationId: invocationId);
     } catch (e) {
-      _bannerError = 'Failed to decline secret request: $e';
+      _setUiError(
+        UiErrorScope.card,
+        'Submission failed. Please try again.',
+        detail: e.toString(),
+        sessionId: _selectedSessionId,
+        cardId: invocationId,
+      );
       notifyListeners();
     }
   }
 
-  /// Logs out via `POST /api/auth/logout` (with `Origin` + `Cookie`), clears
-  /// WebView cookies and stored token, and returns to the login screen.
   Future<void> logout() async {
     final profile = _activeProfile;
-    // In no-auth mode there is no server session to revoke; just disconnect.
     if (_sessionCookie != null && _sessionCookie!.isNotEmpty) {
       try {
         await _apiClient?.logout();
-      } catch (_) {
-        // Proceed to clear local credentials even if server is unreachable.
-      }
+      } catch (_) {}
     }
     await _disconnectSockets();
     if (profile != null) {
       await credentialStore.deleteSessionCookie(profile.id);
       try {
         await cookieExtractor.clearCookies(profile.baseUri);
-      } catch (_) {
-        // Ignore platform cookie manager errors in headless environments.
-      }
+      } catch (_) {}
     }
     _apiClient?.close();
     _apiClient = null;
@@ -769,13 +1296,11 @@ class AppController extends ChangeNotifier {
     _projectAgentCatalogs.clear();
     _selectedSessionId = null;
     _transcript = const SessionTranscriptState();
-    _bannerError = null;
+    _errors.clear();
+    _failedSendText = null;
+    _failedSendSessionId = null;
+    _canReturnToWorkspace = false;
     _authStage = AppAuthStage.signedOut;
-    notifyListeners();
-  }
-
-  void clearBannerError() {
-    _bannerError = null;
     notifyListeners();
   }
 
@@ -798,14 +1323,21 @@ class AppController extends ChangeNotifier {
       if (e.isUnauthenticated && _activeProfile != null) {
         unawaited(credentialStore.deleteSessionCookie(_activeProfile!.id));
       }
+      _canReturnToWorkspace = false;
       _authStage = AppAuthStage.signedOut;
     } else {
-      _bannerError = e.message;
+      _setUiError(
+        UiErrorScope.serverConnection,
+        friendlyErrorMessage(e),
+        detail: e.toString(),
+      );
     }
     notifyListeners();
   }
 
   Future<void> _disconnectSockets() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     await _sessionWs?.dispose();
     _sessionWs = null;
     await _globalWs?.dispose();

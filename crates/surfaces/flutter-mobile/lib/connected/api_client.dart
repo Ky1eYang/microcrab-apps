@@ -276,6 +276,21 @@ class MicrocrabApiClient {
     return NativeSession.fromJson(data is Map<String, dynamic> ? data : const {});
   }
 
+  Future<void> setSessionMode(
+    String sessionId, {
+    required String mode,
+    int? expectedRevision,
+  }) async {
+    await _requestJson(
+      'PUT',
+      '/api/v1/sessions/$sessionId/mode',
+      body: {
+        'mode': mode,
+        'expected_revision': ?expectedRevision,
+      },
+    );
+  }
+
   Future<void> archiveSession(String sessionId, {required int expectedRevision}) async {
     await _requestJson(
       'POST',

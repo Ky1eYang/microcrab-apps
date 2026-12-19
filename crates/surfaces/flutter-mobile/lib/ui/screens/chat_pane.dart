@@ -1,27 +1,46 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../connected/app_controller.dart';
 import '../../connected/models.dart';
+import '../../connected/session_reducer.dart';
 import '../cards/client_tool_sheets.dart';
+import '../cards/interaction_card_shell.dart';
 import '../cards/permission_card.dart';
 import '../cards/round_limit_card.dart';
 import '../markdown_text.dart';
+import '../responsive.dart';
 import '../theme.dart';
+import '../widgets/assistant_status_line.dart';
+import '../widgets/composer_card.dart';
+import '../widgets/tool_call_tile.dart';
 import 'error_banner.dart';
+import 'new_chat_empty_state.dart';
+import 'run_target_sheet.dart';
 
-/// Detail chat pane rendering streaming `blocks.upsert` messages, interactive
-/// approval / round-limit / client-tool cards, and a draft-preserving composer.
+/// Main chat pane: renders either the draft-first empty state (when no session
+/// is selected) or the active session transcript with frameless Assistant
+/// Markdown, compact right-aligned User bubbles, merged tool calls, unified
+/// interactive cards, scroll anchoring, and floating composer.
 class ChatPane extends StatefulWidget {
   const ChatPane({
     super.key,
     required this.controller,
-    this.showBackButton = false,
-    this.onBack,
+    this.showDrawerButton = false,
+    this.onOpenDrawer,
+    this.showSidebarToggle = false,
+    this.sidebarVisible = true,
+    this.onToggleSidebar,
   });
 
   final AppController controller;
-  final bool showBackButton;
-  final VoidCallback? onBack;
+  final bool showDrawerButton;
+  final VoidCallback? onOpenDrawer;
+  final bool showSidebarToggle;
+  final bool sidebarVisible;
+  final VoidCallback? onToggleSidebar;
 
   @override
   State<ChatPane> createState() => _ChatPaneState();
@@ -29,310 +48,879 @@ class ChatPane extends StatefulWidget {
 
 class _ChatPaneState extends State<ChatPane> {
   final TextEditingController _composerController = TextEditingController();
+  final FocusNode _composerFocus = FocusNode();
+  final ScrollController _scrollController = ScrollController();
+
   String? _boundSessionId;
+  bool _atBottom = true;
+  bool _scrolledUnderTopBar = false;
+  int _lastMessageCount = 0;
 
   @override
   void initState() {
     super.initState();
-    _syncDraft();
+    _syncComposerDraft();
+    _scrollController.addListener(_onScroll);
+    widget.controller.addListener(_onControllerChanged);
   }
 
   @override
   void didUpdateWidget(covariant ChatPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncDraft();
-  }
-
-  void _syncDraft() {
-    final sessionId = widget.controller.selectedSessionId;
-    if (sessionId != _boundSessionId) {
-      _boundSessionId = sessionId;
-      final savedDraft = sessionId == null ? '' : widget.controller.draftForSession(sessionId);
-      _composerController.text = savedDraft;
-      _composerController.selection = TextSelection.collapsed(offset: savedDraft.length);
-    }
+    _syncComposerDraft();
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    _scrollController
+      ..removeListener(_onScroll)
+      ..dispose();
     _composerController.dispose();
+    _composerFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _handleSend() async {
-    final text = _composerController.text.trim();
-    if (text.isEmpty) return;
+  void _onControllerChanged() {
+    _syncComposerDraft();
+    final toast = widget.controller.consumePendingToast();
+    if (toast != null && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) showMcToast(context, toast.message);
+      });
+    }
+    final count = widget.controller.transcript.messages.length;
+    if (count != _lastMessageCount) {
+      _lastMessageCount = count;
+      if (_atBottom) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom(animate: false));
+      }
+    }
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final nextAtBottom = (pos.maxScrollExtent - pos.pixels) <= 48;
+    final nextScrolledUnder = pos.pixels > 8;
+    if (nextAtBottom != _atBottom || nextScrolledUnder != _scrolledUnderTopBar) {
+      setState(() {
+        _atBottom = nextAtBottom;
+        _scrolledUnderTopBar = nextScrolledUnder;
+      });
+    }
+  }
+
+  void _scrollToBottom({bool animate = true}) {
+    if (!_scrollController.hasClients) return;
+    final target = _scrollController.position.maxScrollExtent;
+    if (animate) {
+      _scrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
+    } else {
+      _scrollController.jumpTo(target);
+    }
+  }
+
+  void _syncComposerDraft() {
+    final sessionId = widget.controller.selectedSessionId;
+    if (sessionId == _boundSessionId) return;
+    _boundSessionId = sessionId;
+    _lastMessageCount = widget.controller.transcript.messages.length;
+    final draft = sessionId == null
+        ? widget.controller.draftNewSessionText
+        : widget.controller.draftForSession(sessionId);
+    if (_composerController.text != draft) {
+      _composerController.text = draft;
+      _composerController.selection = TextSelection.collapsed(offset: draft.length);
+    }
+    _atBottom = true;
+    _scrolledUnderTopBar = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom(animate: false));
+  }
+
+  Future<void> _send() async {
+    final text = _composerController.text;
+    if (text.trim().isEmpty) return;
     _composerController.clear();
+    _atBottom = true;
     await widget.controller.sendMessage(text);
+    final sessionId = widget.controller.selectedSessionId;
+    final restored = sessionId == null
+        ? widget.controller.draftNewSessionText
+        : widget.controller.draftForSession(sessionId);
+    if (restored.isNotEmpty && _composerController.text.isEmpty && mounted) {
+      _composerController.text = restored;
+      _composerController.selection = TextSelection.collapsed(offset: restored.length);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom(animate: true));
+  }
+
+  String _targetLabel(NativeSession? session) {
+    if (session != null) {
+      if (session.isChatOnly) return 'Chat only';
+      final project = widget.controller.projects
+          .where((p) => p.id == session.projectId)
+          .firstOrNull;
+      return project?.name ?? 'Project';
+    }
+    final pid = widget.controller.draftTarget.projectId;
+    if (pid == null) return 'Chat only';
+    final project = widget.controller.projects.where((p) => p.id == pid).firstOrNull;
+    return project?.name ?? 'Project';
+  }
+
+  String _agentLabel(NativeSession? session) {
+    final agent = session != null ? session.agent : widget.controller.draftTarget.agent;
+    final mode = session != null ? session.mode : widget.controller.draftTarget.mode;
+    final a = (agent != null && agent.isNotEmpty) ? agent : 'Default Agent';
+    if (mode != null && mode.isNotEmpty) return '$a · $mode';
+    return a;
+  }
+
+  Future<void> _showRenameDialog(NativeSession session) async {
+    final ctrl = TextEditingController(text: session.displayTitle);
+    final next = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rename chat'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Chat title'),
+          onSubmitted: (v) => Navigator.of(ctx).pop(v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (next != null && next.trim().isNotEmpty) {
+      await widget.controller.renameSession(session.id, next.trim());
+    }
+  }
+
+  Future<void> _confirmArchive(NativeSession session) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Archive chat'),
+        content: const Text('Archive this chat? It will be removed from the list.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Archive'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await widget.controller.archiveSession(session.id);
+    }
+  }
+
+  void _showSessionDetails(NativeSession session) {
+    final t = McThemeTokens.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Session details',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: t.inkPrimary),
+              ),
+              const SizedBox(height: 14),
+              _DetailRow(label: 'Target', value: _targetLabel(session)),
+              _DetailRow(label: 'Agent', value: session.agent ?? 'Default'),
+              _DetailRow(label: 'Mode', value: session.mode ?? 'Default'),
+              if (session.model != null && session.model!.isNotEmpty)
+                _DetailRow(label: 'Model', value: session.model!, mono: true),
+              _DetailRow(label: 'Session ID', value: session.id, mono: true),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final tokens = EnterpriseTrustTheme.of(context);
-    final session = widget.controller.selectedSession;
-    final transcript = widget.controller.transcript;
+    final t = McThemeTokens.of(context);
+    final metrics = ResponsiveMetrics.of(context);
 
-    if (session == null) {
-      return Scaffold(
-        body: Column(
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final session = widget.controller.selectedSession;
+        final transcript = widget.controller.transcript;
+        final isDraft = session == null;
+        final isRunning = !isDraft && session.isRunning;
+        final isReadOnly = !isDraft && !transcript.canInteract;
+
+        final draftProject = isDraft && widget.controller.draftTarget.projectId != null
+            ? widget.controller.projects
+                .where((p) => p.id == widget.controller.draftTarget.projectId)
+                .firstOrNull
+            : null;
+
+        final l4Error = widget.controller.uiErrorFor(UiErrorScope.serverConnection);
+        final l3Error = widget.controller.uiErrorFor(UiErrorScope.sessionStream);
+        final l1ComposerError = widget.controller.uiErrorFor(UiErrorScope.composer);
+
+        final topTitle = isDraft
+            ? '${_targetLabel(null)} · ${_agentLabel(null)}'
+            : session.displayTitle;
+
+        final Widget? inlineNotice = l1ComposerError != null
+            ? InlineErrorStrip(
+                message: l1ComposerError.message,
+                actionLabel: widget.controller.failedSendText != null ? 'Retry' : null,
+                onAction: widget.controller.failedSendText != null
+                    ? widget.controller.retryFailedSend
+                    : null,
+                onDismiss: () => widget.controller.clearUiError(UiErrorScope.composer),
+              )
+            : null;
+
+        return Column(
           children: [
-            ControllerErrorBanner(controller: widget.controller),
-            Expanded(
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.forum_outlined, size: 44, color: tokens.inkSecondary),
-                    const SizedBox(height: 12),
-                    Text(
-                      'Select a session or start a Chat Only conversation',
-                      style: TextStyle(color: tokens.inkSecondary),
+            SafeArea(
+              bottom: false,
+              child: Container(
+                height: 52,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                decoration: BoxDecoration(
+                  color: t.canvas,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: _scrolledUnderTopBar ? t.hairline : Colors.transparent,
+                      width: 1,
                     ),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    if (widget.showDrawerButton)
+                      IconButton(
+                        key: const Key('open-drawer-button'),
+                        tooltip: 'Chats',
+                        icon: Icon(Icons.menu_rounded, size: 22, color: t.inkPrimary),
+                        onPressed: widget.onOpenDrawer,
+                      )
+                    else if (widget.showSidebarToggle)
+                      IconButton(
+                        key: const Key('toggle-sidebar-button'),
+                        tooltip: widget.sidebarVisible ? 'Hide sidebar' : 'Show sidebar',
+                        icon: Icon(
+                          widget.sidebarVisible
+                              ? Icons.view_sidebar_outlined
+                              : Icons.view_sidebar,
+                          size: 20,
+                          color: t.inkPrimary,
+                        ),
+                        onPressed: widget.onToggleSidebar,
+                      )
+                    else
+                      const SizedBox(width: 12),
+                    Expanded(
+                      child: InkWell(
+                        key: const Key('topbar-target-button'),
+                        onTap: () => showRunTargetSheet(
+                          context,
+                          controller: widget.controller,
+                          activeSession: session,
+                        ),
+                        borderRadius: BorderRadius.circular(McRadius.sm),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      topTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.keyboard_arrow_down,
+                                    size: 16,
+                                    color: t.inkTertiary,
+                                  ),
+                                ],
+                              ),
+                              if (isReadOnly)
+                                Text(
+                                  'Read-only · controlled on another device',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11, color: t.inkSecondary),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('topbar-new-chat-button'),
+                      tooltip: 'New chat',
+                      icon: Icon(Icons.edit_square, size: 20, color: t.inkPrimary),
+                      onPressed: () => widget.controller.startNewDraftSession(),
+                    ),
+                    if (!isDraft)
+                      PopupMenuButton<String>(
+                        key: const Key('topbar-more-menu'),
+                        tooltip: 'More',
+                        icon: Icon(Icons.more_horiz, size: 20, color: t.inkPrimary),
+                        onSelected: (value) {
+                          switch (value) {
+                            case 'rename':
+                              _showRenameDialog(session);
+                            case 'pin':
+                              widget.controller.togglePinSession(session.id);
+                            case 'archive':
+                              _confirmArchive(session);
+                            case 'details':
+                              _showSessionDetails(session);
+                          }
+                        },
+                        itemBuilder: (ctx) {
+                          final pinned =
+                              widget.controller.pinnedSessionIds.contains(session.id);
+                          return [
+                            const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                            PopupMenuItem(
+                              value: 'pin',
+                              child: Text(pinned ? 'Unpin' : 'Pin'),
+                            ),
+                            const PopupMenuItem(value: 'details', child: Text('Details')),
+                            PopupMenuItem(
+                              value: 'archive',
+                              child: Text('Archive', style: TextStyle(color: t.danger)),
+                            ),
+                          ];
+                        },
+                      ),
                   ],
                 ),
               ),
             ),
+
+            if (l4Error != null)
+              ConnectionMicroBar(
+                message: l4Error.message,
+                isWarning: true,
+                actionLabel: 'Retry',
+                onAction: widget.controller.retrySessionConnection,
+              )
+            else if (!isDraft && transcript.hostDetached)
+              const ConnectionMicroBar(
+                message: 'Host disconnected · waiting to reconnect…',
+                isWarning: true,
+              ),
+
+            if (l3Error != null)
+              Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: metrics.contentMaxWidth),
+                  child: SessionStreamErrorBar(
+                    message: l3Error.message,
+                    onRetry: widget.controller.retrySessionConnection,
+                    onDismiss: () => widget.controller.clearUiError(UiErrorScope.sessionStream),
+                  ),
+                ),
+              ),
+
+            Expanded(
+              child: isDraft
+                  ? NewChatEmptyState(
+                      projectName: draftProject?.name,
+                      hostOffline: draftProject != null && !draftProject.hostConnected,
+                    )
+                  : _buildMessageStream(transcript, isRunning, metrics.contentMaxWidth, t),
+            ),
+
+            Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: metrics.contentMaxWidth),
+                child: ComposerCard(
+                  textController: _composerController,
+                  focusNode: _composerFocus,
+                  onChanged: (value) {
+                    if (session == null) {
+                      widget.controller.updateDraftNewSession(value);
+                    } else {
+                      widget.controller.updateDraft(session.id, value);
+                    }
+                  },
+                  onSend: _send,
+                  onStop: widget.controller.cancelActiveTurn,
+                  isRunning: isRunning,
+                  isSubmitting: widget.controller.creatingSession,
+                  isReadOnly: isReadOnly,
+                  isConnected: isDraft || widget.controller.isSessionSocketConnected,
+                  targetLabel: _targetLabel(session),
+                  agentLabel: _agentLabel(session),
+                  onTapTarget: () => showRunTargetSheet(
+                    context,
+                    controller: widget.controller,
+                    activeSession: session,
+                  ),
+                  onTapAgent: () => showRunTargetSheet(
+                    context,
+                    controller: widget.controller,
+                    activeSession: session,
+                  ),
+                  inlineNotice: inlineNotice,
+                  pendingInteractionNotice: transcript.hasPendingInteractions
+                      ? 'Action required — tap to jump to card'
+                      : null,
+                  onTapPendingInteraction: () => _scrollToBottom(animate: true),
+                ),
+              ),
+            ),
           ],
+        );
+      },
+    );
+  }
+
+  Widget _buildMessageStream(
+    SessionTranscriptState transcript,
+    bool isRunning,
+    double maxWidth,
+    McThemeTokens t,
+  ) {
+    // Map tool result messages (role == 'tool') by callId so they merge into ToolCallTiles.
+    final toolResults = <String, String>{};
+    final visibleMessages = <NativeMessage>[];
+    for (final msg in transcript.messages) {
+      if (msg.role == 'tool') {
+        final cid = msg.callId;
+        if (cid != null && cid.isNotEmpty) {
+          toolResults[cid] = msg.renderedText;
+          continue;
+        }
+      }
+      visibleMessages.add(msg);
+    }
+
+    final showThinking = isRunning &&
+        (visibleMessages.isEmpty || visibleMessages.last.role == 'user');
+
+    final items = <Widget>[];
+    for (var i = 0; i < visibleMessages.length; i++) {
+      final msg = visibleMessages[i];
+      final isLast = i == visibleMessages.length - 1;
+      final prev = i > 0 ? visibleMessages[i - 1] : null;
+      final topGap = prev == null
+          ? 8.0
+          : (prev.role == 'user' && msg.role != 'user')
+              ? 20.0
+              : (prev.role != 'user' && msg.role == 'user')
+                  ? 28.0
+                  : 12.0;
+
+      items.add(
+        Padding(
+          padding: EdgeInsets.only(top: topGap),
+          child: msg.role == 'user'
+              ? _UserMessageBubble(
+                  message: msg,
+                  onCopyToInput: (text) {
+                    _composerController.text = text;
+                    _composerController.selection =
+                        TextSelection.collapsed(offset: text.length);
+                    _composerFocus.requestFocus();
+                  },
+                )
+              : _AssistantMessageView(
+                  message: msg,
+                  toolResults: toolResults,
+                  isStreaming: isRunning && isLast,
+                  isLatestAssistant: isLast && !isRunning,
+                ),
         ),
       );
     }
 
-    return Scaffold(
-      appBar: AppBar(
-        leading: widget.showBackButton
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: widget.onBack,
-              )
-            : null,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              session.displayTitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 2),
-            Wrap(
-              spacing: 6,
-              children: [
-                StatusBadge(
-                  label: session.isChatOnly ? 'Chat Only' : 'Remote Host',
-                  color: session.isChatOnly ? tokens.accent : tokens.inkSecondary,
-                ),
-                StatusBadge(
-                  label: session.status,
-                  color: session.isRunning ? tokens.accent : tokens.success,
-                ),
-                if (!transcript.canInteract)
-                  StatusBadge(label: 'Observer (Read-only)', color: tokens.warning),
-              ],
-            ),
-          ],
+    if (showThinking) {
+      items.add(const Padding(
+        padding: EdgeInsets.only(top: 16),
+        child: AssistantStatusLine(),
+      ));
+    }
+
+    for (final settled in transcript.settledInteractions) {
+      items.add(SettledInteractionRow(item: settled));
+    }
+
+    for (final req in transcript.pendingPermissions) {
+      final cardErr =
+          widget.controller.uiErrorFor(UiErrorScope.card, cardId: req.requestId)?.message;
+      items.add(
+        PermissionApprovalCard(
+          request: req,
+          canInteract: transcript.canInteract,
+          errorText: cardErr,
+          onReply: (allow, reason) => widget.controller.replyPermission(
+            requestId: req.requestId,
+            allow: allow,
+            reason: reason,
+          ),
         ),
-      ),
-      body: Column(
-        children: [
-          if (widget.controller.bannerError != null)
-            MaterialBanner(
-              content: Text(widget.controller.bannerError!),
-              actions: [
-                TextButton(
-                  onPressed: widget.controller.clearBannerError,
-                  child: const Text('Dismiss'),
-                ),
-              ],
-            ),
-          if (transcript.hostDetached)
-            Container(
-              width: double.infinity,
-              color: tokens.warning.withValues(alpha: 0.12),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              child: Text(
-                'Host is currently detached. Waiting for reconnection...',
-                style: TextStyle(fontSize: 12.5, color: tokens.warning),
-              ),
-            ),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.all(14),
-              children: [
-                if (transcript.messages.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 32),
-                    child: Center(
-                      child: Text(
-                        'No messages yet. Send a prompt below.',
-                        style: TextStyle(color: tokens.inkSecondary),
-                      ),
+      );
+    }
+
+    for (final req in transcript.pendingRoundLimits) {
+      final cardErr =
+          widget.controller.uiErrorFor(UiErrorScope.card, cardId: req.requestId)?.message;
+      items.add(
+        RoundLimitCard(
+          request: req,
+          canInteract: transcript.canInteract,
+          errorText: cardErr,
+          onReply: (cont) => widget.controller.replyRoundLimit(
+            requestId: req.requestId,
+            continueRunning: cont,
+          ),
+        ),
+      );
+    }
+
+    for (final call in transcript.pendingClientTools) {
+      final cardErr =
+          widget.controller.uiErrorFor(UiErrorScope.card, cardId: call.invocationId)?.message;
+      items.add(
+        ClientToolActionCard(
+          call: call,
+          canInteract: transcript.canInteract,
+          errorText: cardErr,
+          onAnswerQuestion: (dismissed, answers) =>
+              widget.controller.replyClientToolQuestion(
+            invocationId: call.invocationId,
+            dismissed: dismissed,
+            answers: answers,
+          ),
+          onSubmitSecret: (values) => widget.controller.submitClientToolSecret(
+            invocationId: call.invocationId,
+            values: values,
+          ),
+          onDeclineSecret: () => widget.controller.declineClientToolSecret(
+            invocationId: call.invocationId,
+          ),
+        ),
+      );
+    }
+
+    return Stack(
+      children: [
+        Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: items.isEmpty
+                ? Center(
+                    child: Text(
+                      'Send a message to begin.',
+                      style: TextStyle(fontSize: 14, color: t.inkSecondary),
                     ),
                   )
-                else
-                  for (final msg in transcript.messages) ...[
-                    _MessageBubble(message: msg),
-                    const SizedBox(height: 10),
-                  ],
-                for (final req in transcript.pendingPermissions) ...[
-                  PermissionApprovalCard(
-                    request: req,
-                    canInteract: transcript.canInteract,
-                    onReply: ({required allow, reason}) => widget.controller.replyPermission(
-                      requestId: req.requestId,
-                      allow: allow,
-                      reason: reason,
-                    ),
+                : ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                    itemCount: items.length,
+                    itemBuilder: (context, index) => items[index],
                   ),
-                  const SizedBox(height: 10),
-                ],
-                for (final req in transcript.pendingRoundLimits) ...[
-                  RoundLimitCard(
-                    request: req,
-                    canInteract: transcript.canInteract,
-                    onReply: (cont) => widget.controller.replyRoundLimit(
-                      requestId: req.requestId,
-                      continueRunning: cont,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                for (final call in transcript.pendingClientTools) ...[
-                  ClientToolActionCard(
-                    call: call,
-                    canInteract: transcript.canInteract,
-                    onAnswerQuestion: ({required dismissed, required answers}) =>
-                        widget.controller.replyClientToolQuestion(
-                      invocationId: call.invocationId,
-                      dismissed: dismissed,
-                      answers: answers,
-                    ),
-                    onSubmitSecret: (values) => widget.controller.submitClientToolSecret(
-                      invocationId: call.invocationId,
-                      values: values,
-                    ),
-                    onDeclineSecret: () => widget.controller.declineClientToolSecret(
-                      invocationId: call.invocationId,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-              ],
-            ),
           ),
-          const Divider(height: 1),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Expanded(
-                    child: TextField(
-                      key: const Key('composer-field'),
-                      controller: _composerController,
-                      minLines: 1,
-                      maxLines: 5,
-                      onChanged: (value) {
-                        final id = widget.controller.selectedSessionId;
-                        if (id != null) {
-                          widget.controller.updateDraft(id, value);
-                        }
-                      },
-                      decoration: const InputDecoration(
-                        hintText: 'Message microcrab...',
-                      ),
+        ),
+        if (!_atBottom)
+          Positioned(
+            right: 16,
+            bottom: 12,
+            child: AnimatedOpacity(
+              opacity: _atBottom ? 0 : 1,
+              duration: const Duration(milliseconds: 160),
+              child: Material(
+                color: t.surfaceRaised,
+                shape: CircleBorder(side: BorderSide(color: t.hairline)),
+                elevation: t.isDark ? 0 : 2,
+                child: InkWell(
+                  key: const Key('scroll-to-bottom-button'),
+                  onTap: () => _scrollToBottom(animate: true),
+                  customBorder: const CircleBorder(),
+                  child: SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: Icon(
+                      Icons.arrow_downward_rounded,
+                      size: 18,
+                      color: t.inkPrimary,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  if (session.isRunning)
-                    OutlinedButton.icon(
-                      key: const Key('stop-turn-button'),
-                      onPressed: widget.controller.cancelActiveTurn,
-                      icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                      label: const Text('Stop'),
-                    )
-                  else
-                    FilledButton.icon(
-                      key: const Key('send-turn-button'),
-                      onPressed: _handleSend,
-                      icon: const Icon(Icons.send, size: 16),
-                      label: const Text('Send'),
-                    ),
-                ],
+                ),
               ),
             ),
           ),
+      ],
+    );
+  }
+}
+
+class _UserMessageBubble extends StatelessWidget {
+  const _UserMessageBubble({
+    required this.message,
+    required this.onCopyToInput,
+  });
+
+  final NativeMessage message;
+  final ValueChanged<String> onCopyToInput;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    final text = message.renderedText;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxBubbleWidth = constraints.maxWidth * 0.80;
+        return Align(
+          alignment: Alignment.centerRight,
+          child: GestureDetector(
+            onLongPress: () async {
+              unawaited(HapticFeedback.selectionClick());
+              await showModalBottomSheet<void>(
+                context: context,
+                builder: (ctx) => SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ListTile(
+                          leading: Icon(Icons.copy_outlined, size: 20, color: t.inkPrimary),
+                          title: const Text('Copy'),
+                          onTap: () {
+                            Clipboard.setData(ClipboardData(text: text));
+                            Navigator.of(ctx).pop();
+                          },
+                        ),
+                        ListTile(
+                          leading: Icon(Icons.edit_outlined, size: 20, color: t.inkPrimary),
+                          title: const Text('Edit in composer'),
+                          onTap: () {
+                            Navigator.of(ctx).pop();
+                            onCopyToInput(text);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: t.surfacePressed,
+                  borderRadius: const BorderRadius.only(
+                    topLeft: Radius.circular(McRadius.md),
+                    topRight: Radius.circular(McRadius.md),
+                    bottomLeft: Radius.circular(McRadius.md),
+                    bottomRight: Radius.circular(McRadius.xs),
+                  ),
+                ),
+                child: SelectableText(
+                  text,
+                  style: TextStyle(
+                    fontSize: 16,
+                    height: 24 / 16,
+                    color: t.inkPrimary,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _AssistantMessageView extends StatefulWidget {
+  const _AssistantMessageView({
+    required this.message,
+    required this.toolResults,
+    required this.isStreaming,
+    required this.isLatestAssistant,
+  });
+
+  final NativeMessage message;
+  final Map<String, String> toolResults;
+  final bool isStreaming;
+  final bool isLatestAssistant;
+
+  @override
+  State<_AssistantMessageView> createState() => _AssistantMessageViewState();
+}
+
+class _AssistantMessageViewState extends State<_AssistantMessageView> {
+  bool _copied = false;
+  bool _showActionsTemporarily = false;
+  Timer? _copyTimer;
+  Timer? _actionTimer;
+
+  @override
+  void dispose() {
+    _copyTimer?.cancel();
+    _actionTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _copyText() async {
+    await Clipboard.setData(ClipboardData(text: widget.message.renderedText));
+    unawaited(HapticFeedback.lightImpact());
+    if (!mounted) return;
+    setState(() => _copied = true);
+    _copyTimer?.cancel();
+    _copyTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  void _revealActions() {
+    if (widget.isLatestAssistant || widget.isStreaming) return;
+    setState(() => _showActionsTemporarily = true);
+    _actionTimer?.cancel();
+    _actionTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _showActionsTemporarily = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    final text = widget.message.renderedText;
+    final calls = widget.message.toolCalls;
+    final showActionBar = !widget.isStreaming &&
+        text.trim().isNotEmpty &&
+        (widget.isLatestAssistant || _showActionsTemporarily);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: _revealActions,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (calls.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: ToolCallGroupTile(
+                calls: calls,
+                resultsByCallId: widget.toolResults,
+              ),
+            ),
+          if (text.trim().isNotEmpty)
+            MarkdownText(
+              text,
+              isStreaming: widget.isStreaming,
+            ),
+          if (showActionBar)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: IconButton(
+                      tooltip: _copied ? 'Copied' : 'Copy',
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        _copied ? Icons.check : Icons.copy_outlined,
+                        size: 17,
+                        color: _copied ? t.success : t.inkTertiary,
+                      ),
+                      onPressed: _copyText,
+                    ),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );
   }
 }
 
-class _MessageBubble extends StatelessWidget {
-  const _MessageBubble({required this.message});
+class _DetailRow extends StatelessWidget {
+  const _DetailRow({
+    required this.label,
+    required this.value,
+    this.mono = false,
+  });
 
-  final NativeMessage message;
+  final String label;
+  final String value;
+  final bool mono;
 
   @override
   Widget build(BuildContext context) {
-    final tokens = EnterpriseTrustTheme.of(context);
-    final isUser = message.role == 'user';
-    final isTool = message.role == 'tool';
-
-    return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: isUser ? tokens.accent.withValues(alpha: 0.1) : tokens.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: isUser ? tokens.accent.withValues(alpha: 0.35) : tokens.border,
+    final t = McThemeTokens.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 88,
+            child: Text(label, style: TextStyle(fontSize: 13, color: t.inkSecondary)),
+          ),
+          Expanded(
+            child: SelectableText(
+              value,
+              style: TextStyle(
+                fontFamily: mono ? 'monospace' : null,
+                fontFamilyFallback: mono ? kMonoFontFallback : null,
+                fontSize: 13,
+                color: t.inkPrimary,
+              ),
             ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    isUser
-                        ? 'You'
-                        : (isTool ? 'Tool: ${message.toolName ?? 'output'}' : 'Assistant'),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: isUser ? tokens.accent : tokens.inkSecondary,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              if (message.renderedText.isNotEmpty)
-                MarkdownText(data: message.renderedText),
-              if (message.toolCalls.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final call in message.toolCalls)
-                      StatusBadge(
-                        label: '${call.name}${call.executionStatus != null ? ' • ${call.executionStatus}' : ''}',
-                        color: tokens.inkSecondary,
-                        icon: Icons.build_outlined,
-                      ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
+        ],
       ),
     );
   }

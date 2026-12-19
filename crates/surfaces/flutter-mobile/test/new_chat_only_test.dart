@@ -244,7 +244,7 @@ void main() {
   test('global WS connect failure sets bannerError with URI and reason', () async {
     final server = _Server()..failGlobalConnect = true;
     final c = await boot(server);
-    expect(c.bannerError, contains('ws://192.168.1.50:4096/api/v1/ws'));
+    expect(c.uiErrorFor(UiErrorScope.serverConnection)?.detail, contains('ws://192.168.1.50:4096/api/v1/ws'));
     c.clearBannerError();
     final created = await c.createChatOnlySession();
     expect(created, isNull);
@@ -288,14 +288,14 @@ void main() {
     final c = await boot(server);
     final created = await c.createChatOnlySession();
     expect(created, isNotNull);
-    expect(c.bannerError, contains('Session stream connection error'));
+    expect(c.uiErrorFor(UiErrorScope.sessionStream)?.message, contains('Session stream disconnected'));
     c.clearBannerError();
     await c.sendMessage('hello');
-    expect(c.bannerError, contains('Cannot send message'));
+    expect(c.uiErrorFor(UiErrorScope.composer)?.message, contains('Not connected to server'));
     c.dispose();
   });
 
-  testWidgets('New Chat Only failure shows dismissible banner in SessionListPane (phone)', (tester) async {
+  testWidgets('Draft-first send failure shows dismissible inline error on phone', (tester) async {
     tester.view.physicalSize = const Size(400, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -303,8 +303,10 @@ void main() {
     final c = await boot(server);
     await tester.pumpWidget(MicrocrabApp(controller: c));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('compact-session-list')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    expect(find.byKey(const Key('compact-chat-pane')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('composer-field')), 'Hello draft');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('send-turn-button')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('workspace-error-banner')), findsOneWidget);
     expect(find.textContaining('workspace_in_use'), findsOneWidget);
@@ -314,7 +316,7 @@ void main() {
     c.dispose();
   });
 
-  testWidgets('New Chat Only failure shows banner in split layout; success opens chat', (tester) async {
+  testWidgets('Draft-first send failure shows inline error in split layout; retry succeeds', (tester) async {
     tester.view.physicalSize = const Size(1100, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -323,12 +325,14 @@ void main() {
     await tester.pumpWidget(MicrocrabApp(controller: c));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('split-workspace-shell')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    await tester.enterText(find.byKey(const Key('composer-field')), 'Hello split');
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('workspace-error-banner')), findsWidgets);
+    await tester.tap(find.byKey(const Key('send-turn-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('workspace-error-banner')), findsOneWidget);
 
     server.bindingErrorCode = null;
-    await tester.tap(find.byKey(const Key('new-chat-only-button')));
+    await tester.tap(find.byKey(const Key('send-turn-button')));
     await tester.pumpAndSettle();
     expect(c.selectedSessionId, isNotNull);
     expect(c.bannerError, isNull);
@@ -359,7 +363,7 @@ void main() {
     final created = await c.createChatOnlySession();
     expect(created, isNotNull);
     await c.sendMessage('hello');
-    expect(c.bannerError, contains('Failed to send message'));
+    expect(c.uiErrorFor(UiErrorScope.composer)?.message, contains("Couldn't send message"));
     await c.selectSession(null);
     expect(c.selectedSessionId, isNull);
     expect(c.bannerError, isNull);

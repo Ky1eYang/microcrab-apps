@@ -5,7 +5,8 @@ import 'package:material_ui/material_ui.dart';
 enum LayoutPosture {
   compact,
   bookHinge,
-  unfolded,
+  medium,
+  expanded,
 }
 
 class ResponsiveMetrics {
@@ -13,19 +14,24 @@ class ResponsiveMetrics {
     required this.posture,
     this.leftPaneWidth,
     this.hingeWidth = 0,
+    this.contentMaxWidth = 760,
   });
 
   final LayoutPosture posture;
   final double? leftPaneWidth;
   final double hingeWidth;
+  final double contentMaxWidth;
 
   bool get isSplitPane => posture != LayoutPosture.compact;
+
+  static double drawerWidthFor(double screenWidth) =>
+      (screenWidth * 0.78).clamp(260.0, 320.0);
 
   static ResponsiveMetrics of(BuildContext context) {
     final media = MediaQuery.of(context);
     final size = media.size;
 
-    // Check for vertical hinge/fold display features on foldable devices.
+    // Preserve foldable book-posture vertical hinge/fold detection.
     for (final DisplayFeature feature in media.displayFeatures) {
       final isFoldOrHinge = feature.type == DisplayFeatureType.hinge ||
           feature.type == DisplayFeatureType.fold;
@@ -41,11 +47,17 @@ class ResponsiveMetrics {
       }
     }
 
-    if (size.width >= 720) {
-      final listWidth = (size.width * 0.34).clamp(280.0, 380.0);
-      return ResponsiveMetrics(
-        posture: LayoutPosture.unfolded,
-        leftPaneWidth: listWidth,
+    if (size.width >= 840) {
+      return const ResponsiveMetrics(
+        posture: LayoutPosture.expanded,
+        leftPaneWidth: 320,
+      );
+    }
+
+    if (size.width >= 600) {
+      return const ResponsiveMetrics(
+        posture: LayoutPosture.medium,
+        leftPaneWidth: 280,
       );
     }
 

@@ -5,7 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../connected/models.dart';
 import 'server_profile.dart';
 
-/// Persistence contract for credentials, server profiles, pinned sessions, and drafts.
+/// Persistence contract for credentials, server profiles, pinned sessions, drafts, and UI preferences.
 abstract class CredentialStore {
   Future<List<ServerProfile>> loadProfiles();
   Future<void> saveProfiles(List<ServerProfile> profiles);
@@ -24,6 +24,12 @@ abstract class CredentialStore {
 
   Future<Map<String, String>> loadDrafts(String serverId);
   Future<void> saveDraft(String serverId, String sessionId, String draft);
+
+  Future<String?> loadThemeMode();
+  Future<void> saveThemeMode(String? mode);
+
+  Future<String?> loadLastSessionId(String serverId);
+  Future<void> saveLastSessionId(String serverId, String? sessionId);
 }
 
 class SecureCredentialStore implements CredentialStore {
@@ -38,11 +44,13 @@ class SecureCredentialStore implements CredentialStore {
 
   static const _profilesKey = 'microcrab.server_profiles.v1';
   static const _activeServerKey = 'microcrab.active_server_id.v1';
+  static const _themeModeKey = 'microcrab.theme_mode.v1';
 
   String _cookieKey(String serverId) => 'microcrab.cookie.$serverId';
   String _deviceKey(String serverId, String kind) => 'microcrab.device.$kind.$serverId';
   String _pinsKey(String serverId) => 'microcrab.pins.$serverId';
   String _draftsKey(String serverId) => 'microcrab.drafts.$serverId';
+  String _lastSessionKey(String serverId) => 'microcrab.last_session.$serverId';
 
   @override
   Future<List<ServerProfile>> loadProfiles() async {
@@ -122,16 +130,44 @@ class SecureCredentialStore implements CredentialStore {
     }
     await _storage.write(key: _draftsKey(serverId), value: jsonEncode(drafts));
   }
+
+  @override
+  Future<String?> loadThemeMode() => _storage.read(key: _themeModeKey);
+
+  @override
+  Future<void> saveThemeMode(String? mode) async {
+    if (mode == null || mode.isEmpty) {
+      await _storage.delete(key: _themeModeKey);
+    } else {
+      await _storage.write(key: _themeModeKey, value: mode);
+    }
+  }
+
+  @override
+  Future<String?> loadLastSessionId(String serverId) =>
+      _storage.read(key: _lastSessionKey(serverId));
+
+  @override
+  Future<void> saveLastSessionId(String serverId, String? sessionId) async {
+    final key = _lastSessionKey(serverId);
+    if (sessionId == null || sessionId.isEmpty) {
+      await _storage.delete(key: key);
+    } else {
+      await _storage.write(key: key, value: sessionId);
+    }
+  }
 }
 
 /// In-memory store for deterministic unit & widget tests.
 class MemoryCredentialStore implements CredentialStore {
   List<ServerProfile> _profiles = [];
   String? _activeServerId;
+  String? _themeMode;
   final Map<String, String> _cookies = {};
   final Map<String, String> _deviceTokens = {};
   final Map<String, Set<String>> _pins = {};
   final Map<String, Map<String, String>> _drafts = {};
+  final Map<String, String> _lastSessions = {};
 
   @override
   Future<List<ServerProfile>> loadProfiles() async => List.unmodifiable(_profiles);
@@ -188,6 +224,26 @@ class MemoryCredentialStore implements CredentialStore {
       map.remove(sessionId);
     } else {
       map[sessionId] = draft;
+    }
+  }
+
+  @override
+  Future<String?> loadThemeMode() async => _themeMode;
+
+  @override
+  Future<void> saveThemeMode(String? mode) async {
+    _themeMode = mode;
+  }
+
+  @override
+  Future<String?> loadLastSessionId(String serverId) async => _lastSessions[serverId];
+
+  @override
+  Future<void> saveLastSessionId(String serverId, String? sessionId) async {
+    if (sessionId == null || sessionId.isEmpty) {
+      _lastSessions.remove(serverId);
+    } else {
+      _lastSessions[serverId] = sessionId;
     }
   }
 }

@@ -162,7 +162,7 @@ void main() {
 
     await tester.pumpWidget(MicrocrabApp(controller: controller));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('compact-session-list')), findsOneWidget);
+    expect(find.byKey(const Key('compact-chat-pane')), findsOneWidget);
     expect(find.byKey(const Key('split-workspace-shell')), findsNothing);
 
     // 2. Wide tablet (1024x768)
@@ -231,12 +231,16 @@ void main() {
     await tester.pumpWidget(MicrocrabApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // Pin s1
+    // Pin s1 via long-press menu
+    await tester.longPress(find.byKey(const ValueKey('session-tile-s1')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('pin-session-s1')));
     await tester.pumpAndSettle();
     expect(controller.pinnedSessionIds.contains('s1'), isTrue);
 
     // Search filters to Deploy API
+    await tester.tap(find.byKey(const Key('session-search-toggle')));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('session-search-field')), 'Deploy');
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('session-tile-s1')), findsOneWidget);
@@ -347,7 +351,3 @@ void main() {
       ),
       isTrue,
     );
-
-    controller.dispose();
-  });
-}

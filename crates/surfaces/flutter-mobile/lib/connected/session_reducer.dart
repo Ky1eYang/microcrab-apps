@@ -1,5 +1,27 @@
 import 'models.dart';
 
+enum SettledInteractionKind {
+  permission,
+  roundLimit,
+  question,
+  secret,
+}
+
+/// Compact archived summary of a settled interactive card.
+class SettledInteraction {
+  const SettledInteraction({
+    required this.id,
+    required this.kind,
+    required this.summary,
+    required this.accepted,
+  });
+
+  final String id;
+  final SettledInteractionKind kind;
+  final String summary;
+  final bool accepted;
+}
+
 /// Immutable snapshot of an active microcrab session transcript & interactive cards.
 class SessionTranscriptState {
   const SessionTranscriptState({
@@ -11,6 +33,7 @@ class SessionTranscriptState {
     this.pendingPermissions = const [],
     this.pendingRoundLimits = const [],
     this.pendingClientTools = const [],
+    this.settledInteractions = const [],
     this.canInteract = true,
     this.leaseId,
     this.hostDetached = false,
@@ -26,11 +49,17 @@ class SessionTranscriptState {
   final List<PermissionRequest> pendingPermissions;
   final List<RoundLimitRequest> pendingRoundLimits;
   final List<ClientToolCall> pendingClientTools;
+  final List<SettledInteraction> settledInteractions;
   final bool canInteract;
   final String? leaseId;
   final bool hostDetached;
   final bool needsResync;
   final String? lastError;
+
+  bool get hasPendingInteractions =>
+      pendingPermissions.isNotEmpty ||
+      pendingRoundLimits.isNotEmpty ||
+      pendingClientTools.isNotEmpty;
 
   SessionTranscriptState copyWith({
     String? sessionId,
@@ -41,6 +70,7 @@ class SessionTranscriptState {
     List<PermissionRequest>? pendingPermissions,
     List<RoundLimitRequest>? pendingRoundLimits,
     List<ClientToolCall>? pendingClientTools,
+    List<SettledInteraction>? settledInteractions,
     bool? canInteract,
     String? leaseId,
     bool? hostDetached,
@@ -57,6 +87,7 @@ class SessionTranscriptState {
       pendingPermissions: pendingPermissions ?? this.pendingPermissions,
       pendingRoundLimits: pendingRoundLimits ?? this.pendingRoundLimits,
       pendingClientTools: pendingClientTools ?? this.pendingClientTools,
+      settledInteractions: settledInteractions ?? this.settledInteractions,
       canInteract: canInteract ?? this.canInteract,
       leaseId: leaseId ?? this.leaseId,
       hostDetached: hostDetached ?? this.hostDetached,
@@ -66,7 +97,7 @@ class SessionTranscriptState {
   }
 }
 
-/// Pure reducer for microcrab v0.6.19 session WebSocket (`?protocol=2`) frames.
+/// Pure reducer for microcrab session WebSocket (`?protocol=2`) frames.
 class SessionStateReducer {
   const SessionStateReducer();
 
@@ -175,6 +206,18 @@ class SessionStateReducer {
     );
   }
 
+  List<SettledInteraction> _appendSettled(
+    List<SettledInteraction> existing,
+    SettledInteraction item,
+  ) {
+    final filtered = existing.where((e) => e.id != item.id).toList();
+    filtered.add(item);
+    if (filtered.length > 20) {
+      return filtered.sublist(filtered.length - 20);
+    }
+    return filtered;
+  }
+
   SessionTranscriptState _applyEvent(
     SessionTranscriptState state,
     String eventName,
@@ -220,9 +263,20 @@ class SessionStateReducer {
                     : null))
             ?.toString();
         if (id == null) return state;
+        final prior = state.pendingPermissions.where((r) => r.requestId == id).firstOrNull;
+        final toolName = data['tool']?.toString() ?? prior?.tool ?? 'tool';
+        final decision = data['decision']?.toString().toLowerCase() ?? '';
+        final allowed = decision == 'allow';
+        final settled = SettledInteraction(
+          id: 'perm:$id',
+          kind: SettledInteractionKind.permission,
+          summary: allowed ? 'Allowed · $toolName' : 'Denied · $toolName',
+          accepted: allowed,
+        );
         return state.copyWith(
           pendingPermissions:
               state.pendingPermissions.where((r) => r.requestId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
         );
       case 'round_limit.requested':
         final rawReq = data['request'] is Map<String, dynamic>
@@ -242,9 +296,18 @@ class SessionStateReducer {
                     : null))
             ?.toString();
         if (id == null) return state;
+        final decision = data['decision']?.toString().toLowerCase() ?? '';
+        final continued = decision == 'continue';
+        final settled = SettledInteraction(
+          id: 'rl:$id',
+          kind: SettledInteractionKind.roundLimit,
+          summary: continued ? 'Continued execution' : 'Stopped execution',
+          accepted: continued,
+        );
         return state.copyWith(
           pendingRoundLimits:
               state.pendingRoundLimits.where((r) => r.requestId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
         );
       case 'client_tool.requested':
       case 'client_tool.prepared':
@@ -261,15 +324,31 @@ class SessionStateReducer {
         return state.copyWith(pendingClientTools: next);
       case 'client_tool.settled':
       case 'client_tool.cancel_requested':
-        final id = (data['invocation_id'] ??
-                (data['call'] is Map<String, dynamic>
-                    ? (data['call'] as Map<String, dynamic>)['invocation_id']
-                    : null))
-            ?.toString();
+        final callObj = data['call'] is Map<String, dynamic>
+            ? data['call'] as Map<String, dynamic>
+            : null;
+        final id = (data['invocation_id'] ?? callObj?['invocation_id'])?.toString();
         if (id == null) return state;
+        final prior = state.pendingClientTools.where((c) => c.invocationId == id).firstOrNull;
+        final isSecret = prior?.isRequestSecret ??
+            (callObj?['tool_name']?.toString().toLowerCase().contains('secret') ?? false);
+        final status = (callObj?['status'] ?? data['status'] ?? '').toString().toLowerCase();
+        final cancelled = eventName == 'client_tool.cancel_requested' ||
+            status == 'cancelled' ||
+            status == 'declined' ||
+            status == 'dismissed';
+        final settled = SettledInteraction(
+          id: 'ct:$id',
+          kind: isSecret ? SettledInteractionKind.secret : SettledInteractionKind.question,
+          summary: isSecret
+              ? (cancelled ? 'Secret declined' : 'Secret provided')
+              : (cancelled ? 'Question skipped' : 'Answered'),
+          accepted: !cancelled,
+        );
         return state.copyWith(
           pendingClientTools:
               state.pendingClientTools.where((c) => c.invocationId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
         );
       case 'client_tools.lease_changed':
         final canInteract = data['can_interact'] as bool?;
@@ -286,7 +365,6 @@ class SessionStateReducer {
       case 'resync_required':
         return state.copyWith(needsResync: true);
       default:
-        // Unknown or optional Phase 1.5 events (display.*, statistics.*, etc.) are safely ignored.
         return state;
     }
   }
@@ -350,8 +428,6 @@ class SessionStateReducer {
       }
       byId[msg.id] = msg;
     }
-    // Mirror microcrab-web increments.ts: when `blocks.upsert` carries `ids`,
-    // that list is the authoritative server order.
     if (authoritativeIds != null && authoritativeIds.isNotEmpty) {
       return [
         for (final id in authoritativeIds)
@@ -361,8 +437,6 @@ class SessionStateReducer {
     final result = [for (final id in order) byId[id]!];
     final hasPositions = result.every((m) => m.position != null);
     if (hasPositions) {
-      // Stable sort: tie-break equal {epoch, turn, round} positions by arrival order
-      // so user, assistant, and tool rows in the same round never reorder.
       final indexById = <String, int>{
         for (var i = 0; i < result.length; i++) result[i].id: i,
       };
