@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../auth/cookie_extractor.dart';
+import '../auth/server_profile.dart';
+
 /// Bidirectional text WebSocket connection abstraction for testability.
 abstract class WsConnection {
   Stream<String> get incoming;
@@ -41,4 +44,18 @@ class DartIoWsConnector implements WsConnector {
     final socket = await WebSocket.connect(uri.toString(), headers: headers);
     return _DartIoWsConnection(socket);
   }
+}
+
+/// Builds WebSocket upgrade headers: always a single explicit Origin, and a
+/// Cookie header only when a non-empty session cookie is available (no-auth
+/// LAN servers are contacted without any Cookie header).
+Map<String, String> buildUpgradeHeaders(ServerProfile profile, String? sessionCookie) {
+  final headers = <String, String>{
+    'Origin': profile.normalizedOrigin,
+  };
+  final token = sessionCookie?.trim();
+  if (token != null && token.isNotEmpty) {
+    headers['Cookie'] = '$kMicrocrabSessionCookieName=$token';
+  }
+  return headers;
 }

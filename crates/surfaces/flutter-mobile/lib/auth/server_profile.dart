@@ -72,16 +72,73 @@ class ServerProfile {
     );
   }
 
+  /// Normalizes a user-entered server URL.
+  ///
+  /// An explicit http/https scheme (case-insensitive) is preserved
+  /// (lower-cased). When no scheme is given, LAN / loopback / Tailscale hosts
+  /// and bare IPv4 literals default to http (typical local plaintext
+  /// microcrab-server deployments), while public domain names default to https.
   static String normalizeServerUrl(String raw) {
     var value = raw.trim();
     if (value.isEmpty) return '';
-    if (!value.startsWith('http://') && !value.startsWith('https://')) {
-      value = 'https://$value';
+    final lower = value.toLowerCase();
+    if (lower.startsWith('http://')) {
+      value = 'http://${value.substring('http://'.length)}';
+    } else if (lower.startsWith('https://')) {
+      value = 'https://${value.substring('https://'.length)}';
+    } else {
+      value = '${defaultSchemeForHost(value)}://$value';
     }
     while (value.endsWith('/')) {
       value = value.substring(0, value.length - 1);
     }
     return value;
+  }
+
+  /// Returns http for local/LAN/private hosts and bare IPv4 literals,
+  /// https for public hostnames. [hostWithOptionalPortAndPath] may include a
+  /// port and/or path suffix.
+  static String defaultSchemeForHost(String hostWithOptionalPortAndPath) {
+    var host = hostWithOptionalPortAndPath.trim();
+    final slash = host.indexOf('/');
+    if (slash >= 0) host = host.substring(0, slash);
+    final at = host.lastIndexOf('@');
+    if (at >= 0) host = host.substring(at + 1);
+    if (host.startsWith('[')) {
+      final end = host.indexOf(']');
+      host = end > 0 ? host.substring(1, end) : host.substring(1);
+    } else {
+      final colon = host.indexOf(':');
+      // Only strip the port for non-IPv6 hosts (a bare IPv6 has several colons).
+      if (colon >= 0 && host.indexOf(':', colon + 1) < 0) {
+        host = host.substring(0, colon);
+      }
+    }
+    host = host.toLowerCase();
+    if (host.endsWith('.')) host = host.substring(0, host.length - 1);
+
+    if (host == 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      return 'http';
+    }
+    if (host == '::1' || host == '0:0:0:0:0:0:0:1') return 'http';
+
+    // Every bare IPv4 literal (LAN, loopback, CGNAT/Tailscale, or public)
+    // defaults to plaintext http; users can still type https:// explicitly.
+    if (_parseIpv4(host) != null) return 'http';
+    return 'https';
+  }
+
+  static List<int>? _parseIpv4(String host) {
+    final parts = host.split('.');
+    if (parts.length != 4) return null;
+    final out = <int>[];
+    for (final part in parts) {
+      if (part.isEmpty || part.length > 3 || !RegExp(r'^\d+$').hasMatch(part)) return null;
+      final n = int.parse(part);
+      if (n > 255) return null;
+      out.add(n);
+    }
+    return out;
   }
 
   static String deriveDefaultOrigin(String serverUrl) {
@@ -97,6 +154,15 @@ class ServerProfile {
     if (value.isEmpty) return '';
     while (value.endsWith('/')) {
       value = value.substring(0, value.length - 1);
+    }
+    final lower = value.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      final scheme = lower.startsWith('https://') ? 'https' : 'http';
+      value = '$scheme://${value.substring(scheme.length + 3)}';
+    } else if (!value.contains('://')) {
+      // Bare host / LAN IP typed into the Origin field: apply the same
+      // smart scheme default as the server URL.
+      value = '${defaultSchemeForHost(value)}://$value';
     }
     final uri = Uri.tryParse(value);
     if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {

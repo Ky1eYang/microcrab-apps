@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import '../auth/cookie_extractor.dart';
 import '../auth/server_profile.dart';
 import 'models.dart';
 import 'session_reducer.dart';
@@ -11,7 +10,7 @@ import 'ws_transport.dart';
 class SessionWsClient {
   SessionWsClient({
     required this.profile,
-    required this.sessionCookie,
+    this.sessionCookie,
     required this.sessionId,
     required this.clientId,
     this.initialHistoryLineage,
@@ -27,7 +26,8 @@ class SessionWsClient {
         );
 
   final ServerProfile profile;
-  final String sessionCookie;
+  /// Session cookie token, or null/empty for no-auth servers (no Cookie header).
+  final String? sessionCookie;
   final String sessionId;
   final String clientId;
   final String? initialHistoryLineage;
@@ -57,10 +57,7 @@ class SessionWsClient {
         'history_lineage': _state.historyLineage!,
     };
     final uri = profile.webSocketUri('/api/v1/sessions/$sessionId/ws', query);
-    final headers = <String, String>{
-      'Origin': profile.normalizedOrigin,
-      'Cookie': '$kMicrocrabSessionCookieName=$sessionCookie',
-    };
+    final headers = buildUpgradeHeaders(profile, sessionCookie);
     _connection = await _connector.connect(uri, headers: headers);
     _subscription = _connection!.incoming.listen(
       _onRawFrame,

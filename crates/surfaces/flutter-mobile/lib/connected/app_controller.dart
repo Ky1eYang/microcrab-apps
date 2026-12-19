@@ -18,6 +18,19 @@ enum AppAuthStage {
   authenticated,
 }
 
+/// Outcome of probing a server with GET /api/v1/identity and no Cookie.
+enum NoAuthProbeResult {
+  /// Server answered 200 without credentials: entered the workspace directly.
+  connected,
+
+  /// Server answered 401: the user must sign in (open the WebView login).
+  loginRequired,
+
+  /// Origin rejected (403), network failure, or other error. A diagnostic
+  /// message is exposed via authErrorMessage; do not open the WebView.
+  failed,
+}
+
 /// Top-level application state & protocol coordinator for microcrab mobile.
 class AppController extends ChangeNotifier {
   AppController({
@@ -171,9 +184,10 @@ class AppController extends ChangeNotifier {
   }
 
   /// Verifies a cookie token against `GET /api/v1/identity` for [profile].
+  /// A null/empty [cookieToken] sends no Cookie header (no-auth probe).
   Future<IdentityInfo> verifyCookieForProfile(
     ServerProfile profile,
-    String cookieToken,
+    String? cookieToken,
   ) async {
     final client = MicrocrabApiClient(
       profile: profile,
@@ -202,9 +216,57 @@ class AppController extends ChangeNotifier {
     await _enterAuthenticatedWorkspace();
   }
 
+  /// Probes whether [profile] is a no-auth server by calling
+  /// GET /api/v1/identity without any Cookie (Origin is still sent).
+  ///
+  /// On 200 the workspace is entered directly with a null session cookie.
+  /// On 401 [NoAuthProbeResult.loginRequired] is returned so the caller can
+  /// fall back to the WebView login. Other failures set authErrorMessage.
+  Future<NoAuthProbeResult> tryDirectConnectWithoutCookie(ServerProfile profile) async {
+    final IdentityInfo identity;
+    try {
+      identity = await verifyCookieForProfile(profile, null);
+    } on ApiException catch (e) {
+      if (e.isUnauthenticated) {
+        return NoAuthProbeResult.loginRequired;
+      }
+      _activeProfile = profile;
+      _handleAuthException(e);
+      if (e.kind == AuthFailureKind.network) {
+        _authErrorMessage =
+            'Cannot reach ${profile.serverUrl}: ${e.message}. '
+            'Check the address, scheme (http:// vs https://) and that the server is running.';
+      } else if (!e.isOriginNotAllowed) {
+        _authErrorMessage =
+            'Server ${profile.serverUrl} returned HTTP ${e.statusCode} (${e.code}): ${e.message}';
+      }
+      notifyListeners();
+      return NoAuthProbeResult.failed;
+    }
+
+    _activeProfile = profile;
+    _sessionCookie = null;
+    _identity = identity;
+    _authErrorKind = null;
+    _authErrorMessage = null;
+    await credentialStore.saveActiveServerId(profile.id);
+    // Drop any stale cookie so later restarts use the no-auth probe again.
+    await credentialStore.deleteSessionCookie(profile.id);
+    await _enterAuthenticatedWorkspace();
+    return NoAuthProbeResult.connected;
+  }
+
   Future<void> _tryRestoreSession(ServerProfile profile) async {
     final savedCookie = await credentialStore.loadSessionCookie(profile.id);
     if (savedCookie == null || savedCookie.isEmpty) {
+      // No saved cookie: the server may be a no-auth LAN deployment. Probe once
+      // so restarting the app reconnects seamlessly.
+      final probe = await tryDirectConnectWithoutCookie(profile);
+      if (probe == NoAuthProbeResult.connected) return;
+      if (probe == NoAuthProbeResult.loginRequired) {
+        _authErrorKind = null;
+        _authErrorMessage = null;
+      }
       _authStage = AppAuthStage.signedOut;
       notifyListeners();
       return;
@@ -229,7 +291,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> _enterAuthenticatedWorkspace() async {
     final profile = _activeProfile!;
-    final cookie = _sessionCookie!;
+    // Null in no-auth mode: requests are then sent without a Cookie header.
+    final cookie = _sessionCookie;
 
     _apiClient?.close();
     _apiClient = MicrocrabApiClient(
@@ -270,8 +333,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> _connectGlobalWs() async {
     final profile = _activeProfile;
+    if (profile == null || _authStage != AppAuthStage.authenticated) return;
     final cookie = _sessionCookie;
-    if (profile == null || cookie == null) return;
 
     await _globalWs?.dispose();
     _globalWs = GlobalWsClient(
@@ -389,8 +452,8 @@ class AppController extends ChangeNotifier {
     if (_selectedSessionId != sessionId) return;
 
     final profile = _activeProfile;
+    if (profile == null || _authStage != AppAuthStage.authenticated) return;
     final cookie = _sessionCookie;
-    if (profile == null || cookie == null) return;
 
     final clientId = await credentialStore.getOrCreateDeviceToken(profile.id, 'client_id');
     final ws = SessionWsClient(
@@ -550,10 +613,13 @@ class AppController extends ChangeNotifier {
   /// WebView cookies and stored token, and returns to the login screen.
   Future<void> logout() async {
     final profile = _activeProfile;
-    try {
-      await _apiClient?.logout();
-    } catch (_) {
-      // Proceed to clear local credentials even if server is unreachable.
+    // In no-auth mode there is no server session to revoke; just disconnect.
+    if (_sessionCookie != null && _sessionCookie!.isNotEmpty) {
+      try {
+        await _apiClient?.logout();
+      } catch (_) {
+        // Proceed to clear local credentials even if server is unreachable.
+      }
     }
     await _disconnectSockets();
     if (profile != null) {

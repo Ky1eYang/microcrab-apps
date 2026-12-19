@@ -97,6 +97,16 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
       );
 
       if (!mounted) return;
+
+      // Probe for a no-auth server first (GET /api/v1/identity without Cookie).
+      final probe = await widget.controller.tryDirectConnectWithoutCookie(profile);
+      if (probe != NoAuthProbeResult.loginRequired) {
+        // connected: workspace entered directly.
+        // failed: diagnostic is shown via controller.authErrorMessage.
+        return;
+      }
+      if (!mounted) return;
+
       final VerifiedWebViewLogin? verified;
       if (widget.loginLauncher != null) {
         verified = await widget.loginLauncher!(context, profile);
@@ -232,7 +242,9 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
                             onChanged: _onServerUrlChanged,
                             decoration: const InputDecoration(
                               labelText: 'Server URL',
-                              hintText: 'https://crab.example.com',
+                              hintText: 'http://192.168.x.x:4096 or https://crab.example.com',
+                              helperText:
+                                  'LAN IPs / localhost without a scheme default to http://; public domains default to https://.',
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -267,7 +279,7 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
                                     child: CircularProgressIndicator(strokeWidth: 2),
                                   )
                                 : const Icon(Icons.login),
-                            label: Text(_signingIn ? 'Signing in...' : 'Sign in via WebView'),
+                            label: Text(_signingIn ? 'Connecting...' : 'Connect / Sign in'),
                           ),
                         ],
                       ),
@@ -296,8 +308,19 @@ class _AuthDiagnosticCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = EnterpriseTrustTheme.of(context);
     final isOrigin = kind == AuthFailureKind.originNotAllowed;
+    final isNetwork = kind == AuthFailureKind.network;
+    final isServer = kind == AuthFailureKind.serverError;
     final color = isOrigin ? tokens.danger : tokens.warning;
-    final title = isOrigin ? 'Origin Not Allowed (403)' : 'Session Expired (401)';
+    final String title;
+    if (isOrigin) {
+      title = 'Origin Not Allowed (403)';
+    } else if (isNetwork) {
+      title = 'Cannot Reach Server';
+    } else if (isServer) {
+      title = 'Server Error';
+    } else {
+      title = 'Session Expired (401)';
+    }
 
     return Card(
       key: ValueKey(isOrigin ? 'origin-error-banner' : 'auth-error-banner'),
@@ -313,7 +336,9 @@ class _AuthDiagnosticCard extends StatelessWidget {
             StatusBadge(
               label: title,
               color: color,
-              icon: isOrigin ? Icons.shield_outlined : Icons.lock_clock_outlined,
+              icon: isOrigin
+                  ? Icons.shield_outlined
+                  : (isNetwork ? Icons.wifi_off_outlined : Icons.lock_clock_outlined),
             ),
             const SizedBox(height: 8),
             Text(message, style: Theme.of(context).textTheme.bodySmall),

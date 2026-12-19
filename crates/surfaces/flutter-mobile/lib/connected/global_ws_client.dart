@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import '../auth/cookie_extractor.dart';
 import '../auth/server_profile.dart';
 import 'models.dart';
 import 'wire_fragment.dart';
@@ -13,14 +12,15 @@ import 'ws_transport.dart';
 class GlobalWsClient {
   GlobalWsClient({
     required this.profile,
-    required this.sessionCookie,
+    this.sessionCookie,
     WsConnector? connector,
     this.onSessionsChanged,
     this.onResyncRequired,
   }) : _connector = connector ?? DartIoWsConnector();
 
   final ServerProfile profile;
-  final String sessionCookie;
+  /// Session cookie token, or null/empty for no-auth servers (no Cookie header).
+  final String? sessionCookie;
   final WsConnector _connector;
   final void Function()? onSessionsChanged;
   final void Function()? onResyncRequired;
@@ -37,10 +37,7 @@ class GlobalWsClient {
   Future<void> connect() async {
     if (_connection != null) return;
     final uri = profile.webSocketUri('/api/v1/ws');
-    final headers = <String, String>{
-      'Origin': profile.normalizedOrigin,
-      'Cookie': '$kMicrocrabSessionCookieName=$sessionCookie',
-    };
+    final headers = buildUpgradeHeaders(profile, sessionCookie);
     _connection = await _connector.connect(uri, headers: headers);
     _subscription = _connection!.incoming.listen(
       _onRawFrame,
