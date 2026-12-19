@@ -47,10 +47,13 @@ export function stateReferenceProjection(
   } else if (kind === "framework" && key === "executions") {
     list(value).forEach((execution, index) => {
       const subject = own(record(execution), "subject");
-      if (own(record(subject), "kind") === "agent_init") {
+      const subjectKind = own(record(subject), "kind");
+      if (subjectKind === "agent_init" || subjectKind === "agent_lifecycle") {
         const key = String(index);
         add(subject, "component", [key, "subject"]);
-        add(execution, "call_id", [key], "init-call");
+        if (subjectKind === "agent_init") {
+          add(execution, "call_id", [key], "init-call");
+        }
       }
     });
   }

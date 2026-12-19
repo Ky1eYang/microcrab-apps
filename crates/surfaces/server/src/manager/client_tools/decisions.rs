@@ -112,6 +112,7 @@ impl DecisionStore {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub async fn record_async(&self, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
         let store = self.clone();
         let kind = kind.to_owned();

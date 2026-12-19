@@ -128,6 +128,12 @@ pub(crate) struct Create {
     pub(crate) title: Option<String>,
     #[serde(default)]
     pub(crate) model_selection: Option<ModelSelection>,
+    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    pub(crate) functional_generate: Option<Option<ModelSelection>>,
+    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    pub(crate) delegate_generate: Option<Option<ModelSelection>>,
+    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    pub(crate) functional_decision: Option<Option<ModelSelection>>,
     #[serde(default)]
     pub(crate) client_tools: Vec<super::super::client_tools::ClientToolDefinition>,
     #[serde(default)]
@@ -217,22 +223,33 @@ pub(crate) struct Mode {
     #[serde(default)]
     pub(crate) expected_revision: Option<u64>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Permission {
     pub(crate) expected_revision: u64,
     pub(crate) overrides: Vec<microcrab_permission::Permission>,
     pub(crate) review: bool,
-    #[serde(default, deserialize_with = "review_model_update")]
-    pub(crate) review_model: Option<Option<microcrab_permission::ReviewModelSelection>>,
 }
-fn review_model_update<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<microcrab_permission::ReviewModelSelection>>, D::Error> {
-    <Option<microcrab_permission::ReviewModelSelection> as serde::Deserialize>::deserialize(
-        deserializer,
-    )
-    .map(Some)
+impl<'de> Deserialize<'de> for Permission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawPermission {
+            expected_revision: u64,
+            overrides: Vec<microcrab_permission::Permission>,
+            review: bool,
+            #[serde(
+                default,
+                rename = "review_model",
+                deserialize_with = "microcrab_permission::reject_retired_review_model"
+            )]
+            _review_model: (),
+        }
+        let raw = RawPermission::deserialize(deserializer)?;
+        Ok(Self {
+            expected_revision: raw.expected_revision,
+            overrides: raw.overrides,
+            review: raw.review,
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

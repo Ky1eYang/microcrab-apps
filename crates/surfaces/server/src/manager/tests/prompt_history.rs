@@ -43,7 +43,6 @@ async fn frozen_prompt_for_missing_dormant_head_never_creates_history_or_migrate
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,

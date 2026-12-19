@@ -8,7 +8,8 @@ import {
 } from "./trajectoryTiming";
 import type { FeatureBlock } from "./shared";
 import {
-  isAncestryBudgetError,
+  decisionLabel,
+  auditRetryDelay,
   type AuditAttempt,
   type AuditResponse,
   type AuditTimeline,
@@ -83,10 +84,12 @@ export function useInternalAssistantAudit(
     let active = true;
     let running = false;
     let requested: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     setError("");
-    const read = async () => {
+    const read = async (retryIndex = 0) => {
       if (!active || running || requested === desired.current.refreshKey)
         return;
+      if (timer !== undefined) clearTimeout(timer);
       const target = desired.current;
       requested = target.refreshKey;
       if (!parentId || !target.epochs.length) return;
@@ -119,6 +122,7 @@ export function useInternalAssistantAudit(
             attempt.subagent,
             attempt.history_head,
             attempt.call_id ?? attempt.request_hash,
+            attempt.decision ? attempt.request_hash : null,
           ]);
           const group = groups.get(key);
           if (group) group.push(attempt);
@@ -150,7 +154,11 @@ export function useInternalAssistantAudit(
               text,
               auditIdentity: identity,
               auditResponseOmitted: attempt.response_omitted === true,
-              auditAssistant: attempt.subagent,
+              auditAssistant: attempt.decision
+                ? attempt.subagent && attempt.subagent !== "control_plane"
+                  ? `${decisionLabel(attempt.decision)} · ${attempt.subagent}`
+                  : decisionLabel(attempt.decision)
+                : attempt.subagent,
               auditScope: options.auditScope,
               auditEpoch: attempt.epoch,
               auditSequence: attempt.sequence,
@@ -160,6 +168,7 @@ export function useInternalAssistantAudit(
                 epoch: attempt.epoch,
                 subagent: attempt.subagent,
                 call_id: attempt.call_id,
+                ...(attempt.decision ? { request_hash: attempt.request_hash } : {}),
               },
             },
           } satisfies FeatureBlock;
@@ -236,12 +245,16 @@ export function useInternalAssistantAudit(
                   stages: [],
                 },
           );
-          if (isAncestryBudgetError(failure)) {
+          const delay = auditRetryDelay(failure, retryIndex);
+          if (delay !== undefined) {
             setError(t("requestAudit.verifyingCheckpoints"));
-            requested = null;
-            setTimeout(() => {
-              if (active && !running) void read();
-            }, 1500);
+            // Keep requested set until the timer fires. Clearing it here would
+            // make the coalescing finally block retry immediately in a loop.
+            timer = setTimeout(() => {
+              if (!active || requested !== target.refreshKey) return;
+              requested = null;
+              void read(retryIndex + 1);
+            }, delay);
           } else {
             setError(
               t("requestAudit.internal.readFailed", {
@@ -263,6 +276,7 @@ export function useInternalAssistantAudit(
     void read();
     return () => {
       active = false;
+      if (timer !== undefined) clearTimeout(timer);
       refresh.current = null;
     };
   }, [sessionKey]);

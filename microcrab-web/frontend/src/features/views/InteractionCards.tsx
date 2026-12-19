@@ -11,7 +11,7 @@ export function PermissionCard({
 }: {
   value: { requests: PermissionRequestView[] };
 }) {
-  return <PermissionReviewPanel requests={value.requests ?? []} proposals={[]} />;
+  return <PermissionReviewPanel requests={value.requests ?? []} />;
 }
 export function QuestionCard({ value }: { value: PendingQuestion }) {
   return value.secret ? (

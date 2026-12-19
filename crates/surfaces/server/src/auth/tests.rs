@@ -25,10 +25,14 @@ fn config() -> AuthConfig {
 async fn development_selection_is_rejected_and_auth_router_has_no_mock_endpoints() {
     let mut selected = config();
     selected.dev_oidc = true;
-    assert!(matches!(
-        Auth::for_listener(selected, Some("127.0.0.1:19090".parse().unwrap())).await,
-        Err(AuthError::Configuration)
-    ));
+    assert_eq!(
+        Auth::for_listener(selected, Some("127.0.0.1:19090".parse().unwrap()))
+            .await
+            .err(),
+        Some(AuthError::ConfigurationReason(
+            "dev_oidc_requires_dev_feature"
+        ))
+    );
     use tower::ServiceExt;
     let response = router(Auth::new(config()).unwrap())
         .oneshot(
@@ -218,7 +222,10 @@ fn exact_origin_and_unambiguous_cookie_are_required() {
 fn insecure_nonlocal_endpoints_and_redirects_fail_at_startup() {
     let mut invalid = config();
     invalid.issuer = "http://issuer.example".into();
-    assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason("endpoint_url_invalid"))
+    );
     for redirect in [
         "//evil.invalid",
         "https://evil.invalid",
@@ -227,19 +234,27 @@ fn insecure_nonlocal_endpoints_and_redirects_fail_at_startup() {
     ] {
         let mut invalid = config();
         invalid.post_login_redirect = redirect.into();
-        assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+        assert_eq!(
+            Auth::new(invalid).err(),
+            Some(AuthError::ConfigurationReason(
+                "post_login_redirect_invalid"
+            ))
+        );
     }
     let mut invalid = config();
     invalid.allowed_origins = vec!["http://127.0.0.1:19090/".into()];
-    assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason("allowed_origins_invalid"))
+    );
     let mut invalid = config();
     invalid.jwt_secret = "short".into();
-    assert!(matches!(
-        Auth::new(invalid),
-        Err(AuthError::ConfigurationReason(
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason(
             "authentication jwt_secret must contain at least 32 bytes"
         ))
-    ));
+    );
 }
 #[tokio::test]
 async fn login_issues_pkce_nonce_and_browser_binding_but_wrong_binding_never_exchanges() {

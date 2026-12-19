@@ -13,7 +13,7 @@ fn model() -> Arc<Model> {
 #[tokio::test]
 async fn defaults_precedence_reset_and_owner_isolation() {
     let (manager, _root) = manager(model(), "file").await;
-    let saved=super::super::settings::command(&manager,"owner",&command("settings.set",None,json!({"expected_revision":0,"overrides":{"limits":{"max_rounds":12},"review":false,"review_model":null}}))).await.unwrap();
+    let saved=super::super::settings::command(&manager,"owner",&command("settings.set",None,json!({"expected_revision":0,"overrides":{"limits":{"max_rounds":12},"review":false}}))).await.unwrap();
     assert_eq!(saved["effective"]["limits"]["max_rounds"], 12);
     let other = super::super::settings::command(
         &manager,
@@ -783,13 +783,18 @@ fn every_limit_is_bounded_and_inherited_review_reset_is_explicit() {
         patch.insert(key.clone(), value.as_u64().unwrap() + 1);
         assert!(limits(&patch, &ceilings).is_err(), "{key}");
     }
-    let inherited: SettingsOverrides =
-        serde_json::from_value(json!({"review_model":{"provider_id":"configured","model":"test"}}))
-            .unwrap();
-    let reset: SettingsOverrides = serde_json::from_value(json!({"review_model":null})).unwrap();
-    let mut merged = inherited;
-    merged.overlay(&reset);
-    assert_eq!(merged.review_model, Some(None));
+    let err = serde_json::from_value::<SettingsOverrides>(
+        json!({"review_model":{"provider_id":"configured","model":"test"}}),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("functional_decision"), "got: {err}");
+    let null_err = serde_json::from_value::<SettingsOverrides>(json!({"review_model":null}))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(null_err.contains("functional_decision"), "got: {null_err}");
     assert_eq!(
         serde_json::to_value(SettingsOverrides::default()).unwrap(),
         json!({"limits":{}})

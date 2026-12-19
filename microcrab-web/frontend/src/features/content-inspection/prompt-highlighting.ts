@@ -17,6 +17,7 @@ export const HELPER_BINDINGS: Record<
   action_review_template: [
     "tool",
     "tool_name",
+    "tool_description",
     "tool_args",
     "user_input",
     "operation_kind",

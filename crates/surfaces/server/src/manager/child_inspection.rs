@@ -456,6 +456,26 @@ fn child_usage(path: &Path) -> Result<Option<Value>, WireError> {
     Ok(Some(serde_json::to_value(total).map_err(|_| read_error())?))
 }
 
+fn communication_linked(
+    parent_id: &str,
+    parent_comm: Option<&microcrab_session::state::communication::CommunicationState>,
+    child_comm: Option<&microcrab_session::state::communication::CommunicationState>,
+) -> bool {
+    let (Some(parent_comm), Some(child_comm)) = (parent_comm, child_comm) else {
+        return false;
+    };
+    let child_id = &child_comm.identity;
+    child_id.depth == 1
+        && child_id.parent_session_id.as_deref() == Some(parent_id)
+        && child_id.parent_agent_id.as_ref() == Some(&parent_comm.identity.agent_id)
+        && parent_comm.correspondents.iter().any(|row| {
+            row.agent_id == child_id.agent_id
+                && row.relation
+                    == microcrab_session::state::communication::CorrespondentRelation::Child
+                && row.interaction == child_id.interaction
+        })
+}
+
 enum ChildScope {
     Directory,
     SelectedHistory,
@@ -492,6 +512,48 @@ impl Manager {
             }
         }
         child_executions(parent_id, recover, &recover.state.executions)
+    }
+    async fn child_communication_linked(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        parent_point: Option<&RestorePoint>,
+        child_point: Option<&RestorePoint>,
+    ) -> bool {
+        let child_comm =
+            child_point.and_then(|point| point.checkpoint.recover.state.communication.as_ref());
+        if communication_linked(
+            parent_id,
+            parent_point.and_then(|point| point.checkpoint.recover.state.communication.as_ref()),
+            child_comm,
+        ) {
+            return true;
+        }
+        let slot = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(parent_id)
+            .cloned();
+        if let Some(slot) = slot {
+            let active = slot.active.lock().await;
+            if let Some(managed) = active.as_ref()
+                && managed.journal.cursor().await.as_ref()
+                    == parent_point.map(|point| &point.cursor)
+            {
+                if managed.session.child_accepts_user_input(child_id).is_ok() {
+                    return true;
+                }
+                if communication_linked(
+                    parent_id,
+                    managed.session.state().communication.as_ref(),
+                    child_comm,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub(super) async fn child_parent(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
         if !crate::config::valid_id(id) {
@@ -714,18 +776,29 @@ impl Manager {
             .parent_child_executions(&record.id, parent_point.as_ref())
             .await
             .remove(&request.child_id);
-        if matches!(scope, ChildScope::SelectedHistory) && receipt.is_none() && binding.is_none() {
-            return Err(WireError::new(
-                "permission_denied",
-                "Child is not linked from the selected parent history",
-            ));
-        }
         let point = self.child_checkpoint(&child, &request.child_id).await;
         let (availability, selected) = match point {
             Ok(Some(point)) => ("persisted", Some(point)),
             Ok(None) => ("pending", None),
             Err(_) => ("unavailable", None),
         };
+        if matches!(scope, ChildScope::SelectedHistory)
+            && receipt.is_none()
+            && binding.is_none()
+            && !self
+                .child_communication_linked(
+                    &record.id,
+                    &request.child_id,
+                    parent_point.as_ref(),
+                    selected.as_ref(),
+                )
+                .await
+        {
+            return Err(WireError::new(
+                "permission_denied",
+                "Child is not linked from the selected parent history",
+            ));
+        }
         let name = selected
             .as_ref()
             .and_then(|point| point.checkpoint.recover.agent.as_ref())

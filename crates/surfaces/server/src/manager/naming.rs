@@ -562,11 +562,25 @@ pub(super) fn spawn_child_rename_watcher(
     configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
 ) {
     let mut turns = child.subscribe_turns();
+    let mut activity = child.subscribe_activity();
+    if activity.borrow().retired {
+        return;
+    }
     let child_id = child.process_control().session_id().to_owned();
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         loop {
-            match turns.recv().await {
+            let received = tokio::select! {
+                biased;
+                changed = activity.changed() => {
+                    if changed.is_err() || activity.borrow().retired {
+                        break;
+                    }
+                    continue;
+                }
+                msg = turns.recv() => msg,
+            };
+            match received {
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if !child.take_pending_rename() {
                         continue;

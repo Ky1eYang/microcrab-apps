@@ -319,6 +319,41 @@ async fn submit_scripted_turn(
     operation
 }
 
+async fn query_coding_goal(
+    manager: &Manager,
+    managed: &Managed,
+    owner: &Principal,
+    id: &str,
+) -> String {
+    let status_op = uuid::Uuid::new_v4().to_string();
+    let status_res = manager
+        .command(
+            owner,
+            &command(
+                "session.slash",
+                Some(id),
+                json!({
+                    "operation_id": status_op,
+                    "commands": [{"command": "goal", "raw_args": ""}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_res["status"], "accepted", "{status_res}");
+    settle_turn(manager, managed, &status_op).await;
+    let receipt = manager
+        .directory
+        .get_operation(OWNER, &status_op)
+        .await
+        .unwrap()
+        .unwrap();
+    receipt.result.unwrap()["slash"]["output"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 async fn settle_turn(manager: &Manager, managed: &Managed, operation: &str) {
     let worker = managed.worker.lock().await.take().expect("turn worker");
     tokio::time::timeout(DEADLINE, worker)
@@ -989,6 +1024,297 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
+async fn coding_goal_slash_flow() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join(FILE), ORIGINAL).unwrap();
+    fs::write(workspace.join("notes.md"), "# M5 Server acceptance\n").unwrap();
+
+    let txt_glob = json!({"root": ".", "pattern": "*.txt"});
+    let md_glob = json!({"root": ".", "pattern": "*.md"});
+    let main_provider = scripted_provider(
+        10,
+        vec![
+            tool_reply("goal-glob-txt", "glob", &txt_glob),
+            stop_reply(),
+            tool_reply("goal-glob-md", "glob", &md_glob),
+            stop_reply(),
+            stop_reply(),
+            stop_reply(),
+            stop_reply(),
+        ],
+    )
+    .await;
+    let decision_provider = scripted_provider(
+        10,
+        vec![
+            json!({
+                "choices": [{"message": {"role": "assistant", "content": json!({
+                    "answers": {"goal_eval": {"type": "choice", "selected": "incomplete"}}
+                }).to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+            json!({
+                "choices": [{"message": {"role": "assistant", "content": json!({
+                    "answers": {"goal_eval": {"type": "choice", "selected": "completed"}}
+                }).to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+            json!({
+                "choices": [{"message": {"role": "assistant", "content": json!({
+                    "answers": {"goal_eval": {"type": "refused", "reason": "synthetic judge failure"}}
+                }).to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+            json!({
+                "choices": [{"message": {"role": "assistant", "content": json!({
+                    "answers": {"goal_eval": {"type": "choice", "selected": "completed"}}
+                }).to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+        ],
+    )
+    .await;
+
+    let mut config = config(root.path(), &main_provider, &decision_provider);
+    crate::project::seed_test_projects(
+        &config.data_dir,
+        json!([{"id": "project", "name": "Project", "root": workspace, "owners": [OWNER]}]),
+    );
+    config.session_defaults.review = Some(false);
+    let (coding, coding_digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
+    let (universal, universal_digest) = component("MICROCRAB_TEST_UNIVERSAL_COMPONENT");
+    config.agent = Some(coding);
+    config.agents = vec![universal];
+
+    let host = Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
+    let owner = Principal::for_test(OWNER);
+    let manager = Manager::with_host(config.clone(), host.clone())
+        .await
+        .unwrap();
+
+    super::super::settings::command(
+        &manager,
+        OWNER,
+        &command(
+            "project.settings.set",
+            None,
+            json!({
+                "project_id": "project",
+                "expected_revision": 0,
+                "overrides": {
+                    "functional_decision": selection("b", "model-b", Some("low"))
+                }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let items = catalog(&manager, &owner).await;
+    let coding_entry = catalog_entry(&items, "coding", &coding_digest);
+    let universal_entry = catalog_entry(&items, "universal", &universal_digest);
+
+    // Universal must expose only Server /compact and must not expose /goal.
+    let (universal_id, _, _) = create_selected(&manager, &owner, universal_entry, "execute").await;
+    let opened_universal = manager
+        .command(
+            &owner,
+            &command("session.open", Some(&universal_id), json!({})),
+        )
+        .await
+        .unwrap();
+    let universal_catalog = opened_universal["slash_catalog"].as_array().unwrap();
+    assert_eq!(universal_catalog.len(), 1);
+    assert_eq!(universal_catalog[0]["name"], "compact");
+    assert_eq!(universal_catalog[0]["owner"], "server");
+
+    // Coding must expose both Server /compact and Coding /goal.
+    let (id, managed, _) = create_selected(&manager, &owner, coding_entry, "plan").await;
+    let opened_coding = manager
+        .command(&owner, &command("session.open", Some(&id), json!({})))
+        .await
+        .unwrap();
+    let coding_catalog = opened_coding["slash_catalog"].as_array().unwrap();
+    assert!(
+        coding_catalog
+            .iter()
+            .any(|item| item["name"] == "compact" && item["owner"] == "server"),
+        "expected server /compact in Coding catalog: {coding_catalog:?}"
+    );
+    assert!(
+        coding_catalog
+            .iter()
+            .any(|item| item["name"] == "goal" && item["owner"] == "agent"),
+        "expected agent /goal in Coding catalog: {coding_catalog:?}"
+    );
+
+    // Ephemeral bare `/goal` runs locally with 0 model/judge calls.
+    assert_eq!(
+        query_coding_goal(&manager, &managed, &owner, &id).await,
+        "No active Coding goal."
+    );
+    assert_eq!(main_provider.wire.requests.lock().unwrap().len(), 0);
+    assert_eq!(decision_provider.wire.requests.lock().unwrap().len(), 0);
+
+    // The last instruction in a batch starts directly and needs two evaluations.
+    let mut completed_turns = managed.session.subscribe_turns();
+    let run_op = uuid::Uuid::new_v4().to_string();
+    let accepted = manager
+        .command(
+            &owner,
+            &command(
+                "session.slash",
+                Some(&id),
+                json!({
+                    "operation_id": run_op,
+                    "commands": [
+                        {"command": "goal", "raw_args": "Superseded instruction"},
+                        {"command": "goal", "raw_args": "Inspect *.txt and *.md fixtures"}
+                    ]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    settle_turn(&manager, &managed, &run_op).await;
+    for _ in 0..2 {
+        tokio::time::timeout(DEADLINE, completed_turns.recv())
+            .await
+            .expect("expected Turn 1 and autonomous Wake Turn 2 to complete")
+            .expect("turn broadcast channel closed");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), completed_turns.recv())
+            .await
+            .is_err(),
+        "expected 0 third turn after completed goal"
+    );
+
+    {
+        let main_requests = main_provider.wire.requests.lock().unwrap();
+        assert_eq!(main_requests.len(), 4, "expected 2 turns x 2 rounds");
+        assert!(
+            main_requests[2].1["messages"]
+                .to_string()
+                .contains("Continue work on persistent Coding goal"),
+            "expected Coding wake prompt in Turn 2: {}",
+            main_requests[2].1
+        );
+    }
+
+    {
+        let decision_requests = decision_provider.wire.requests.lock().unwrap();
+        assert_eq!(
+            decision_requests.len(),
+            2,
+            "expected one goal_eval per turn"
+        );
+        for (_, body) in decision_requests.iter() {
+            assert!(body.get("tools").is_none());
+            assert_eq!(body["model"], "model-b");
+            assert_eq!(body["reasoning_effort"], "low");
+            let messages = body["messages"].as_array().unwrap();
+            assert!(
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("microcrab-decision-generated/v1")
+            );
+        }
+    }
+
+    assert_eq!(
+        query_coding_goal(&manager, &managed, &owner, &id).await,
+        "No active Coding goal."
+    );
+    // Pause on provider refusal, restore across restart, then replace the objective.
+    let persist_op = uuid::Uuid::new_v4().to_string();
+    let accepted_persist = manager
+        .command(
+            &owner,
+            &command(
+                "session.slash",
+                Some(&id),
+                json!({
+                    "operation_id": persist_op,
+                    "commands": [{"command": "goal", "raw_args": "Persistence check across restart"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted_persist["status"], "accepted", "{accepted_persist}");
+    settle_turn(&manager, &managed, &persist_op).await;
+    let paused = query_coding_goal(&manager, &managed, &owner, &id).await;
+    assert!(
+        paused.contains("(paused)") && paused.contains("Persistence check across restart"),
+        "{paused}"
+    );
+    drop(managed);
+    manager.close().await.unwrap();
+    drop(manager);
+
+    let reopened = Manager::with_host(config, host).await.unwrap();
+    bind_ask(&reopened, &owner, &id).await;
+    let opened_after_restart = reopened
+        .command(&owner, &command("session.open", Some(&id), json!({})))
+        .await
+        .unwrap();
+    assert!(
+        opened_after_restart["slash_catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "goal" && item["owner"] == "agent")
+    );
+
+    let restored = reopened
+        .active(reopened.record(OWNER, &id).await.unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        query_coding_goal(&reopened, &restored, &owner, &id).await,
+        paused
+    );
+    let unrelated_op =
+        submit_scripted_turn(&reopened, &owner, &id, "Just checking, what is 1+1?").await;
+    settle_turn(&reopened, &restored, &unrelated_op).await;
+    assert_eq!(
+        query_coding_goal(&reopened, &restored, &owner, &id).await,
+        paused
+    );
+
+    let replace_op = uuid::Uuid::new_v4().to_string();
+    let replaced = reopened
+        .command(
+            &owner,
+            &command(
+                "session.slash",
+                Some(&id),
+                json!({
+                    "operation_id": replace_op,
+                    "commands": [{"command": "goal", "raw_args": "Reply once"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced["status"], "accepted", "{replaced}");
+    settle_turn(&reopened, &restored, &replace_op).await;
+    assert_eq!(
+        query_coding_goal(&reopened, &restored, &owner, &id).await,
+        "No active Coding goal."
+    );
+    assert_eq!(decision_provider.wire.requests.lock().unwrap().len(), 4);
+    assert_eq!(main_provider.wire.requests.lock().unwrap().len(), 7);
+    reopened.close().await.unwrap();
+}
+
 fn patch_arguments(expected_hash: &str) -> Value {
     json!({
         "patch":format!("*** Begin Patch\n*** Add File: {PATCH_FILE}\n+{PATCH_ADDED}*** Update File: {FILE}\n@@\n-{UPDATED}+{PATCHED}*** End Patch\n"),
@@ -1003,6 +1329,129 @@ fn assert_shell(result: &Value, expected: &str) {
     assert_eq!(result["exit_code"], 0, "shell result: {result}");
     assert_eq!(result["stdout"].as_str().unwrap().trim(), expected);
     assert_eq!(result["stderr"], "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires MICROCRAB_TEST_ZIG_CODING_COMPONENT and MICROCRAB_TEST_UNIVERSAL_COMPONENT"]
+async fn coding_goal_judge_runs_through_native_systemone_decision() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join(FILE), ORIGINAL).unwrap();
+    fs::write(workspace.join("notes.md"), "# M8 Native Decision\n").unwrap();
+
+    let txt_glob = json!({"root": ".", "pattern": "*.txt"});
+    let main_provider = scripted_provider(
+        10,
+        vec![tool_reply("goal-glob-txt", "glob", &txt_glob), stop_reply()],
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jev_endpoint = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let jev_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let reqs_clone = jev_requests.clone();
+    let router = Router::new().route(
+        "/v1/systemone",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let reqs = reqs_clone.clone();
+            async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer test-jev")
+                );
+                reqs.lock().unwrap().push(body);
+                let results = json!({ "goal_eval": { "type": "choice", "selected": "completed" } });
+                Json(json!({ "model": "jev-1.14", "results": results }))
+            }
+        }),
+    );
+    let _jev_worker = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let mut cfg: Config = {
+        let path = root.path().join("server.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "data_dir": root.path().join(".data"),
+                "default_provider": "a",
+                "providers": {
+                    "a": { "protocol": "openai-compatible", "endpoint": main_provider.endpoint, "model": "model-a", "api_key": "test-a" },
+                    "jev": { "protocol": "systemone", "endpoint": jev_endpoint, "model": "jev-1.14", "api_key": "test-jev" }
+                },
+                "auto_rename": false,
+                "auth": {
+                    "issuer": "http://127.0.0.1:9900",
+                    "authorization_endpoint": "http://127.0.0.1:9900/authorize",
+                    "token_endpoint": "http://127.0.0.1:9900/token",
+                    "jwks_uri": "http://127.0.0.1:9900/jwks",
+                    "client_id": "test",
+                    "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
+                    "allowed_origins": ["http://127.0.0.1:4096"],
+                    "jwt_secret": "test-key-at-least-thirty-two-characters"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Config::read(path).unwrap()
+    };
+    crate::project::seed_test_projects(
+        &cfg.data_dir,
+        json!([{"id": "project", "name": "Project", "root": workspace, "owners": [OWNER]}]),
+    );
+    cfg.session_defaults.review = Some(false);
+    let (coding, coding_digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
+    cfg.agent = Some(coding);
+
+    let host = Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
+    let owner = Principal::for_test(OWNER);
+    let manager = Manager::with_host(cfg, host).await.unwrap();
+    super::super::settings::command(
+        &manager,
+        OWNER,
+        &command(
+            "project.settings.set",
+            None,
+            json!({
+                "project_id": "project",
+                "expected_revision": 0,
+                "overrides": { "functional_decision": selection("jev", "jev-1.14", None) }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let items = catalog(&manager, &owner).await;
+    let coding_entry = catalog_entry(&items, "coding", &coding_digest);
+    let (id, managed, _) = create_selected(&manager, &owner, coding_entry, "plan").await;
+    let op = uuid::Uuid::new_v4().to_string();
+    let res = manager
+        .command(
+            &owner,
+            &command(
+                "session.slash",
+                Some(&id),
+                json!({
+                    "operation_id": op,
+                    "commands": [{"command": "goal", "raw_args": "Inspect *.txt fixtures"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["status"], "accepted", "{res}");
+    settle_turn(&manager, &managed, &op).await;
+    assert_eq!(main_provider.wire.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        jev_requests.lock().unwrap().len(),
+        1,
+        "expected only goal_eval to route via native SystemOne"
+    );
+    manager.close().await.unwrap();
 }
 
 #[cfg(target_os = "linux")]

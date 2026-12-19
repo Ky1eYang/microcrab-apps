@@ -123,7 +123,7 @@ async fn exact_model_overrides_resolve_defaults_and_discovered_models_without_pr
         assert_eq!(
             selected
                 .provider
-                .client_transport_config()
+                .try_client_transport_config().unwrap()
                 .max_request_bytes,
             Some(1)
         );
@@ -469,7 +469,7 @@ async fn effective_model_routes_send_native_wire_requests_and_custom_headers_to_
     ] {
         let variant = (model == "chat-wire").then_some("high");
         let selection = config.resolve_selection("mixed", model, variant).unwrap();
-        let client = TransportClient::new(selection.provider.client_transport_config()).unwrap();
+        let client = TransportClient::new(selection.provider.try_client_transport_config().unwrap()).unwrap();
         let client = match client {
             TransportClient::OpenAiCompatible(chat) => TransportClient::OpenAiCompatible(
                 chat.with_request_options(selection.options).unwrap(),
@@ -890,7 +890,7 @@ fn native_protocol_models_remain_visible_selectable_and_use_native_adapters() {
                 .unwrap();
             assert!(selected.options.reasoning_effort.is_none());
             let TransportClient::Google(client) =
-                TransportClient::new(selected.provider.client_transport_config()).unwrap()
+                TransportClient::new(selected.provider.try_client_transport_config().unwrap()).unwrap()
             else {
                 panic!("Google catalog selection must construct the native Google client");
             };
@@ -962,7 +962,7 @@ fn direct_provider_defaults_to_chat_completions_and_accepts_explicit_native_prot
     .unwrap();
     assert_eq!(legacy.protocol, Protocol::OpenaiCompatible);
     assert!(matches!(
-        TransportClient::new(legacy.client_transport_config()).unwrap(),
+        TransportClient::new(legacy.try_client_transport_config().unwrap()).unwrap(),
         TransportClient::OpenAiCompatible(_)
     ));
     let google: Provider = serde_json::from_value(
@@ -970,7 +970,7 @@ fn direct_provider_defaults_to_chat_completions_and_accepts_explicit_native_prot
     )
     .unwrap();
     assert!(matches!(
-        TransportClient::new(google.client_transport_config()).unwrap(),
+        TransportClient::new(google.try_client_transport_config().unwrap()).unwrap(),
         TransportClient::Google(_)
     ));
 }
@@ -983,7 +983,7 @@ fn legacy_direct_choices_do_not_authorize_unresolved_display_models() {
         id: "invented".into(),
         name: "invented".into(),
         provider_id: "configured".into(),
-        protocol: Protocol::OpenaiCompatible,
+        protocol: Protocol::OpenaiCompatible.into(),
         variants: vec!["high".into()],
         context_window_tokens: None,
         max_output_tokens: None,
@@ -1529,4 +1529,267 @@ async fn all_empty_provider_catalog_starts_without_inventing_model_choices() {
             assert_eq!(error.code, "model_not_found");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m8_native_decision_protocols_discovery_fallback_and_capability_restrictions() {
+    let gateway = catalog_gateway(vec![
+        ("/systemone/v1/models", 404, r#"{"error":"not found"}"#.into()),
+        (
+            "/openai/v1/models",
+            200,
+            json!({"data": [{"id": "oai-dec"}]}).to_string(),
+        ),
+        (
+            "/google/v1beta/models",
+            200,
+            json!({
+                "models": [{
+                    "name": "models/g-dec",
+                    "displayName": "Google Decision Discovered",
+                    "supportedGenerationMethods": ["decide"]
+                }]
+            })
+            .to_string(),
+        ),
+    ])
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let config = read_multi_config(
+        root.path(),
+        "main",
+        json!({
+            "main": {
+                "protocol": "openai-compatible",
+                "base_url": format!("{}/main/v1", gateway.base),
+                "model": "gpt-main",
+                "timeout_ms": 2000
+            },
+            "jev": {
+                "protocol": "systemone",
+                "base_url": format!("{}/systemone/v1/systemone", gateway.base),
+                "api_key": "synthetic-jev-key",
+                "model": "jev-1.14",
+                "timeout_ms": 2000
+            },
+            "oai_dec": {
+                "protocol": "openai-decision",
+                "base_url": format!("{}/openai/v1", gateway.base),
+                "api_key": "synthetic-oai-key",
+                "timeout_ms": 2000
+            },
+            "g_dec": {
+                "protocol": "google-decision",
+                "base_url": format!("{}/google/v1beta/decisions", gateway.base),
+                "api_key": "synthetic-google-key",
+                "model": "g-dec",
+                "timeout_ms": 2000
+            }
+        }),
+    );
+
+    let catalog = config.provider_catalog.as_ref().unwrap();
+    assert_eq!(
+        catalog.routes[&("jev".into(), "jev-1.14".into())].endpoint,
+        format!("{}/systemone/v1/systemone", gateway.base)
+    );
+    assert_eq!(
+        catalog.routes[&("oai_dec".into(), "oai-dec".into())].endpoint,
+        format!("{}/openai/v1/decisions", gateway.base)
+    );
+    assert_eq!(
+        catalog.routes[&("g_dec".into(), "g-dec".into())].endpoint,
+        format!("{}/google/v1beta/decisions", gateway.base)
+    );
+    // SystemOne and Google Decision /models 404 degrade cleanly into warnings with configured model fallback.
+    assert!(
+        catalog
+            .warnings
+            .iter()
+            .any(|(id, err)| id == "jev" && err.code == "discovery_status"),
+        "expected jev discovery warning: {:?}",
+        catalog.warnings
+    );
+    assert!(
+        catalog.routes.contains_key(&("g_dec".into(), "g-dec".into())),
+        "expected Google Decision /models entry without generateContent filter"
+    );
+
+    // Main/model_selection resolution must reject native Decision models.
+    for (prov, model) in [("jev", "jev-1.14"), ("oai_dec", "oai-dec"), ("g_dec", "g-dec")] {
+        let err = config.resolve_selection(prov, model, None).err().unwrap();
+        assert_eq!(err.code, "unsupported_capability", "{err:?}");
+    }
+
+    // default_provider and single `provider` must reject native Decision protocols.
+    let mut bad_default = json!({
+        "default_provider": "jev",
+        "providers": {
+            "jev": {
+                "protocol": "systemone",
+                "base_url": format!("{}/systemone/v1/systemone", gateway.base),
+                "model": "jev-1.14"
+            }
+        }
+    });
+    assert_eq!(resolve(&mut bad_default).err().unwrap().code, "unsupported_capability");
+
+    let mut bad_single: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
+    bad_single["auth"]["jwt_secret"] = json!("synthetic-signing-key-with-at-least-thirty-two-bytes");
+    bad_single["provider"]["protocol"] = json!("openai-decision");
+    let single_path = root.path().join("single_decision.json");
+    std::fs::write(&single_path, serde_json::to_vec(&bad_single).unwrap()).unwrap();
+    let single_err = super::super::Config::read_at(&single_path, root.path())
+        .err()
+        .unwrap();
+    assert!(single_err.to_string().contains("unsupported_capability"), "{single_err}");
+
+    // Decision models must reject reasoning variants.
+    let mut bad_variant = json!({
+        "default_provider": "main",
+        "providers": {
+            "main": { "protocol": "openai-compatible", "endpoint": format!("{}/main/v1/chat/completions", gateway.base), "model": "gpt-main" },
+            "jev": {
+                "protocol": "systemone",
+                "base_url": format!("{}/systemone/v1/systemone", gateway.base),
+                "model": "jev-1.14",
+                "models": { "jev-1.14": { "variants": ["high"] } }
+            }
+        }
+    });
+    assert_eq!(resolve(&mut bad_variant).err().unwrap().code, "invalid_variants");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "authorized read-only live verification of commented jev SystemOne entry in root .microcrab/config.jsonc"]
+async fn m8_live_jev_systemone_discovery_and_decision() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cwd = std::env::current_dir().unwrap();
+    let cfg_path = std::iter::once(cwd.as_path())
+        .chain(cwd.ancestors())
+        .chain(manifest_dir.ancestors())
+        .map(|dir| dir.join(".microcrab/config.jsonc"))
+        .find(|candidate| candidate.is_file())
+        .expect("locate root .microcrab/config.jsonc");
+    let raw = std::fs::read_to_string(&cfg_path).expect("read root .microcrab/config.jsonc");
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.contains("\"jev\":") || line.contains("\"jev\" :"))
+        .expect("commented jev block present in .microcrab/config.jsonc");
+    let mut extracted = String::new();
+    let mut depth = 0i32;
+    let mut opened = false;
+    for line in &lines[start..] {
+        let trimmed = line.trim_start();
+        let uncommented = trimmed.strip_prefix("//").unwrap_or(trimmed);
+        let obj_part = if !opened {
+            let Some((_, rhs)) = uncommented.split_once(':') else {
+                continue;
+            };
+            rhs
+        } else {
+            uncommented
+        };
+        for ch in obj_part.chars() {
+            if ch == '{' {
+                depth += 1;
+                opened = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        extracted.push_str(obj_part);
+        extracted.push('\n');
+        if opened && depth == 0 {
+            break;
+        }
+    }
+    let clean = extracted.trim().trim_end_matches(',').to_owned();
+    let jev_entry = super::super::jsonc::parse(&clean).expect("parse extracted jev JSONC block");
+    assert_eq!(jev_entry["protocol"], "systemone");
+
+    let mut config_value = json!({
+        "default_provider": "dummy_main",
+        "providers": {
+            "dummy_main": {
+                "protocol": "openai-compatible",
+                "endpoint": "http://127.0.0.1:9/v1/chat/completions",
+                "model": "dummy-main",
+                "timeout_ms": 100
+            },
+            "jev": jev_entry
+        }
+    });
+    let catalog = resolve(&mut config_value)
+        .expect("resolve catalog with live jev")
+        .expect("catalog built");
+    let jev_warning = catalog
+        .warnings
+        .iter()
+        .find(|(id, _)| id == "jev")
+        .map(|(_, err)| format!("{}: {}", err.code, err.cause));
+    let route = catalog
+        .routes
+        .get(&("jev".into(), "jev-1.14".into()))
+        .expect("configured jev-1.14 route registered even if /models unsupported")
+        .clone();
+    assert_eq!(route.protocol, ProviderProtocol::Decision(DecisionProtocol::SystemOne));
+
+    let client = microcrab_session::create_decision_client(
+        route.decision_transport_config(DecisionProtocol::SystemOne),
+    )
+    .expect("create SystemOne DecisionClient");
+    let req = microcrab_session::DecisionRequest {
+        input: microcrab_session::DecisionInput::Text(
+            "Verification status: unit_tests=passed; files_changed=1.".into(),
+        ),
+        questions: std::collections::BTreeMap::from([
+            (
+                "ready".into(),
+                microcrab_session::DecisionQuestion::Predicate {
+                    prompt: "Did unit_tests pass?".into(),
+                    criteria: Some(vec!["True only if unit_tests=passed.".into()]),
+                },
+            ),
+            (
+                "next".into(),
+                microcrab_session::DecisionQuestion::Choice {
+                    prompt: "Choose status".into(),
+                    options: vec![
+                        microcrab_session::ChoiceOption {
+                            label: "completed".into(),
+                            description: Some("All checks passed".into()),
+                        },
+                        microcrab_session::ChoiceOption {
+                            label: "incomplete".into(),
+                            description: Some("More work needed".into()),
+                        },
+                    ],
+                    criteria: None,
+                },
+            ),
+        ]),
+        safety_identifier: None,
+        metadata: None,
+    };
+    let started = std::time::Instant::now();
+    let res = client
+        .evaluate(&req, tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("live SystemOne evaluation succeeds");
+    let elapsed_ms = started.elapsed().as_millis();
+    assert_eq!(res.backend, Some(microcrab_session::DecisionBackendKind::Native));
+    assert!(res.answers.contains_key("ready"));
+    assert!(res.answers.contains_key("next"));
+    eprintln!(
+        "LIVE_JEV_CHECK: discovery_warning={:?} model={:?} backend={:?} answers={:?} usage={:?} latency_ms={}",
+        jev_warning,
+        res.model,
+        res.backend,
+        res.answers,
+        res.usage,
+        elapsed_ms
+    );
 }

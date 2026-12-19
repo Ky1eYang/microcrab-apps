@@ -94,9 +94,17 @@ impl Manager {
                     .get(&record.id)
                     .cloned();
                 if current.is_none_or(|current| !Arc::ptr_eq(&slot, &current))
-                    || slot.active.lock().await.as_ref().is_none_or(|current| !Arc::ptr_eq(&managed, current))
+                    || slot
+                        .active
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_none_or(|current| !Arc::ptr_eq(&managed, current))
                 {
-                    return Err(WireError::new("stale_history", "The Session runtime changed while reading history"));
+                    return Err(WireError::new(
+                        "stale_history",
+                        "The Session runtime changed while reading history",
+                    ));
                 }
                 return Ok(page);
             }
@@ -134,23 +142,40 @@ impl Manager {
                 &mut page["history_view"],
             )
             .await;
-        let active = self.registry.lock().unwrap_or_else(|error| error.into_inner()).get(&record.id).cloned();
+        let active = self
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&record.id)
+            .cloned();
         if let Some(slot) = active
             && slot.active.lock().await.is_some()
         {
-            return Err(WireError::new("stale_history", "The Session activated while reading history"));
+            return Err(WireError::new(
+                "stale_history",
+                "The Session activated while reading history",
+            ));
         }
         if record.pending_resolution.is_some() {
             let current = self.record(&record.owner, &record.id).await?;
             if current.pending_resolution != record.pending_resolution {
-                return Err(WireError::new("stale_history", "Session opened while reading history"));
+                return Err(WireError::new(
+                    "stale_history",
+                    "Session opened while reading history",
+                ));
             }
         }
-        let cursor = self.inspect_detached_cursor(&record.id).await.map_err(safe)?;
+        let cursor = self
+            .inspect_detached_cursor(&record.id)
+            .await
+            .map_err(safe)?;
         if lineage != detached_lineage(&self.instance, cursor.as_ref())
             || !self.project_visible(record).await
         {
-            return Err(WireError::new("stale_history", "The selected Session history changed while reading the page"));
+            return Err(WireError::new(
+                "stale_history",
+                "The selected Session history changed while reading the page",
+            ));
         }
         Ok(page)
     }
@@ -172,7 +197,12 @@ impl Manager {
             let capture = view::coherent_messages(managed, &record.id)
                 .await
                 .map_err(safe)?;
-            return Ok((capture.display, capture.journal.lineage, capture.epoch, capture.request_head));
+            return Ok((
+                capture.display,
+                capture.journal.lineage,
+                capture.epoch,
+                capture.request_head,
+            ));
         }
         self.dormant_message_source(record, true).await
     }
@@ -190,7 +220,9 @@ impl Manager {
             .map_or(0, |recover| recover.state.epoch_id);
         let mut display = dormant.display();
         if annotate {
-            display.legacy_completions = self.annotate_detached_display(record, &mut display.messages).await;
+            display.legacy_completions = self
+                .annotate_detached_display(record, &mut display.messages)
+                .await;
         }
         let request_head = dormant.request_head.clone();
         let bridge = self.client_tools(&record.id).await.map_err(safe)?;
@@ -266,7 +298,11 @@ impl Manager {
                         witness.extend_from_slice(&tokio::fs::read(&file_path).await.ok()?);
                     } else if let Ok(mut file) = tokio::fs::File::open(&file_path).await {
                         let tail_start = meta.len().saturating_sub(64);
-                        if file.seek(std::io::SeekFrom::Start(tail_start)).await.is_ok() {
+                        if file
+                            .seek(std::io::SeekFrom::Start(tail_start))
+                            .await
+                            .is_ok()
+                        {
                             let mut tail = Vec::new();
                             let _ = file.read_to_end(&mut tail).await;
                             witness.extend_from_slice(&tail);
@@ -300,7 +336,9 @@ impl Manager {
     ) -> Result<Arc<Dormant>, Error> {
         // A crash between the first Journal commit and directory publication
         // leaves a real head. Only synthesize an empty view when it is absent.
-        if record.pending_resolution.is_some() && self.inspect_detached_cursor(&record.id).await?.is_none() {
+        if record.pending_resolution.is_some()
+            && self.inspect_detached_cursor(&record.id).await?.is_none()
+        {
             return Ok(Arc::new(Dormant {
                 session_id: record.id.clone(),
                 model_selection: record.model_selection.clone(),
@@ -457,12 +495,22 @@ impl Manager {
     /// revision without publishing a runtime to refresh existing subscribers.
     pub(super) async fn publish_pending_failure(&self, record: &SessionRecord) {
         let _gate = self.journal_open_gate(&record.id).lock_owned().await;
-        let hub = self.read_hubs.lock().unwrap_or_else(|error| error.into_inner())
-            .get(&record.id).and_then(std::sync::Weak::upgrade);
-        let Some(hub) = hub else { return; };
+        let hub = self
+            .read_hubs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&record.id)
+            .and_then(std::sync::Weak::upgrade);
+        let Some(hub) = hub else {
+            return;
+        };
         match self.inspect_view(record, true).await {
-            Ok(snapshot) => { hub.replace(snapshot); }
-            Err(error) => tracing::warn!(code = %error.code, "Unable to publish pending Agent failure"),
+            Ok(snapshot) => {
+                hub.replace(snapshot);
+            }
+            Err(error) => {
+                tracing::warn!(code = %error.code, "Unable to publish pending Agent failure")
+            }
         }
     }
     /// Caller owns journal-open admission through inspection and any read-Hub
@@ -606,10 +654,18 @@ impl Manager {
             session["kind"] = json!(kind);
         }
         session["component"] = if self.embedded && record.pending_resolution.is_some() {
-            json!(self.pins.component(&record.id).await.map_err(safe)?.and_then(|pin| pin.component_digest))
+            json!(
+                self.pins
+                    .component(&record.id)
+                    .await
+                    .map_err(safe)?
+                    .and_then(|pin| pin.component_digest)
+            )
         } else {
-            json!(pin.and_then(|pin| pin.component_digest)
-                .or_else(|| conversation_pin.and_then(|pin| pin.component_digest)))
+            json!(
+                pin.and_then(|pin| pin.component_digest)
+                    .or_else(|| conversation_pin.and_then(|pin| pin.component_digest))
+            )
         };
         let executions: Vec<_> = recover
             .as_ref()
@@ -692,13 +748,21 @@ impl Manager {
             .as_ref()
             .is_some_and(|recover| recover.state.agent_initialization_pending);
         let rebuild = super::assembly::resolution::interrupted(self, record).await?;
-        let first_start = !rebuild && (record.pending_resolution.is_some()
-            || recover.as_ref().is_some_and(|point| point.state.unstarted_agent_fork()));
+        let first_start = !rebuild
+            && (record.pending_resolution.is_some()
+                || recover
+                    .as_ref()
+                    .is_some_and(|point| point.state.unstarted_agent_fork()));
         session["agent_initialization_deferred"] = json!(first_start);
         session["agent_init_pending"] = json!(first_start);
-        session["agent_init_retry_required"] = json!(rebuild || (!first_start && recover.as_ref().is_some_and(|point| {
-            point.state.agent_startup() != microcrab_session::state::AgentStartup::Published
-        })));
+        session["agent_init_retry_required"] = json!(
+            rebuild
+                || (!first_start
+                    && recover.as_ref().is_some_and(|point| {
+                        point.state.agent_startup()
+                            != microcrab_session::state::AgentStartup::Published
+                    }))
+        );
         if rebuild {
             session["accepts_user_input"] = json!(false);
         }
@@ -740,16 +804,21 @@ impl Manager {
         state["agent_init"] = json!(agent_init);
         state["agent_initialization_pending"] = json!(agent_initialization_pending);
         Ok(view::complete_snapshot(
-            json!({"history_page_error":dormant.page_error,"display":display,"inbox":{"items":[],"active":false,"paused":false},"statistics":statistics,"compactions":compactions,"history_available":history_available,"travel_failure":dormant.travel_failure,"client_tools":client_tools,"session":session,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"history_view":history_view,"history":history,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":truncated,"state":state,"executions":executions,"host_connected":false}),
+            json!({"history_page_error":dormant.page_error,"display":display,"inbox":{"items":[],"active":false,"paused":false},"statistics":statistics,"compactions":compactions,"history_available":history_available,"travel_failure":dormant.travel_failure,"client_tools":client_tools,"slash_catalog":[],"session":session,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"history_view":history_view,"history":history,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":truncated,"state":state,"executions":executions,"host_connected":false}),
         ))
     }
-    pub(super) async fn inspect_detached_cursor(&self, id: &str) -> Result<Option<microcrab_storage::JournalCursor>, Error> {
+    pub(super) async fn inspect_detached_cursor(
+        &self,
+        id: &str,
+    ) -> Result<Option<microcrab_storage::JournalCursor>, Error> {
         let cursor = match self.config.storage {
             Storage::File => {
                 #[cfg(feature = "storage-file")]
                 {
                     let directory = self.config.data_dir.join("sessions").join(id);
-                    if !tokio::fs::try_exists(&directory).await? { return Ok(None); }
+                    if !tokio::fs::try_exists(&directory).await? {
+                        return Ok(None);
+                    }
                     microcrab_storage::history::FileJournal::inspect_cursor(directory).await?
                 }
                 #[cfg(not(feature = "storage-file"))]
@@ -758,28 +827,49 @@ impl Manager {
             Storage::Sqlite => {
                 #[cfg(feature = "storage-sqlite")]
                 {
-                    microcrab_storage::history::SqliteJournal::inspect_cursor(self.config.data_dir.join("storage.sqlite"), id.to_owned()).await?
+                    microcrab_storage::history::SqliteJournal::inspect_cursor(
+                        self.config.data_dir.join("storage.sqlite"),
+                        id.to_owned(),
+                    )
+                    .await?
                 }
                 #[cfg(not(feature = "storage-sqlite"))]
                 return Err(Error::config("SQLite storage is not compiled"));
             }
         };
-        if cursor.as_ref().is_some_and(|cursor| cursor.session_id != id) {
+        if cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.session_id != id)
+        {
             return Err(Error::protocol("Journal cursor belongs to another Session"));
         }
         Ok(cursor)
     }
 
     /// Owner inspection never admits a Guest or manufactures a live edit witness.
-    pub(super) async fn inspect_state(&self, owner: &str, id: &str, method: &str) -> Result<Value, WireError> {
+    pub(super) async fn inspect_state(
+        &self,
+        owner: &str,
+        id: &str,
+        method: &str,
+    ) -> Result<Value, WireError> {
         use super::commands::{STATE_GET, STATE_METADATA};
         let _gate = self.journal_open_gate(id).lock_owned().await;
         let record = self.visible_record(owner, id).await?;
         if let Some(managed) = super::settings::active(self, &record.id).await
             && managed.session.agent_initialization_complete()
-            && !managed.flags.suspended.load(std::sync::atomic::Ordering::Acquire)
-            && !managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
-            && !managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
+            && !managed
+                .flags
+                .suspended
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !managed
+                .flags
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !managed
+                .flags
+                .faulted
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             let state = managed.session.state_handle();
             return match method {
@@ -788,29 +878,51 @@ impl Manager {
                 _ => Ok(json!(state.inspection().map_err(safe)?)),
             };
         }
-        let point = self.inspect_detached_head(&record.id).await.map_err(safe)?
-            .ok_or_else(|| WireError::new("history_unavailable", "No saved Session State is available"))?;
+        let point = self
+            .inspect_detached_head(&record.id)
+            .await
+            .map_err(safe)?
+            .ok_or_else(|| {
+                WireError::new("history_unavailable", "No saved Session State is available")
+            })?;
         if point.cursor.session_id != record.id || point.checkpoint.session_id != record.id {
-            return Err(WireError::new("storage_unavailable", "Saved State belongs to another Session"));
+            return Err(WireError::new(
+                "storage_unavailable",
+                "Saved State belongs to another Session",
+            ));
         }
         let recover = &point.checkpoint.recover;
         let metadata = recover.state.inspection_metadata().map_err(safe)?;
-        if method == STATE_METADATA { return Ok(metadata); }
+        if method == STATE_METADATA {
+            return Ok(metadata);
+        }
         let mut values = dormant_current_state(Some(recover), true).map_err(safe)?;
         values["agent_init"] = json!(recover.state.agent_init);
         values["agent_initialization_pending"] = json!(recover.state.agent_initialization_pending);
-        if method == STATE_GET { return Ok(values); }
-        let mut descriptors = serde_json::Map::new();
-        for name in values.as_object().expect("State projection is an object").keys() {
-            let custom = metadata.get(name).is_some() && !matches!(name.as_str(), "agent_init" | "agent_initialization_pending");
-            descriptors.insert(name.clone(), json!({
-                "kind": if custom { "custom" } else { "framework" },
-                "editable": false, "owner_editable": false, "deletable": false,
-                "reason": "Saved Session State is read-only",
-            }));
+        if method == STATE_GET {
+            return Ok(values);
         }
-        Ok(json!({"values":values, "metadata":metadata, "descriptors":descriptors,
-            "witness":{"checkpoint_id":point.cursor.checkpoint_id}}))
+        let mut descriptors = serde_json::Map::new();
+        for name in values
+            .as_object()
+            .expect("State projection is an object")
+            .keys()
+        {
+            let custom = metadata.get(name).is_some()
+                && !matches!(name.as_str(), "agent_init" | "agent_initialization_pending");
+            descriptors.insert(
+                name.clone(),
+                json!({
+                    "kind": if custom { "custom" } else { "framework" },
+                    "editable": false, "owner_editable": false, "deletable": false,
+                    "reason": "Saved Session State is read-only",
+                }),
+            );
+        }
+        Ok(
+            json!({"values":values, "metadata":metadata, "descriptors":descriptors,
+            "witness":{"checkpoint_id":point.cursor.checkpoint_id}}),
+        )
     }
 
     /// Inspect a selected head without opening or creating a journal. Callers
@@ -900,7 +1012,9 @@ impl Manager {
                         record.id.clone(),
                         true,
                         true,
-                        microcrab_storage::history::JournalOptions { max_frame_bytes: self.config.max_frame_bytes },
+                        microcrab_storage::history::JournalOptions {
+                            max_frame_bytes: self.config.max_frame_bytes,
+                        },
                     )
                     .await
                 }
@@ -916,7 +1030,9 @@ impl Manager {
                         self.config.data_dir.join("storage.sqlite"),
                         record.id.clone(),
                         true,
-                        microcrab_storage::history::JournalOptions { max_frame_bytes: self.config.max_frame_bytes },
+                        microcrab_storage::history::JournalOptions {
+                            max_frame_bytes: self.config.max_frame_bytes,
+                        },
                     )
                     .await
                 }
@@ -944,7 +1060,11 @@ impl Manager {
         let _journal_open = self.journal_open_gate(&record.id).lock_owned().await;
         let gate_wait_ms = started.elapsed().as_millis() as u64;
         // Authorization and record availability can change while waiting for the gate.
-        let current = self.directory.get(&record.owner, &record.id).await.map_err(safe)?
+        let current = self
+            .directory
+            .get(&record.owner, &record.id)
+            .await
+            .map_err(safe)?
             .ok_or_else(super::unavailable)?;
         if !self.project_visible(&current).await {
             return Err(super::unavailable());
@@ -965,11 +1085,17 @@ impl Manager {
                 let before = managed.journal.display_witness().await;
                 let subscription = managed.hub.subscribe();
                 let committed = managed.journal.display_witness().await;
-                if before.lineage == committed.lineage && lineage == committed.lineage &&
-                    subscription.snapshot["history_view"]["lineage"].as_str() == Some(lineage)
+                if before.lineage == committed.lineage
+                    && lineage == committed.lineage
+                    && subscription.snapshot["history_view"]["lineage"].as_str() == Some(lineage)
                 {
-                    tracing::info!(event = "ws.attach.phase", path = "published_resume", gate_wait_ms,
-                        elapsed_ms = started.elapsed().as_millis() as u64, "Prepared Session subscription");
+                    tracing::info!(
+                        event = "ws.attach.phase",
+                        path = "published_resume",
+                        gate_wait_ms,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Prepared Session subscription"
+                    );
                     return Ok(subscription);
                 }
             }
@@ -1151,14 +1277,24 @@ fn view_lineage(snapshot: &Value) -> Option<String> {
 /// A dormant Session has no live resource producer. Reuse execution recovery's
 /// delivery semantics to distinguish retained buffered output from Final history;
 /// this creates no Session, starts no effects and never calls reference/Host code.
-fn dormant_current_state(recover: Option<&microcrab_session::Recover>, owner_inspection: bool) -> Result<Value, Error> {
+fn dormant_current_state(
+    recover: Option<&microcrab_session::Recover>,
+    owner_inspection: bool,
+) -> Result<Value, Error> {
     let Some(recover) = recover else {
         return Ok(json!({}));
     };
-    let mut values = if owner_inspection { recover.state.variables.all_values() } else { recover.state.variables.as_value() };
-    values.as_object_mut().expect("Variables is an object").retain(|key, _| {
-        key != "references" && !microcrab_protocol::is_system_reserved_state_key(key)
-    });
+    let mut values = if owner_inspection {
+        recover.state.variables.all_values()
+    } else {
+        recover.state.variables.as_value()
+    };
+    values
+        .as_object_mut()
+        .expect("Variables is an object")
+        .retain(|key, _| {
+            key != "references" && !microcrab_protocol::is_system_reserved_state_key(key)
+        });
     let registry =
         microcrab_session::runtime::execution::ExecutionRegistry::new(recover.state.limits.clone());
     registry.restore(&recover.state.executions)?;

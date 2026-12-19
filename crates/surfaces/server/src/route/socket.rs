@@ -80,8 +80,6 @@ pub(crate) enum SessionMethod {
     InboxResume,
     #[serde(rename = "permission.reply")]
     PermissionReply,
-    #[serde(rename = "permission.proposal.reply")]
-    PermissionProposalReply,
     #[serde(rename = "round_limit.reply")]
     RoundLimitReply,
     #[serde(rename = "client_tools.bind")]
@@ -106,6 +104,8 @@ pub(crate) enum SessionMethod {
     ExecutionsRead,
     #[serde(rename = "executions.cancel")]
     ExecutionsCancel,
+    #[serde(rename = "session.slash")]
+    SessionSlash,
 }
 
 /// Resume metadata is an object on the wire, matching the browser's strict
@@ -288,10 +288,14 @@ impl DeliveryEvidence {
         let _ = self.0.first.set(reason);
     }
     fn enqueued(&self, sequence: u64) {
-        self.0.enqueued.store(sequence, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .enqueued
+            .store(sequence, std::sync::atomic::Ordering::Relaxed);
     }
     fn written(&self, sequence: u64) {
-        self.0.written.store(sequence, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .written
+            .store(sequence, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -320,8 +324,16 @@ impl Drop for ConnectionLog {
             reason = self.evidence.0.first.get().copied().unwrap_or(self.reason),
             teardown = self.reason,
             peer_close_code = self.peer_close_code,
-            last_enqueued_seq = self.evidence.0.enqueued.load(std::sync::atomic::Ordering::Relaxed),
-            last_written_seq = self.evidence.0.written.load(std::sync::atomic::Ordering::Relaxed),
+            last_enqueued_seq = self
+                .evidence
+                .0
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            last_written_seq = self
+                .evidence
+                .0
+                .written
+                .load(std::sync::atomic::Ordering::Relaxed),
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             "WS connection closed"
         );
@@ -356,7 +368,11 @@ pub(crate) async fn global(
     )?;
     let socket_id = uuid::Uuid::new_v4().to_string();
     let span = connection_span(&principal, "", &headers, &socket_id);
-    let physical_cap = state.manager.config.max_frame_bytes.max(HOST_TEXT_FRAME_BYTES);
+    let physical_cap = state
+        .manager
+        .config
+        .max_frame_bytes
+        .max(HOST_TEXT_FRAME_BYTES);
     Ok(ws
         .max_message_size(physical_cap)
         .max_frame_size(physical_cap)
@@ -393,7 +409,11 @@ pub(crate) async fn session(
         Err(error) => return super::error::Error::query(error).into_response(),
     };
     if query.protocol != 2 {
-        return (axum::http::StatusCode::BAD_REQUEST, "Expected Session socket protocol 2").into_response();
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "Expected Session socket protocol 2",
+        )
+            .into_response();
     }
     let socket_id = uuid::Uuid::new_v4().to_string();
     let span = connection_span(&principal, &session_id, &headers, &socket_id);

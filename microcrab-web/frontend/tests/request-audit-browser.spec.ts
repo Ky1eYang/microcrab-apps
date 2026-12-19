@@ -1,6 +1,85 @@
 import { test, expect } from "@playwright/test";
 import { nativeBackend } from "./native-fixture";
 
+test("Decision list and exact detail recover after a busy Journal read", async ({ page }) => {
+  const backend = await nativeBackend(page);
+  backend.snapshot().messages = [{
+    id: "input", role: "user", text: "inspect", parts: [], tool_calls: [],
+    position: { epoch: 7, turn: 1, round: 0 },
+  }];
+  const row = {
+    request_hash: "a".repeat(64), call_id: "attempt", epoch: 7, sequence: 1,
+    subagent: "control_plane", status: "available", completion: "succeeded",
+    decision: { backend: "native", model: "busy-judge", question_ids: ["grade"] },
+  };
+  let listReads = 0;
+  let detailReads = 0;
+  await page.route("**/api/v1/sessions/s1/audit/requests", (route) => {
+    const query = route.request().postDataJSON();
+    const count = query.internal_assistants ? ++listReads : ++detailReads;
+    if (count === 1) return route.fulfill({
+      status: 400, json: { error: {
+        code: "audit_unavailable", message: "Selected Journal ancestry verification is busy",
+        details: { category: "busy" },
+      } },
+    });
+    if (!query.internal_assistants) {
+      expect(query.request_hash).toBe(row.request_hash);
+      expect(query.call_id).toBe(row.call_id);
+    }
+    return route.fulfill({ json: { status: "available", attempts: [row] } });
+  });
+  await page.goto("/#session/s1");
+  await page.getByRole("tab", { name: "轨迹", exact: true }).click();
+  const entry = page.getByTestId("trajectory-entry").filter({ hasText: "Native Decision" });
+  await expect(entry).toHaveCount(1, { timeout: 5000 });
+  await entry.click();
+  await page.getByRole("tab", { name: "请求信息", exact: true }).click();
+  await expect(page.getByTestId("request-audit-metadata")).toContainText("busy-judge");
+  expect(detailReads).toBe(2);
+});
+
+test("Decision attempts stay distinct from ordinary control calls sharing the same model", async ({ page }) => {
+  const backend = await nativeBackend(page);
+  backend.snapshot().messages = [{
+    id: "input", role: "user", text: "inspect", parts: [], tool_calls: [],
+    position: { epoch: 7, turn: 1, round: 0 },
+  }];
+  const rows = ["native", "generated", "generated", null].map((route, i) => ({
+    request_hash: String(i + 1).repeat(64), call_id: `provider-${i}`, epoch: 7,
+    sequence: i + 1, subagent: "control_plane", status: "available", completion: "succeeded",
+    decision: route && { backend: route, model: "shared-model", question_ids: ["palette"] },
+  }));
+  await page.route("**/api/v1/sessions/s1/audit/requests", (route) => {
+    const query = route.request().postDataJSON();
+    const attempts = query.internal_assistants ? rows : rows
+      .filter((row) => row.request_hash === query.request_hash && row.call_id === query.call_id)
+      .map((row) => ({
+        ...row, sent_request: '{"input":"same-payload"}',
+        response_raw: `reply-${row.call_id}`, response_complete: true,
+      }));
+    return route.fulfill({ json: { status: "available", attempts } });
+  });
+  await page.goto("/#session/s1");
+  await page.getByRole("tab", { name: "轨迹", exact: true }).click();
+  const helpers = page.locator('[data-testid="trajectory-entry"][data-kind="internal-assistant"]');
+  await expect(helpers).toHaveCount(4);
+  await expect(helpers.nth(0)).toContainText("Native Decision");
+  await expect(helpers.nth(3)).toContainText("control_plane");
+  for (const i of [1, 2]) {
+    await expect(helpers.nth(i)).toContainText("Generate2Decision");
+    await helpers.nth(i).click();
+    await page.getByRole("tab", { name: "请求信息", exact: true }).click();
+    const info = page.getByTestId("request-audit-metadata");
+    await expect(info).toContainText("shared-model");
+    await expect(info).toContainText("palette");
+    const original = info.getByTestId("audit-response-original");
+    if (!(await original.evaluate((node) => node.hasAttribute("open"))))
+      await original.locator("summary").click();
+    await expect(original).toContainText(`reply-provider-${i}`);
+  }
+});
+
 test("trajectory selects successful retry and historical schema for each exact request position", async ({
   page,
 }) => {

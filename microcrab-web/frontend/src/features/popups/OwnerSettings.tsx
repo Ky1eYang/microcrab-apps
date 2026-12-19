@@ -12,6 +12,7 @@ import {
   type SettingsOverrides,
 } from "../../client/settings";
 import { ModelCombobox } from "../ModelCombobox";
+import { isDecisionProtocol } from "../../client/types";
 import { SearchableSelect } from "../SearchableSelect";
 import { Payload } from "../Payload";
 import { PromptSettings } from "./PromptSettings";
@@ -40,7 +41,9 @@ function settingsSection(path: string): ProjectSettingsSection | undefined {
   if (
     field === "limits" ||
     field === "review" ||
-    field === "review_model" ||
+    field === "functional_generate" ||
+    field === "delegate_generate" ||
+    field === "functional_decision" ||
     field === "model_selection"
   )
     return "models";
@@ -257,15 +260,37 @@ export function OwnerSettings({
       }
     }
   };
-  const models = state.availableModels.flatMap((model) =>
-    [null, ...model.variants].map((variant) => ({
-      label: `${model.name} · ${model.providerId}${variant ? ` · ${variant}` : ""}`,
-      value: {
-        provider_id: model.providerId,
-        model: model.id,
-        ...(variant ? { variant } : {}),
-      },
-    })),
+  const generateModels = state.availableModels
+    .filter((model) => !isDecisionProtocol(model.protocol))
+    .flatMap((model) =>
+      [null, ...model.variants].map((variant) => ({
+        label: `${model.name} · ${model.providerId}${variant ? ` · ${variant}` : ""}`,
+        value: {
+          provider_id: model.providerId,
+          model: model.id,
+          ...(variant ? { variant } : {}),
+        },
+      })),
+    );
+  const decisionModels = state.availableModels.flatMap((model) =>
+    isDecisionProtocol(model.protocol)
+      ? [
+          {
+            label: `${model.name} · ${model.providerId} [${t("ownerSettings.decisionNativeBadge", { protocol: model.protocol ?? "decision" })}]`,
+            value: {
+              provider_id: model.providerId,
+              model: model.id,
+            },
+          },
+        ]
+      : [null, ...model.variants].map((variant) => ({
+          label: `${model.name} · ${model.providerId}${variant ? ` · ${variant}` : ""}`,
+          value: {
+            provider_id: model.providerId,
+            model: model.id,
+            ...(variant ? { variant } : {}),
+          },
+        })),
   );
   const agents =
     !projectView ||
@@ -274,12 +299,18 @@ export function OwnerSettings({
       state.hostConnection.state === "ready")
       ? state.agents
       : [];
-  const modelSelect = (field: "model_selection" | "review_model") => (
+  const modelSelect = (field: "model_selection" | "functional_generate" | "delegate_generate" | "functional_decision") => (
     <ModelCombobox
       label={t(`ownerSettings.${field}`)}
-      models={models}
+      models={field === "functional_decision" ? decisionModels : generateModels}
       value={draft[field]}
-      allowCurrent={field === "review_model"}
+      allowCurrent={field !== "model_selection"}
+      nullLabel={
+        field === "functional_decision"
+          ? t("ownerSettings.inheritFunctionalModel")
+          : t("ownerSettings.currentModel")
+      }
+      validationPath={`settings.${field}`}
       disabled={busy}
       recentScope={
         state.authSession?.principal?.owner
@@ -307,35 +338,41 @@ export function OwnerSettings({
       <option value="false">{t("ownerSettings.disabled")}</option>
     </select>
   );
-  const source = (field: string) => (
-    <span className="settings-row-sub">
-      {t("ownerSettings.effective", {
-        value:
-          JSON.stringify(
-            (snapshot?.effective as unknown as Record<string, unknown>)?.[
-              field
-            ],
-          ) ?? "—",
-        source: t(
-          `ownerSettings.source.${snapshot?.sources[field] ?? "admin"}`,
-        ),
-      })}
-    </span>
-  );
+  const source = (field: string) => {
+    const effectiveValue = (
+      snapshot?.effective as unknown as Record<string, unknown>
+    )?.[field];
+    const desiredValue = (
+      snapshot?.desired_effective as unknown as Record<string, unknown>
+    )?.[field];
+    const inheritedDiffers =
+      scope.kind === "session" &&
+      snapshot != null &&
+      JSON.stringify(desiredValue) !== JSON.stringify(effectiveValue);
+    return (
+      <span className="settings-row-sub">
+        {t("ownerSettings.effective", {
+          value: JSON.stringify(effectiveValue) ?? "—",
+          source: t(
+            `ownerSettings.source.${snapshot?.sources[field] ?? "admin"}`,
+          ),
+        })}
+        {inheritedDiffers && (
+          <>
+            {" · "}
+            {t("ownerSettings.desired", {
+              value: JSON.stringify(desiredValue) ?? "—",
+            })}
+          </>
+        )}
+      </span>
+    );
+  };
   const reviewControls = (
     <label className="settings-form-group">
       <span className="settings-form-label">{t("ownerSettings.review")}</span>
       {booleanSelect("review")}
       {source("review")}
-    </label>
-  );
-  const reviewModel = (
-    <label className="settings-form-group">
-      <span className="settings-form-label">
-        {t("ownerSettings.review_model")}
-      </span>
-      {modelSelect("review_model")}
-      {source("review_model")}
     </label>
   );
   return (
@@ -409,6 +446,79 @@ export function OwnerSettings({
               </p>
               {modelSelect("model_selection")}
               {source("model_selection")}
+              <div className="settings-form-group">
+                <span className="settings-form-label">
+                  {t("ownerSettings.functional_generate")}
+                </span>
+                {modelSelect("functional_generate")}
+                {source("functional_generate")}
+              </div>
+              <div className="settings-form-group">
+                <span className="settings-form-label">
+                  {t("ownerSettings.delegate_generate")}
+                </span>
+                {modelSelect("delegate_generate")}
+                {source("delegate_generate")}
+              </div>
+              <div className="settings-form-group">
+                <span className="settings-form-label">
+                  {t("ownerSettings.functional_decision")}
+                </span>
+                {modelSelect("functional_decision")}
+                {source("functional_decision")}
+                {(() => {
+                  const fmt = (sel?: { provider_id: string; model: string; variant?: string | null } | null) =>
+                    sel ? `${sel.provider_id}/${sel.model}${sel.variant ? `@${sel.variant}` : ""}` : "—";
+                  const describe = (cfg?: {
+                    functional_decision?: { provider_id: string; model: string; variant?: string | null } | null;
+                    functional_generate?: { provider_id: string; model: string; variant?: string | null } | null;
+                    model_selection?: { provider_id: string; model: string; variant?: string | null } | null;
+                  } | null) => {
+                    const explicit = cfg?.functional_decision;
+                    const gen = cfg?.functional_generate;
+                    const main = cfg?.model_selection;
+                    if (explicit) {
+                      const catalogMatch = state.availableModels.find(
+                        (m) => m.providerId === explicit.provider_id && m.id === explicit.model,
+                      );
+                      if (!catalogMatch) {
+                        return t("ownerSettings.decisionRoute.configured", {
+                          target: fmt(explicit),
+                        });
+                      }
+                      if (isDecisionProtocol(catalogMatch.protocol)) {
+                        return t("ownerSettings.decisionRoute.native", {
+                          protocol: catalogMatch.protocol ?? "decision",
+                          target: fmt(explicit),
+                        });
+                      }
+                      return t("ownerSettings.decisionRoute.converted", { target: fmt(explicit) });
+                    }
+                    if (gen) {
+                      return t("ownerSettings.decisionRoute.inheritGenerate", { target: fmt(gen) });
+                    }
+                    return t("ownerSettings.decisionRoute.inheritMain", { target: fmt(main) });
+                  };
+                  const activeRoute = describe(snapshot?.effective);
+                  const desiredRoute =
+                    scope.kind === "session" && snapshot?.desired_effective
+                      ? describe(snapshot.desired_effective)
+                      : null;
+                  const desiredDiffers =
+                    desiredRoute != null && desiredRoute !== activeRoute;
+                  return (
+                    <span className="settings-row-sub" data-testid="functional-decision-route">
+                      {activeRoute}
+                      {desiredDiffers && (
+                        <>
+                          {" · "}
+                          {t("ownerSettings.desired", { value: desiredRoute })}
+                        </>
+                      )}
+                    </span>
+                  );
+                })()}
+              </div>
               <p className="inline-notice" data-testid="settings-application">
                 {t(`ownerSettings.application.${snapshot.application}`)}
                 {snapshot.reason && ` · ${snapshot.reason}`}
@@ -422,7 +532,6 @@ export function OwnerSettings({
               {projectView && (
                 <div className="settings-form-grid">
                   {reviewControls}
-                  {reviewModel}
                 </div>
               )}
             </section>
@@ -678,7 +787,6 @@ export function OwnerSettings({
               <div className="settings-form-grid">
                 {!projectView && reviewControls}
               </div>
-              {!projectView && reviewModel}
               <label className="settings-toggle-row">
                 <span>{t("ownerSettings.overridePermissions")}</span>
                 <input

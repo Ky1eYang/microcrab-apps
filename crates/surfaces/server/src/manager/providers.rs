@@ -1,10 +1,10 @@
 //! Owner Provider catalogs are private records. Discovery replaces facts only;
 //! manual overlays and admitted clients remain immutable across catalog edits.
 use super::{Manager, safe};
-use crate::config::{Config, ModelChoice, Provider, ResolvedProviderSelection};
+use crate::config::{Config, ModelChoice, Provider, ProviderProtocol, ResolvedProviderSelection};
 use microcrab_protocol::application::WireError;
 use microcrab_storage::{ModelSelection, configuration::ConfigurationRecord};
-use microcrab_generate_transport::{AuthMode, Protocol};
+use microcrab_generate_transport::AuthMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ pub(crate) struct ModelOverlay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_output_token_limit: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<Protocol>,
+    pub protocol: Option<ProviderProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,7 +36,7 @@ const OVERRIDE_KIND: &str = "provider_override";
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserProvider {
     pub name: String,
-    pub protocol: Protocol,
+    pub protocol: ProviderProtocol,
     pub endpoint: String,
     pub auth: AuthMode,
     pub timeout_ms: u64,
@@ -327,14 +327,14 @@ fn validate_shared_override(
             ));
         }
         route.model = m.id.clone();
+        if m.variants.iter().any(|v| v != "default") && !route.protocol.supports_reasoning_variants()
+        {
+            return Err(invalid(
+                "Reasoning variants require openai-compatible or openai-responses protocol",
+            ));
+        }
         route
-            .validate_media_capability()
-            .and_then(|_| {
-                route
-                    .client_transport_config()
-                    .validate()
-                    .map_err(|_| crate::config::ConfigError::new("provider", "invalid_transport"))
-            })
+            .validate_transport_config()
             .map_err(|_| {
                 invalid("Provider protocol, endpoint or authentication configuration is inconsistent")
             })?;
@@ -372,6 +372,13 @@ fn validate(provider: &PrivateProvider) -> Result<(), WireError> {
             .map(Some),
     ) {
         let route = transport(provider, model);
+        if model.is_some_and(|m| m.variants.iter().any(|v| v != "default"))
+            && !route.protocol.supports_reasoning_variants()
+        {
+            return Err(invalid(
+                "Reasoning variants require openai-compatible or openai-responses protocol",
+            ));
+        }
         let url = url::Url::parse(&route.endpoint)
             .map_err(|_| invalid("Provider endpoint must be an absolute HTTP(S) URL"))?;
         if !matches!(url.scheme(), "http" | "https")
@@ -385,7 +392,7 @@ fn validate(provider: &PrivateProvider) -> Result<(), WireError> {
                 "Provider endpoint requires HTTP(S), host, and no embedded credentials/query/fragment",
             ));
         }
-        route.client_transport_config().validate().map_err(|_| {
+        route.validate_transport_config().map_err(|_| {
             invalid("Provider protocol, endpoint or authentication configuration is inconsistent")
         })?;
     }
@@ -734,7 +741,11 @@ pub(super) async fn choices(manager: &Manager, owner: &str) -> Result<Vec<Value>
                 name: m.name.unwrap_or(m.id),
                 provider_id: shared_id.clone(),
                 protocol,
-                variants: admin_variants(m.variants),
+                variants: if protocol.is_decision() {
+                    Vec::new()
+                } else {
+                    admin_variants(m.variants)
+                },
                 context_window_tokens: m.context_window_tokens,
                 max_output_tokens: m.max_output_tokens,
                 provider_output_token_limit: m.provider_output_token_limit,
@@ -753,12 +764,17 @@ pub(super) async fn choices(manager: &Manager, owner: &str) -> Result<Vec<Value>
             .into_iter()
             .filter(|m| !m.disabled)
         {
+            let protocol = m.protocol.unwrap_or(p.provider.protocol);
             choices.push(json!(ModelChoice {
                 id: m.id.clone(),
                 name: m.name.unwrap_or(m.id),
                 provider_id: r.target.clone(),
-                protocol: m.protocol.unwrap_or(p.provider.protocol),
-                variants: m.variants,
+                protocol,
+                variants: if protocol.is_decision() {
+                    Vec::new()
+                } else {
+                    m.variants
+                },
                 context_window_tokens: m.context_window_tokens,
                 max_output_tokens: m.max_output_tokens,
                 provider_output_token_limit: m.provider_output_token_limit,
@@ -812,11 +828,16 @@ pub(crate) async fn relay_candidates(
             let Some(mut provider) = config.shared_provider_route(&shared_id, &m.id) else {
                 continue;
             };
+            if provider.protocol.is_decision() {
+                continue;
+            }
             provider.model = m.id.clone();
             if provider.validate_media_capability().is_err() {
                 continue;
             }
-            let transport_cfg = provider.client_transport_config();
+            let Ok(transport_cfg) = provider.try_client_transport_config() else {
+                continue;
+            };
             if config.relay.check_transport(config, &transport_cfg).is_err() {
                 continue;
             }
@@ -851,7 +872,12 @@ pub(crate) async fn relay_candidates(
                 continue;
             }
             let provider = transport(&p, Some(&m));
-            let transport_cfg = provider.client_transport_config();
+            if provider.protocol.is_decision() {
+                continue;
+            }
+            let Ok(transport_cfg) = provider.try_client_transport_config() else {
+                continue;
+            };
             if config.relay.check_transport(config, &transport_cfg).is_err() {
                 continue;
             }
@@ -893,12 +919,7 @@ fn validate_selected_model(
     if variant.is_some_and(|v| !metadata.variants.iter().any(|allowed| allowed == v)) {
         return Err(invalid("Variant is not in this model catalog"));
     }
-    if variant.is_some()
-        && !matches!(
-            provider.protocol,
-            Protocol::OpenaiCompatible | Protocol::OpenaiResponses
-        )
-    {
+    if variant.is_some() && !provider.protocol.supports_reasoning_variants() {
         return Err(invalid(
             "Reasoning variant requires openai_compatible or openai_responses protocol",
         ));

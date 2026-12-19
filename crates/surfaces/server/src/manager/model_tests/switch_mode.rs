@@ -61,7 +61,7 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         // The default Ask review shares the foreground provider. Let it defer
         // to the user, then hold the next foreground response for inspection.
         let review = json!({"choices":[{"message":{"role":"assistant",
-            "content":json!({"action":"ask","reason":"Await the user"}).to_string()},
+            "content":json!({"answers":{"action_review":{"type":"choice","selected":"ask_uncertain"}}}).to_string()},
             "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
         let review_sent = Arc::new(tokio::sync::Notify::new());
         let sent = review_sent.clone();
@@ -129,6 +129,12 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
             assert!(review.get("tools").is_none());
             assert!(
                 review["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("microcrab-decision-generated/v1")
+            );
+            assert!(
+                review["messages"][1]["content"]
                     .as_str()
                     .unwrap()
                     .contains("switch_mode")

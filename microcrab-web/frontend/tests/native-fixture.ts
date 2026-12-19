@@ -992,7 +992,6 @@ export async function nativeBackend(
             ...snapshot.permission.config,
             overrides: body.overrides,
             review: body.review,
-            review_model: body.review_model ?? null,
           },
         };
         return reply(snapshot.permission);

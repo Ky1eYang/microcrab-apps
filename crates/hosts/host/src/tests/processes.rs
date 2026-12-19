@@ -622,9 +622,11 @@ async fn raw_stream_read_is_bounded_and_scope_checked_without_consuming_foreign_
                 handle,
                 &foreign,
                 &lease,
-                false,
-                Some(0),
-                16,
+                crate::processes::ProcessStreamRead {
+                    stderr: false,
+                    offset: Some(0),
+                    max_bytes: 16,
+                },
                 &microcrab_host_api::OpContext::default()
             )
             .await

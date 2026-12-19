@@ -3,6 +3,7 @@ import { advertisedFrameBytes } from "../../client/socket/application-frames";
 import { failureText } from "../../client/failure";
 import { isDirectUserSource } from "../../client/input-source";
 import { createBlock, projectRetryReceipt } from "../../client/projector";
+import { observeTurnLifecycle } from "../../client/turn-lifecycle";
 import { traceEvent } from "../../client/trace";
 import type {
   AgentInfo,
@@ -17,7 +18,12 @@ import type {
 } from "../../client/types";
 import { t } from "../../i18n";
 import type { ClientPlugins, PluginInput } from "../client-plugins";
-import { draftParts, parseSlash, turnFitsBudget } from "../composer-draft";
+import {
+  draftParts,
+  parseComposerSlashBatch,
+  turnFitsBudget,
+  type ComposerSlashBatch,
+} from "../composer-draft";
 import { hostReadiness } from "../host-readiness";
 import {
   restoredImages,
@@ -763,7 +769,15 @@ export class InboxAndSubmissionController {
     if (!text.trim() && !images.length) return;
     if (images.length && state.capabilities?.features.image_data !== true)
       throw Error(t("composer.images.unsupported"));
-    if (parseSlash(text)) throw Error(t("composer.inbox.unavailable"));
+    if (
+      parseComposerSlashBatch(
+        text,
+        images.length > 0,
+        state.composerSlashChips,
+        state.slashCatalog,
+      ).kind !== "none"
+    )
+      throw Error(t("composer.inbox.unavailable"));
     const limits = state.capabilities?.limits;
     if (
       advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
@@ -902,12 +916,22 @@ export class InboxAndSubmissionController {
     if (state.agentInitRetryRequired) throw Error(t("sessionRecovery.initNotice"));
     if (state.sessionTransportRecovery)
       throw new CommandError("disconnected", t("session.transport.notSent"), true);
-    const slash = parseSlash(state.composer);
-    if (slash) {
-      if (slash.kind === "unknown")
-        throw Error(t("composer.slash.unknown", { name: slash.name }));
+    const batch = parseComposerSlashBatch(
+      state.composer,
+      state.composerImages.length > 0,
+      state.composerSlashChips,
+      state.slashCatalog,
+    );
+    if (batch.kind === "unknown")
+      throw Error(t("composer.slash.unknown", { name: batch.name }));
+    if (batch.kind === "unsupported_batch")
+      throw Error(t("composer.slash.unsupportedBatch", { name: batch.name }));
+    if (batch.kind === "server_compact") {
       if (state.composerImages.length) throw Error(t("composer.slash.images"));
-      return this.deps.compact(slash.instruction, state.composer);
+      return this.deps.compact(batch.instruction, state.composer);
+    }
+    if (batch.kind === "agent_batch") {
+      return await this.submitSlashBatch(batch);
     }
     if (
       (!state.composer.trim() && !state.composerImages.length) ||
@@ -1436,5 +1460,113 @@ export class InboxAndSubmissionController {
           isCreatingSession: !!this.deps.getState().pendingSessionCreation || (!!id && this.unknownSubmissions.has(id)),
         });
     }
+  }
+
+  private async submitSlashBatch(
+    batch: Extract<ComposerSlashBatch, { kind: "agent_batch" }>,
+  ) {
+    const state = this.deps.getState();
+    const id = state.sessionId;
+    if (!id) throw Error(t("composer.slash.sessionRequired"));
+    const sessionBusy =
+      !state.transcript.interrupting &&
+      (state.transcript.sessionStatus === "busy" ||
+        (state.transcript.blocks ?? []).some(
+          (block) => String(block.stream ?? "").toLowerCase() === "streaming",
+        ));
+    if (sessionBusy && !batch.allowWhileBusy)
+      throw Error(t("composer.slash.busyUnavailable"));
+    if (!hostReadiness(state).ready) {
+      this.deps.update({
+        popup: {
+          type: "remoteConnect",
+          projectId: hostReadiness(this.deps.getState()).projectId ?? "",
+        },
+      });
+      throw Error(t("host.readiness.unavailable"));
+    }
+    const text = state.composer;
+    const chips = [...state.composerSlashChips];
+    let images = [...state.composerImages];
+    const hasUserInput =
+      batch.trailingText.trim().length > 0 || images.length > 0;
+    if (images.length && state.capabilities?.features.image_data !== true)
+      throw Error(t("composer.images.unsupported"));
+    const limits = state.capabilities?.limits;
+    if (
+      hasUserInput &&
+      advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
+      !turnFitsBudget(
+        batch.trailingText,
+        images,
+        limits?.command_bytes ?? 1024 * 1024,
+      )
+    )
+      throw Error(t("composer.images.tooLarge"));
+
+    const cycle = this.deps.getLifecycle();
+    const route = this.deps.getComposerRoute();
+    const epoch = this.deps.getDraftEpoch();
+    const opId = crypto.randomUUID();
+    const stillSameDraft = () => {
+      const cur = this.deps.getState();
+      return (
+        cycle === this.deps.getLifecycle() &&
+        route === this.deps.getComposerRoute() &&
+        epoch === this.deps.getDraftEpoch() &&
+        id === cur.sessionId &&
+        cur.composer === text &&
+        cur.composerSlashChips.length === chips.length &&
+        cur.composerSlashChips.every(
+          (chip, index) =>
+            chip.command === chips[index].command &&
+            (chip.raw_args ?? "") === (chips[index].raw_args ?? ""),
+        ) &&
+        sameImageIds(
+          cur.composerImages,
+          images.map((image) => image.id),
+        )
+      );
+    };
+
+    let userInput: { parts: ReturnType<typeof draftParts> } | undefined;
+    if (hasUserInput) {
+      const prepared = await uploadDraftImages(
+        this.deps.getApi(),
+        id,
+        images,
+        limits ?? {},
+        stillSameDraft,
+      );
+      if (!prepared || !stillSameDraft()) return;
+      images = prepared;
+      userInput = { parts: draftParts(batch.trailingText, images) };
+    }
+
+    const receipt = await this.deps.call<NativeOperation>(
+      "session.slash",
+      {
+        operation_id: opId,
+        commands: batch.commands,
+        ...(userInput ? { user_input: userInput } : {}),
+      },
+      id,
+    );
+    if (stillSameDraft()) this.deps.clearComposer();
+    if (receipt && typeof receipt.id === "string") {
+      if (receipt.status === "accepted" || receipt.status === "running") {
+        const cur = this.deps.getState();
+        if (cur.sessionId === id) {
+          observeTurnLifecycle(cur.transcript, id, receipt);
+          const ops = new Set(cur.transcript.pendingSlashOps ?? []);
+          ops.add(receipt.id);
+          cur.transcript.pendingSlashOps = [...ops];
+          cur.transcript.slashPending = true;
+          this.deps.update({ transcript: { ...cur.transcript } });
+        }
+      }
+      this.reconcileSubmission(receipt);
+    }
+    return receipt;
   }
 }

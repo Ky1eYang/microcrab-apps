@@ -306,14 +306,6 @@ impl ClientTools {
     pub(crate) fn record_decision(&self, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
         self.decisions.record(kind, id, value)
     }
-    pub(crate) async fn record_decision_async(
-        &self,
-        kind: &str,
-        id: &str,
-        value: &Value,
-    ) -> Result<(), Error> {
-        self.decisions.record_async(kind, id, value).await
-    }
     pub(crate) fn decision(&self, kind: &str, id: &str) -> Option<Value> {
         self.decisions.get(kind, id)
     }

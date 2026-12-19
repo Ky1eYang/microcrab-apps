@@ -4,6 +4,7 @@ import { t } from "../../../i18n";
 import { useAppDispatch, useAppFields } from "../../../state";
 import { Icon } from "../../../shell/Icon";
 import { UserCard } from "../../../shell/UserCard";
+import { pluginsDisabled } from "../../../client/build-identity";
 import { useNarrowViewport } from "../../../client/viewport";
 
 interface NavItem {
@@ -12,7 +13,7 @@ interface NavItem {
   icon: ReactNode;
 }
 
-const ITEMS: NavItem[] = [
+const ALL_ITEMS: NavItem[] = [
   { id: "dashboard", labelKey: "console.nav.dashboard", icon: <Icon name="dashboard" size={15} /> },
   { id: "library", labelKey: "console.nav.library", icon: <Icon name="box" size={15} /> },
   { id: "keys", labelKey: "console.nav.keys", icon: <Icon name="key" size={15} /> },
@@ -21,6 +22,10 @@ const ITEMS: NavItem[] = [
   { id: "agents", labelKey: "console.nav.agents", icon: <Icon name="bot" size={15} /> },
   { id: "settings", labelKey: "console.nav.settings", icon: <Icon name="settings" size={15} /> },
 ];
+
+const ITEMS: NavItem[] = pluginsDisabled
+  ? ALL_ITEMS.filter((item) => item.id !== "plugins")
+  : ALL_ITEMS;
 
 export function DashboardSidebar({
   currentTab,

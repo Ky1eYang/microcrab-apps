@@ -174,18 +174,14 @@ async fn rotate(
     State(provider): State<Provider>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AuthError> {
-    // Cross-site forms cannot churn signing keys. Serialize rotation requests
-    // with try_lock; expensive generation runs outside async workers and locks.
-    let origin = provider
-        .0
-        .config
-        .allowed_origins
-        .first()
-        .ok_or(AuthError::Configuration)?;
+    // Dev mode accepts any valid HTTP(S) Origin header while still rejecting
+    // missing or malformed Origin values. Serialize rotation with try_lock.
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|value| value.to_str().ok()) != Some(origin.as_str())
-        || origins.next().is_some()
-    {
+    let origin = origins
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or(AuthError::Forbidden)?;
+    if origins.next().is_some() || !super::super::config::is_valid_http_origin(origin) {
         return Err(AuthError::Forbidden);
     }
     let mut permit = provider

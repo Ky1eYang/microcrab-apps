@@ -41,7 +41,6 @@ function createHarness({
     sessionId: "parent-1",
     connection: "ws",
     permissionDecisions: [],
-    permissionProposals: [],
     transcript: { pendingPermission: null },
   };
   const calls = [];
@@ -93,7 +92,6 @@ test("setSimpleToolRule deduplicates simple rule and appends allow at end", () =
       },
     ],
     review: null,
-    review_model: null,
     initialization: "allow",
   };
 
@@ -198,7 +196,6 @@ test("PermissionController.alwaysAllow updates parent policy without calling per
               },
             ],
             review: null,
-            review_model: null,
             initialization: "allow",
           },
         };
@@ -249,7 +246,7 @@ test("PermissionController.alwaysAllow recovers cleanly on permission.set failur
       if (method === "permission.get") {
         return {
           revision: 4,
-          config: { overrides: [], review: null, review_model: null, initialization: "allow" },
+          config: { overrides: [], review: null, initialization: "allow" },
         };
       }
       if (method === "permission.set") {

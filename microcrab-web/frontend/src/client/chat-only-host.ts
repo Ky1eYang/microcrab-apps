@@ -1,9 +1,10 @@
 import type { BrowserRuntime, ConversationScope } from "./browser-host";
+import { randomUuid, sha256Hex } from "./crypto";
 
 /** An inert protocol peer: client tools keep their independent authorization. */
 export class ChatOnlyHostRuntime implements BrowserRuntime {
-  readonly lease = crypto.randomUUID();
-  private readonly instance = crypto.randomUUID();
+  readonly lease = randomUuid();
+  private readonly instance = randomUuid();
   private closed = false;
   constructor(
     private browserId: string,
@@ -35,13 +36,7 @@ export class ChatOnlyHostRuntime implements BrowserRuntime {
       supported_primitives: [],
       descriptor_digest: "",
     };
-    const hash = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(JSON.stringify(descriptor)),
-    );
-    descriptor.descriptor_digest = Array.from(new Uint8Array(hash), (byte) =>
-      byte.toString(16).padStart(2, "0"),
-    ).join("");
+    descriptor.descriptor_digest = await sha256Hex(JSON.stringify(descriptor));
     descriptor.bridge_instance_id = this.instance;
     return descriptor;
   }

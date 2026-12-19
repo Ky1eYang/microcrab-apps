@@ -462,7 +462,6 @@ export async function handleSecondaryDispatch(
               expected_revision: action.expectedRevision,
               overrides: action.config.overrides,
               review: action.config.review,
-              review_model: action.config.review_model ?? null,
             }
           : {},
         sessionId,

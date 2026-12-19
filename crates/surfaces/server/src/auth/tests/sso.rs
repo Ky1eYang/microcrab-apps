@@ -241,10 +241,12 @@ async fn discovery_resolves_authportal_endpoints_and_rejects_foreign_issuer() {
     );
     assert!(auth.inner.endpoints.end_session.is_none());
     // discovery=true cannot be built synchronously (no silent guessed paths).
-    assert!(matches!(
-        Auth::new(sso_config(&issuer)),
-        Err(AuthError::Configuration)
-    ));
+    assert_eq!(
+        Auth::new(sso_config(&issuer)).err(),
+        Some(AuthError::ConfigurationReason(
+            "discovery_requires_async_connect"
+        ))
+    );
     *provider.issuer.lock().unwrap() = "http://127.0.0.1:1".into();
     assert!(matches!(
         Auth::connect(sso_config(&issuer)).await,
@@ -341,10 +343,10 @@ async fn clock_skew_leeway_is_bounded_and_configurable() {
     );
     let mut invalid = sso_config(&issuer);
     invalid.clock_skew_seconds = 301;
-    assert!(matches!(
-        Auth::connect(invalid).await,
-        Err(AuthError::Configuration)
-    ));
+    assert_eq!(
+        Auth::connect(invalid).await.err(),
+        Some(AuthError::ConfigurationReason("token_policy_invalid"))
+    );
 }
 
 #[tokio::test]
@@ -551,16 +553,32 @@ fn post_logout_target_requires_exact_allowed_origin() {
         config.post_logout_redirect_uri = Some(target.into());
         assert!(config.validate().is_ok());
     }
-    for target in [
-        "https://evil.example/login",
-        "https://crab.example.evil.example/login",
-        "https://crab.example:8443/login",
-        "https://second.example/login",
-        "https://user@crab.example/login",
-        "https://crab.example/login#fragment",
+    for (target, expected) in [
+        ("https://evil.example/login", "post_logout_origin_not_allowed"),
+        (
+            "https://crab.example.evil.example/login",
+            "post_logout_origin_not_allowed",
+        ),
+        (
+            "https://crab.example:8443/login",
+            "post_logout_origin_not_allowed",
+        ),
+        (
+            "https://second.example/login",
+            "post_logout_origin_not_allowed",
+        ),
+        ("https://user@crab.example/login", "endpoint_url_invalid"),
+        (
+            "https://crab.example/login#fragment",
+            "endpoint_url_invalid",
+        ),
     ] {
         config.post_logout_redirect_uri = Some(target.into());
-        assert!(matches!(config.validate(), Err(AuthError::Configuration)));
+        assert_eq!(
+            config.validate().err(),
+            Some(AuthError::ConfigurationReason(expected)),
+            "unexpected reason for {target}"
+        );
     }
 }
 
@@ -569,7 +587,12 @@ fn sso_configuration_rules_fail_at_startup() {
     let issuer = "http://127.0.0.1:19091";
     let mut missing = sso_config(issuer);
     missing.discovery = false;
-    assert!(matches!(Auth::new(missing), Err(AuthError::Configuration)));
+    assert_eq!(
+        Auth::new(missing).err(),
+        Some(AuthError::ConfigurationReason(
+            "explicit_oidc_endpoints_missing"
+        ))
+    );
     for scopes in [
         vec!["profile".to_string()],
         vec!["openid".into(), "bad scope".into()],
@@ -580,14 +603,23 @@ fn sso_configuration_rules_fail_at_startup() {
         invalid.token_endpoint = Some(format!("{issuer}/t"));
         invalid.jwks_uri = Some(format!("{issuer}/j"));
         invalid.scopes = scopes;
-        assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+        assert_eq!(
+            Auth::new(invalid).err(),
+            Some(AuthError::ConfigurationReason("scopes_invalid"))
+        );
     }
     let mut invalid = sso_config(issuer);
     invalid.max_id_token_lifetime_seconds = 31 * 24 * 3600;
-    assert!(matches!(invalid.validate(), Err(AuthError::Configuration)));
+    assert_eq!(
+        invalid.validate().err(),
+        Some(AuthError::ConfigurationReason("token_policy_invalid"))
+    );
     let mut invalid = sso_config(issuer);
     invalid.post_logout_redirect_uri = Some("http://evil.example/login".into());
-    assert!(matches!(invalid.validate(), Err(AuthError::Configuration)));
+    assert_eq!(
+        invalid.validate().err(),
+        Some(AuthError::ConfigurationReason("endpoint_url_invalid"))
+    );
 }
 
 /// Optional RP smoke test against an independently configured compatible issuer.

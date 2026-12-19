@@ -34,6 +34,8 @@ export function initialState(): AppState {
     filter: "",
     transcript: createTranscript(),
     composer: "",
+    composerSlashChips: [],
+    slashCatalog: [],
     composerImages: [],
     imageRetryEpoch: 0,
     statistics: null,

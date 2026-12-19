@@ -269,8 +269,34 @@ async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response
     Ok(response)
 }
 async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response, AuthError> {
-    let principal = auth.authenticate(&headers)?;
-    let mut response = Json(json!({"authenticated":true,"principal":principal})).into_response();
+    let dev_oidc = auth.is_dev_oidc();
+    let principal = match auth.authenticate(&headers) {
+        Ok(principal) => principal,
+        Err(error @ (AuthError::Unauthorized | AuthError::UnauthorizedReason(_))) if dev_oidc => {
+            let mut response = (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "authenticated": false,
+                    "dev_oidc": true,
+                    "error": {
+                        "code": "unauthenticated",
+                        "message": error.to_string(),
+                        "retryable": false
+                    }
+                })),
+            )
+                .into_response();
+            secure_response(&mut response);
+            return Ok(response);
+        }
+        Err(error) => return Err(error),
+    };
+    let payload = if dev_oidc {
+        json!({"authenticated":true,"dev_oidc":true,"principal":principal})
+    } else {
+        json!({"authenticated":true,"principal":principal})
+    };
+    let mut response = Json(payload).into_response();
     let token = cookie(&headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
     add_cookie(
         &mut response,

@@ -573,8 +573,18 @@ impl Bridge {
                 offset,
                 max_bytes,
             } => encoded(
-                self.read_process_stream(handle, scope, generation, stderr, offset, max_bytes, ctx)
-                    .await?,
+                self.read_process_stream(
+                    handle,
+                    scope,
+                    generation,
+                    crate::processes::ProcessStreamRead {
+                        stderr,
+                        offset,
+                        max_bytes,
+                    },
+                    ctx,
+                )
+                .await?,
             )?,
             HostRequest::ShellCaptureStatus { handle } => {
                 let owned = self.owned_process(handle, scope, generation).await?;

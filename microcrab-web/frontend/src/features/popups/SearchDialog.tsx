@@ -7,6 +7,7 @@ import { applySnapshot } from "../../client";
 import { Icon, agentLabel } from "../shared";
 import { diagnosticMessage, reportDiagnostic } from "../../client/diagnostics";
 import { t } from "../../i18n";
+import { isDecisionProtocol } from "../../client/types";
 import { Markdown } from "../views";
 import { modelKey } from "../ModelCombobox";
 import {
@@ -328,7 +329,10 @@ export function ModelDialog() {
     state.modelSelectionPending ||
     state.isCreatingSession ||
     !!state.sessions.find((s) => s.id === state.sessionId)?.parentID;
-  const filtered = state.availableModels.filter((m) =>
+  const selectableModels = state.availableModels.filter(
+    (m) => !isDecisionProtocol(m.protocol),
+  );
+  const filtered = selectableModels.filter((m) =>
     `${m.name} ${m.id} ${m.providerId}`
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
@@ -338,7 +342,7 @@ export function ModelDialog() {
   const keyFor = (model: (typeof state.availableModels)[number]) =>
     modelKey({ provider_id: model.providerId, model: model.id });
   const currentKey = currentModel ? keyFor(currentModel) : undefined;
-  const availableByKey = new Map(state.availableModels.map((model) => [keyFor(model), model]));
+  const availableByKey = new Map(selectableModels.map((model) => [keyFor(model), model]));
   const recent = query.trim()
     ? []
     : readRecentModels(scope).flatMap((key) => {

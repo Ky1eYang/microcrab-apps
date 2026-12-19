@@ -168,9 +168,10 @@ pub(super) fn communication_session(
 pub(super) fn project_initialization(projection: &mut Value, managed: &super::Managed) {
     let deferred = super::agent_init::deferred(managed);
     let pending = deferred
-        || managed.slot.upgrade().is_some_and(|slot| {
-            slot.initializing.load(std::sync::atomic::Ordering::Acquire)
-        })
+        || managed
+            .slot
+            .upgrade()
+            .is_some_and(|slot| slot.initializing.load(std::sync::atomic::Ordering::Acquire))
         || super::agent_init::pending(&managed.session);
     projection["agent_initialization_deferred"] = json!(deferred);
     projection["agent_init_pending"] = json!(pending);
@@ -409,7 +410,9 @@ pub(super) fn messages(items: Vec<ContentItem>, epoch: u64, session_id: &str) ->
                         microcrab_protocol::InputPart::Image { source } => {
                             Some(super::images::reference(session_id, &id, index, source))
                         }
-                        part @ microcrab_protocol::InputPart::Attachment { .. } => Some(json!(part)),
+                        part @ microcrab_protocol::InputPart::Attachment { .. } => {
+                            Some(json!(part))
+                        }
                         _ => None,
                     })
                     .collect();
@@ -604,13 +607,13 @@ pub(super) async fn snapshot(
     )
     .map_err(|_| Error::protocol("execution metadata serialization failed"))?;
     let client_tools_snapshot = managed.client_tools.snapshot().await;
-    projection["awaiting_interaction"] = json!(
-        managed.permission_ask.has_pending() || !client_tools_snapshot.pending.is_empty()
-    );
+    projection["awaiting_interaction"] =
+        json!(managed.permission_ask.has_pending() || !client_tools_snapshot.pending.is_empty());
     let mut client_tools = serde_json::to_value(client_tools_snapshot)
         .map_err(|_| Error::protocol("client tool snapshot serialization failed"))?;
     client_tools["selected_invocation_ids"] = json!(selected_invocation_ids);
-    let mut snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":null,"travel_failure":null,"state":state,"executions":executions,"client_tools":client_tools,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":capture.journal.cursor,"usage":usage});
+    let slash_catalog = super::commands::slash::catalog_value(&managed.session).await;
+    let mut snapshot = json!({"inbox":managed.session.inbox_snapshot(),"statistics":statistics,"compactions":compactions,"history_available":null,"travel_failure":null,"state":state,"executions":executions,"client_tools":client_tools,"slash_catalog":slash_catalog,"session":projection,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"permission":policy,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":operations_truncated,"history_view":history_view,"history":capture.journal.cursor,"usage":usage});
     snapshot["statistics_error"] = statistics_error;
     snapshot["history_page_error"] = json!(display.projection_error);
     if defer_history {

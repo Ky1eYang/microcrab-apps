@@ -304,6 +304,32 @@ for (const uncertain of [false, true]) {
   });
 }
 
+test("denied persistent entry preserves read-only child history without showing read failure", async ({
+  page,
+}) => {
+  await nativeBackend(page, { children: [detail({ accepts_user_input: false })] });
+  await page.route(
+    `**/api/v1/sessions/s1/children/${childId}/enter`,
+    async (route) => {
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: {
+            code: "permission_denied",
+            message: "Child is not linked from the selected parent history",
+          },
+        }),
+      });
+    },
+  );
+  await open(page);
+  await expect(page.getByText("Child earlier response")).toBeVisible();
+  await expect(page.getByTestId("child-input")).toBeDisabled();
+  await expect(page.getByTestId("child-input-readonly")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 test("same child refresh retains draft across role changes and fails closed on changed preflight authority", async ({
   page,
 }) => {

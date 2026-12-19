@@ -47,6 +47,7 @@ pub(in crate::manager) fn project_operation_results(
                     "after_message_id",
                     "retry_of_operation_id",
                     "retry_after_message_id",
+                    "slash",
                 ] {
                     if let Some(value) = result.get(field) {
                         projected.insert(field.into(), value.clone());

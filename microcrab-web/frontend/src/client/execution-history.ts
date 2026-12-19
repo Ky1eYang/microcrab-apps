@@ -25,12 +25,12 @@ export function validateExecutionHistory(
     for (const key of ["call_id", "agent"])
       if (typeof row[key] !== "string" || !(row[key] as string).length)
         throw Error(`${path}.${key}: expected nonempty string`);
-    let initialization = false;
+    let frameworkSubject = false;
     if (row.subject !== undefined) {
       if (!isRecord(row.subject))
         throw Error(`${path}.subject: expected invocation subject`);
       if (row.subject.kind === "agent_init") {
-        initialization = true;
+        frameworkSubject = true;
         if (typeof row.subject.component !== "string" || !row.subject.component)
           throw Error(`${path}.subject.component: expected nonempty string`);
         for (const key of ["generation", "attempt"])
@@ -41,13 +41,19 @@ export function validateExecutionHistory(
             throw Error(
               `${path}.subject.${key}: expected positive safe integer`,
             );
+      } else if (row.subject.kind === "agent_lifecycle") {
+        frameworkSubject = true;
+        if (typeof row.subject.component !== "string" || !row.subject.component)
+          throw Error(`${path}.subject.component: expected nonempty string`);
+        if (typeof row.subject.event !== "string" || !row.subject.event)
+          throw Error(`${path}.subject.event: expected nonempty string`);
       } else if (row.subject.kind !== "tool") {
         throw Error(`${path}.subject.kind: unknown invocation subject`);
       }
     }
-    if (typeof row.tool !== "string" || (!initialization && !row.tool))
+    if (typeof row.tool !== "string" || (!frameworkSubject && !row.tool))
       throw Error(
-        `${path}.tool: expected ${initialization ? "string" : "nonempty string"}`,
+        `${path}.tool: expected ${frameworkSubject ? "string" : "nonempty string"}`,
       );
     if (
       ![

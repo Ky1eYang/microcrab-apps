@@ -130,7 +130,7 @@ async fn parent_and_child_owner_participants_share_first_winner_receipts() {
         assert_eq!(settled["remembered"], false);
         assert_eq!(bridge.snapshot().await["requests"], json!([]));
     }
-    assert!(bridge.features().remembered_grants);
+    assert!(!bridge.features().remembered_grants);
 }
 #[tokio::test]
 async fn executor_disconnect_preserves_live_question_but_restart_never_revives_it() {

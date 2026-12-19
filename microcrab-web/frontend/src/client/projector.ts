@@ -56,7 +56,74 @@ import type {
   NativeOperation,
   NativePartialOutput,
   NativeDisplayRecord,
+  SlashSettlementReceipt,
 } from "./types";
+
+function slashNoticeText(slash: SlashSettlementReceipt): string {
+  const lines: string[] = [];
+  if (Array.isArray(slash.control_outputs)) {
+    for (const item of slash.control_outputs) {
+      if (
+        (item.visibility === "ephemeral" || item.rejected || slash.rejected) &&
+        item.output.trim()
+      ) {
+        lines.push(`/${item.command}: ${item.output.trim()}`);
+      }
+    }
+  }
+  if (
+    lines.length === 0 &&
+    (slash.visibility === "ephemeral" || slash.rejected) &&
+    slash.output.trim()
+  )
+    lines.push(slash.output.trim());
+  return lines.join("\n");
+}
+
+function projectSlashOperationNotice(
+  t: Transcript,
+  sessionId: string,
+  operation: NativeOperation,
+) {
+  if (operation.method !== "session.slash" || operation.status !== "completed")
+    return;
+  const result = operation.result as {
+    slash?: SlashSettlementReceipt;
+    after_message_id?: unknown;
+    position?: { epoch?: number; turn?: number; round?: number };
+  } | null;
+  const slash = result?.slash;
+  if (!slash) return;
+  const text = slashNoticeText(slash);
+  if (!text) return;
+  const noticeId = `slash-notice-${operation.id}`;
+  let block = t.blocks.find(
+    (item) => item.sessionId === sessionId && item.messageId === noticeId,
+  );
+  if (!block) {
+    block = createBlock(sessionId, noticeId, "text", "text", "assistant");
+    t.blocks.push(block);
+  }
+  block.stream = slash.rejected ? "error" : "complete";
+  block.operationId = operation.id;
+  block.payload.text = text;
+  if (typeof result?.after_message_id === "string")
+    block.failureAfterMessageId = result.after_message_id;
+  const position = result?.position;
+  if (
+    position &&
+    Number.isSafeInteger(position.epoch) &&
+    Number.isSafeInteger(position.turn) &&
+    Number.isSafeInteger(position.round)
+  ) {
+    block.position = {
+      epoch: position.epoch!,
+      turn: position.turn!,
+      round: position.round!,
+    };
+  }
+  placeOperationNotice(t, block);
+}
 
 /** Only an authoritative retry admission can supersede its exact failed attempt. */
 function retryFailureTarget(
@@ -265,6 +332,9 @@ export function createTranscript(): Transcript {
     agent: null,
     model: null,
     compactionActive: false,
+    slashPending: false,
+    pendingSlashOps: [],
+    controlModelActivity: null,
     todos: [],
     queue: [],
     steer: [],
@@ -1134,8 +1204,10 @@ export function applySnapshot(
       retainInAppearanceOrder(t.blocks, copy, prior.blocks, blockAliases, 0);
   }
 
-  for (const operation of snapshot.operations ?? [])
+  for (const operation of snapshot.operations ?? []) {
     roundLimitNotice(t, snapshot.session.id, operation);
+    projectSlashOperationNotice(t, snapshot.session.id, operation);
+  }
 
   // A failed attempt can share its turn AND round with a successful retry.
   // Its durable message boundary, rather than the end of that scope, owns placement.
@@ -1370,6 +1442,19 @@ export function applySnapshot(
       operation.method === "session.compact" &&
       ["accepted", "running"].includes(operation.status),
   );
+  t.pendingSlashOps = snapshot.operations
+    .filter(
+      (operation) =>
+        operation.method === "session.slash" &&
+        ["accepted", "running"].includes(operation.status),
+    )
+    .map((operation) => operation.id);
+  t.slashPending = t.pendingSlashOps.length > 0;
+  t.controlModelActivity =
+    (snapshot.session.status === "running" || t.slashPending) &&
+    displayPrior.turnLifecycle?.sessionId === snapshot.session.id
+      ? (displayPrior.controlModelActivity ?? null)
+      : null;
   const presentationPrior =
     displayPrior.displayGraph?.sessionId === snapshot.session.id
       ? displayPrior
@@ -1615,8 +1700,128 @@ export function applyEvent(t: Transcript, event: NativeEvent, compose = true) {
     )
       return;
   }
+  if (event.event === "control_model") {
+    const callId = typeof data.call_id === "string" ? data.call_id : "";
+    if (!callId) return;
+    const phase = data.phase;
+    const MAX_THINKING_CHARS = 65_536;
+    if (phase === "started") {
+      t.controlModelActivity = {
+        callId,
+        phase: "waiting",
+        kind: data.kind === "generate" ? "generate" : "decision",
+        backend:
+          data.backend === "native" || data.backend === "generated"
+            ? data.backend
+            : undefined,
+        model: typeof data.model === "string" ? data.model : null,
+        operationId:
+          typeof data.operation_id === "string" ? data.operation_id : null,
+        thinking: "",
+        startedAt: Date.now(),
+      };
+      return;
+    }
+    if (phase === "reasoning_delta") {
+      const chunk = typeof data.text === "string" ? data.text : "";
+      if (!chunk) return;
+      const cur =
+        t.controlModelActivity && t.controlModelActivity.callId === callId
+          ? t.controlModelActivity
+          : {
+              callId,
+              phase: "thinking" as const,
+              kind: (data.kind === "generate" ? "generate" : "decision") as
+                | "generate"
+                | "decision",
+              backend:
+                data.backend === "native" || data.backend === "generated"
+                  ? (data.backend as "native" | "generated")
+                  : undefined,
+              model: typeof data.model === "string" ? data.model : null,
+              operationId:
+                typeof data.operation_id === "string"
+                  ? data.operation_id
+                  : null,
+              thinking: "",
+              startedAt: Date.now(),
+            };
+      const combined = cur.thinking + chunk;
+      t.controlModelActivity = {
+        ...cur,
+        phase: "thinking",
+        thinking:
+          combined.length > MAX_THINKING_CHARS
+            ? combined.slice(combined.length - MAX_THINKING_CHARS)
+            : combined,
+      };
+      return;
+    }
+    if (phase === "deciding") {
+      const cur =
+        t.controlModelActivity && t.controlModelActivity.callId === callId
+          ? t.controlModelActivity
+          : {
+              callId,
+              phase: "deciding" as const,
+              kind: (data.kind === "generate" ? "generate" : "decision") as
+                | "generate"
+                | "decision",
+              backend:
+                data.backend === "native" || data.backend === "generated"
+                  ? (data.backend as "native" | "generated")
+                  : undefined,
+              model: typeof data.model === "string" ? data.model : null,
+              operationId:
+                typeof data.operation_id === "string"
+                  ? data.operation_id
+                  : null,
+              thinking: "",
+              startedAt: Date.now(),
+            };
+      t.controlModelActivity = {
+        ...cur,
+        phase: "deciding",
+      };
+      return;
+    }
+    if (phase === "settled" || phase === "failed" || phase === "cancelled") {
+      if (!t.controlModelActivity || t.controlModelActivity.callId === callId) {
+        t.controlModelActivity = null;
+      }
+      return;
+    }
+    return;
+  }
   if (event.event === "turn") {
     observeTurnLifecycle(t, event.session_id, event.data as NativeOperation);
+    if (data.method === "session.slash") {
+      const ops = new Set(t.pendingSlashOps ?? []);
+      const opId = typeof data.id === "string" ? data.id : "";
+      if (data.status === "accepted" || data.status === "running") {
+        if (opId) ops.add(opId);
+        t.pendingSlashOps = [...ops];
+        t.slashPending = true;
+      } else if (
+        ["completed", "failed", "cancelled", "interrupted"].includes(data.status)
+      ) {
+        if (opId) ops.delete(opId);
+        else ops.clear();
+        t.pendingSlashOps = [...ops];
+        t.slashPending = ops.size > 0;
+      }
+    }
+    if (
+      ["completed", "failed", "cancelled", "interrupted"].includes(
+        data.status,
+      ) &&
+      t.controlModelActivity &&
+      (t.controlModelActivity.operationId === data.id ||
+        (!t.controlModelActivity.operationId &&
+          data.method !== "session.slash"))
+    ) {
+      t.controlModelActivity = null;
+    }
     if (data.method === "turn.queue" && data.status === "completed") {
       t.blocks = t.blocks.map((block) =>
         block.temporary &&
@@ -1628,11 +1833,15 @@ export function applyEvent(t: Transcript, event: NativeEvent, compose = true) {
       );
     }
     projectRetryReceipt(t, event.data as NativeOperation);
+    projectSlashOperationNotice(t, event.session_id, event.data as NativeOperation);
     roundLimitNotice(t, event.session_id, { id: data.id, result: data.result });
   }
   if (event.event === "session") {
     t.sessionStatus = data.status === "running" ? "busy" : data.status;
     if (["idle", "closed", "faulted"].includes(data.status)) {
+      t.pendingSlashOps = [];
+      t.slashPending = false;
+      t.controlModelActivity = null;
       // Session termination closes previews without inventing a model end clock
       // or a successful provider response for interrupted generations.
       for (const block of t.blocks) {

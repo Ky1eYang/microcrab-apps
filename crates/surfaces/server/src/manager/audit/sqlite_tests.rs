@@ -50,7 +50,6 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
         pending_resolution: None,
         permissions: vec![],
         review: false,
-        review_model: None,
         revision: 0,
         archived: false,
         created_at_ms: 1,

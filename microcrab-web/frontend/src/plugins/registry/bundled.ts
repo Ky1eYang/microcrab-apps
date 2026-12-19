@@ -1,3 +1,4 @@
+import { sha256Hex } from "../../client/crypto";
 import {
   fetchPluginManifestIndex,
   fetchPluginWasmResponse,
@@ -5,13 +6,7 @@ import {
 import { LIMITS } from "../types";
 import type { BundledPlugin } from "./types";
 
-export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  return [
-    ...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.slice())),
-  ]
-    .map((x) => x.toString(16).padStart(2, "0"))
-    .join("");
-}
+export { sha256Hex };
 
 export async function readBundledIndex(
   assertActive: () => void,

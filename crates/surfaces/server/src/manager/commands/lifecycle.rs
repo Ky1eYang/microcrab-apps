@@ -203,7 +203,10 @@ pub(in crate::manager) async fn create(
         .effective_settings(owner, params.project_id.as_deref(), None)
         .await?
         .0;
-    let prompt_overrides = crate::config::settings::SettingsOverrides {
+    let creation_overrides = crate::config::settings::SettingsOverrides {
+        functional_generate: params.functional_generate.clone(),
+        delegate_generate: params.delegate_generate.clone(),
+        functional_decision: params.functional_decision.clone(),
         system_template: params.system_template.clone(),
         compact_template: params.compact_template.clone(),
         auto_compact_template: params.auto_compact_template.clone(),
@@ -212,8 +215,8 @@ pub(in crate::manager) async fn create(
         client_prompt: params.client_prompt.clone(),
         ..Default::default()
     };
-    let mut prompt_settings = defaults.clone();
-    prompt_settings.overlay(&prompt_overrides);
+    let mut creation_settings = defaults.clone();
+    creation_settings.overlay(&creation_overrides);
     // Deterministic identity also locates an interrupted creation's frozen inputs.
     let id = if let Some(id) = params.conversation_id.clone() {
         id
@@ -230,7 +233,7 @@ pub(in crate::manager) async fn create(
         .map_err(safe)?
         .and_then(|record| record.value)
     {
-        prompt_settings = crate::config::settings::SettingsOverrides::from_stored(snapshot)
+        creation_settings = crate::config::settings::SettingsOverrides::from_stored(snapshot)
             .map_err(|error| {
                 WireError::new(
                     "invalid_params",
@@ -241,7 +244,7 @@ pub(in crate::manager) async fn create(
     // Validate syntax before Host/provider calls, without materializing missing
     // helper templates as explicit overrides before Guest resolution.
     prior_record.as_ref().map(|record| record.prompt_config.clone().unwrap_or_default())
-        .unwrap_or_else(|| super::super::prompt_defaults::resolve(&prompt_settings))
+        .unwrap_or_else(|| super::super::prompt_defaults::resolve(&creation_settings))
         .validate().map_err(safe)?;
     let model_selection = super::super::model::normalize(
         params
@@ -250,7 +253,13 @@ pub(in crate::manager) async fn create(
             .or_else(|| defaults.model_selection.clone())
             .unwrap_or_else(|| super::super::model::default_selection(&manager.config)),
     );
-    super::super::providers::resolve(manager, owner, &model_selection).await?;
+    let resolved_main = super::super::providers::resolve(manager, owner, &model_selection).await?;
+    if resolved_main.resolved.provider.protocol.is_decision() {
+        return Err(invalid(
+            "Native Decision models can only be assigned to functional_decision",
+        ));
+    }
+    super::super::model::validate_roles(manager, owner, &creation_settings).await?;
     let (project_id, project_root_configured, _host) = match (
         params.project_id.as_deref(),
         params.conversation_id.as_deref(),
@@ -316,7 +325,7 @@ pub(in crate::manager) async fn create(
         params.mode,
     )?;
     if prior_record.is_none() && selected.is_none() {
-        super::super::prompt_defaults::resolve(&prompt_settings).render_system(None).map_err(safe)?;
+        super::super::prompt_defaults::resolve(&creation_settings).render_system(None).map_err(safe)?;
     }
     let component_digest = selected.map(|component| component.digest.clone());
     let title = params.title.unwrap_or_else(|| "New session".into());
@@ -420,7 +429,7 @@ pub(in crate::manager) async fn create(
             prompt_config: None,
             pending_resolution: None,
             permissions: defaults.permissions.clone().unwrap_or_default(),
-            review: defaults.review.unwrap_or(true), review_model: defaults.review_model.clone().flatten(),
+            review: defaults.review.unwrap_or(true),
             revision: 0, archived: false, created_at_ms: timestamp, updated_at_ms: timestamp,
         };
         if selected.is_some() {
@@ -431,7 +440,7 @@ pub(in crate::manager) async fn create(
         }
         let provenance = if record.pending_resolution.is_none() {
             Some(super::super::prompt_defaults::freeze_initial(
-                &mut record, &prompt_settings, None,
+                &mut record, &creation_settings, None,
             ).map_err(safe)?)
         } else {
             None
@@ -444,7 +453,7 @@ pub(in crate::manager) async fn create(
         if snapshot.is_none() {
             // Keep absent, explicitly reset and literal slots distinct across
             // interrupted creation. SessionRecord owns the resolved templates.
-            let mut frozen = prompt_settings;
+            let mut frozen = creation_settings;
             frozen.model_selection = Some(model_selection.clone());
             frozen.agent = agent.clone();
             frozen.mode = mode.clone();
@@ -480,13 +489,16 @@ pub(in crate::manager) async fn create(
                 .await
                 .map_err(safe)?;
         }
-        let has_prompt_overrides = prompt_overrides.system_template.is_some()
-            || prompt_overrides.compact_template.is_some()
-            || prompt_overrides.auto_compact_template.is_some()
-            || prompt_overrides.rename_template.is_some()
-            || prompt_overrides.action_review_template.is_some()
-            || prompt_overrides.client_prompt.is_some();
-        if has_prompt_overrides
+        let has_creation_overrides = creation_overrides.functional_generate.is_some()
+            || creation_overrides.delegate_generate.is_some()
+            || creation_overrides.functional_decision.is_some()
+            || creation_overrides.system_template.is_some()
+            || creation_overrides.compact_template.is_some()
+            || creation_overrides.auto_compact_template.is_some()
+            || creation_overrides.rename_template.is_some()
+            || creation_overrides.action_review_template.is_some()
+            || creation_overrides.client_prompt.is_some();
+        if has_creation_overrides
             && manager
                 .configuration
                 .get(owner, "session_settings", &id)
@@ -501,7 +513,7 @@ pub(in crate::manager) async fn create(
                     "session_settings",
                     &id,
                     0,
-                    Some(json!(prompt_overrides)),
+                    Some(json!(creation_overrides)),
                 )
                 .await
                 .map_err(safe)?;

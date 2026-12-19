@@ -20,6 +20,14 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_PIPE_RING_BYTES: usize = 4 * 1024 * 1024;
 
+/// Parameters for one bounded process stream read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProcessStreamRead {
+    pub(crate) stderr: bool,
+    pub(crate) offset: Option<u64>,
+    pub(crate) max_bytes: u32,
+}
+
 struct Pipe {
     stream: BoxStream<Bytes>,
     ring: VecDeque<u8>,
@@ -355,11 +363,14 @@ impl Bridge {
         id: ProcessHandle,
         scope: &BindingScope,
         generation: &str,
-        stderr: bool,
-        offset: Option<u64>,
-        max_bytes: u32,
+        stream: ProcessStreamRead,
         ctx: &OpContext,
     ) -> Result<ProcessChunk, WireError> {
+        let ProcessStreamRead {
+            stderr,
+            offset,
+            max_bytes,
+        } = stream;
         if max_bytes == 0 || max_bytes as usize > MAX_CHUNK_BYTES {
             return Err(WireError::new(
                 ErrorCode::InvalidRequest,

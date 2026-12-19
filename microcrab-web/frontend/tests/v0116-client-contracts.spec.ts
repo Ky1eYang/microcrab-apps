@@ -174,9 +174,11 @@ test("limits keep independent capacities, allow reset by omission, and reject un
         max_retained_processes: 0,
       },
       review: false,
-      review_model: null,
     }),
   ).not.toThrow();
+  expect(() => validateSettingsOverrides({ review_model: null })).toThrow(
+    "unknown field",
+  );
   expect(() => validateSettingsOverrides({})).not.toThrow();
   expect(() =>
     validateSettingsOverrides({ limits: { max_processes: 0 } }),

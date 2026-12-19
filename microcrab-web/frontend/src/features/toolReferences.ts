@@ -11,26 +11,6 @@ type Path = readonly (string | number)[];
 type Slot = (path: Path) => ReferenceKind | "internal-image" | undefined;
 type Direction = "arguments" | "result";
 
-function isFileVersion(path: Path, direction: Direction) {
-  if (direction === "arguments")
-    return (
-      (path.length === 1 && (path[0] === "expected_version" || path[0] === "expected_hash")) ||
-      ((path.length === 3 || path.length === 4) &&
-        path[0] === "preconditions" &&
-        typeof path[1] === "number" &&
-        path[2] === "expected" &&
-        (path.length === 3 || path[3] === "version"))
-    );
-  return (
-    (path.length === 1 && (path[0] === "version" || path[0] === "file_hash")) ||
-    (path.length === 4 &&
-      path[0] === "receipts" &&
-      typeof path[1] === "number" &&
-      path[2] === "outcome" &&
-      (path[3] === "version" || path[3] === "file_hash"))
-  );
-}
-
 /** Project only certified scalar slots. Preserve all unrelated string/number
  * lexemes, order, and provider/guest content. Undefined means use source as-is. */
 export function projectReferenceSlots(value: unknown, slot: Slot) {
@@ -94,8 +74,6 @@ export function toolReferenceProjection(
   return projectReferenceSlots(value, (sourcePath) => {
     if (parent !== undefined && sourcePath[0] !== parent) return undefined;
     const path = parent === undefined ? sourcePath : sourcePath.slice(1);
-    if (presentation === "coding-file" && isFileVersion(path, direction))
-      return "digest";
     if (path.length !== 1) return undefined;
     if (
       direction === "result" &&

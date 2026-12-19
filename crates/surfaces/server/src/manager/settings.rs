@@ -1,6 +1,5 @@
 //! Durable defaults and explicit Session application. Saves never mutate other
 //! live Sessions; desired/applied revisions remain separate on a safe deferral.
-pub(crate) mod grants;
 mod variables;
 use super::{Managed, Manager, safe};
 use crate::config::settings::{OWNER_LIMIT_FIELDS, SettingsOverrides, limits, projected_limits};
@@ -116,11 +115,13 @@ impl Manager {
         }
         for key in [
             "model_selection",
+            "functional_generate",
+            "delegate_generate",
+            "functional_decision",
             "agent",
             "mode",
             "permissions",
             "review",
-            "review_model",
             "auto_compaction",
             "auto_naming",
             "system_template",
@@ -255,9 +256,11 @@ fn values(manager: &Manager, settings: &SettingsOverrides) -> Result<Value, Wire
     for key in PROMPT_KEYS {
         value[*key] = prompts[*key].clone();
     }
+    value["functional_generate"] = json!(settings.functional_generate.clone().flatten());
+    value["delegate_generate"] = json!(settings.delegate_generate.clone().flatten());
+    value["functional_decision"] = json!(settings.functional_decision.clone().flatten());
     value["agent"] = json!(settings.agent);
     value["mode"] = json!(settings.mode);
-    value["review_model"] = json!(settings.review_model.clone().flatten());
     let resolved_limits =
         limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
     value["limits"] =
@@ -469,7 +472,7 @@ pub(super) async fn command(
                 "Session prompt configuration is frozen; configure defaults and create a new Session to change it",
             ));
         }
-        if is_session {
+        let (previous_session, existing_effective) = if is_session {
             let current = manager
                 .configuration
                 .get(owner, kind, target)
@@ -481,16 +484,28 @@ pub(super) async fn command(
                     "configuration revision conflict; reload before saving",
                 ));
             }
+            let effective_record = manager
+                .configuration
+                .get(owner, "session_effective", target)
+                .await
+                .map_err(configuration_error)?;
+            let existing_effective = effective_record
+                .as_ref()
+                .map(|entry| overrides(Some(entry)))
+                .transpose()?;
             // Public Session edits cannot change these keys. Retain the original
             // sparse creation overrides even though the rest of this save replaces them.
             let previous = overrides(current.as_ref())?;
-            next.system_template = previous.system_template;
-            next.compact_template = previous.compact_template;
-            next.auto_compact_template = previous.auto_compact_template;
-            next.rename_template = previous.rename_template;
-            next.action_review_template = previous.action_review_template;
-            next.client_prompt = previous.client_prompt;
-        }
+            next.system_template = previous.system_template.clone();
+            next.compact_template = previous.compact_template.clone();
+            next.auto_compact_template = previous.auto_compact_template.clone();
+            next.rename_template = previous.rename_template.clone();
+            next.action_review_template = previous.action_review_template.clone();
+            next.client_prompt = previous.client_prompt.clone();
+            (Some(previous), existing_effective)
+        } else {
+            (None, None)
+        };
         next.validate(&manager.config.limit_ceilings)
             .map_err(invalid)?;
         let mut candidate = if is_project {
@@ -501,6 +516,19 @@ pub(super) async fn command(
             manager.config.session_defaults.clone()
         };
         candidate.overlay(&next);
+        if let Some((previous, existing_effective)) =
+            previous_session.as_ref().zip(existing_effective.as_ref())
+        {
+            if next.functional_generate.is_none() && previous.functional_generate.is_none() {
+                candidate.functional_generate = existing_effective.functional_generate.clone();
+            }
+            if next.delegate_generate.is_none() && previous.delegate_generate.is_none() {
+                candidate.delegate_generate = existing_effective.delegate_generate.clone();
+            }
+            if next.functional_decision.is_none() && previous.functional_decision.is_none() {
+                candidate.functional_decision = existing_effective.functional_decision.clone();
+            }
+        }
         if let Some(record) = record.as_ref() {
             freeze_prompts(manager, &mut candidate, record).await?;
         }
@@ -508,8 +536,14 @@ pub(super) async fn command(
             .validate(&manager.config.limit_ceilings)
             .map_err(invalid)?;
         if let Some(selection) = &candidate.model_selection {
-            super::providers::resolve(manager, owner, selection).await?;
+            let resolved_main = super::providers::resolve(manager, owner, selection).await?;
+            if resolved_main.resolved.provider.protocol.is_decision() {
+                return Err(invalid(
+                    "Native Decision models can only be assigned to functional_decision",
+                ));
+            }
         }
+        super::model::validate_roles(manager, owner, &candidate).await?;
         let applying = if let Some(id) = id {
             active(manager, id).await
         } else {
@@ -622,7 +656,6 @@ pub(super) async fn command(
         actual["mode"] = json!(record.mode);
         actual["permissions"] = json!(record.permissions);
         actual["review"] = json!(record.review);
-        actual["review_model"] = json!(record.review_model);
         actual["model_selection"] = json!(record.model_selection);
         actual["auto_compaction"] = json!(
             record
@@ -666,9 +699,16 @@ pub(super) async fn command(
                 .snapshot()
                 .map_err(|_| WireError::new("revision_conflict", "Permission changed"))?;
             actual["permissions"] = json!(snapshot.config.overrides);
+            let applied_roles = managed
+                .applied_roles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             actual["review"] = json!(snapshot.config.review);
-            actual["review_model"] = json!(snapshot.config.review_model);
             actual["model_selection"] = json!(managed.routing.selection());
+            actual["functional_generate"] = json!(applied_roles.functional_generate);
+            actual["delegate_generate"] = json!(applied_roles.delegate_generate);
+            actual["functional_decision"] = json!(applied_roles.functional_decision);
         } else {
             prompt_provenance = manager
                 .configuration
@@ -750,6 +790,9 @@ async fn quarantine(
             "limits",
             "auto_compaction",
             "model_selection",
+            "functional_generate",
+            "delegate_generate",
+            "functional_decision",
             "permissions",
             "mode",
             "auto_naming",
@@ -785,6 +828,8 @@ async fn apply(
             .validate_mode(mode)
             .map_err(configuration_error)?;
     }
+    let roles = super::model::model_roles(manager, &current.owner, &current.id, settings, managed.hub.clone())
+        .await.map_err(configuration_error)?;
     let before = managed.session.state().limits;
     let mut desired_limits =
         limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
@@ -800,7 +845,7 @@ async fn apply(
             live_changed: managed.session.state().limits != before,
         });
     }
-    apply_after_limits(manager, managed, settings, effective)
+    apply_after_limits(manager, managed, settings, effective, roles)
         .await
         .map_err(|error| ApplyFailure {
             error,
@@ -812,6 +857,7 @@ async fn apply_after_limits(
     managed: &Managed,
     settings: &SettingsOverrides,
     effective: &Value,
+    roles: microcrab_session::ModelRoles,
 ) -> Result<(), WireError> {
     let policy = settings
         .auto_compaction
@@ -851,7 +897,7 @@ async fn apply_after_limits(
         request_id: uuid::Uuid::new_v4().to_string(),
         method: "permission.set".into(),
         session_id: Some(record.id),
-        params: json!({"expected_revision":managed.session.permission_controller().snapshot().map_err(|_|WireError::new("revision_conflict","Permission changed"))?.revision,"overrides":effective["permissions"],"review":effective["review"],"review_model":effective["review_model"]}),
+        params: json!({"expected_revision":managed.session.permission_controller().snapshot().map_err(|_|WireError::new("revision_conflict","Permission changed"))?.revision,"overrides":effective["permissions"],"review":effective["review"]}),
     };
     super::commands::permission(manager, managed, &command).await?;
     if let Some(mode) = &settings.mode {
@@ -883,6 +929,15 @@ async fn apply_after_limits(
         settings.auto_naming.unwrap_or(manager.config.auto_rename),
         std::sync::atomic::Ordering::Release,
     );
+    managed
+        .session
+        .replace_model_roles(roles.clone())
+        .map_err(configuration_error)?;
+    managed.child_factory.replace_model_roles(roles);
+    *managed
+        .applied_roles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = super::model::AppliedRoles::from_settings(settings);
     let record = managed.record.lock().await.clone();
     let saved = manager
         .configuration
@@ -898,6 +953,9 @@ async fn apply_after_limits(
             saved.as_ref().map_or(0, |r| r.revision),
             Some(json!(settings)),
         )
+        .await
+        .map_err(configuration_error)?;
+    Box::pin(manager.refresh(managed))
         .await
         .map_err(configuration_error)?;
     Ok(())

@@ -165,29 +165,35 @@ export class SessionDetailsController {
         return;
       if (detail.parent_session_id !== parent || detail.id !== child)
         throw Error(t("error.subagent.detailIdentityMismatch"));
+      let entryUnknown = false;
       if (enter && detail.interaction === "persistent") {
         const currentState = this.deps.getState();
         if (
-          !currentState.authSession?.authenticated ||
-          currentState.authRequired ||
-          currentState.connection !== "ws"
-        )
-          throw new CommandError(
-            "child_entry_unavailable",
-            t("childInput.disconnected"),
-          );
-        detail = await this.deps
-          .getApi()
-          .enterChild({ parentId: parent, childId: child }, new AbortController().signal);
-        const enteredPopup = this.deps.getState().popup;
-        if (
-          ticket !== this.childRead ||
-          cycle !== this.deps.getLifecycle() ||
-          parent !== this.deps.getState().sessionId ||
-          enteredPopup.type !== "subagentDetail" ||
-          enteredPopup.childId !== child
-        )
-          return;
+          currentState.authSession?.authenticated &&
+          !currentState.authRequired &&
+          currentState.connection === "ws"
+        ) {
+          try {
+            detail = await this.deps
+              .getApi()
+              .enterChild({ parentId: parent, childId: child }, new AbortController().signal);
+          } catch (error) {
+            if (error instanceof CommandError && error.outcomeUnknown) {
+              entryUnknown = true;
+            }
+            // Keep the already-loaded read-only detail so inspecting a child
+            // never loses its history when persistent re-entry is denied or unavailable.
+          }
+          const enteredPopup = this.deps.getState().popup;
+          if (
+            ticket !== this.childRead ||
+            cycle !== this.deps.getLifecycle() ||
+            parent !== this.deps.getState().sessionId ||
+            enteredPopup.type !== "subagentDetail" ||
+            enteredPopup.childId !== child
+          )
+            return;
+        }
       }
       if (prior && append) {
         const merged = mergeHistoryPage(
@@ -223,7 +229,7 @@ export class SessionDetailsController {
         readyPopup.type === "subagentDetail"
       )
         this.deps.update({
-          popup: { ...readyPopup, detail, loading: false },
+          popup: { ...readyPopup, detail, loading: false, entryUnknown },
         });
       void this.loadChildPermission(child);
       if (detail.display) void this.hydrateChildDisplay(detail, ticket, cycle);

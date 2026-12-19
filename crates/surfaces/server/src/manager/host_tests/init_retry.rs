@@ -32,7 +32,7 @@ async fn cancelled_reference_load_requires_executor_again_before_first_attempt()
     host.cancel_next_read.store(true, Ordering::SeqCst);
     let result = commands::execute(&manager, &owner, &open).await;
     assert!(!host.cancel_next_read.load(Ordering::SeqCst));
-    let error = result.err().expect("reference loading must observe cancellation");
+    let error = result.expect_err("reference loading must observe cancellation");
     assert_ne!(error.code, "agent_init_failed");
     let managed = fixture::live(&manager, &record.id).await;
     let record = managed.record.lock().await.clone();

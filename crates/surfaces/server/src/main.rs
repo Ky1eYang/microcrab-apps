@@ -49,6 +49,9 @@ fn startup_diagnostic(error: &(dyn std::error::Error + 'static)) -> String {
             config.stage, config.code, config.cause
         );
     }
+    if let Some(auth) = error.downcast_ref::<microcrab_server::auth::AuthError>() {
+        return format!("server startup authentication failed: {auth}");
+    }
     if let Some(session) = error.downcast_ref::<microcrab_session::Error>() {
         if let microcrab_session::Error::Json(json) = session {
             return format!("server Session data invalid: {}", json_reason(json));
@@ -223,6 +226,8 @@ mod tests {
         );
         let auth = microcrab_server::auth::AuthError::Configuration;
         assert!(startup_diagnostic(&auth).contains("invalid authentication configuration"));
+        let auth_reason = microcrab_server::auth::AuthError::ConfigurationReason("redirect_uri_invalid");
+        assert!(startup_diagnostic(&auth_reason).contains("redirect_uri_invalid"));
     }
 
     #[test]

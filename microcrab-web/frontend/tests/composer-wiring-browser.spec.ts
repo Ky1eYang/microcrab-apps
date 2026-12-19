@@ -834,6 +834,24 @@ test("unknown turn admission holds draft and reconciles receipt without mutation
   ).toEqual([1, "", false]);
 });
 
+test("pending slash chips disappear when the last command is removed", async ({
+  page,
+}) => {
+  await mount(page);
+  const strip = page.getByTestId("composer-control-strip");
+  await expect(strip).toHaveCount(0);
+  await page.evaluate(async () => {
+    const { store } = (window as any).h;
+    await store.dispatch({
+      type: "AddSlashChip",
+      chip: { command: "inspect", raw_args: "draft" },
+    });
+  });
+  await expect(strip).toHaveText("/inspect draft");
+  await strip.getByRole("button").click();
+  await expect(strip).toHaveCount(0);
+});
+
 test("slash keyboard selection prepares the bare compact command before admission", async ({
   page,
 }) => {

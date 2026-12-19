@@ -93,9 +93,7 @@ async fn maintained_native_both_child_restores_via_manager_entry_without_replayi
 }
 
 #[cfg(feature = "storage-file")]
-#[allow(dead_code)]
-#[path = "../../../tests/support/typed_agent_fixture.rs"]
-mod typed_agent_fixture;
+use crate::manager::typed_agent_fixture;
 
 #[cfg(feature = "storage-file")]
 fn server_collab_component_bytes() -> Vec<u8> {

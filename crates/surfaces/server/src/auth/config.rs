@@ -10,6 +10,7 @@ pub struct AuthConfig {
     /// Ordinary external authentication remains the default in every build.
     #[serde(default)]
     pub dev_oidc: bool,
+    #[serde(default)]
     pub issuer: String,
     /// Fetch `{issuer}/.well-known/openid-configuration` at startup. Explicit
     /// endpoint fields below still override discovered values.
@@ -56,6 +57,7 @@ pub struct AuthConfig {
     pub redirect_uri: String,
     #[serde(default = "redirect")]
     pub post_login_redirect: String,
+    #[serde(default)]
     pub allowed_origins: Vec<String>,
     pub jwt_secret: String,
     #[serde(default = "jwt_issuer")]
@@ -112,6 +114,22 @@ pub(super) fn loopback_url(url: &Url) -> bool {
         None => false,
     }
 }
+pub(super) fn is_valid_http_origin(value: &str) -> bool {
+    if value.len() > 2048 {
+        return false;
+    }
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.origin().ascii_serialization() == value
+}
 impl AuthConfig {
     pub(crate) fn server_origin(&self) -> Option<String> {
         Url::parse(&self.redirect_uri)
@@ -130,41 +148,58 @@ impl AuthConfig {
                 "authentication client_id must not be empty",
             ));
         }
+        if self.client_id.len() > 256 {
+            return Err(AuthError::ConfigurationReason("client_id_invalid"));
+        }
+        if self
+            .client_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() > 4096)
+        {
+            return Err(AuthError::ConfigurationReason("client_secret_too_long"));
+        }
         if self.jwt_secret.len() < 32 {
             return Err(AuthError::ConfigurationReason(
                 "authentication jwt_secret must contain at least 32 bytes",
             ));
         }
-        if self.allowed_origins.is_empty() {
+        if self.jwt_secret.len() > 4096 {
+            return Err(AuthError::ConfigurationReason("jwt_secret_too_long"));
+        }
+        if !self.dev_oidc && self.allowed_origins.is_empty() {
             return Err(AuthError::ConfigurationReason(
                 "authentication allowed_origins must not be empty",
             ));
         }
-        if self.client_id.is_empty()
-            || self.client_id.len() > 256
-            || self
-                .client_secret
-                .as_ref()
-                .is_some_and(|secret| secret.len() > 4096)
-            || self.jwt_secret.len() < 32
-            || self.jwt_secret.len() > 4096
-            || self.jwt_issuer.is_empty()
+        if self.allowed_origins.len() > 16 {
+            return Err(AuthError::ConfigurationReason("allowed_origins_too_many"));
+        }
+        if self.jwt_issuer.is_empty()
             || self.jwt_issuer.len() > 256
             || self.jwt_audience.is_empty()
             || self.jwt_audience.len() > 256
-            || self.allowed_origins.is_empty()
-            || self.allowed_origins.len() > 16
-            || !self.post_login_redirect.starts_with('/')
+        {
+            return Err(AuthError::ConfigurationReason("jwt_claims_invalid"));
+        }
+        if !self.post_login_redirect.starts_with('/')
             || self.post_login_redirect.starts_with("//")
             || self.post_login_redirect.contains('\\')
             || self.post_login_redirect.chars().any(char::is_control)
             || self.post_login_redirect.len() > 2048
-            || self.clock_skew_seconds > MAX_CLOCK_SKEW
+        {
+            return Err(AuthError::ConfigurationReason(
+                "post_login_redirect_invalid",
+            ));
+        }
+        if self.clock_skew_seconds > MAX_CLOCK_SKEW
             || self.max_id_token_lifetime_seconds < 60
             || self.max_id_token_lifetime_seconds > MAX_ID_LIFETIME
             || self.jwks_max_keys == 0
             || self.jwks_max_keys > 64
-            || self.scopes.len() > 16
+        {
+            return Err(AuthError::ConfigurationReason("token_policy_invalid"));
+        }
+        if self.scopes.len() > 16
             || !self.scopes.iter().any(|scope| scope == "openid")
             || self.scopes.iter().any(|scope| {
                 scope.is_empty()
@@ -173,12 +208,24 @@ impl AuthConfig {
                         .bytes()
                         .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
             })
-            || (!self.discovery
-                && (self.authorization_endpoint.is_none()
-                    || self.token_endpoint.is_none()
-                    || self.jwks_uri.is_none()))
         {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("scopes_invalid"));
+        }
+        if !self.discovery
+            && (self.authorization_endpoint.is_none()
+                || self.token_endpoint.is_none()
+                || self.jwks_uri.is_none())
+        {
+            return Err(AuthError::ConfigurationReason(
+                "explicit_oidc_endpoints_missing",
+            ));
+        }
+        let redirect = self.endpoint_url(&self.redirect_uri).map_err(|err| match err {
+            AuthError::ConfigurationReason("cookie_secure_requires_https") => err,
+            _ => AuthError::ConfigurationReason("redirect_uri_invalid"),
+        })?;
+        if self.dev_oidc && redirect.path() != "/api/auth/callback" {
+            return Err(AuthError::ConfigurationReason("redirect_uri_invalid"));
         }
         let urls = [
             Some(&self.issuer),
@@ -187,27 +234,36 @@ impl AuthConfig {
             self.jwks_uri.as_ref(),
             self.end_session_endpoint.as_ref(),
             self.post_logout_redirect_uri.as_ref(),
-            Some(&self.redirect_uri),
         ];
         for value in urls.into_iter().flatten() {
             self.endpoint_url(value)?;
         }
         if self.jwt_issuer == self.issuer || self.jwt_audience == self.client_id {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("jwt_claims_conflict"));
         }
         for origin in &self.allowed_origins {
-            let url = self.valid_url(origin)?;
-            if url.path() != "/"
-                || url.origin().ascii_serialization() != *origin
-                || (!self.cookie_secure && !loopback_url(&url))
-            {
-                return Err(AuthError::Configuration);
+            if self.dev_oidc {
+                if !is_valid_http_origin(origin) {
+                    return Err(AuthError::ConfigurationReason("allowed_origins_invalid"));
+                }
+            } else {
+                let url = self.valid_url(origin).map_err(|_| {
+                    AuthError::ConfigurationReason("allowed_origins_invalid")
+                })?;
+                if url.path() != "/"
+                    || url.origin().ascii_serialization() != *origin
+                    || (!self.cookie_secure && !loopback_url(&url))
+                {
+                    return Err(AuthError::ConfigurationReason("allowed_origins_invalid"));
+                }
             }
         }
         if let Some(target) = &self.post_logout_redirect_uri {
             let origin = self.endpoint_url(target)?.origin().ascii_serialization();
-            if !self.allowed_origins.contains(&origin) {
-                return Err(AuthError::Configuration);
+            if !self.dev_oidc && !self.allowed_origins.contains(&origin) {
+                return Err(AuthError::ConfigurationReason(
+                    "post_logout_origin_not_allowed",
+                ));
             }
         }
         Ok(())
@@ -215,25 +271,41 @@ impl AuthConfig {
     /// Endpoint rule shared by configured and discovered URLs.
     pub(super) fn endpoint_url(&self, value: &str) -> Result<Url, AuthError> {
         let url = self.valid_url(value)?;
+        if self.dev_oidc {
+            if url.scheme() == "http" && self.cookie_secure {
+                return Err(AuthError::ConfigurationReason(
+                    "cookie_secure_requires_https",
+                ));
+            }
+            return Ok(url);
+        }
         if !self.cookie_secure && (!self.allow_http_loopback || !loopback_url(&url)) {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason(
+                "cookie_secure_requires_loopback",
+            ));
         }
         Ok(url)
     }
     fn valid_url(&self, value: &str) -> Result<Url, AuthError> {
         if value.len() > 2048 {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("endpoint_url_invalid"));
         }
-        let url = Url::parse(value).map_err(|_| AuthError::Configuration)?;
+        let url = Url::parse(value)
+            .map_err(|_| AuthError::ConfigurationReason("endpoint_url_invalid"))?;
+        let scheme_allowed = if self.dev_oidc {
+            matches!(url.scheme(), "http" | "https")
+        } else {
+            url.scheme() == "https"
+                || (self.allow_http_loopback && url.scheme() == "http" && loopback_url(&url))
+        };
         if !url.username().is_empty()
             || url.password().is_some()
             || url.host_str().is_none()
             || url.query().is_some()
             || url.fragment().is_some()
-            || (url.scheme() != "https"
-                && !(self.allow_http_loopback && url.scheme() == "http" && loopback_url(&url)))
+            || !scheme_allowed
         {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("endpoint_url_invalid"));
         }
         Ok(url)
     }

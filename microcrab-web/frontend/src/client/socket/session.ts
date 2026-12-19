@@ -899,6 +899,7 @@ const EVENT_NAMES = {
   turn: true,
   tool: true,
   model_observation: true,
+  control_model: true,
   "display.dirty": true,
   "display.unavailable": true,
   "executions.updated": true,
@@ -906,8 +907,6 @@ const EVENT_NAMES = {
   compaction: true,
   "permission.requested": true,
   "permission.updated": true,
-  "permission.proposal.requested": true,
-  "permission.proposal.settled": true,
   "permission.settled": true,
   "round_limit.requested": true,
   "round_limit.settled": true,
@@ -924,6 +923,7 @@ const EVENT_NAMES = {
   "child.permission.updated": true,
   host_detached: true,
   host_connection: true,
+  "session.slash_catalog_updated": true,
   resync_required: true,
 } satisfies Record<SessionEventFrame["event"], true>;
 

@@ -480,7 +480,7 @@ fn execution_timing(inbox: &microcrab_session::InboxSnapshot) -> Value {
     })
 }
 fn operation(operations: &[OperationRecord]) -> Value {
-    operations.iter().filter(|operation| matches!(operation.method.as_str(), "turn.submit"|"turn.resume"|"turn.retry"|"inbox.resume"|"session.compact")).max_by_key(|operation| operation.created_at_ms).map_or(Value::Null, |operation| {
+    operations.iter().filter(|operation| matches!(operation.method.as_str(), "turn.submit"|"turn.resume"|"turn.retry"|"inbox.resume"|"session.compact"|"session.slash")).max_by_key(|operation| operation.created_at_ms).map_or(Value::Null, |operation| {
         let terminal = !matches!(operation.status.as_str(), "accepted"|"running");
         json!({"id":operation.id,"kind":operation.method,"status":operation.status,"started_at_ms":operation.created_at_ms,"ended_at_ms":terminal.then_some(operation.updated_at_ms),"elapsed_ms":terminal.then(|| operation.updated_at_ms.checked_sub(operation.created_at_ms)).flatten()})
     })

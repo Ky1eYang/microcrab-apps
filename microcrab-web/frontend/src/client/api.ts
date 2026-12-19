@@ -356,7 +356,15 @@ export class ApiClient {
         signal: controller.signal,
       });
       status = response.status;
-      if (response.status === 401) return { authenticated: false };
+      if (response.status === 401) {
+        const body = await response.json().catch(() => null);
+        return {
+          authenticated: false,
+          ...(body && typeof body === "object" && body.dev_oidc === true
+            ? { dev_oidc: true }
+            : {}),
+        };
+      }
       if (!response.ok)
         throw Error(`Authentication unavailable (${response.status})`);
       return await response.json();

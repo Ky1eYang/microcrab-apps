@@ -43,7 +43,6 @@ async fn parent(manager: &Manager, id: &str) -> PathBuf {
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,

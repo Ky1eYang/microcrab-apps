@@ -1,15 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { useAppDispatch, useAppSelector } from "../../state";
-import type { PermissionProposalView, PermissionRequestView } from "../../client/types";
+import type { PermissionRequestView } from "../../client/types";
 import { referenceLabel } from "../referenceLabels";
 import { projectReferenceSlots, toolReferenceProjection } from "../toolReferences";
 import { Payload } from "../Payload";
 import { isRecord } from "../../client/permissions";
-
-type ReviewItem =
-  | { kind: "request"; key: string; value: PermissionRequestView }
-  | { kind: "proposal"; key: string; value: PermissionProposalView };
+import { executionDisplayName } from "../executionContent";
 
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).length;
@@ -89,7 +86,9 @@ function RequestItemBody({
         {t(
           value.subject?.kind === "agent_init"
             ? "permission.initializationScope"
-            : "permission.onceScope",
+            : value.subject?.kind === "agent_lifecycle"
+              ? "permission.lifecycleScope"
+              : "permission.onceScope",
         )}
       </p>
       {alwaysAllowScope && (
@@ -170,7 +169,8 @@ function RequestItemBody({
             arguments: value.arguments,
           }}
           projection={
-            value.subject?.kind === "agent_init"
+            value.subject?.kind === "agent_init" ||
+            value.subject?.kind === "agent_lifecycle"
               ? projectReferenceSlots(
                   { subject: value.subject, arguments: value.arguments },
                   (path) =>
@@ -188,7 +188,7 @@ function RequestItemBody({
                 )
           }
           testid="permission-request-payload"
-          dialogTitle={`${t("permission.details")} · ${value.tool}`}
+          dialogTitle={`${t("permission.details")} · ${executionDisplayName(value)}`}
         />
       </details>
 
@@ -305,104 +305,17 @@ function RequestItemBody({
   );
 }
 
-function ProposalItemBody({
-  value,
-  now,
-}: {
-  value: PermissionProposalView;
-  now: number;
-}) {
-  const dispatch = useAppDispatch();
-  const serverNow = now + (value.serverClockOffsetMs ?? 0);
-  const seconds = Math.max(0, Math.ceil((value.expires_at_ms - serverNow) / 1000));
-  const disabled = value.disabled || seconds <= 0;
-
-  return (
-    <div className="permission-accordion-body">
-      <p className="flow-card-meta">{t("permission.proposal.independent")}</p>
-      <p className="flow-card-meta">
-        {t("permission.proposal.scope", {
-          session: value.session_id,
-          agent: value.agent,
-          mode: value.mode,
-          tool: value.tool,
-        })}
-      </p>
-      <p className="flow-card-meta" role="status">
-        {t("permission.proposal.countdown", { seconds })}
-      </p>
-      {value.args.length > 0 && (
-        <ul className="proposal-predicates">
-          {value.args.map((predicate, index) => (
-            <li key={`${predicate.pointer}:${index}`}>
-              <code>{predicate.pointer || "/"}</code>{" "}
-              <span>
-                {predicate.matcher.kind}: <code>{predicate.matcher.value}</code>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-      {value.observer && (
-        <p className="inline-notice" role="status">
-          {t("permission.observer")}
-        </p>
-      )}
-      <div className="settings-actions-row flow-card-actions permission-pinned-actions">
-        <button
-          className="ghost-btn"
-          type="button"
-          disabled={disabled}
-          onClick={() =>
-            void dispatch({
-              type: "ReplyPermissionProposal",
-              proposalId: value.proposal_id,
-              accept: false,
-            })
-          }
-        >
-          {t("permission.proposal.decline")}
-        </button>
-        <button
-          className="primary-btn"
-          type="button"
-          disabled={disabled}
-          onClick={() =>
-            void dispatch({
-              type: "ReplyPermissionProposal",
-              proposalId: value.proposal_id,
-              accept: true,
-            })
-          }
-        >
-          {t("permission.proposal.accept")}
-        </button>
-      </div>
-    </div>
-  );
-}
-
 export function PermissionReviewPanel({
   requests,
-  proposals = [],
 }: {
   requests: PermissionRequestView[];
-  proposals?: PermissionProposalView[];
 }) {
   const focusedPermissionKey = useAppSelector((s) => s.focusedPermissionKey);
   const [now, setNow] = useState(Date.now());
-  const items: ReviewItem[] = [
-    ...requests.map((value) => ({
-      kind: "request" as const,
-      key: `request:${value.session_id}:${value.request_id}`,
-      value,
-    })),
-    ...proposals.map((value) => ({
-      kind: "proposal" as const,
-      key: `proposal:${value.session_id}:${value.proposal_id}`,
-      value,
-    })),
-  ];
+  const items = requests.map((value) => ({
+    key: `request:${value.session_id}:${value.request_id}`,
+    value,
+  }));
 
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [reasonOpenKeys, setReasonOpenKeys] = useState<Record<string, boolean>>({});
@@ -450,7 +363,7 @@ export function PermissionReviewPanel({
   }, [focusedPermissionKey]);
 
   const anyExpanded = items.some((item) => expandedKeys[item.key]);
-  const isItemOpen = (item: ReviewItem, index: number) =>
+  const isItemOpen = (item: (typeof items)[number], index: number) =>
     expandedKeys[item.key] ?? (!anyExpanded && index === 0);
 
   return (
@@ -470,18 +383,19 @@ export function PermissionReviewPanel({
       <div className="permission-review-scroll" data-testid="permission-review-scroll">
         {items.map((item, index) => {
           const open = isItemOpen(item, index);
-          const isRequest = item.kind === "request";
-          const headingText = isRequest
-            ? `${t(
-                item.value.subject?.kind === "agent_init"
-                  ? "permission.initializationTitle"
-                  : "permission.title",
-              )} · ${
-                item.value.subject?.kind === "agent_init"
-                  ? referenceLabel("digest", item.value.subject.component)
-                  : item.value.tool
-              }`
-            : `${t("permission.proposal.title")} · ${item.value.tool}`;
+          const headingText = `${t(
+            item.value.subject?.kind === "agent_init"
+              ? "permission.initializationTitle"
+              : item.value.subject?.kind === "agent_lifecycle"
+                ? "permission.lifecycleTitle"
+                : "permission.title",
+          )} · ${
+            item.value.subject?.kind === "agent_init"
+              ? referenceLabel("digest", item.value.subject.component)
+              : item.value.subject?.kind === "agent_lifecycle"
+                ? `${referenceLabel("digest", item.value.subject.component)} · ${item.value.subject.event}`
+                : item.value.tool
+          }`;
           const sourceLabel =
             item.value.session_id !== item.value.parent_session_id
               ? t("permission.childSession", {
@@ -493,12 +407,11 @@ export function PermissionReviewPanel({
             <article
               key={item.key}
               className={`flow-card permission-accordion-item${open ? " is-open" : ""}`}
-              data-testid={isRequest ? "permission-request" : "permission-proposal"}
-              data-request-id={isRequest ? item.value.request_id : undefined}
-              data-proposal-id={!isRequest ? item.value.proposal_id : undefined}
+              data-testid="permission-request"
+              data-request-id={item.value.request_id}
               data-source-session-id={item.value.session_id}
               data-status={
-                isRequest && (item.value.localDeadlineMs ?? item.value.expires_at_ms) <= now
+                (item.value.localDeadlineMs ?? item.value.expires_at_ms) <= now
                   ? "expired"
                   : item.value.submitting
                     ? "submitting"
@@ -531,31 +444,28 @@ export function PermissionReviewPanel({
                   <span className="permission-accordion-source">{sourceLabel}</span>
                 </button>
               </h3>
-              {open &&
-                (isRequest ? (
-                  <RequestItemBody
-                    itemKey={item.key}
-                    value={item.value}
-                    now={now}
-                    reasonOpen={!!reasonOpenKeys[item.key]}
-                    draftReason={reasonDrafts[item.key] ?? ""}
-                    validationError={reasonErrors[item.key] ?? null}
-                    onToggleReason={(key) =>
-                      setReasonOpenKeys((prev) => ({ ...prev, [key]: !prev[key] }))
-                    }
-                    onChangeDraft={(key, text) =>
-                      setReasonDrafts((prev) => ({ ...prev, [key]: text }))
-                    }
-                    onClearError={(key) =>
-                      setReasonErrors((prev) => ({ ...prev, [key]: null }))
-                    }
-                    onSetError={(key, msg) =>
-                      setReasonErrors((prev) => ({ ...prev, [key]: msg }))
-                    }
-                  />
-                ) : (
-                  <ProposalItemBody value={item.value} now={now} />
-                ))}
+              {open && (
+                <RequestItemBody
+                  itemKey={item.key}
+                  value={item.value}
+                  now={now}
+                  reasonOpen={!!reasonOpenKeys[item.key]}
+                  draftReason={reasonDrafts[item.key] ?? ""}
+                  validationError={reasonErrors[item.key] ?? null}
+                  onToggleReason={(key) =>
+                    setReasonOpenKeys((prev) => ({ ...prev, [key]: !prev[key] }))
+                  }
+                  onChangeDraft={(key, text) =>
+                    setReasonDrafts((prev) => ({ ...prev, [key]: text }))
+                  }
+                  onClearError={(key) =>
+                    setReasonErrors((prev) => ({ ...prev, [key]: null }))
+                  }
+                  onSetError={(key, msg) =>
+                    setReasonErrors((prev) => ({ ...prev, [key]: msg }))
+                  }
+                />
+              )}
             </article>
           );
         })}

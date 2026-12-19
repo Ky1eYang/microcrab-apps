@@ -1,3 +1,4 @@
+import { sha256Hex } from "../client/crypto";
 import { CommandError } from "../client/errors";
 import { failureText } from "../client/failure";
 import { parseStateInspection } from "../client/state-inspection";
@@ -446,19 +447,12 @@ export class ClientPlugins {
               typeof payload.text !== "string"
             )
               continue;
-            const digest = new Uint8Array(
-              await crypto.subtle.digest(
-                "SHA-256",
-                new TextEncoder().encode(payload.text),
-              ),
-            );
+            const sourceDigest = await sha256Hex(payload.text);
             prepared.push({
               ...entry,
               payload: {
                 ...payload,
-                source_digest: [...digest]
-                  .map((byte) => byte.toString(16).padStart(2, "0"))
-                  .join(""),
+                source_digest: sourceDigest,
               },
             });
           }

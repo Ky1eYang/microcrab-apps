@@ -85,7 +85,7 @@ for (const width of [1440, 390]) {
     await setup(page);
     const model = page
       .getByTestId("settings-model-default")
-      .getByRole("combobox");
+      .getByRole("combobox", { name: "默认模型", exact: true });
     await model.fill("provider-beta catalog 87 reasoning");
     const option = page.getByRole("option").filter({ hasText: "Catalog 87" });
     await expect(option).toHaveCount(1);
@@ -110,7 +110,7 @@ test("100-model search supports provider, name, ID and variant, keyboard selecti
   const { writes, backend } = await setup(page);
   const model = page
     .getByTestId("settings-model-default")
-    .getByRole("combobox");
+    .getByRole("combobox", { name: "默认模型", exact: true });
   await expect(page.getByTestId("settings-model-default")).toContainText(
     "新会话默认模型",
   );
@@ -145,7 +145,9 @@ test("100-model search supports provider, name, ID and variant, keyboard selecti
   await page.reload();
   await open(page);
   await expect(
-    page.getByTestId("settings-model-default").getByRole("combobox"),
+    page
+      .getByTestId("settings-model-default")
+      .getByRole("combobox", { name: "默认模型", exact: true }),
   ).toHaveValue("Catalog 87 · provider-beta · reasoning");
 });
 
@@ -161,7 +163,7 @@ test("Escape closes only model suggestions and unavailable selection survives; a
   });
   const model = page
     .getByTestId("settings-model-default")
-    .getByRole("combobox");
+    .getByRole("combobox", { name: "默认模型", exact: true });
   await expect(model).toHaveValue(/offline-model.*legacy.*不可用/);
   await model.click();
   await model.fill("no-such-model");
@@ -188,24 +190,25 @@ test("Escape closes only model suggestions and unavailable selection survives; a
   ).toHaveCount(0);
 });
 
-test("recents persist minimal identities only within their owner and review current-model remains null", async ({
+test("recents persist minimal identities only within their owner and functional decision default remains null", async ({
   page,
 }) => {
   const { writes } = await setup(page);
   const model = page
     .getByTestId("settings-model-default")
-    .getByRole("combobox");
+    .getByRole("combobox", { name: "默认模型", exact: true });
   await model.fill("model-91 reasoning");
   await model.press("ArrowDown");
   await model.press("Enter");
-  const review = page.getByRole("combobox", { name: "审查模型", exact: true });
-  await review.click();
+  const decision = page.getByRole("combobox", { name: "决策模型", exact: true });
+  await decision.click();
   await expect(page.getByText("最近选择", { exact: true })).toBeVisible();
-  await review.press("ArrowDown");
-  await review.press("Enter");
+  await decision.press("ArrowDown");
+  await decision.press("Enter");
   await page.getByTestId("settings-save").click();
   await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0].overrides.review_model).toBeNull();
+  expect(writes[0].overrides.functional_decision).toBeNull();
+  expect("review_model" in writes[0].overrides).toBe(false);
   const entries = await page.evaluate(() =>
     Object.entries(localStorage).filter(([key]) =>
       key.startsWith("microcrab.settingsUX.models.v1:"),
@@ -220,7 +223,7 @@ test("recents persist minimal identities only within their owner and review curr
   await open(page);
   await page
     .getByTestId("settings-model-default")
-    .getByRole("combobox")
+    .getByRole("combobox", { name: "默认模型", exact: true })
     .click();
   await expect(page.getByText("最近选择", { exact: true })).toBeVisible();
   await page.route("**/api/auth/session", (route) =>
@@ -240,7 +243,7 @@ test("recents persist minimal identities only within their owner and review curr
   await open(page);
   await page
     .getByTestId("settings-model-default")
-    .getByRole("combobox")
+    .getByRole("combobox", { name: "默认模型", exact: true })
     .click();
   await expect(page.getByText("最近选择", { exact: true })).toHaveCount(0);
 });
@@ -302,5 +305,81 @@ test("provider and settings validation focus actual invalid controls with nearby
   ).toBeFocused();
   await expect(page.locator(".settings-field-error")).toContainText(
     "unique nonempty model id",
+  );
+});
+
+test("native Decision models are gated to functional_decision and show actual native route", async ({
+  page,
+}) => {
+  await nativeBackend(page, { owner: "settings-owner-a" });
+  let saved = snapshot({
+    model_selection: { provider_id: "gen-main", model: "gen-1" },
+  });
+  const writes: any[] = [];
+  await page.route("**/api/v1/settings", async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      saved = snapshot(body.overrides, saved.revision + 1);
+    }
+    await route.fulfill({ json: saved });
+  });
+  await page.route("**/api/v1/models", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: "gen-1",
+            name: "Gen Main",
+            provider_id: "gen-main",
+            protocol: "openai-compatible",
+            variants: [],
+          },
+          {
+            id: "jev-1.14",
+            name: "Jev SystemOne",
+            provider_id: "sys1-jev",
+            protocol: "systemone",
+            variants: [],
+          },
+          {
+            id: "oai-dec",
+            name: "OpenAI Decision",
+            provider_id: "oai-decision",
+            protocol: "openai-decision",
+            variants: [],
+          },
+          {
+            id: "goog-dec",
+            name: "Google Decision",
+            provider_id: "google-decision",
+            protocol: "google-decision",
+            variants: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/#session/s1");
+  await open(page);
+  for (const label of ["默认模型", "辅助生成模型", "委派生成模型"]) {
+    const box = page.getByRole("combobox", { name: label, exact: true });
+    await box.fill("jev-1.14");
+    await expect(page.getByRole("option", { name: /jev|Jev/ })).toHaveCount(0);
+    await box.press("Escape");
+  }
+  const decision = page.getByRole("combobox", { name: "决策模型", exact: true });
+  await decision.click();
+  const nativeOption = page.getByRole("option", { name: /Jev SystemOne.*原生 Decision · systemone/ });
+  await expect(nativeOption).toHaveCount(1);
+  await nativeOption.click();
+  await page.getByTestId("settings-save").click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].overrides.functional_decision).toEqual({
+    provider_id: "sys1-jev",
+    model: "jev-1.14",
+  });
+  await expect(page.getByTestId("functional-decision-route")).toContainText(
+    "实际路由：原生 Decision（systemone）· sys1-jev/jev-1.14 · 失败不降级 Generate",
   );
 });

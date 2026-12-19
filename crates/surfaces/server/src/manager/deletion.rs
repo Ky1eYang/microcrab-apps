@@ -631,6 +631,7 @@ fn removal_failed() -> WireError {
     WireError::new("operation_failed", "Session directory removal failed")
 }
 
+#[cfg(test)]
 pub(super) async fn delete_project(
     manager: &Manager,
     owner: &str,

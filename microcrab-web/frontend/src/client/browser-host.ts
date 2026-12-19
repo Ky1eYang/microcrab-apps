@@ -1,4 +1,5 @@
 import { ChatOnlyHostRuntime } from "./chat-only-host";
+import { sha256Hex } from "./crypto";
 import type { ConversationHostFlavor } from "./types";
 import { diagnosticMessage, reportDiagnostic } from "./diagnostics";
 import { t } from "../i18n";
@@ -317,10 +318,7 @@ export class BrowserConversations {
         redirect: "error",
       });
       const bytes = await source.arrayBuffer();
-      const hash = Array.from(
-        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-        (byte) => byte.toString(16).padStart(2, "0"),
-      ).join("");
+      const hash = await sha256Hex(bytes);
       if (
         !source.ok ||
         hash !== entry.sha256 ||

@@ -937,17 +937,17 @@ test("Text and Tree share a reading surface and expanded strings stay in the sam
 
 test("compact display does not become copy evidence and Raw-only never exposes Tree", async ({ page }) => {
   const digest = "a".repeat(64);
-  await mount(page, `{"version":"${digest}"}`);
+  await mount(page, `{"artifact":"${digest}"}`);
   await page.evaluate(async () => {
     const { toolReferenceProjection } = await import("/src/features/" + "toolReferences.ts");
     const value = (window as any).__props.value;
-    (window as any).__render({projection: toolReferenceProjection(value, "coding-file", "result")});
+    (window as any).__render({projection: toolReferenceProjection(value, "plugin-artifact", "arguments")});
   });
   const viewer = page.getByTestId("content-viewer");
   await viewer.getByRole("radio", { name: "Tree", exact: true }).click();
   const tree = viewer.getByTestId("object-inspector");
   await expect(tree).not.toContainText(digest);
-  await tree.getByRole("button", { name: "Copy exact value: version" }).click();
+  await tree.getByRole("button", { name: "Copy exact value: artifact" }).click();
   await expect.poll(() => copied(page)).toBe(digest);
   await page.evaluate(() => (window as any).__render({allowedFormats: ["raw"]}));
   await expect(viewer.getByRole("radio", { name: "Tree", exact: true })).toHaveCount(0);

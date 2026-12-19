@@ -367,14 +367,16 @@ async fn signed_tokens_reuse_full_rp_validation_and_jwks_refresh_after_rotation(
 #[tokio::test]
 async fn public_provider_is_absent_for_external_selection_and_listener_is_required() {
     let mut config = config();
-    assert!(matches!(
-        Auth::for_listener(config.clone(), None).await,
-        Err(AuthError::Configuration)
-    ));
-    assert!(matches!(
-        Auth::for_listener(config.clone(), Some("0.0.0.0:4096".parse().unwrap())).await,
-        Err(AuthError::Configuration)
-    ));
+    assert_eq!(
+        Auth::for_listener(config.clone(), None).await.err(),
+        Some(AuthError::ConfigurationReason("listener_missing"))
+    );
+    assert_eq!(
+        Auth::for_listener(config.clone(), Some("0.0.0.0:0".parse().unwrap()))
+            .await
+            .err(),
+        Some(AuthError::ConfigurationReason("listener_port_zero"))
+    );
     config.dev_oidc = false;
     config.discovery = false;
     config.authorization_endpoint = Some("http://127.0.0.1:1/authorize".into());
@@ -393,6 +395,87 @@ async fn public_provider_is_absent_for_external_selection_and_listener_is_requir
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dev_oidc_supports_lan_listener_any_origin_and_named_failure_reasons() {
+    let lan_cfg: AuthConfig = serde_json::from_value(json!({
+        "dev_oidc": true,
+        "client_id": "embedded-client",
+        "redirect_uri": "http://192.168.1.20:4096/api/auth/callback",
+        "jwt_secret": "embedded-only-test-application-secret-32-bytes",
+        "cookie_secure": false
+    }))
+    .unwrap();
+    let auth = Auth::for_listener(lan_cfg.clone(), Some("0.0.0.0:4096".parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(auth.server_origin(), "http://192.168.1.20:4096");
+    assert_eq!(
+        auth.inner.config.issuer,
+        "http://192.168.1.20:4096/api/dev/oidc"
+    );
+    assert_eq!(
+        auth.inner.config.post_logout_redirect_uri.as_deref(),
+        Some("http://192.168.1.20:4096/login")
+    );
+    let metadata = auth.inner.provider.as_ref().unwrap().metadata();
+    assert_eq!(metadata["issuer"], "http://192.168.1.20:4096/api/dev/oidc");
+    assert_eq!(
+        metadata["authorization_endpoint"],
+        "http://192.168.1.20:4096/api/dev/oidc/authorize"
+    );
+
+    // Any valid HTTP/HTTPS origin passes in dev mode, while invalid origins stay blocked.
+    for origin in [
+        "http://192.168.1.20:4096",
+        "http://10.0.0.5:5173",
+        "https://remote-dev.example",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        assert!(auth.check_origin(&headers).is_ok(), "expected origin {origin} to pass");
+    }
+    let mut bad_origin = HeaderMap::new();
+    bad_origin.insert(header::ORIGIN, "javascript:alert(1)".parse().unwrap());
+    assert_eq!(auth.check_origin(&bad_origin), Err(AuthError::Forbidden));
+
+    // Invalid redirect_uri forms and cookie_secure=true with HTTP origin fail with named reasons.
+    for bad_uri in [
+        "http://192.168.1.20:4096/wrong/path",
+        "http://user:pass@192.168.1.20:4096/api/auth/callback",
+        "http://192.168.1.20:4096/api/auth/callback?x=1",
+        "http://192.168.1.20:4096/api/auth/callback#frag",
+        "ftp://192.168.1.20:4096/api/auth/callback",
+    ] {
+        let mut bad = lan_cfg.clone();
+        bad.redirect_uri = bad_uri.into();
+        assert_eq!(
+            Auth::for_listener(bad, Some("0.0.0.0:4096".parse().unwrap()))
+                .await
+                .err(),
+            Some(AuthError::ConfigurationReason("redirect_uri_invalid")),
+            "expected redirect_uri_invalid for {bad_uri}"
+        );
+    }
+    let mut secure_http = lan_cfg.clone();
+    secure_http.cookie_secure = true;
+    assert_eq!(
+        Auth::for_listener(secure_http, Some("0.0.0.0:4096".parse().unwrap()))
+            .await
+            .err(),
+        Some(AuthError::ConfigurationReason(
+            "cookie_secure_requires_https"
+        ))
+    );
+    // HTTPS redirect_uri with cookie_secure=true is valid on a non-loopback listener.
+    let mut secure_https = lan_cfg;
+    secure_https.redirect_uri = "https://dev.lan.example/api/auth/callback".into();
+    secure_https.cookie_secure = true;
+    let https_auth = Auth::for_listener(secure_https, Some("[::]:4096".parse().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(https_auth.server_origin(), "https://dev.lan.example");
 }
 
 #[tokio::test]
@@ -452,22 +535,27 @@ fn logout_hint_preserves_expired_and_future_issue_time_policy() {
 }
 
 #[tokio::test]
-async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin() {
+async fn dev_oidc_accepts_any_cross_origin_and_advertises_dev_mode_on_session_probe() {
     let mut cfg = config();
-    cfg.allowed_origins = vec![
-        "http://127.0.0.1:5173".into(),
-        "https://not-loopback.example".into(),
-    ];
+    cfg.allowed_origins = vec![];
     let fixture = start_with(cfg).await;
-    assert_eq!(
-        fixture.auth.inner.config.allowed_origins,
-        vec![fixture.base.clone(), "http://127.0.0.1:5173".to_owned()]
-    );
 
+    // Unauthenticated /api/auth/session advertises dev_oidc: true so /login shows the warning.
+    let probe = fixture
+        .client
+        .get(format!("{}/api/auth/session", fixture.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::UNAUTHORIZED);
+    let probe_body: Value = probe.json().await.unwrap();
+    assert_eq!(probe_body["dev_oidc"], json!(true));
+
+    let remote_origin = "http://192.168.1.50:5173";
     let login = fixture
         .client
         .get(format!(
-            "{}/api/auth/login?login_hint=alice&return_origin=http%3A%2F%2F127.0.0.1%3A5173",
+            "{}/api/auth/login?login_hint=alice&return_origin=http%3A%2F%2F192.168.1.50%3A5173",
             fixture.base
         ))
         .send()
@@ -491,7 +579,7 @@ async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin(
     let callback = authorize.headers()[header::LOCATION].to_str().unwrap();
     let done = fixture.callback(callback, &binding).await;
     assert_eq!(done.status(), StatusCode::SEE_OTHER);
-    assert_eq!(done.headers()[header::LOCATION], "http://127.0.0.1:5173/");
+    assert_eq!(done.headers()[header::LOCATION], format!("{remote_origin}/"));
     let session = set_cookie(&done, super::super::SESSION_COOKIE);
     let session_cookie = done
         .headers()
@@ -503,10 +591,20 @@ async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin(
     assert!(session_cookie.contains("SameSite=Lax"));
     assert!(!session_cookie.contains("; Secure"));
 
+    // Rotate accepts any valid HTTP(S) Origin header in dev mode.
+    let rotate = fixture
+        .client
+        .post(format!("{}/api/dev/oidc/rotate", fixture.base))
+        .header(header::ORIGIN, remote_origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate.status(), StatusCode::NO_CONTENT);
+
     let logout = fixture
         .client
         .post(format!("{}/api/auth/logout", fixture.base))
-        .header(header::ORIGIN, "http://127.0.0.1:5173")
+        .header(header::ORIGIN, remote_origin)
         .header(
             header::COOKIE,
             format!("{}={session}", super::super::SESSION_COOKIE),
@@ -523,7 +621,10 @@ async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin(
         .await
         .unwrap();
     assert_eq!(end.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(end.headers()[header::LOCATION], "http://127.0.0.1:5173/login");
+    assert_eq!(
+        end.headers()[header::LOCATION],
+        format!("{remote_origin}/login")
+    );
 
     let userinfo_logout = fixture
         .client
@@ -532,7 +633,7 @@ async fn dev_oidc_preserves_standalone_loopback_origins_and_oauth_return_origin(
             ("client_id", fixture.auth.inner.config.client_id.as_str()),
             (
                 "post_logout_redirect_uri",
-                "http://user:pass@127.0.0.1:5173/login",
+                "http://user:pass@192.168.1.50:5173/login",
             ),
         ])
         .send()

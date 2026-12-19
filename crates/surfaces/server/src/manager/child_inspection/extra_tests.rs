@@ -275,3 +275,93 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
     parent_journal.close().await.unwrap();
     manager.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn selected_child_communication_correspondent_authorizes_without_context_receipt_and_rejects_unlinked() {
+    use microcrab_session::state::communication::CommunicationState;
+    let root = tempfile::tempdir().unwrap();
+    let manager = fixture(root.path()).await;
+    let directory = parent(&manager, "parent").await;
+    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let parent_agent = "agt_1111111111111111";
+    let child_agent = "agt_2222222222222222";
+    let mut child_recover = recover("compacted or subordinate child body");
+    child_recover.state.session_kind = Some(microcrab_session::SessionKind::Delegated);
+    child_recover.state.communication = Some(
+        serde_json::from_value::<CommunicationState>(json!({
+            "identity": {
+                "agent_id": child_agent,
+                "depth": 1,
+                "interaction": "persistent",
+                "parent_session_id": "parent",
+                "parent_agent_id": parent_agent,
+                "lineage": "lineage-1"
+            },
+            "correspondents": [{
+                "agent_id": parent_agent,
+                "agent": "orchestrator",
+                "relation": "parent",
+                "interaction": "persistent"
+            }]
+        }))
+        .unwrap(),
+    );
+    journal(&child, &id, child_recover)
+        .await
+        .close()
+        .await
+        .unwrap();
+
+    // Parent checkpoint has no delegate tool call or receipt in context.items
+    // (as after compaction or subordinate Rhai session::delegate), only its
+    // durable correspondent entry.
+    let mut parent_recover = recover("compacted summary without delegate tool call");
+    parent_recover.state.session_kind = Some(microcrab_session::SessionKind::Interactive);
+    parent_recover.state.communication = Some(
+        serde_json::from_value::<CommunicationState>(json!({
+            "identity": {
+                "agent_id": parent_agent,
+                "depth": 0,
+                "interaction": "persistent",
+                "lineage": "lineage-1"
+            },
+            "correspondents": [{
+                "agent_id": child_agent,
+                "agent": "worker",
+                "relation": "child",
+                "interaction": "persistent"
+            }]
+        }))
+        .unwrap(),
+    );
+    let parent_journal = journal(&directory, "parent", parent_recover.clone()).await;
+
+    let result = manager
+        .inspect_selected_child("owner", detail("parent", &id))
+        .await
+        .unwrap();
+    assert_eq!(result["messages"][0]["text"], "compacted or subordinate child body");
+    assert_eq!(result["interaction"], "persistent");
+
+    // Rolling back to a checkpoint without the correspondent must still fail closed.
+    let mut rolled_back = parent_recover;
+    rolled_back
+        .state
+        .communication
+        .as_mut()
+        .unwrap()
+        .correspondents
+        .clear();
+    parent_journal.commit(rolled_back).await.unwrap();
+    assert_eq!(
+        manager
+            .inspect_selected_child("owner", detail("parent", &id))
+            .await
+            .unwrap_err()
+            .code,
+        "permission_denied",
+        "rolled-back parent without correspondent must not authorize SelectedHistory"
+    );
+    parent_journal.close().await.unwrap();
+    manager.close().await.unwrap();
+}

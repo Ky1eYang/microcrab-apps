@@ -302,7 +302,6 @@ async fn dormant_no_head_does_not_create_history_or_migrate_legacy_record() {
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,

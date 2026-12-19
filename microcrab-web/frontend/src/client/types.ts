@@ -10,8 +10,26 @@ export interface NativeModelSelection {
   variant?: string | null;
 }
 
-export type ModelProtocol =
-  "openai-compatible" | "openai" | "anthropic" | "google";
+export const MODEL_PROTOCOLS = [
+  "openai-compatible",
+  "openai",
+  "openai-responses",
+  "anthropic",
+  "google",
+  "systemone",
+  "openai-decision",
+  "google-decision",
+] as const;
+
+export type ModelProtocol = (typeof MODEL_PROTOCOLS)[number];
+
+export function isDecisionProtocol(protocol?: string | null): boolean {
+  return (
+    protocol === "systemone" ||
+    protocol === "openai-decision" ||
+    protocol === "google-decision"
+  );
+}
 
 export interface NativeModelCatalog {
   default_model_selection?: NativeModelSelection;
@@ -62,6 +80,9 @@ export interface NativeSession {
   configured_mode?: string | null;
   model: string;
   model_selection?: NativeModelSelection;
+  functional_generate?: NativeModelSelection | null;
+  delegate_generate?: NativeModelSelection | null;
+  functional_decision?: NativeModelSelection | null;
   applied_model_selection?: NativeModelSelection | null;
   turn_model_selection?: NativeModelSelection | null;
   pending_model_change?: boolean;
@@ -133,7 +154,7 @@ export interface NativeExecutionContentPage {
   revision: number;
   available: boolean;
 }
-export type ToolPresentation = "coding-file" | "message-receipt" | "reference" | "plugin-artifact";
+export type ToolPresentation = "message-receipt" | "reference" | "plugin-artifact";
 
 export interface NativeExecution {
   presentation?: ToolPresentation;
@@ -287,26 +308,6 @@ export interface NativeChildDetail extends NativeChildSummary {
   executions_truncated?: boolean;
   history: unknown;
 }
-export interface PermissionProposal {
-  proposal_id: string;
-  parent_session_id: string;
-  session_id: string;
-  controller_id: number;
-  revision: number;
-  agent: string;
-  mode: string;
-  tool: string;
-  args: ArgumentPredicate[];
-  created_at_ms: number;
-  expires_at_ms: number;
-}
-export interface PermissionProposalView extends PermissionProposal {
-  disabled: boolean;
-  observer: boolean;
-  submitting: boolean;
-  serverClockOffsetMs?: number;
-  localDeadlineMs?: number;
-}
 export interface ConditionalConfirmationContext {
   claim: string;
   reason: string;
@@ -332,18 +333,16 @@ export interface PermissionRequest {
         component: string;
         generation: number;
         attempt: number;
+      }
+    | {
+        kind: "agent_lifecycle";
+        component: string;
+        event: string;
       };
   arguments: unknown;
   revision: number;
   created_at_ms: number;
   expires_at_ms: number;
-}
-export interface PermissionProposalResult {
-  proposal_id: string;
-  status:
-    "persisting" | "outcome_unknown" | "accepted" | "declined" | "expired" | "stale" | "failed";
-  remembered: boolean;
-  reason?: string;
 }
 export interface PermissionSettled {
   request_id: string;
@@ -415,8 +414,6 @@ export interface PermissionRequests {
   decisions?: PermissionSettled[];
   parent_session_id: string;
   requests: PermissionRequest[];
-  proposals?: PermissionProposal[];
-  proposal_results?: PermissionProposalResult[];
   interactive_ask: boolean;
   remembered_grants: false;
   executor_connected: boolean;
@@ -495,7 +492,6 @@ export type CompiledToolPolicyRow = CompiledToolPolicy & {
 export interface SessionPermissionConfig {
   overrides: Permission[];
   review: boolean;
-  review_model?: NativeModelSelection | null;
   agent?: string;
   mode?: string;
   defaults?: Permission[];
@@ -813,6 +809,50 @@ export interface HistoryTransition {
   lineage: string;
   retained_message_id?: string | null;
 }
+export interface SlashArgSpec {
+  name: string;
+  description: string;
+  required?: boolean;
+}
+
+export interface SlashCatalogEntry {
+  name: string;
+  canonical_name: string;
+  owner: "server" | "agent";
+  agent_id?: string | null;
+  description: string;
+  usage: string;
+  args?: SlashArgSpec[];
+  allow_while_busy: boolean;
+}
+
+export interface SlashInvocationInput {
+  command: string;
+  raw_args: string;
+}
+
+export interface SlashControlOutputReceipt {
+  command: string;
+  raw_args: string;
+  output: string;
+  visibility: "recorded" | "ephemeral";
+  rejected: boolean;
+}
+
+export interface SlashSettlementReceipt {
+  epoch_id: number;
+  turn_id: number;
+  command: string;
+  raw_args: string;
+  output: string;
+  visibility: "recorded" | "ephemeral";
+  rejected: boolean;
+  llm_calls: number;
+  tokens_used: number;
+  invocations?: SlashInvocationInput[];
+  control_outputs?: SlashControlOutputReceipt[];
+}
+
 export interface NativeSnapshot {
   history_transition?: HistoryTransition | null;
   history_recovery_error?: {
@@ -850,6 +890,7 @@ export interface NativeSnapshot {
   state?: unknown;
   state_omitted?: boolean;
   client_tools?: unknown;
+  slash_catalog?: SlashCatalogEntry[];
 }
 
 export interface MutationInvocation {
@@ -884,6 +925,36 @@ export interface TravelFailureRecord {
   failure_code: string;
   failure_message: string;
 }
+export interface ControlModelEvent {
+  phase:
+    | "started"
+    | "reasoning_delta"
+    | "deciding"
+    | "settled"
+    | "failed"
+    | "cancelled";
+  call_id: string;
+  kind?: "decision" | "generate";
+  backend?: "native" | "generated";
+  model?: string | null;
+  question_ids?: string[];
+  operation_id?: string | null;
+  text?: string;
+  outcome?: string | null;
+  elapsed_ms?: number | null;
+}
+
+export interface ControlModelActivity {
+  callId: string;
+  phase: "waiting" | "thinking" | "deciding";
+  kind: "decision" | "generate";
+  backend?: "native" | "generated";
+  model?: string | null;
+  operationId?: string | null;
+  thinking: string;
+  startedAt: number;
+}
+
 /** Closed wire vocabulary matching server manager/hub.rs SessionRuntimeEvent.
  * Payloads without a frontend DTO remain unknown, as the server owns their facts. */
 export type SessionEventFrame =
@@ -898,6 +969,7 @@ export type SessionEventFrame =
   | { event: "turn"; data: NativeOperation }
   | { event: "tool"; data: Record<string, unknown> }
   | { event: "model_observation"; data: NativeDisplayObservation }
+  | { event: "control_model"; data: ControlModelEvent }
   | { event: "display.dirty"; data: { attempt_id?: string | null } }
   | { event: "display.unavailable"; data: unknown }
   | { event: "executions.updated"; data: { items: NativeExecution[] } }
@@ -905,19 +977,6 @@ export type SessionEventFrame =
   | { event: "compaction"; data: CompactLifecycle }
   | { event: "permission.requested"; data: { request: PermissionRequest } }
   | { event: "permission.updated"; data: { request: PermissionRequest } }
-  | {
-      event: "permission.proposal.requested";
-      data: { proposal: PermissionProposal };
-    }
-  | {
-      event: "permission.proposal.settled";
-      data: {
-        proposal_id: string;
-        status: "accepted" | "declined" | "expired" | "stale" | "failed";
-        reason: string;
-        remembered: boolean;
-      };
-    }
   | {
       event: "permission.settled";
       data: PermissionSettled;
@@ -958,6 +1017,10 @@ export type SessionEventFrame =
   | { event: "child.permission.updated"; data: ChildPermissionProjection }
   | { event: "host_detached"; data: { readiness?: NativeHostReadiness } }
   | { event: "host_connection"; data: unknown }
+  | {
+      event: "session.slash_catalog_updated";
+      data: { items: SlashCatalogEntry[] };
+    }
   | {
       event: "resync_required";
       data: {
@@ -1323,6 +1386,9 @@ export interface Transcript {
   agent: string | null;
   model: { id: string; providerId?: string; variant?: string | null } | null;
   compactionActive: boolean;
+  slashPending?: boolean;
+  pendingSlashOps?: string[];
+  controlModelActivity?: ControlModelActivity | null;
   todos: unknown[];
   executionRows?: NativeExecution[];
   inboxId?: string;
@@ -1447,11 +1513,6 @@ export type AppAction =
       decision: "continue" | "stop";
     }
   | {
-      type: "ReplyPermissionProposal";
-      proposalId: string;
-      accept: boolean;
-    }
-  | {
       type: "ReplyPermission";
       requestId: string;
       decision: "allow" | "deny" | string;
@@ -1570,6 +1631,8 @@ export type AppAction =
   | { type: "Navigate"; value: string }
   | { type: "RouteChanged" }
   | { type: "SetComposer"; value: string }
+  | { type: "AddSlashChip"; chip: SlashInvocationInput }
+  | { type: "RemoveSlashChip"; index: number }
   | { type: "PasteComposerImages"; files?: File[] }
   | { type: "RemoveComposerImage"; value: string }
   | { type: "RetryAgentInit" }
@@ -1812,6 +1875,8 @@ export interface AppState {
   filter: string;
   transcript: Transcript;
   composer: string;
+  composerSlashChips: SlashInvocationInput[];
+  slashCatalog: SlashCatalogEntry[];
   composerFocusRequest?: { sessionId: string; sequence: number };
   composerImages: ComposerImage[];
   imageRetryEpoch?: number;
@@ -1937,7 +2002,6 @@ export interface AppState {
   auditRevision?: number;
   permissionDecisions?: PermissionSettled[];
   permissionRequests?: PermissionRequestView[];
-  permissionProposals?: PermissionProposalView[];
   focusedPermissionKey?: string | null;
 }
 

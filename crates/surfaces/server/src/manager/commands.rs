@@ -5,26 +5,27 @@ mod history;
 mod inbox;
 mod lifecycle;
 mod params;
-mod permissions;
+pub(super) mod permissions;
+pub(super) mod slash;
 mod system;
 mod turn;
 #[cfg(test)]
 mod validation_tests;
 
 pub(super) use lifecycle::{archive_managed, close_session, create, settle_for_delete};
+#[cfg(test)]
+use params::Create;
 pub(crate) use params::{
     Compact, DeleteSession, Files, Messages, Mode, ModelSetting, Operation, Rename, Revision,
 };
-#[cfg(test)]
-use params::Create;
 pub(super) use params::{
-    Direction, Empty, EmptySettings, ResumePending, Retry, Submit, browser_input_resolver,
-    hash, idle, invalid, list_item, operation_id, parse, reconcile, replay,
-    project_restart_interruption, serialization, validate_input, validate_text,
+    Direction, Empty, EmptySettings, ResumePending, Retry, Submit, browser_input_resolver, hash,
+    idle, invalid, list_item, operation_id, parse, project_restart_interruption, reconcile, replay,
+    serialization, validate_input, validate_text,
 };
-pub(crate) use permissions::{PermissionProjection, PermissionQuery};
 #[cfg(test)]
 use permissions::permission_validation;
+pub(crate) use permissions::{PermissionProjection, PermissionQuery};
 pub(super) use permissions::{permission, permission_projection};
 #[cfg(test)]
 pub(super) use turn::submit;
@@ -49,8 +50,17 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
             "activate_if_idle": true,
         }),
     };
-    if let Some(operation) = manager.directory.get_operation(owner, operation_id).await.map_err(safe)? {
-        return replay(reconcile(manager, operation).await?, &command, &hash(&command)?);
+    if let Some(operation) = manager
+        .directory
+        .get_operation(owner, operation_id)
+        .await
+        .map_err(safe)?
+    {
+        return replay(
+            reconcile(manager, operation).await?,
+            &command,
+            &hash(&command)?,
+        );
     }
     let record = manager.record(owner, session_id).await?;
     let managed = manager.activate_delivery(record).await?;
@@ -87,9 +97,9 @@ use microcrab_protocol::{
 use microcrab_session::{Error, runtime::execution::ExecutionId};
 #[allow(unused_imports)]
 use microcrab_storage::{ModelSelection, OperationRecord, RECORD_VERSION, Travel};
+use serde::Deserialize;
 #[cfg(test)]
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -172,6 +182,8 @@ pub(crate) const TURN_GET: &str = "turn.get";
 pub(crate) const SESSION_INTERRUPT: &str = "session.interrupt";
 /// Compact session conversation history.
 pub(crate) const SESSION_COMPACT: &str = "session.compact";
+/// Execute standalone Server `/compact` or atomic Agent Guest slash batch.
+pub(crate) const SESSION_SLASH: &str = "session.slash";
 /// Time-travel to a previous history checkpoint.
 pub(crate) const HISTORY_TRAVEL: &str = "history.travel";
 /// Create a manual history checkpoint.
@@ -303,6 +315,7 @@ const METHODS: &[&str] = &[
     TURN_GET,
     SESSION_INTERRUPT,
     SESSION_COMPACT,
+    SESSION_SLASH,
     HISTORY_TRAVEL,
     CHECKPOINT_CREATE,
     ROUND_LIMIT_REPLY,
@@ -430,12 +443,12 @@ pub(super) async fn execute_with_sender(
             let request =
                 serde_json::from_value::<super::child_permissions::UpdateChildPermission>(params)
                     .map_err(|error| {
-                        crate::wire_error::json_error(
-                            "Child permission update parameters must match the schema",
-                            "params",
-                            &error,
-                        )
-                    })?;
+                    crate::wire_error::json_error(
+                        "Child permission update parameters must match the schema",
+                        "params",
+                        &error,
+                    )
+                })?;
             super::child_permissions::update_child_permission(manager, owner, request).await
         };
     }
@@ -451,7 +464,9 @@ pub(super) async fn execute_with_sender(
         // live-record lookup that would report an already deleted session.
         let params = parse::<DeleteSession>(command)?;
         if !params.force && params.expected_revision.is_none() {
-            return Err(invalid("expected_revision is required unless force is true"));
+            return Err(invalid(
+                "expected_revision is required unless force is true",
+            ));
         }
         return super::deletion::delete_session_with_policy(
             manager,
@@ -466,10 +481,15 @@ pub(super) async fn execute_with_sender(
         let params = parse(command)?;
         return super::execution_history::list(manager, owner, id, params).await;
     }
-    if command.method == PERMISSION_GET && parse::<PermissionQuery>(command)?.view == Some(PermissionProjection::Current) {
+    if command.method == PERMISSION_GET
+        && parse::<PermissionQuery>(command)?.view == Some(PermissionProjection::Current)
+    {
         return permissions::current_permissions(manager, owner, id).await;
     }
-    if matches!(command.method.as_str(), STATE_GET | STATE_METADATA | STATE_INSPECTION) {
+    if matches!(
+        command.method.as_str(),
+        STATE_GET | STATE_METADATA | STATE_INSPECTION
+    ) {
         let _: Empty = parse(command)?;
         return manager.inspect_state(owner, id, &command.method).await;
     }
@@ -660,8 +680,11 @@ pub(super) async fn execute_with_sender(
             | INBOX_UPDATE
             | INBOX_REMOVE
             | INBOX_RESUME
+            | SESSION_SLASH
     ) {
-        let id = if command.method == INBOX_RESUME {
+        let id = if command.method == SESSION_SLASH {
+            slash::operation_id_for_replay(command)?
+        } else if command.method == INBOX_RESUME {
             let params: ResumePending = parse(command)?;
             params.validate()?;
             params.operation_id
@@ -701,7 +724,10 @@ pub(super) async fn execute_with_sender(
         let _: Empty = parse(command)?;
     }
     if command.method == SESSION_RETRY_AUTO_COMPACTION {
-        return Box::pin(super::auto_compaction::retry(manager, owner, record, command)).await;
+        return Box::pin(super::auto_compaction::retry(
+            manager, owner, record, command,
+        ))
+        .await;
     }
     if command.method == SESSION_RETRY_AGENT_INIT {
         return Box::pin(super::agent_init::retry(manager, owner, record, command)).await;
@@ -722,18 +748,21 @@ pub(super) async fn execute_with_sender(
             None => None,
         };
         if let Some(managed) = active_managed {
-            let closed = Box::pin(close_session(manager, &managed, owner, id, params.expected_revision)).await?;
+            let closed = Box::pin(close_session(
+                manager,
+                &managed,
+                owner,
+                id,
+                params.expected_revision,
+            ))
+            .await?;
             // Project the now-dormant journal off the request path so the next
             // attach is answered from the manifest-keyed cache.
             manager.warm_dormant(record.clone());
             return Ok(closed);
         } else {
-            let mut closed = view::session(
-                manager,
-                &record,
-                &manager.config.provider.model,
-                "closed",
-            );
+            let mut closed =
+                view::session(manager, &record, &manager.config.provider.model, "closed");
             view::project_pending_resolution(manager, &record, &mut closed).await?;
             return Ok(closed);
         }
@@ -766,7 +795,9 @@ pub(super) async fn execute_with_sender(
     {
         return Ok(renamed);
     }
-    if record.pending_resolution.is_some() && matches!(command.method.as_str(), PERMISSION_GET | PERMISSION_SET) {
+    if record.pending_resolution.is_some()
+        && matches!(command.method.as_str(), PERMISSION_GET | PERMISSION_SET)
+    {
         return Box::pin(permissions::pending(manager, owner, id, command)).await;
     }
     let managed = if command.method == SESSION_OPEN {
@@ -775,7 +806,16 @@ pub(super) async fn execute_with_sender(
         } else {
             super::agent_init::Activation::Open
         };
-        let opened = match Box::pin(manager.activate_with_agent(record.clone(), true, None, false, None, activation)).await {
+        let opened = match Box::pin(manager.activate_with_agent(
+            record.clone(),
+            true,
+            None,
+            false,
+            None,
+            activation,
+        ))
+        .await
+        {
             Err(error) if error.code == "agent_init_deferred" => {
                 match Box::pin(super::agent_init::open_deferred(manager, &record)).await {
                     Ok(Some(managed)) => return manager.refresh(&managed).await.map_err(safe),
@@ -794,9 +834,7 @@ pub(super) async fn execute_with_sender(
         }
     } else if matches!(
         command.method.as_str(),
-        PERMISSION_GET
-            | PERMISSION_SET
-            | "session.interrupt"
+        PERMISSION_GET | PERMISSION_SET | "session.interrupt"
     ) {
         Box::pin(manager.activate(record, true, None, true)).await?
     } else {
@@ -810,7 +848,7 @@ pub(super) async fn execute_with_sender(
         managed.hub.interrupt_operation();
         return Ok(json!({"requested":true}));
     }
-    let _gate = managed.commands.lock().await;
+    let gate = managed.commands.lock().await;
     if command.method != PERMISSION_GET && super::agent_init::running(manager, id) {
         return Err(super::agent_init::pending_error());
     }
@@ -828,7 +866,9 @@ pub(super) async fn execute_with_sender(
         let current_record = managed.record.lock().await.clone();
         manager.record_host(&current_record).await?;
     }
-    if managed.flags.closing.load(Ordering::Acquire) || managed.flags.faulted.load(Ordering::Acquire) {
+    if managed.flags.closing.load(Ordering::Acquire)
+        || managed.flags.faulted.load(Ordering::Acquire)
+    {
         return Err(WireError::new("closed", "Session requires reopening"));
     }
     match command.method.as_str() {
@@ -1018,9 +1058,27 @@ pub(super) async fn execute_with_sender(
             Ok(result)
         }
         "permission.set" => Box::pin(permission(manager, &managed, command)).await,
-        TURN_QUEUE | TURN_STEER => Box::pin(inbox::insert(manager, managed.clone(), command, sender_socket)).await,
-        INBOX_UPDATE | INBOX_REMOVE => Box::pin(inbox::mutate(manager, managed.clone(), command)).await,
-        TURN_SUBMIT | TURN_RETRY | INBOX_RESUME => Box::pin(turn::submit_with_sender(manager, managed.clone(), command, sender_socket)).await,
+        TURN_QUEUE | TURN_STEER => {
+            Box::pin(inbox::insert(
+                manager,
+                managed.clone(),
+                command,
+                sender_socket,
+            ))
+            .await
+        }
+        INBOX_UPDATE | INBOX_REMOVE => {
+            Box::pin(inbox::mutate(manager, managed.clone(), command)).await
+        }
+        TURN_SUBMIT | TURN_RETRY | INBOX_RESUME => {
+            Box::pin(turn::submit_with_sender(
+                manager,
+                managed.clone(),
+                command,
+                sender_socket,
+            ))
+            .await
+        }
         "checkpoint.create" => {
             let _: Empty = parse(command)?;
             idle(&managed)?;
@@ -1039,6 +1097,16 @@ pub(super) async fn execute_with_sender(
         "session.compact" => {
             let params: Compact = parse(command)?;
             super::compaction::start(manager, managed.clone(), command, params).await
+        }
+        SESSION_SLASH => {
+            Box::pin(slash::execute(
+                manager,
+                managed.clone(),
+                command,
+                sender_socket,
+                gate,
+            ))
+            .await
         }
         "session.set_model" => {
             let params: ModelSetting = parse(command)?;
@@ -1109,8 +1177,11 @@ pub(super) async fn execute_with_sender(
             // from this exact runtime, not the just-written Directory selection.
             view::project_live_session(&mut session, &managed.session).map_err(safe)?;
             super::model::project_route(&managed, &record, &mut session);
+            let catalog = slash::catalog_value(&managed.session).await;
             snapshot["session"] = session.clone();
+            snapshot["slash_catalog"] = catalog.clone();
             managed.hub.session(session);
+            managed.hub.slash_catalog(catalog);
             Ok(snapshot)
         }
         _ => Err(WireError::new(

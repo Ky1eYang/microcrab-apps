@@ -89,8 +89,6 @@ export function sameConversationMetadata(
     return Object.is(before[key], after[key]);
   });
 }
-const EMPTY_PROPOSALS: NonNullable<AppState["permissionProposals"]> = [];
-
 export function conversationMetadata(state: AppState, provided: boolean) {
   const source = state.transcript;
   return {
@@ -103,7 +101,6 @@ export function conversationMetadata(state: AppState, provided: boolean) {
     retryOperationId: state.retryOperationId,
     pendingSessionCreation: state.pendingSessionCreation,
     isCreatingSession: state.isCreatingSession,
-    permissionProposals: provided ? EMPTY_PROPOSALS : (state.permissionProposals ?? EMPTY_PROPOSALS),
     historyTruncated: state.historyTruncated,
     executionActive: state.statistics?.activity.execution?.active,
     childHistory:
@@ -125,6 +122,8 @@ export function conversationMetadata(state: AppState, provided: boolean) {
           inboxActive: source.inboxActive,
           sessionStatus: source.sessionStatus,
           compactionActive: source.compactionActive,
+          slashPending: source.slashPending,
+          controlModelActivity: source.controlModelActivity,
           pendingQuestions: source.pendingQuestions,
           pendingPermission: source.pendingPermission,
         },

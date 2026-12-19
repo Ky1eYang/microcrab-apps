@@ -128,8 +128,8 @@ paging, but do not guarantee consistency between pages.
 
 The Server may include an optional `presentation` hint on selected tool calls
 and results, live tool events, native execution rows, and approval requests.
-A trusted runtime observation can identify `coding-file`, `message-receipt`, or
-`view-image`; retained framework image carriers can also establish `view-image`
+A trusted runtime observation can identify `message-receipt`, `plugin-artifact`,
+or `reference`; retained framework image carriers can also establish `view-image`
 for historical calls. Unproven tools have no hint, and an observation without an
 execution reservation can label only its own live event. This field is for display
 only: it does not change arguments, tool output, retained audit evidence, execution

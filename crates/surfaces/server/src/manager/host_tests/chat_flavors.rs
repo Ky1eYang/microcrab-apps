@@ -159,7 +159,7 @@ async fn assert_chat_recovery(
     // A crash after recording intent but before publishing the Session cannot
     // turn a replacement operation into another execution of the same Guest.
     let interrupted = uuid::Uuid::new_v4().to_string();
-    let mut scope = binding(&interrupted, &browser, &uuid::Uuid::new_v4().to_string());
+    let mut scope = binding(&interrupted, browser, &uuid::Uuid::new_v4().to_string());
     scope.host_flavor = Some(HostFlavor::ChatOnly);
     manager.conversation_scope(&owner.owner, scope).await.unwrap();
     let mut intent = evidence.clone();
@@ -174,7 +174,7 @@ async fn assert_chat_recovery(
         let retry = command("session.create", json!({
             "conversation_id":interrupted, "agent":"universal", "mode":"execute", "operation_id":operation
         }));
-        let err = commands::create(&manager, &owner.owner, &retry).await.unwrap_err();
+        let err = commands::create(manager, &owner.owner, &retry).await.unwrap_err();
         assert!(err.message.contains("resolution outcome is unknown"), "{}: {}", err.code, err.message);
     }
     let retained = manager.configuration.get(&owner.owner, "session_initial_resolve", &interrupted)
@@ -184,12 +184,12 @@ async fn assert_chat_recovery(
     assert!(manager.directory.get(&owner.owner, &interrupted).await.unwrap().is_none());
     // Reproduce the durable pre-publication state of a Chat Only creation.
     // Looking up its interrupted receipt must preserve the exact component.
-    let mut pending = manager.record(&owner.owner, &id).await.unwrap();
+    let mut pending = manager.record(&owner.owner, id).await.unwrap();
     pending.id = interrupted.clone();
     pending.pending_resolution = Some(initial_op.clone());
     pending.prompt_config = None;
     pending.revision = 0;
-    let saved = manager.configuration.get(&owner.owner, "session_effective", &id).await.unwrap().unwrap();
+    let saved = manager.configuration.get(&owner.owner, "session_effective", id).await.unwrap().unwrap();
     manager.configuration.compare_exchange(&owner.owner, "session_effective", &interrupted, 0, saved.value).await.unwrap();
     let pending = manager.directory.create(pending).await.unwrap();
     let mut receipt = manager.directory.get_operation(&owner.owner, create.params["operation_id"].as_str().unwrap()).await.unwrap().unwrap();
@@ -199,17 +199,17 @@ async fn assert_chat_recovery(
     receipt.revision = 0;
     receipt.result = Some(json!({"server_instance":"previous","component":first["component"]}));
     let receipt = manager.directory.create_operation(receipt).await.unwrap();
-    let observed = commands::reconcile(&manager, receipt).await.unwrap();
+    let observed = commands::reconcile(manager, receipt).await.unwrap();
     assert_eq!(observed.status, "interrupted");
     assert_eq!(observed.result.unwrap()["component"], first["component"]);
-    let snapshot = manager.subscribe(&owner, &interrupted).await.unwrap().snapshot;
+    let snapshot = manager.subscribe(owner, &interrupted).await.unwrap().snapshot;
     assert_eq!(snapshot["session"]["agent_init_retry_required"], true);
     assert_eq!(snapshot["session"]["accepts_user_input"], false);
     let mut rebuild = command("session.retry_agent_init", json!({
         "operation_id":uuid::Uuid::new_v4().to_string(), "expected_revision":pending.revision
     }));
     rebuild.session_id = Some(interrupted.clone());
-    let rebuilt = Box::pin(commands::execute(&manager, &owner, &rebuild)).await.unwrap();
+    let rebuilt = Box::pin(commands::execute(manager, owner, &rebuild)).await.unwrap();
     assert_eq!(rebuilt["session"]["agent_init_retry_required"], false);
     assert_eq!(manager.configuration.get(&owner.owner, "session_initial_resolve", &interrupted).await.unwrap().unwrap().revision, 1);
 }

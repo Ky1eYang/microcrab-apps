@@ -234,6 +234,7 @@ struct Managed {
     session: Session,
     slot: std::sync::Weak<Slot>,
     routing: model::Routing,
+    applied_roles: std::sync::Mutex<model::AppliedRoles>,
     journal: CreatorJournal,
     host: Arc<dyn Host>,
     children: Children,
@@ -408,7 +409,7 @@ impl Manager {
                 let params = commands::parse::<Request>(command)?;
                 if !matches!(
                     params.kind.as_str(),
-                    "permission" | "permission_proposal" | "round_limit"
+                    "permission" | "round_limit"
                 ) || params.request_id.len() > 128
                 {
                     return Err(WireError::new(
@@ -903,7 +904,6 @@ impl Manager {
                 | "session.status"
                 | "session.pending"
                 | "permission.reply"
-                | "permission.proposal_reply"
                 | "round_limit.reply"
         ) {
             &self.permits.control

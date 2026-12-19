@@ -1,5 +1,6 @@
 import { referenceLabels } from "../features/referenceLabels";
 import { childInputAllowed } from "../client/child-turns";
+import { pluginsDisabled } from "../client/build-identity";
 import { useClientPlugins } from "../state";
 import {
   hasActiveSessionSidebarPlugin,
@@ -34,6 +35,7 @@ import {
 } from "../features/tool-status";
 import { ExecutionPeek } from "../features/ExecutionPeek";
 import {
+  executionDisplayName,
   executionElapsed,
   executionStatus,
   pendingExecution,
@@ -47,8 +49,7 @@ export function Header() {
       state,
       busy: isBusy(state.transcript),
       pendingPermCount:
-        (state.transcript.pendingPermission?.requests?.length ?? 0) +
-        (state.permissionProposals?.length ?? 0),
+        state.transcript.pendingPermission?.requests?.length ?? 0,
       children: JSON.stringify(
         state.transcript.blocks
           .filter(isSubagent)
@@ -210,8 +211,7 @@ export function Header() {
           ? "busy"
           : "idle";
   const pendingPermissionCount =
-    (state.transcript.pendingPermission?.requests?.length ?? 0) +
-    (state.permissionProposals?.length ?? 0);
+    state.transcript.pendingPermission?.requests?.length ?? 0;
   const inChatView =
     state.page === "conversation" &&
     !state.sessionPluginTab &&
@@ -626,9 +626,9 @@ export function Header() {
                           key={`${execution.session_id}:${execution.execution_id}`}
                           data-testid={`header-execution-${execution.execution_id}`}
                           data-status={execution.status}
-                          title={`${execution.tool} · ${executionStatus(execution)} · #${execution.execution_id}`}
+                          title={`${executionDisplayName(execution)} · ${executionStatus(execution)} · #${execution.execution_id}`}
                           aria-label={t("execution.peekTitle", {
-                            tool: execution.tool,
+                            tool: executionDisplayName(execution),
                             id: execution.execution_id,
                           })}
                           style={{
@@ -661,7 +661,7 @@ export function Header() {
                             />
                             <div className="running-tool-text-group">
                               <div className="running-tool-name">
-                                {execution.tool}
+                                {executionDisplayName(execution)}
                               </div>
                               <div className="running-tool-summary">
                                 {executionStatus(execution)} · #
@@ -724,7 +724,11 @@ export function Header() {
       </div>
       {state.page === "conversation" && state.sessionId && !inspection && (
         <SessionViewTabs
-          modes={["chat", "trajectory", "state", "prompt", "plugin-management"]}
+          modes={
+            pluginsDisabled
+              ? ["chat", "trajectory", "state", "prompt"]
+              : ["chat", "trajectory", "state", "prompt", "plugin-management"]
+          }
           viewMode={state.viewMode}
           plugins={sessionTabPlugins(
             clientPlugins.registry?.getSnapshot() ?? [],

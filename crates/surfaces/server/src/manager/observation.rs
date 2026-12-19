@@ -25,6 +25,46 @@ impl Auditor for ObservedAuditor {
         self.inner.is_enabled()
     }
     fn publish(&self, event: Moment, body: AuditBody) {
+        if body.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT)
+            && let Some(call_id) = body.call_id.as_ref()
+            && let Some(decision) = body.decision.as_ref()
+        {
+            let operation = self.hub.operation();
+            match event {
+                Moment::RequestPrepared => {
+                    self.hub.register_control_call(call_id);
+                    self.hub.publish(super::SessionRuntimeEvent::ControlModel(json!({
+                        "phase": "started",
+                        "kind": "decision",
+                        "backend": decision.backend,
+                        "model": decision.model,
+                        "question_ids": decision.question_ids,
+                        "call_id": call_id,
+                        "operation_id": operation,
+                    })));
+                }
+                Moment::RoundCompleted => {
+                    self.hub.clear_control_call(call_id);
+                    let terminal_phase = match body.outcome {
+                        Some(microcrab_auditor::AuditOutcome::Accepted) => "settled",
+                        Some(microcrab_auditor::AuditOutcome::Cancelled) => "cancelled",
+                        _ => "failed",
+                    };
+                    self.hub.publish(super::SessionRuntimeEvent::ControlModel(json!({
+                        "phase": terminal_phase,
+                        "kind": "decision",
+                        "backend": decision.backend,
+                        "model": decision.model,
+                        "question_ids": decision.question_ids,
+                        "call_id": call_id,
+                        "operation_id": operation,
+                        "outcome": body.outcome,
+                        "elapsed_ms": body.elapsed_ms,
+                    })));
+                }
+                _ => {}
+            }
+        }
         // A provider call_id is a different authority. Only the producer's
         // explicit tool_call_id can correlate an invocation with an execution.
         if body.subagent.is_none()
@@ -348,7 +388,7 @@ mod tests {
             Moment::ToolCall,
             AuditBody {
                 tool_call_id: Some("call".into()),
-                tool_presentation: Some(ToolPresentation::CodingFile),
+                tool_presentation: Some(ToolPresentation::Reference),
                 payload: HookPayload::ToolCall {
                     name: "read".into(),
                     arguments: json!({"path":"a"}),
@@ -357,7 +397,7 @@ mod tests {
             },
         );
         let event = subscription.receiver.try_recv().unwrap();
-        assert_eq!(event.event.payload()["presentation"], "coding-file");
+        assert_eq!(event.event.payload()["presentation"], "reference");
         assert!(event.event.payload()["execution_id"].is_null());
         assert!(
             auditor
@@ -423,5 +463,60 @@ mod tests {
         );
         assert!(subscription.receiver.try_recv().is_err());
         assert_eq!(hub.snapshot(), json!({}));
+    }
+    #[test]
+    fn observed_auditor_emits_control_model_started_and_terminal_events_for_decisions() {
+        let hub = Arc::new(Hub::new());
+        hub.set_operation(Some("op-dec".into()));
+        let mut sub = hub.subscribe();
+        let auditor = ObservedAuditor {
+            inner: Arc::new(microcrab_auditor::NoopAuditor),
+            hub: hub.clone(),
+            calls: Arc::new(Mutex::new(HashMap::new())),
+            executions: Arc::new(Mutex::new(None)),
+            presentations: Arc::default(),
+        };
+        let decision = microcrab_auditor::DecisionAudit {
+            backend: microcrab_auditor::DecisionBackend::Generated,
+            model: Some("grok-4.7".into()),
+            question_ids: vec!["slash_goal_admission".into()],
+            transport_outcome: None,
+        };
+        auditor.publish(
+            Moment::RequestPrepared,
+            AuditBody {
+                epoch: 0,
+                subagent: Some("control_plane".into()),
+                call_id: Some("call-dec-1".into()),
+                decision: Some(decision.clone()),
+                ..Default::default()
+            },
+        );
+        let started = sub.receiver.try_recv().unwrap();
+        assert_eq!(started.event.name(), "control_model");
+        assert_eq!(started.event.payload()["phase"], "started");
+        assert_eq!(started.event.payload()["backend"], "generated");
+        assert_eq!(started.event.payload()["model"], "grok-4.7");
+        assert_eq!(started.event.payload()["call_id"], "call-dec-1");
+        assert_eq!(started.event.payload()["operation_id"], "op-dec");
+
+        auditor.publish(
+            Moment::RoundCompleted,
+            AuditBody {
+                epoch: 0,
+                subagent: Some("control_plane".into()),
+                call_id: Some("call-dec-1".into()),
+                decision: Some(decision),
+                outcome: Some(microcrab_auditor::AuditOutcome::Accepted),
+                elapsed_ms: Some(1234),
+                ..Default::default()
+            },
+        );
+        let settled = sub.receiver.try_recv().unwrap();
+        assert_eq!(settled.event.name(), "control_model");
+        assert_eq!(settled.event.payload()["phase"], "settled");
+        assert_eq!(settled.event.payload()["call_id"], "call-dec-1");
+        assert_eq!(settled.event.payload()["elapsed_ms"], 1234);
+        assert!(sub.receiver.try_recv().is_err());
     }
 }

@@ -408,6 +408,10 @@ async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wa
         perms.set_mode(0o644);
     }
     #[cfg(not(unix))]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows test fixture restores writable WAL file before verification"
+    )]
     perms.set_readonly(false);
     std::fs::set_permissions(&wal_path, perms).unwrap();
     let mut conflict = fixture.answer.clone();

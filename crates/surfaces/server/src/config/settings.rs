@@ -1,5 +1,5 @@
 //! Serializable ordinary Session defaults; deployment handles are never writable.
-use microcrab_permission::{Permission, ReviewModelSelection};
+use microcrab_permission::Permission;
 use microcrab_session::{Limits, context::AutoCompactionPolicy};
 use microcrab_storage::ModelSelection;
 use serde::{Deserialize, Serialize};
@@ -82,13 +82,17 @@ pub(crate) fn projected_limits(limits: &Limits) -> serde_json::Result<serde_json
     Ok(value)
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Default, Serialize)]
 pub struct SettingsOverrides {
-    #[serde(deserialize_with = "deserialize_limit_values")]
     pub limits: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<ModelSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functional_generate: Option<Option<ModelSelection>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_generate: Option<Option<ModelSelection>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functional_decision: Option<Option<ModelSelection>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,11 +101,6 @@ pub struct SettingsOverrides {
     pub permissions: Option<Vec<Permission>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<bool>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "nullable_override"
-    )]
-    pub review_model: Option<Option<ReviewModelSelection>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_compaction: Option<AutoCompactionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,6 +119,57 @@ pub struct SettingsOverrides {
     /// An explicit empty string disables the inherited client instructions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_prompt: Option<String>,
+}
+impl<'de> Deserialize<'de> for SettingsOverrides {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct RawSettingsOverrides {
+            #[serde(deserialize_with = "deserialize_limit_values")]
+            limits: BTreeMap<String, u64>,
+            model_selection: Option<ModelSelection>,
+            #[serde(deserialize_with = "nullable_override")]
+            functional_generate: Option<Option<ModelSelection>>,
+            #[serde(deserialize_with = "nullable_override")]
+            delegate_generate: Option<Option<ModelSelection>>,
+            #[serde(deserialize_with = "nullable_override")]
+            functional_decision: Option<Option<ModelSelection>>,
+            agent: Option<String>,
+            mode: Option<String>,
+            permissions: Option<Vec<Permission>>,
+            review: Option<bool>,
+            #[serde(deserialize_with = "microcrab_permission::reject_retired_review_model")]
+            review_model: (),
+            auto_compaction: Option<AutoCompactionPolicy>,
+            auto_naming: Option<bool>,
+            system_template: Option<String>,
+            compact_template: Option<String>,
+            auto_compact_template: Option<String>,
+            rename_template: Option<String>,
+            action_review_template: Option<String>,
+            client_prompt: Option<String>,
+        }
+        let raw = RawSettingsOverrides::deserialize(deserializer)?;
+        Ok(Self {
+            limits: raw.limits,
+            model_selection: raw.model_selection,
+            functional_generate: raw.functional_generate,
+            delegate_generate: raw.delegate_generate,
+            functional_decision: raw.functional_decision,
+            agent: raw.agent,
+            mode: raw.mode,
+            permissions: raw.permissions,
+            review: raw.review,
+            auto_compaction: raw.auto_compaction,
+            auto_naming: raw.auto_naming,
+            system_template: raw.system_template,
+            compact_template: raw.compact_template,
+            auto_compact_template: raw.auto_compact_template,
+            rename_template: raw.rename_template,
+            action_review_template: raw.action_review_template,
+            client_prompt: raw.client_prompt,
+        })
+    }
 }
 pub fn default_limits() -> Limits {
     Limits {
@@ -202,10 +252,10 @@ pub fn limits(merged: &BTreeMap<String, u64>, ceilings: &Limits) -> Result<Limit
         .map_err(|error| error.diagnostic_reason())?;
     Ok(result)
 }
-fn nullable_override<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn nullable_override<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<ReviewModelSelection>>, D::Error> {
-    Option::<ReviewModelSelection>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 impl SettingsOverrides {
     pub(crate) fn from_stored(mut value: serde_json::Value) -> serde_json::Result<Self> {
@@ -238,7 +288,6 @@ impl SettingsOverrides {
         microcrab_permission::validate(&microcrab_permission::PermissionConfig {
             overrides: self.permissions.clone().unwrap_or_default(),
             review: self.review.unwrap_or(true),
-            review_model: self.review_model.clone().flatten(),
             ..Default::default()
         })
         .map_err(|e| format!("permission defaults: {e}"))?;
@@ -269,11 +318,13 @@ impl SettingsOverrides {
         macro_rules! apply{($($field:ident),*)=>{$(if other.$field.is_some(){self.$field=other.$field.clone();})*};}
         apply!(
             model_selection,
+            functional_generate,
+            delegate_generate,
+            functional_decision,
             agent,
             mode,
             permissions,
             review,
-            review_model,
             auto_compaction,
             auto_naming,
             system_template,

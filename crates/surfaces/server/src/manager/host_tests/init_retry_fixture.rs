@@ -262,7 +262,7 @@ pub(super) async fn bind_id(manager: &Arc<Manager>, id: &str) -> String {
             "executor",
             &command(
                 commands::CLIENT_TOOLS_BIND,
-                &id,
+                id,
                 json!({"client_id":"init-test","catalog_digest":digest}),
             ),
         )

@@ -106,7 +106,6 @@ test("composer opens pinned modes and sends exact scoped rules and model identit
           ...current.config,
           overrides: sent.overrides,
           review: sent.review,
-          review_model: sent.review_model,
         },
       };
     }
@@ -161,21 +160,17 @@ test("composer opens pinned modes and sends exact scoped rules and model identit
   ).toContainText("允许");
   await dialog.getByRole("tab", { name: "安全审查", exact: true }).click();
   await expect(dialog.getByText(/Deny 自动拒绝/)).toBeVisible();
-  await dialog
-    .getByRole("combobox", { name: "审查模型", exact: true })
-    .click();
-  await dialog
-    .getByRole("option", { name: "Configured model · provider" })
-    .click();
+  await expect(
+    dialog.getByRole("combobox", { name: "审查模型", exact: true }),
+  ).toHaveCount(0);
+  await dialog.getByRole("checkbox", { name: "启用 Ask 前置安全审查", exact: true }).click();
   await dialog.getByTestId("session-permission-save").click();
   await expect(dialog.getByRole("status")).toContainText(
     "会话权限已保存并生效",
   );
   expect(sent.expected_revision).toBe(7);
-  expect(sent.review_model).toEqual({
-    provider_id: "provider",
-    model: "model-1",
-  });
+  expect("review_model" in sent).toBe(false);
+  expect(sent.review).toBe(false);
   expect(sent.overrides.slice(0, 2)).toEqual(opaque);
   expect(sent.overrides.at(-1)).toEqual({
     agent: "coding",
@@ -214,11 +209,6 @@ test("permission conflict retains advanced draft and reload requires explicit co
   const draft = {
     ...policy().config,
     review: false,
-    review_model: {
-      provider_id: "unavailable",
-      model: "explicit",
-      variant: "fast",
-    },
   };
   await editor.fill(JSON.stringify(draft));
   await dialog.getByTestId("session-permission-save").click();

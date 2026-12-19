@@ -73,6 +73,9 @@ impl TurnRouting for Admission {
     fn client(&self, epoch: u64) -> Arc<dyn Client> {
         self.routing.epoch_client(epoch)
     }
+    fn model_identity(&self, epoch: u64) -> Option<microcrab_session::ModelIdentity> {
+        self.routing.epoch_identity(epoch)
+    }
     async fn output_tokens(&self) -> Result<Option<std::num::NonZeroU32>, Error> {
         let manager = self.manager.upgrade().ok_or(Error::Closed)?;
         let record = manager

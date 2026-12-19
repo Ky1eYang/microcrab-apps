@@ -1121,7 +1121,6 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
         pending_resolution: None,
         permissions: vec![],
         review: false,
-        review_model: None,
         revision: 0,
         archived: false,
         created_at_ms: ts,

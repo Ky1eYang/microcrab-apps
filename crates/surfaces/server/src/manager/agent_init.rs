@@ -163,7 +163,11 @@ impl ExecutionRoute {
             Self::ServerOwned => true,
             Self::Project(host, generation) => {
                 let state = host.readiness();
-                state["ready"] == true && state["connection_generation"] == generation.to_string()
+                state["ready"] == true
+                    && state["connection_generation"]
+                        .as_str()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        == Some(*generation)
             }
             Self::Bound(lease) => matches!(lease.has_changed(), Ok(false)),
         }

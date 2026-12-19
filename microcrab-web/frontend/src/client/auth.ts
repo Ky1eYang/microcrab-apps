@@ -1,9 +1,11 @@
 import { reportDiagnostic } from "./diagnostics";
 import { normalizeBaseUrl, resolveApiBase } from "./api/routes";
+import { pluginsDisabled } from "./build-identity";
 import { t } from "../i18n";
 
 export interface BrowserAuthSession {
   authenticated: boolean;
+  dev_oidc?: boolean;
   principal?: {
     owner: string;
     subject: string;
@@ -94,9 +96,12 @@ export function validAuthReturnRoute(value: unknown): value is string {
 
 /** The dedicated page owns probes, automatic OAuth attempts and retry UI. */
 export function navigateLoginPage(_base: string, search = "") {
-  const target = new URL("/login", location.origin);
+  const target = pluginsDisabled
+    ? new URL(location.pathname, location.origin)
+    : new URL("/login", location.origin);
   if (target.origin !== location.origin)
     throw Error("Invalid login page origin");
+  if (pluginsDisabled) target.searchParams.set("view", "login");
   const params = new URLSearchParams(search);
   if (params.has("auth_error"))
     target.searchParams.set("auth_error", params.get("auth_error") ?? "");
