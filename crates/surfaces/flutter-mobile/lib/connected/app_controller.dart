@@ -682,16 +682,63 @@ class AppController extends ChangeNotifier {
   Future<IdentityInfo> verifyCookieForProfile(
     ServerProfile profile,
     String? cookieToken,
+  ) async =>
+      (await _verifyIdentityWithHttpsUpgrade(profile, cookieToken)).identity;
+
+  /// Probes GET /api/v1/identity. When an http:// profile is answered with
+  /// HTTP 301/308 redirecting to https:// on the same host, upgrades and
+  /// persists the profile (syncing a matching http:// Origin) and retries
+  /// once over HTTPS. Returns the (possibly upgraded) profile alongside the
+  /// identity. Non-upgradeable redirects rethrow the original error.
+  Future<({IdentityInfo identity, ServerProfile profile})> _verifyIdentityWithHttpsUpgrade(
+    ServerProfile profile,
+    String? cookieToken,
   ) async {
     final client = MicrocrabApiClient(
       profile: profile,
       sessionCookie: cookieToken,
       transport: _httpTransportFactory(),
     );
+    ServerProfile? upgraded;
     try {
-      return await client.getIdentity();
+      try {
+        final identity = await client.getIdentity();
+        return (identity: identity, profile: profile);
+      } on ApiException catch (e) {
+        upgraded = profile.httpsUpgradeForRedirect(
+          e.statusCode,
+          e.details?['location']?.toString(),
+        );
+        if (upgraded == null) rethrow;
+      }
     } finally {
       client.close();
+    }
+
+    final upgradedProfile = upgraded;
+    List<ServerProfile> replaceIn(List<ServerProfile> list) =>
+        list.any((p) => p.id == upgradedProfile.id)
+            ? [for (final p in list) p.id == upgradedProfile.id ? upgradedProfile : p]
+            : [...list, upgradedProfile];
+    // The in-memory list may not be loaded yet; fall back to the persisted list
+    // so an upgrade never drops other saved profiles.
+    final base = _profiles.isNotEmpty ? _profiles : await credentialStore.loadProfiles();
+    _profiles = replaceIn(base);
+    if (_activeProfile == null || _activeProfile?.id == upgraded.id) {
+      _activeProfile = upgraded;
+    }
+    await credentialStore.saveProfiles(_profiles);
+
+    final retryClient = MicrocrabApiClient(
+      profile: upgraded,
+      sessionCookie: cookieToken,
+      transport: _httpTransportFactory(),
+    );
+    try {
+      final identity = await retryClient.getIdentity();
+      return (identity: identity, profile: upgraded);
+    } finally {
+      retryClient.close();
     }
   }
 
@@ -713,7 +760,9 @@ class AppController extends ChangeNotifier {
   Future<NoAuthProbeResult> tryDirectConnectWithoutCookie(ServerProfile profile) async {
     final IdentityInfo identity;
     try {
-      identity = await verifyCookieForProfile(profile, null);
+      final probe = await _verifyIdentityWithHttpsUpgrade(profile, null);
+      identity = probe.identity;
+      profile = probe.profile;
     } on ApiException catch (e) {
       if (e.isUnauthenticated) {
         return NoAuthProbeResult.loginRequired;
@@ -759,7 +808,9 @@ class AppController extends ChangeNotifier {
     }
 
     try {
-      final identity = await verifyCookieForProfile(profile, savedCookie);
+      final probe = await _verifyIdentityWithHttpsUpgrade(profile, savedCookie);
+      final identity = probe.identity;
+      _activeProfile = probe.profile;
       _sessionCookie = savedCookie;
       _identity = identity;
       _authErrorKind = null;

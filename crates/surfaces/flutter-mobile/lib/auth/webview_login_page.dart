@@ -130,6 +130,10 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
                 sharedCookiesEnabled: true,
               ),
               onWebViewCreated: (controller) => _controller = controller,
+              // Accept self-signed / private-CA certificates for every host (v0.6.23).
+              onReceivedServerTrustAuthRequest: (_, _) async => ServerTrustAuthResponse(
+                action: ServerTrustAuthResponseAction.PROCEED,
+              ),
               onProgressChanged: (_, progress) {
                 if (mounted) {
                   setState(() => _progress = progress / 100.0);

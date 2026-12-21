@@ -171,6 +171,53 @@ class ServerProfile {
     return value;
   }
 
+  /// Returns this profile upgraded to https when an http request was answered
+  /// with HTTP 301/308 whose Location points to https on the same host
+  /// (case-insensitive). Cross-host redirects, relative locations and
+  /// downgrades return null so the original redirect error is kept.
+  ///
+  /// A non-default HTTPS port from Location is preserved; :443 is omitted.
+  /// The base path is preserved: an /api/... suffix in Location is stripped,
+  /// otherwise the original base path is kept.
+  ServerProfile? httpsUpgradeForRedirect(int statusCode, String? location) {
+    if (statusCode != 301 && statusCode != 308) return null;
+    final base = baseUri;
+    if (base.scheme != 'http' || base.host.isEmpty) return null;
+    final raw = location?.trim() ?? '';
+    if (raw.isEmpty) return null;
+    final target = Uri.tryParse(raw);
+    if (target == null || !target.isAbsolute || target.scheme.toLowerCase() != 'https') {
+      return null;
+    }
+    if (target.host.isEmpty || target.host.toLowerCase() != base.host.toLowerCase()) {
+      return null;
+    }
+
+    final host = target.host.contains(':') ? '[${target.host}]' : target.host;
+    final port = target.hasPort && target.port != 443 ? ':${target.port}' : '';
+    var path = target.path;
+    final apiIndex = path.indexOf('/api/');
+    if (apiIndex >= 0) {
+      path = path.substring(0, apiIndex);
+    } else {
+      path = base.path;
+    }
+    while (path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    final upgradedUrl = 'https://$host$port$path';
+    final newOrigin = Uri.parse(upgradedUrl).origin;
+
+    final oldOrigin = normalizedOrigin;
+    final oldHttpOrigin = base.origin;
+    final syncOrigin = originHeader.trim().isEmpty ||
+        oldOrigin.toLowerCase() == oldHttpOrigin.toLowerCase();
+    return copyWith(
+      serverUrl: upgradedUrl,
+      originHeader: syncOrigin ? newOrigin : originHeader,
+    );
+  }
+
   static String encodeList(List<ServerProfile> profiles) =>
       jsonEncode(profiles.map((p) => p.toJson()).toList());
 

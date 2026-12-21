@@ -108,10 +108,13 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
       final probe = await widget.controller.tryDirectConnectWithoutCookie(profile);
       if (probe != NoAuthProbeResult.loginRequired || !mounted) return;
 
+      // The probe may have upgraded an http:// profile to https:// (same-host 301/308).
+      final active = widget.controller.activeProfile;
+      final loginProfile = active != null && active.id == profile.id ? active : profile;
       final launcher = widget.loginLauncher ?? _defaultWebViewLauncher;
-      final verified = await launcher(context, profile);
+      final verified = await launcher(context, loginProfile);
       if (verified != null && mounted) {
-        await widget.controller.completeWebViewLogin(profile, verified);
+        await widget.controller.completeWebViewLogin(loginProfile, verified);
       }
     } finally {
       if (mounted) setState(() => _submitting = false);

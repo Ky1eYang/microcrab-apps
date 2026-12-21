@@ -33,7 +33,12 @@ abstract class HttpTransport {
 /// Pure-Dart `dart:io` transport ensuring a single `Origin` header and single
 /// `Cookie: microcrab_session=<token>` header on every request.
 class DartIoHttpTransport implements HttpTransport {
-  DartIoHttpTransport({HttpClient? client}) : _client = client ?? HttpClient();
+  /// Accepts self-signed / private-CA (e.g. Caddy tls internal) certificates
+  /// for every host (v0.6.23, user-approved).
+  static bool acceptAnyCertificate(X509Certificate cert, String host, int port) => true;
+
+  DartIoHttpTransport({HttpClient? client})
+      : _client = client ?? (HttpClient()..badCertificateCallback = acceptAnyCertificate);
 
   final HttpClient _client;
 
@@ -505,6 +510,16 @@ class MicrocrabApiClient {
         }
       } catch (_) {
         // Keep fallback HTTP error details.
+      }
+    }
+
+    if (response.statusCode == 301 || response.statusCode == 308) {
+      // Surface the redirect target so callers can upgrade same-host http -> https.
+      for (final entry in response.headers.entries) {
+        if (entry.key.toLowerCase() == 'location') {
+          details = {...?details, 'location': entry.value};
+          break;
+        }
       }
     }
 

@@ -17,7 +17,7 @@ abstract class WsConnector {
 }
 
 class _DartIoWsConnection implements WsConnection {
-  _DartIoWsConnection(WebSocket socket) : _socket = socket {
+  _DartIoWsConnection(WebSocket socket, [this._client]) : _socket = socket {
     // Subscribe to the socket immediately and buffer into a (pausing)
     // single-subscription controller. The previous asBroadcastStream() dropped
     // any frame that arrived before the client attached its listener.
@@ -35,6 +35,7 @@ class _DartIoWsConnection implements WsConnection {
   }
 
   final WebSocket _socket;
+  final HttpClient? _client;
   late final StreamSubscription<dynamic> _socketSub;
   final StreamController<String> _incoming = StreamController<String>();
 
@@ -51,14 +52,26 @@ class _DartIoWsConnection implements WsConnection {
     await _socketSub.cancel();
     if (!_incoming.isClosed) unawaited(_incoming.close());
     await _socket.close(code, reason);
+    _client?.close(force: true);
   }
 }
 
 class DartIoWsConnector implements WsConnector {
   @override
   Future<WsConnection> connect(Uri uri, {required Map<String, String> headers}) async {
-    final socket = await WebSocket.connect(uri.toString(), headers: headers);
-    return _DartIoWsConnection(socket);
+    // Accept self-signed / private-CA certificates for every host (v0.6.23).
+    final client = HttpClient()..badCertificateCallback = (_, _, _) => true;
+    try {
+      final socket = await WebSocket.connect(
+        uri.toString(),
+        headers: headers,
+        customClient: client,
+      );
+      return _DartIoWsConnection(socket, client);
+    } catch (_) {
+      client.close(force: true);
+      rethrow;
+    }
   }
 }
 
