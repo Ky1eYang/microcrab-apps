@@ -1,7 +1,7 @@
 //! Durable, body-free terminal receipts for autonomous round-limit stops.
 //! The Session supplies exact completion identity; this observer never owns a queue.
 use super::super::*;
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde_json::json;
 
 pub(crate) async fn settle(manager: &Manager, managed: &Managed) -> Result<(), Error> {

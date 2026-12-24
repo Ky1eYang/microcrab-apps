@@ -19,18 +19,16 @@ fn outcomes_survive_reopen_and_are_immutable() {
 fn replay_accepts_identical_outcomes_and_rejects_conflicting_ones() {
     let root = tempfile::tempdir().unwrap();
     let receipt = json!({"session_id": "s", "decision": "deny"});
-    let key = "permission:fixture";
-    std::fs::write(
-        root.path().join("interaction_outcomes.json"),
-        serde_json::to_vec(&json!({(key): &receipt})).unwrap(),
-    )
-    .unwrap();
-    let path = root.path().join("interaction_outcomes.wal");
-    crate::wal::append_frame(&path, &(key, &receipt)).unwrap();
+    let store = DecisionStore::open(root.path()).unwrap();
+    store.record("permission", "fixture", &receipt).unwrap();
+    store.record("permission", "fixture", &receipt).unwrap();
     let reopened = DecisionStore::open(root.path()).unwrap();
     assert_eq!(reopened.for_session("permission", "s"), [receipt]);
-    crate::wal::append_frame(&path, &(key, json!({"session_id":"s", "decision":"allow"}))).unwrap();
-    assert!(DecisionStore::open(root.path()).is_err());
+    assert!(
+        reopened
+            .record("permission", "fixture", &json!({"session_id":"s", "decision":"allow"}))
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -62,15 +60,14 @@ async fn cancelled_waiter_still_publishes_the_durable_receipt() {
 fn failed_receipt_write_never_advances_memory() {
     let root = tempfile::tempdir().unwrap();
     let store = DecisionStore::open(root.path()).unwrap();
-    let target = root.path().join("interaction_outcomes.json");
-    std::fs::create_dir(&target).unwrap();
+    store.set_fail_writes(true);
     assert!(
         store
             .record("permission", "fixture", &json!({"decision":"allow"}))
             .is_err()
     );
     assert!(store.get("permission", "fixture").is_none());
-    assert!(std::fs::remove_dir(&target).is_ok());
+    store.set_fail_writes(false);
     assert!(
         DecisionStore::open(root.path())
             .unwrap()
@@ -81,44 +78,39 @@ fn failed_receipt_write_never_advances_memory() {
 
 #[test]
 fn client_tools_and_decisions_cross_8192_and_32mib() {
-    use super::super::model::{CallRecord, CallStatus};
+    use super::super::model::{CallRecord, CallStatus, Catalog};
     use super::super::store::{ClientToolWalEntry, Store};
 
     let root = tempfile::tempdir().unwrap();
-    let session_dir = root.path().join("sessions").join("sess-large");
-    std::fs::create_dir_all(&session_dir).unwrap();
-
-    // Seed legacy JSON with 8,200 outcomes (>32 MiB total with 4 KiB payloads), then
-    // append incremental WAL entries past both retired ceilings and reopen.
+    let decisions = DecisionStore::open(root.path()).unwrap();
     let pad = "p".repeat(4096);
-    let mut legacy = std::collections::BTreeMap::new();
-    for i in 0..8200 {
-        legacy.insert(
-            format!("permission:req-{i}"),
-            json!({"decision":"allow","request_id":format!("req-{i}"),"note":pad}),
-        );
-    }
-    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
-    assert!(legacy_bytes.len() > 32 * 1024 * 1024);
-    std::fs::write(session_dir.join("interaction_outcomes.json"), &legacy_bytes).unwrap();
-
-    let decisions = DecisionStore::open(&session_dir).unwrap();
-    for i in 8200..8220 {
-        let receipt = json!({"decision":"deny","request_id":format!("req-{i}"),"note":pad});
+    for i in 0..8220 {
+        let receipt = json!({"decision": if i < 8200 { "allow" } else { "deny" }, "request_id": format!("req-{i}"), "note": pad});
         decisions
             .record("permission", &format!("req-{i}"), &receipt)
             .unwrap();
     }
-    let reopened = DecisionStore::open(&session_dir).unwrap();
+    let reopened = DecisionStore::open(root.path()).unwrap();
     assert!(reopened.get("permission", "req-0").is_some());
     assert_eq!(
         reopened.get("permission", "req-8219").unwrap()["decision"],
         "deny"
     );
 
-    // Cross 8,192 calls and >32 MiB on ClientTools Store WAL and verify cold reopen.
     let (store, durable) = Store::open(root.path(), "sess-large").unwrap();
     assert!(durable.calls.is_empty());
+    let cat_digest = "a".repeat(64);
+    store
+        .commit_entry(&ClientToolWalEntry::Catalogs {
+            configured: Some(Catalog {
+                epoch: 0,
+                digest: cat_digest.clone(),
+                definitions: vec![],
+            }),
+            staged: None,
+            catalogs: vec![],
+        })
+        .unwrap();
     let arg_pad = "a".repeat(4096);
     for chunk_start in (0..8200).step_by(200) {
         let batch: Vec<CallRecord> = (chunk_start..chunk_start + 200)
@@ -133,7 +125,7 @@ fn client_tools_and_decisions_cross_8192_and_32mib() {
                 execution_id: None,
                 tool: "lookup".into(),
                 call_id: format!("call-{i}"),
-                catalog_digest: "a".repeat(64),
+                catalog_digest: cat_digest.clone(),
                 arguments: json!({"payload": arg_pad}),
                 status: CallStatus::Completed,
                 result: Some(json!({"ok": true})),
@@ -155,11 +147,11 @@ fn client_tools_and_decisions_cross_8192_and_32mib() {
             .commit_entry(&ClientToolWalEntry::Calls(batch))
             .unwrap();
     }
-    let wal_len = std::fs::metadata(session_dir.join("client_tools.wal"))
+    let wal_len = std::fs::metadata(root.path().join("client_tools_test.sqlite"))
         .unwrap()
         .len();
     assert!(wal_len > 32 * 1024 * 1024);
-    let (_, reloaded) = Store::open(root.path(), "sess-large").unwrap();
+    let (_, reloaded) = Store::open_readonly(root.path(), "sess-large").unwrap();
     assert_eq!(reloaded.calls.len(), 8200);
     assert_eq!(reloaded.calls[8199].invocation_id, "inv-8199");
 }

@@ -1,6 +1,8 @@
 //! Authorized audit reads do not assemble a runtime or require a connected Host.
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "storage-file"))]
+pub(super) mod fixture;
 
 use super::{Manager, hub::Hub};
 use microcrab_creator::audit::{AuditQuery, AuditQueryResult, CommitObserver};
@@ -73,7 +75,10 @@ pub(super) async fn query(
         .directory
         .get(owner, session_id)
         .await
-        .map_err(super::safe)?
+        .map_err(|error| match error {
+            microcrab_session::Error::Denied(_) => super::unavailable(),
+            error => super::safe(error),
+        })?
         .ok_or_else(super::unavailable)?;
     if !manager.project_visible(&record).await {
         return Err(super::unavailable());
@@ -132,128 +137,76 @@ pub(super) async fn query(
     .await
     .map_err(|_| WireError::new("audit_unavailable", "Audit path worker failed"))?
     .map_err(|error| WireError::new("audit_unavailable", error.to_string()))?;
-    let audit_source = source(
-        &manager.config,
+    let audit_source = source_with_storage(
+        &manager.storage,
         owner,
         session_id,
         &audit_id,
-        directory.clone(),
     );
-    if manager.config.storage == crate::config::Storage::Sqlite {
-        let inspect = audit_source.clone();
-        let scoped = tokio::task::spawn_blocking(move || inspect.revision())
+    if is_child {
+        let scoped = audit_source
+            .revision()
             .await
-            .map_err(|_| WireError::new("audit_unavailable", "Audit scope worker failed"))?
             .map_err(|error| WireError::new("audit_unavailable", error.to_string()))?
             .is_some();
         if !scoped {
             // A foreign/missing child must not cause even detached Journal reads
             // outside the authorized parent scope. The common reader supplies the
             // ordinary Missing response without materializing another session.
-            return tokio::task::spawn_blocking(move || {
-                if internal_assistants {
-                    microcrab_creator::audit::query_internal(audit_source, &selector)
-                } else {
-                    microcrab_creator::audit::query(audit_source, &selector)
-                }
-            })
-            .await
-            .map_err(|_| WireError::new("audit_unavailable", "Audit query worker failed"))?
-            .map_err(|error| WireError::new("audit_unavailable", error.to_string()));
+            let result = if internal_assistants {
+                microcrab_creator::audit::query_internal(audit_source, &selector).await
+            } else {
+                microcrab_creator::audit::query(audit_source, &selector).await
+            };
+            return result.map_err(|error| WireError::new("audit_unavailable", error.to_string()));
         }
     }
+    // A live parent supplies the exact in-flight anchor. Inspection never
+    // activates a Session or holds a runtime lock across an ancestry walk.
+    let live_anchor = async || {
+        if is_child {
+            return None;
+        }
+        let slot = manager
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .cloned()?;
+        let active = slot.active.lock().await;
+        active.as_ref().map(|managed| managed.journal.history_anchor())
+    };
+    let live = live_anchor().await;
     let mut anchor = microcrab_storage::history::AuditAnchor::default();
+    if let Some(current) = &live {
+        anchor = current.lock().unwrap_or_else(|error| error.into_inner()).clone();
+    } else if let Some(point) = manager
+        .child_checkpoint(&directory, &audit_id)
+        .await
+        .map_err(|_| WireError::new("audit_unavailable", "Selected Journal head is unavailable"))?
     {
-        // Inspection never opens a writer or activates a Session. A live parent
-        // supplies the exact in-flight anchor; detached/child reads use storage.
-        let slot = if is_child {
-            None
-        } else {
-            manager
-                .registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(session_id)
-                .cloned()
-        };
-        let mut live = false;
-        if let Some(slot) = slot {
-            let active = slot.active.lock().await;
-            if let Some(managed) = active.as_ref() {
-                anchor = managed
-                    .journal
-                    .history_anchor()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                live = true;
-            }
-        }
-        if !live
-            && let Some(point) = manager
-                .child_checkpoint(&directory, &audit_id)
-                .await
-                .map_err(|_| WireError::new("audit_unavailable", "Selected Journal head is unavailable"))?
-        {
-            anchor.history_head = Some(point.cursor.checkpoint_id);
-            anchor.request_head = point.checkpoint.request_head;
-        }
+        anchor.history_head = Some(point.cursor.checkpoint_id);
+        anchor.request_head = point.checkpoint.request_head;
     }
     let needs_ancestry = internal_assistants
         || selector.subagent.is_some()
         || (selector.tool_call_id.is_some() && selector.turn.is_some() && selector.round.is_some());
     let history_ancestry = if needs_ancestry && let Some(head) = anchor.history_head.clone() {
-        let ancestry = match manager.config.storage {
-            crate::config::Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::inspect_ancestry(
-                        &directory,
-                        audit_id.clone(),
-                        head.clone(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "File storage is not compiled",
-                    ))
-                }
-            }
-            crate::config::Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_ancestry(
-                        manager.config.data_dir.join("storage.sqlite"),
-                        audit_id.clone(),
-                        head.clone(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "SQLite storage is not compiled",
-                    ))
-                }
-            }
-        };
+        let ancestry = microcrab_storage::inspect_request_heads(
+            manager.storage.runtime_port(),
+            owner,
+            &audit_id,
+            &head,
+        )
+        .await
+        .map(|rows| rows.into_iter().map(|(c, _)| c).collect::<Vec<String>>());
         ancestry.map_err(|error| {
             use microcrab_session::Error;
-            if matches!(error, Error::Limit(_)) {
-                spawn_ancestry_warmup(
-                    manager.config.storage,
-                    manager.config.data_dir.clone(),
-                    directory.clone(),
-                    audit_id.clone(),
-                    head.clone(),
-                );
-            }
             let (category, message) = match error {
                 Error::Limit(_) => ("budget", "Selected Journal ancestry needs more verification work"),
                 Error::Busy => ("busy", "Selected Journal ancestry verification is busy"),
-                Error::Json(_) | Error::Config(_) => ("invalid_or_missing", "Selected Journal ancestry has missing or invalid evidence"),
+                Error::Json(_) | Error::Config(_) | Error::Audit(_) | Error::Protocol(_) =>
+                    ("invalid_or_missing", "Selected Journal ancestry has missing or invalid evidence"),
                 _ => ("storage", "Selected Journal ancestry is unavailable"),
             };
             tracing::warn!(event = "audit.ancestry.failed", category, "Selected audit ancestry could not be verified");
@@ -264,115 +217,64 @@ pub(super) async fn query(
     } else {
         Vec::new()
     };
-    let directory = audit_source;
-    tokio::task::spawn_blocking(move || {
-        if internal_assistants {
-            microcrab_creator::audit::query_internal_selected_with_ancestry(
-                directory,
-                &selector,
-                anchor.request_head.as_deref(),
-                anchor.history_head.as_deref(),
-                &history_ancestry,
-            )
-        } else if needs_ancestry && (anchor.request_head.is_some() || anchor.history_head.is_some())
-        {
-            microcrab_creator::audit::query_selected_with_ancestry(
-                directory,
-                &selector,
-                anchor.request_head.as_deref(),
-                anchor.history_head.as_deref(),
-                &history_ancestry,
-            )
-        } else if anchor.request_head.is_some() || anchor.history_head.is_some() {
-            microcrab_creator::audit::query_selected(
-                directory,
-                &selector,
-                anchor.request_head.as_deref(),
-                anchor.history_head.as_deref(),
-            )
-        } else {
-            microcrab_creator::audit::query(directory, &selector)
-        }
-    })
-    .await
-    .map_err(|_| WireError::new("audit_unavailable", "Audit query worker failed"))?
-    .map_err(|error| WireError::new("audit_unavailable", error.to_string()))
-}
-
-fn spawn_ancestry_warmup(
-    storage: crate::config::Storage,
-    data_dir: std::path::PathBuf,
-    directory: std::path::PathBuf,
-    audit_id: String,
-    head: String,
-) {
-    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
-        std::sync::OnceLock::new();
-    let set = IN_FLIGHT.get_or_init(Default::default);
-    let key = (audit_id.clone(), head.clone());
-    if !set
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone())
-    {
-        return;
+    let selected = anchor.clone();
+    let result = if internal_assistants {
+        microcrab_creator::audit::query_internal_selected_with_ancestry(
+            audit_source,
+            &selector,
+            anchor.request_head.as_deref(),
+            anchor.history_head.as_deref(),
+            &history_ancestry,
+        )
+        .await
+    } else if needs_ancestry && (anchor.request_head.is_some() || anchor.history_head.is_some()) {
+        microcrab_creator::audit::query_selected_with_ancestry(
+            audit_source,
+            &selector,
+            anchor.request_head.as_deref(),
+            anchor.history_head.as_deref(),
+            &history_ancestry,
+        )
+        .await
+    } else if anchor.request_head.is_some() || anchor.history_head.is_some() {
+        microcrab_creator::audit::query_selected(
+            audit_source,
+            &selector,
+            anchor.request_head.as_deref(),
+            anchor.history_head.as_deref(),
+        )
+        .await
+    } else {
+        microcrab_creator::audit::query(audit_source, &selector).await
     }
-    struct Guard((String, String), &'static std::sync::Mutex<std::collections::HashSet<(String, String)>>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.1
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.0);
-        }
-    }
-    tokio::spawn(async move {
-        let _guard = Guard(key, set);
-        let result = match storage {
-            crate::config::Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::warm_ancestry(
-                        &directory,
-                        audit_id,
-                        head,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "File storage is not compiled",
-                    ))
-                }
+    .map_err(|error| WireError::new("audit_unavailable", error.to_string()))?;
+    if needs_ancestry {
+        let unchanged = match (live, live_anchor().await) {
+            (Some(before), Some(after)) if Arc::ptr_eq(&before, &after) => {
+                let current = after.lock().unwrap_or_else(|error| error.into_inner());
+                current.history_head == selected.history_head
+                    && current.request_head == selected.request_head
+                    && current.display_lineage == selected.display_lineage
             }
-            crate::config::Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::warm_ancestry(
-                        data_dir.join("storage.sqlite"),
-                        audit_id,
-                        head,
-                    )
+            (None, None) => {
+                use microcrab_storage::ir::{JournalPort, OwnerScope};
+                let unavailable = |_| WireError::new("audit_unavailable", "Cannot verify selected Journal head");
+                let scope = OwnerScope::new(owner).map_err(unavailable)?;
+                let current = JournalPort::get_head(manager.storage.backend().as_ref(), &scope, &audit_id)
                     .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "SQLite storage is not compiled",
-                    ))
-                }
+                    .map_err(unavailable)?;
+                current.and_then(|head| head.selected).map(|id| id.to_hex()) == selected.history_head
             }
+            _ => false,
         };
-        match result {
-            Ok(indexed) => {
-                tracing::info!(event = "audit.ancestry.warmed", indexed, "Background Journal ancestry warm-up completed");
-            }
-            Err(error) => {
-                tracing::warn!(event = "audit.ancestry.warmup_failed", %error, "Background Journal ancestry warm-up failed");
-            }
+        if !unchanged {
+            return Err(WireError::new(
+                "audit_unavailable",
+                "Journal selection changed during audit inspection",
+            ));
         }
-    });
+    }
+    Ok(result)
 }
 
 /// Writer callbacks occur after sync_all, rather than before the writer queue.
@@ -386,20 +288,14 @@ pub(super) fn observer(hub: Arc<Hub>) -> CommitObserver {
 
 /// One resolved backend supplies every audit consumer; owner/root pins are never
 /// inferred from a child-controlled path.
-pub(super) fn source(
-    config: &crate::config::Config,
+pub(super) fn source_with_storage(
+    storage: &crate::storage::app::AppStorage,
     owner: &str,
     root: &str,
     session: &str,
-    directory: std::path::PathBuf,
-) -> microcrab_storage::audit::AuditSource {
-    match config.storage {
-        crate::config::Storage::File => microcrab_storage::audit::AuditSource::File(directory),
-        crate::config::Storage::Sqlite => microcrab_storage::audit::AuditSource::Sqlite {
-            database: config.data_dir.join("storage.sqlite"),
-            scope: microcrab_storage::audit::AuditScope::new(owner, root, session),
-        },
-    }
+) -> microcrab_storage::audit::AuditHandle {
+    let scope = microcrab_storage::audit::AuditScope::new(owner, root, session);
+    microcrab_storage::audit::AuditHandle::new(storage.runtime_port(), scope)
 }
 
 #[cfg(all(test, feature = "storage-sqlite"))]

@@ -71,7 +71,9 @@ async fn os_governed_scope_rejects_links_and_preserves_read_only_and_resource_li
             .unwrap()
             .contains("unrestricted")
     );
-    assert!(descriptor_matches_pin(&bridge.descriptor, &bridge.descriptor.descriptor_digest).unwrap());
+    assert!(
+        descriptor_matches_pin(&bridge.descriptor, &bridge.descriptor.descriptor_digest).unwrap()
+    );
     assert!(!bridge.policy.capability("write"));
     assert!(!bridge.policy.capability("process.spawn"));
     assert!(!bridge.policy.capability("shell.launch"));
@@ -359,7 +361,10 @@ fn launch_controls_are_unified_under_no_process_and_failures_keep_actionable_det
 
 #[tokio::test]
 async fn read_only_and_net_policies_enforce_fs_writes_no_net_and_allow_net_rules() {
-    use microcrab_host_api::{NetRule, filesystem::{FileHandle, ListOptions, OpenOptions}};
+    use microcrab_host_api::{
+        NetRule,
+        filesystem::{FileHandle, ListOptions, OpenOptions},
+    };
     let ro = BridgePolicy {
         read_only: true,
         ..BridgePolicy::default()
@@ -368,30 +373,53 @@ async fn read_only_and_net_policies_enforce_fs_writes_no_net_and_allow_net_rules
     assert!(!ro.capability("filesystem.atomic-write"));
     assert!(ro.capability("filesystem.stat"));
     assert!(ro.check(&HostRequest::Stat { path: "a".into() }).is_ok());
-    assert!(ro.check(&HostRequest::FsList {
-        path: ".".into(),
-        options: ListOptions::default(),
-    })
-    .is_ok());
-    assert!(ro.check(&HostRequest::FsOpen {
-        path: "a".into(),
-        options: OpenOptions { read: true, ..Default::default() },
-    })
-    .is_ok());
+    assert!(
+        ro.check(&HostRequest::FsList {
+            path: ".".into(),
+            options: ListOptions::default(),
+        })
+        .is_ok()
+    );
+    assert!(
+        ro.check(&HostRequest::FsOpen {
+            path: "a".into(),
+            options: OpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        })
+        .is_ok()
+    );
     for denied in [
         HostRequest::FsOpen {
             path: "a".into(),
-            options: OpenOptions { write: true, create: true, ..Default::default() },
+            options: OpenOptions {
+                write: true,
+                create: true,
+                ..Default::default()
+            },
         },
         HostRequest::FsWrite {
             handle: FileHandle(microcrab_host_api::HandleId(1)),
             offset: 0,
             data: b"x".to_vec(),
         },
-        HostRequest::FsMkdir { path: "dir".into(), recursive: false },
-        HostRequest::FsRename { from: "a".into(), to: "b".into() },
-        HostRequest::FsRemove { path: "a".into(), recursive: false },
-        HostRequest::FsAtomicWrite { path: "a".into(), data: b"x".to_vec() },
+        HostRequest::FsMkdir {
+            path: "dir".into(),
+            recursive: false,
+        },
+        HostRequest::FsRename {
+            from: "a".into(),
+            to: "b".into(),
+        },
+        HostRequest::FsRemove {
+            path: "a".into(),
+            recursive: false,
+        },
+        HostRequest::FsAtomicWrite {
+            path: "a".into(),
+            data: b"x".to_vec(),
+        },
     ] {
         assert_eq!(ro.check(&denied).unwrap_err().code, ErrorCode::Denied);
     }
@@ -714,17 +742,39 @@ async fn bridge_executes_full_fs_and_net_primitives_and_cleans_up_on_lease_repla
     else {
         panic!("expected Resume Hello");
     };
-    let successor: FileHandle = serde_json::from_value(bridge.execute(
-        "successor-open".into(), lease2.clone(), 5000,
-        HostRequest::FsOpen {
-            path: "successor.bin".into(),
-            options: OpenOptions { write: true, create: true, ..Default::default() },
-        },
-        CancellationToken::new(),
-    ).await.0.unwrap()).unwrap();
-    bridge.handles.release_generation(&bridge.host, &lease1).await;
-    bridge.handles.check_file(successor, &crate::tests::scope(), &lease2).unwrap();
-    bridge.handles.release_generation(&bridge.host, &lease2).await;
+    let successor: FileHandle = serde_json::from_value(
+        bridge
+            .execute(
+                "successor-open".into(),
+                lease2.clone(),
+                5000,
+                HostRequest::FsOpen {
+                    path: "successor.bin".into(),
+                    options: OpenOptions {
+                        write: true,
+                        create: true,
+                        ..Default::default()
+                    },
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .0
+            .unwrap(),
+    )
+    .unwrap();
+    bridge
+        .handles
+        .release_generation(&bridge.host, &lease1)
+        .await;
+    bridge
+        .handles
+        .check_file(successor, &crate::tests::scope(), &lease2)
+        .unwrap();
+    bridge
+        .handles
+        .release_generation(&bridge.host, &lease2)
+        .await;
     let closed_err = bridge
         .execute(
             "net-after-resume".into(),
@@ -781,11 +831,7 @@ async fn local_bridge_fs_list_stream_respects_depth_and_closes_on_cancel() {
     assert!(!first.eof);
     let stream_handle = first.handle.expect("expected active cursor handle");
 
-    let mut names: Vec<String> = first
-        .entries
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect();
+    let mut names: Vec<String> = first.entries.into_iter().map(|entry| entry.name).collect();
     let mut eof = first.eof;
     let mut read_calls = 0usize;
     while !eof {
@@ -809,7 +855,10 @@ async fn local_bridge_fs_list_stream_respects_depth_and_closes_on_cancel() {
         .unwrap();
         names.extend(next.entries.into_iter().map(|entry| entry.name));
         eof = next.eof;
-        assert!(read_calls <= 4, "stream did not terminate within expected reads");
+        assert!(
+            read_calls <= 4,
+            "stream did not terminate within expected reads"
+        );
     }
     assert!(read_calls >= 1);
     names.sort();

@@ -248,7 +248,7 @@ export async function handlePopupDispatch(
                       path: projects[0].root,
                       label: projects[0].name,
                     }
-                  : { kind: "chat_only" }
+                  : { kind: "browser_sandbox" }
                 : latest.draftWorkspace,
           });
           void ctx.refreshDraftDefaults();

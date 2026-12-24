@@ -3,148 +3,16 @@
 mod tests;
 
 use super::{Manager, safe, unavailable, view};
-use crate::config::Storage;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{Recover, context::ContentItem, runtime::execution::ExecutionSnapshot};
-use microcrab_storage::{SessionRecord, history::RestorePoint};
+use microcrab_storage::{history::RestorePoint};
+use crate::storage::domain::{SessionRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::Read,
-    ops::Bound,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::SystemTime,
 };
-
-pub(super) struct ChildIndex {
-    dir_mtime: Option<SystemTime>,
-    wal_len: u64,
-    children: BTreeSet<String>,
-}
-
-pub(super) fn record_child_index(
-    cache: &Mutex<HashMap<String, ChildIndex>>,
-    parent_id: &str,
-    directory: &Path,
-    child_id: &str,
-) -> Result<(), microcrab_session::Error> {
-    if !valid_child(child_id) {
-        return Ok(());
-    }
-    let Some(subsessions) = directory.parent() else {
-        return Ok(());
-    };
-    let wal_path = subsessions.join(".children.wal");
-    crate::wal::append_frame(&wal_path, &child_id.to_owned())?;
-    let dir_mtime = std::fs::metadata(subsessions)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let wal_len = std::fs::symlink_metadata(&wal_path)
-        .ok()
-        .map_or(0, |m| m.len());
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = guard.get_mut(parent_id) {
-        entry.children.insert(child_id.to_owned());
-        entry.dir_mtime = dir_mtime;
-        entry.wal_len = wal_len;
-    }
-    Ok(())
-}
-
-fn load_child_page(
-    cache: &Mutex<HashMap<String, ChildIndex>>,
-    sessions: &Path,
-    parent_id: &str,
-    cursor: Option<&str>,
-    page_limit: usize,
-) -> Result<(PathBuf, Vec<(String, bool)>), WireError> {
-    let parent = parent_path(sessions, parent_id)?;
-    let Some(children_dir) = children_path(&parent)? else {
-        return Ok((parent, Vec::new()));
-    };
-    let dir_mtime = std::fs::metadata(&children_dir)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let wal_path = children_dir.join(".children.wal");
-    let (wal_len, wal_mtime) = match std::fs::symlink_metadata(&wal_path) {
-        Ok(meta) => {
-            if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(read_error());
-            }
-            (meta.len(), meta.modified().ok())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, None),
-        Err(_) => return Err(read_error()),
-    };
-    let slice_ids = |set: &BTreeSet<String>| -> Vec<String> {
-        let range = match cursor {
-            Some(cursor) => set.range((Bound::Excluded(cursor.to_owned()), Bound::Unbounded)),
-            None => set.range::<String, _>(..),
-        };
-        range.take(page_limit + 1).cloned().collect()
-    };
-    if let Some(ids) = {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(parent_id)
-            .filter(|cached| cached.dir_mtime == dir_mtime && cached.wal_len == wal_len)
-            .map(|cached| slice_ids(&cached.children))
-    } {
-        let entries = ids
-            .into_iter()
-            .map(|name| {
-                let valid = child_path(&parent, &name).is_ok();
-                (name, valid)
-            })
-            .collect();
-        return Ok((parent, entries));
-    }
-    let wal_fresh = wal_len > 0
-        && match (wal_mtime, dir_mtime) {
-            (Some(w), Some(d)) => w >= d,
-            _ => true,
-        };
-    let mut set = BTreeSet::new();
-    if wal_fresh && let Ok(frames) = crate::wal::read_frames::<String>(&wal_path) {
-        for name in frames {
-            if valid_child(&name) {
-                set.insert(name);
-            }
-        }
-    }
-    if set.is_empty() || !wal_fresh {
-        set.clear();
-        for entry in std::fs::read_dir(&children_dir).map_err(|_| read_error())? {
-            let entry = entry.map_err(|_| read_error())?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if valid_child(&name) {
-                set.insert(name);
-            }
-        }
-    }
-    let ids = slice_ids(&set);
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            parent_id.to_owned(),
-            ChildIndex {
-                dir_mtime,
-                wal_len,
-                children: set,
-            },
-        );
-    }
-    let entries = ids
-        .into_iter()
-        .map(|name| {
-            let valid = child_path(&parent, &name).is_ok();
-            (name, valid)
-        })
-        .collect();
-    Ok((parent, entries))
-}
 
 /// A runtime certificate never outlives its exact selected checkpoint. Keeping a
 /// journal clone retains authority through child finalization without acquiring a
@@ -178,12 +46,46 @@ impl Manager {
             ));
         }
         self.child_parent(owner, parent).await?;
-        let sessions = self.config.data_dir.join("sessions");
-        let parent = parent.to_owned();
-        let child = child.to_owned();
-        tokio::task::spawn_blocking(move || child_path(&parent_path(&sessions, &parent)?, &child))
+        let scope = microcrab_storage::ir::OwnerScope::new(owner)
+            .map_err(crate::storage::orchestrator::map_store_error)
+            .map_err(super::safe)?;
+        let parent_record = self
+            .storage
+            .backend()
+            .get_session(&scope, parent)
             .await
-            .map_err(|_| read_error())?
+            .map_err(crate::storage::orchestrator::map_store_error)
+            .map_err(super::safe)?
+            .ok_or_else(super::unavailable)?;
+        let logical = self
+            .config
+            .data_dir
+            .join("sessions")
+            .join(parent)
+            .join("subsessions")
+            .join(child);
+        match self.storage.backend().get_session(&scope, child).await {
+            Ok(Some(desc)) => {
+                if desc.scope.owner != owner
+                    || desc.scope.session_id != child
+                    || desc.scope.root_session != parent_record.scope.root_session
+                    || desc.scope.project_id != parent_record.scope.project_id
+                    || desc.scope.parent_session.as_deref() != Some(parent)
+                    || matches!(
+                        desc.state,
+                        microcrab_storage::ir::SessionStateKind::Retiring
+                            | microcrab_storage::ir::SessionStateKind::Retired
+                    )
+                {
+                    return Err(super::unavailable());
+                }
+                Ok(logical)
+            }
+            Err(error) => Err(super::safe(crate::storage::orchestrator::map_store_error(error))),
+            // An absent child is an ordinary scoped miss. The request span
+            // already records a safe owner prefix and the response code.
+            Ok(None) => Err(super::unavailable()),
+        }
     }
     async fn child_communication_metadata(
         &self,
@@ -309,72 +211,6 @@ pub(super) fn read_error() -> WireError {
     WireError::new("child_unavailable", "Child snapshot is unavailable")
 }
 
-/// Resolve each parent/child ancestor independently, rejecting symlink/junction escapes.
-fn linked(path: &Path) -> Result<bool, WireError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| read_error())?;
-    Ok(microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata))
-}
-pub(super) fn parent_path(sessions: &Path, id: &str) -> Result<PathBuf, WireError> {
-    let root = sessions.canonicalize().map_err(|_| read_error())?;
-    if linked(&sessions.join(id))? {
-        return Err(read_error());
-    }
-    let directory = sessions.join(id).canonicalize().map_err(|_| read_error())?;
-    if directory.parent() != Some(root.as_path()) {
-        return Err(read_error());
-    }
-    Ok(directory)
-}
-fn children_path(parent: &Path) -> Result<Option<PathBuf>, WireError> {
-    let requested = parent.join("subsessions");
-    if !requested.try_exists().map_err(|_| read_error())? {
-        return Ok(None);
-    }
-    if linked(&requested)? {
-        return Err(read_error());
-    }
-    let actual = requested.canonicalize().map_err(|_| read_error())?;
-    if actual.parent() != Some(parent) {
-        return Err(read_error());
-    }
-    Ok(Some(actual))
-}
-pub(super) fn child_path(parent: &Path, id: &str) -> Result<PathBuf, WireError> {
-    if !valid_child(id) {
-        return Err(WireError::new(
-            "invalid_params",
-            "Invalid child Session identity",
-        ));
-    }
-    let children = children_path(parent)?.ok_or_else(unavailable)?;
-    if linked(&children.join(id))? {
-        return Err(read_error());
-    }
-    let path = children
-        .join(id)
-        .canonicalize()
-        .map_err(|_| unavailable())?;
-    if path.parent() != Some(children.as_path()) {
-        return Err(read_error());
-    }
-    let metadata_path = path.join("creator.json");
-    let metadata = std::fs::symlink_metadata(&metadata_path).map_err(|_| read_error())?;
-    if linked(&metadata_path)? || !metadata.is_file() || metadata.len() > 4096 {
-        return Err(read_error());
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(metadata_path)
-        .map_err(|_| read_error())?
-        .take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| read_error())?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| read_error())?;
-    if value["version"] != 1 || value["session_id"].as_str() != Some(id) {
-        return Err(read_error());
-    }
-    Ok(path)
-}
-
 pub(super) struct ChildExecution {
     pub(super) target: String,
     pub(super) status: String,
@@ -439,23 +275,6 @@ fn child_executions(
         })
         .collect()
 }
-// The ledger is creator-owned consumption, read without opening its writer.
-// An absent legacy ledger permits receipt fallback; corrupt/linked ledgers do not.
-fn child_usage(path: &Path) -> Result<Option<Value>, WireError> {
-    let usage = path.join("usage.jsonl");
-    let metadata = match std::fs::symlink_metadata(&usage) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(read_error()),
-    };
-    if !metadata.is_file() || linked(&usage)? {
-        return Err(read_error());
-    }
-    let total = microcrab_creator::usage::UsageLedger::read_total_named(path, "usage.jsonl")
-        .map_err(|_| read_error())?;
-    Ok(Some(serde_json::to_value(total).map_err(|_| read_error())?))
-}
-
 fn communication_linked(
     parent_id: &str,
     parent_comm: Option<&microcrab_session::state::communication::CommunicationState>,
@@ -572,41 +391,13 @@ impl Manager {
     }
     pub(super) async fn child_checkpoint(
         &self,
-        path: &Path,
+        _path: &Path,
         id: &str,
     ) -> Result<Option<RestorePoint>, WireError> {
-        let result = match self.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::inspect_head(path).await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    let _ = path;
-                    Err(microcrab_session::Error::config(
-                        "File storage is not compiled",
-                    ))
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_head(
-                        self.config.data_dir.join("storage.sqlite"),
-                        id.to_owned(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "SQLite storage is not compiled",
-                    ))
-                }
-            }
-        };
-        let selected = result.map_err(|_| read_error())?;
+        let selected = self
+            .inspect_detached_head(id)
+            .await
+            .map_err(|_| read_error())?;
         if selected
             .as_ref()
             .is_some_and(|point| point.cursor.session_id != id || point.checkpoint.session_id != id)
@@ -629,20 +420,22 @@ impl Manager {
         }
         let record = self.child_parent(owner, &request.session_id).await?;
         let sessions = self.config.data_dir.join("sessions");
-        let id = record.id.clone();
-        let cursor = request.cursor.clone();
-        let child_indexes = self.child_indexes.clone();
-        let (parent, entries) = tokio::task::spawn_blocking(move || {
-            load_child_page(
-                &child_indexes,
-                &sessions,
-                &id,
-                cursor.as_deref(),
-                page_limit,
-            )
-        })
-        .await
-        .map_err(|_| read_error())??;
+        let parent = sessions.join(&record.id);
+        let owner_scope = microcrab_storage::ir::OwnerScope::new(owner)
+            .map_err(|_| read_error())?;
+        let ids = self
+            .storage
+            .backend()
+            .list_children_page(&owner_scope, &record.id, request.cursor.as_deref(), page_limit + 1)
+            .await
+            .map_err(|_| read_error())?;
+        let entries: Vec<(String, bool)> = ids
+            .into_iter()
+            .map(|name| {
+                let valid = valid_child(&name);
+                (name, valid)
+            })
+            .collect();
         let parent_point = self
             .child_checkpoint(&parent, &record.id)
             .await
@@ -755,15 +548,10 @@ impl Manager {
         }
         let record = self.child_parent(owner, &request.session_id).await?;
         let sessions = self.config.data_dir.join("sessions");
-        let parent_id = record.id.clone();
-        let child_id = request.child_id.clone();
-        let (parent, child) = tokio::task::spawn_blocking(move || {
-            let parent = parent_path(&sessions, &parent_id)?;
-            let child = child_path(&parent, &child_id)?;
-            Ok::<_, WireError>((parent, child))
-        })
-        .await
-        .map_err(|_| read_error())??;
+        let parent = sessions.join(&record.id);
+        let child = self
+            .verified_child_path(owner, &record.id, &request.child_id)
+            .await?;
         let parent_point = match self.child_checkpoint(&parent, &record.id).await {
             Ok(point) => point,
             Err(error) if matches!(scope, ChildScope::SelectedHistory) => return Err(error),
@@ -817,34 +605,40 @@ impl Manager {
             .filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 4096))
             .cloned()
             .unwrap_or(Value::Null);
-        let display_source = super::display::source(
-            &self.config,
+        let display_source = super::display::source_with_storage(
+            &self.storage,
             owner,
             &record.id,
             &request.child_id,
-            child.clone(),
         );
         let inspect_display = display_source.clone();
-        let display = tokio::task::spawn_blocking(move || inspect_display.revision())
+        let display = inspect_display
+            .revision()
             .await
-            .map_err(|_| read_error())?
             .map(|revision| match revision {
                 Some(high_water) => json!({"high_water":high_water,"coverage":"available"}),
                 None => json!({"high_water":0,"coverage":"missing"}),
             })
             .unwrap_or_else(|_| json!({"high_water":0,"coverage":"unavailable"}));
-        let audit_source = super::audit::source(
-            &self.config,
+        let audit_source = super::audit::source_with_storage(
+            &self.storage,
             owner,
             &record.id,
             &request.child_id,
-            child.clone(),
         );
-        let usage = tokio::task::spawn_blocking(move || child_usage(&child))
-            .await
-            .map_err(|_| read_error())?
-            .map(|usage| usage.unwrap_or(legacy_usage))
-            .unwrap_or(Value::Null);
+        let mut handle = crate::storage::usage_bridge::usage_handle(
+            &self.storage,
+            owner.to_owned(),
+            request.child_id.clone(),
+            "usage.jsonl",
+        );
+        let usage = match microcrab_creator::usage::UsageLedger::read_snapshot(&mut handle).await {
+            Ok(snapshot) if snapshot.total != Default::default() => {
+                serde_json::to_value(snapshot.total).ok().unwrap_or(Value::Null)
+            }
+            Ok(_) => legacy_usage,
+            Err(_) => return Err(read_error()),
+        };
         let mut tasks = selected
             .as_ref()
             .and_then(|point| {
@@ -909,7 +703,7 @@ impl Manager {
         let full_messages = selected
             .as_ref()
             .map(|point| {
-                let mut items = point.checkpoint.recover.context.items.clone();
+                let mut items = point.checkpoint.recover.context.items.to_vec();
                 if let Some(selection) = &child_selection {
                     items.truncate(selection.prefix_len);
                 }

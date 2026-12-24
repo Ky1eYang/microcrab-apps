@@ -5,8 +5,8 @@ mod private_file;
 use crate::{BridgeService, session::Live};
 use microcrab_host_protocol::{
     GRPC_EXECUTE_TOKEN_HEADER, GRPC_GLOB_IGNORE_HEADER, GRPC_GLOB_IGNORE_V1,
-    GRPC_GLOB_PATHS_HEADER, GRPC_GLOB_PATHS_V1, HostBridge, HostBridgeServer, MAX_FRAME_BYTES,
-    MAX_PENDING_REQUESTS, HostFrame, frame_from_proto,
+    GRPC_GLOB_PATHS_HEADER, GRPC_GLOB_PATHS_V1, HostBridge, HostBridgeServer, HostFrame,
+    MAX_FRAME_BYTES, MAX_PENDING_REQUESTS, frame_from_proto,
     frame_from_proto_with_native_control_features, frame_to_proto,
     frame_to_proto_with_native_control_features, pb,
 };

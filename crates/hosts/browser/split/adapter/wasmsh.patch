@@ -1,0 +1,149 @@
+--- a/crates/wasmsh-runtime/src/lib.rs
++++ b/crates/wasmsh-runtime/src/lib.rs
+@@ -110,5 +110,5 @@
+ /// the command was handled, `None` to fall through to "command not found".
+ pub type ExternalCommandHandler =
+-    Box<dyn FnMut(&str, &[String], Option<&[u8]>) -> Option<ExternalCommandResult>>;
++    Box<dyn FnMut(&str, &[String], Option<&[u8]>, &mut BackendFs, &ShellState) -> Option<ExternalCommandResult>>;
+ 
+ /// The worker-side runtime that processes host commands.
+@@ -117,5 +117,6 @@
+     config: BrowserConfig,
+     vm: Vm,
+-    fs: BackendFs,
++    pub fs: BackendFs,
++    pub checkpoint: Option<fn(&mut BackendFs)>,
+     utils: UtilRegistry,
+     builtins: wasmsh_builtins::BuiltinRegistry,
+@@ -234,4 +235,5 @@
+             vm: Vm::new(ShellState::new(), 0),
+             fs: BackendFs::new(),
++            checkpoint: None,
+             utils: UtilRegistry::new(),
+             builtins: wasmsh_builtins::BuiltinRegistry::new(),
+@@ -786,4 +788,7 @@
+             _ => {}
+         }
++        if let Some(checkpoint) = self.checkpoint {
++            checkpoint(&mut self.fs);
++        }
+     }
+ 
+@@ -1172,5 +1177,5 @@
+         } else if let Some(ref mut handler) = self.external_handler {
+             let stdin_data = self.pending_stdin.take();
+-            if let Some(result) = handler(cmd_name, argv, stdin_data.as_deref()) {
++            if let Some(result) = handler(cmd_name, argv, stdin_data.as_deref(), &mut self.fs, &self.vm.state) {
+                 self.vm.stdout.extend_from_slice(&result.stdout);
+                 self.vm.stderr.extend_from_slice(&result.stderr);
+--- a/crates/wasmsh-builtins/src/lib.rs
++++ b/crates/wasmsh-builtins/src/lib.rs
+@@ -553,6 +553,4 @@
+         if let Some(old) = ctx.state.get_var("OLDPWD") {
+             let s = old.to_string();
+-            ctx.output.stdout(s.as_bytes());
+-            ctx.output.stdout(b"\n");
+             s
+         } else {
+@@ -565,5 +563,25 @@
+ 
+     let old_pwd = ctx.state.cwd.clone();
+-    ctx.state.cwd = target;
++    let resolved = if target.starts_with('/') { target } else { format!("{old_pwd}/{target}") };
++    let path = wasmsh_fs::normalize_path(&resolved);
++    let Some(fs) = ctx.fs else {
++        ctx.output.stderr(b"cd: filesystem unavailable\n");
++        return 1;
++    };
++    match fs.stat(&path) {
++        Ok(meta) if meta.is_dir => {}
++        Ok(_) => {
++            ctx.output.stderr(format!("cd: {path}: not a directory\n").as_bytes());
++            return 1;
++        }
++        Err(e) => {
++            ctx.output.stderr(format!("cd: {path}: {e}\n").as_bytes());
++            return 1;
++        }
++    }
++    if argv.get(1) == Some(&"-") {
++        ctx.output.stdout(format!("{path}\n").as_bytes());
++    }
++    ctx.state.cwd = path;
+     ctx.state.set_var("OLDPWD".into(), SmolStr::from(old_pwd));
+     ctx.state
+--- a/crates/wasmsh-fs/src/memfs.rs
++++ b/crates/wasmsh-fs/src/memfs.rs
+@@ -26,4 +26,5 @@
+ pub struct MemoryFs {
+     nodes: HashMap<String, FsNode>,
++    dirty: std::collections::BTreeSet<String>,
+     handles: HashMap<u64, OpenFile>,
+     next_handle: u64,
+@@ -38,7 +39,20 @@
+         Self {
+             nodes,
++            dirty: Default::default(),
+             handles: HashMap::new(),
+             next_handle: 1,
+         }
++    }
++
++    /// Collect each touched path once, with its final type and bytes.
++    pub fn take_changes(&mut self) -> impl Iterator<Item = (String, Option<&[u8]>, bool)> {
++        let nodes = &self.nodes;
++        std::mem::take(&mut self.dirty).into_iter().map(move |path| {
++            match nodes.get(&path) {
++                Some(FsNode::File(data)) => (path, Some(data.as_slice()), false),
++                Some(FsNode::Dir) => (path, None, true),
++                None => (path, None, false),
++            }
++        })
+     }
+ 
+@@ -59,5 +73,8 @@
+             current.push('/');
+             current.push_str(part);
+-            self.nodes.entry(current.clone()).or_insert(FsNode::Dir);
++            if let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(current.clone()) {
++                self.dirty.insert(current.clone());
++                entry.insert(FsNode::Dir);
++            }
+         }
+     }
+@@ -80,4 +97,5 @@
+             Some(FsNode::File(_)) => {
+                 if opts.write && opts.truncate && !opts.append {
++                    self.dirty.insert(norm.clone());
+                     self.nodes.insert(norm.clone(), FsNode::File(Vec::new()));
+                 }
+@@ -86,4 +104,5 @@
+                 if opts.create {
+                     self.ensure_parents(&norm);
++                    self.dirty.insert(norm.clone());
+                     self.nodes.insert(norm.clone(), FsNode::File(Vec::new()));
+                 } else {
+@@ -133,4 +152,5 @@
+                     return Err(FsError::Io("file size limit exceeded".into()));
+                 }
++                self.dirty.insert(path);
+                 if append {
+                     contents.extend_from_slice(data);
+@@ -198,4 +218,5 @@
+         }
+         self.ensure_parents(&norm);
++        self.dirty.insert(norm.clone());
+         self.nodes.insert(norm, FsNode::Dir);
+         Ok(())
+@@ -207,4 +228,5 @@
+             Some(FsNode::Dir) => Err(FsError::IsADirectory(norm)),
+             Some(FsNode::File(_)) => {
++                self.dirty.insert(norm.clone());
+                 self.nodes.remove(&norm);
+                 Ok(())
+@@ -229,4 +251,5 @@
+                     return Err(FsError::Io(format!("directory not empty: {norm}")));
+                 }
++                self.dirty.insert(norm.clone());
+                 self.nodes.remove(&norm);
+                 Ok(())

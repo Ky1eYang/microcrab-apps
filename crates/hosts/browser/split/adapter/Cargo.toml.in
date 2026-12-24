@@ -1,0 +1,28 @@
+[workspace]
+exclude = ["wasmsh-0.5.1"]
+
+# Build-only wrapper. Browser Host owns the delivered asset version.
+[package]
+name = "browser-shell"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+wasmsh-fs = { path = "wasmsh-0.5.1/crates/wasmsh-fs" }
+wasmsh-runtime = { path = "wasmsh-0.5.1/crates/wasmsh-runtime" }
+wasmsh-utils = { path = "wasmsh-0.5.1/crates/wasmsh-utils" }
+wasmsh-protocol = { path = "wasmsh-0.5.1/crates/wasmsh-protocol" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

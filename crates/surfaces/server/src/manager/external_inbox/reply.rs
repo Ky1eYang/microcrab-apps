@@ -1,154 +1,34 @@
 //! Read-only observations and persistent reply-store composition for root Sessions.
 use super::{Manager, auth_error, denied};
-use crate::config::{Config, Storage};
 use microcrab_protocol::application::WireError;
 use microcrab_session::{
     Error,
     state::communication::{
         AgentId, SessionInteraction,
         inbox::{DeliveryStatus, ExternalCredentialIncarnation},
-        reply::{
-            DialogueAdmissionKey, DialogueReplyMutation, DialogueReplyStore, DurableDialogueReply,
-            ReplyWrite,
-        },
+        reply::{DialogueReplyStore, DurableDialogueReply},
     },
 };
-use microcrab_storage::{SessionRecord, dialogue_reply::DialogueReplyScope};
-use std::{path::PathBuf, sync::Arc};
-use tokio::{sync::OnceCell, sync::OwnedSemaphorePermit};
+use crate::storage::domain::SessionRecord;
+use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-/// Only an actual Core mutation acquires a writer lease. The adapter is owned by
-/// the Session runtime; neither a reader nor Manager retains the writer on close.
-pub(super) struct Store {
-    storage: Storage,
-    max_frame_bytes: usize,
-    path: PathBuf,
-    scope: DialogueReplyScope,
-    writer: OnceCell<Box<dyn DialogueReplyStore>>,
-}
-
-impl Store {
-    fn root(config: &Config, owner: &str, id: &str, agent: AgentId) -> Result<Self, Error> {
-        Ok(Self {
-            storage: config.storage,
-            max_frame_bytes: config.max_frame_bytes,
-            path: Self::root_path(config, id),
-            scope: DialogueReplyScope::new(owner, id, id, agent)?,
-            writer: OnceCell::new(),
-        })
-    }
-
-    fn root_path(config: &Config, id: &str) -> PathBuf {
-        match config.storage {
-            Storage::File => config.data_dir.join("sessions").join(id),
-            Storage::Sqlite => config.data_dir.join("storage.sqlite"),
-        }
-    }
-
-    async fn open(&self) -> Result<Box<dyn DialogueReplyStore>, Error> {
-        match self.storage {
-            #[cfg(feature = "storage-file")]
-            Storage::File => Ok(Box::new(
-                microcrab_storage::dialogue_reply::FileDialogueReplies::open_with_max_frame_bytes(
-                    &self.path,
-                    self.scope.clone(),
-                    self.max_frame_bytes,
-                )
-                .await?,
-            )),
-            #[cfg(feature = "storage-sqlite")]
-            Storage::Sqlite => Ok(Box::new(
-                microcrab_storage::dialogue_reply::SqliteDialogueReplies::open_with_max_frame_bytes(
-                    &self.path,
-                    self.scope.clone(),
-                    self.max_frame_bytes,
-                )
-                .await?,
-            )),
-            #[allow(unreachable_patterns)]
-            _ => Err(Error::config(
-                "External dialogue storage backend is not compiled",
-            )),
-        }
-    }
-}
-
-impl Store {
-    async fn inspect(
-        &self,
-        agent: &AgentId,
-        key: &DialogueAdmissionKey,
-    ) -> Result<Option<DurableDialogueReply>, Error> {
-        let _ = key;
-        if self.scope.agent_id() != agent {
-            return Err(Error::protocol("External dialogue reply owner mismatch"));
-        }
-        match self.storage {
-            #[cfg(feature = "storage-file")]
-            Storage::File => {
-                microcrab_storage::dialogue_reply::FileDialogueReplies::inspect(
-                    &self.path,
-                    self.scope.clone(),
-                    key,
-                )
-                .await
-            }
-            #[cfg(feature = "storage-sqlite")]
-            Storage::Sqlite => {
-                microcrab_storage::dialogue_reply::SqliteDialogueReplies::inspect(
-                    &self.path,
-                    self.scope.clone(),
-                    key,
-                )
-                .await
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(Error::config(
-                "External dialogue storage backend is not compiled",
-            )),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl DialogueReplyStore for Store {
-    async fn load(
-        &self,
-        agent: &AgentId,
-        key: &DialogueAdmissionKey,
-    ) -> Result<Option<DurableDialogueReply>, Error> {
-        self.inspect(agent, key).await
-    }
-
-    async fn apply(&self, mutation: DialogueReplyMutation) -> Result<ReplyWrite, Error> {
-        if mutation.binding().agent_id() != self.scope.agent_id() {
-            return Err(Error::protocol("External dialogue reply owner mismatch"));
-        }
-        self.writer
-            .get_or_try_init(|| self.open())
-            .await?
-            .apply(mutation)
-            .await
-    }
-}
-
 pub(in crate::manager) fn store_factory(
-    config: &Config,
+    storage: &crate::storage::app::AppStorage,
     record: &SessionRecord,
 ) -> impl FnOnce(&AgentId) -> Result<Arc<dyn DialogueReplyStore>, Error> + use<> {
+    let storage = storage.clone();
     let (owner, id) = (record.owner.clone(), record.id.clone());
-    let storage = config.storage;
-    let max_frame_bytes = config.max_frame_bytes;
-    let path = Store::root_path(config, &id);
     move |agent| {
-        Ok(Arc::new(Store {
-            storage,
-            max_frame_bytes,
-            path,
-            scope: DialogueReplyScope::new(&owner, &id, &id, agent.clone())?,
-            writer: OnceCell::new(),
-        }))
+        Ok(Arc::new(
+            crate::storage::orchestrator::replies::AppDialogueReplies::new(
+                storage,
+                owner,
+                id,
+                agent.clone(),
+            ),
+        ))
     }
 }
 
@@ -393,15 +273,17 @@ impl Manager {
                 return Err(denied());
             }
             let path = self.config.data_dir.join("sessions").join(session_id);
-            let identity = self
+            let point = self
                 .child_checkpoint(&path, session_id)
                 .await?
-                .and_then(|point| point.checkpoint.recover.state.communication)
-                .map(|state| state.identity)
-                .filter(|identity| identity.interaction == SessionInteraction::Persistent)
                 .ok_or_else(missing)?;
+            if !point.checkpoint.recover.state.communication.as_ref().is_some_and(|state| {
+                state.identity.interaction == SessionInteraction::Persistent
+            }) {
+                return Err(missing());
+            }
             let inbox = self
-                .inspect_communication(&path, session_id, identity.agent_id.clone())
+                .inspect_communication(&record, &point.checkpoint)
                 .await?
                 .ok_or_else(missing)?;
             let proof = ExternalCredentialIncarnation::new(*credential.witness());
@@ -486,12 +368,12 @@ impl ReplyReader {
                     return Err(denied());
                 }
                 let path = manager.config.data_dir.join("sessions").join(id);
-                let identity = manager.child_checkpoint(&path, id).await?
-                    .and_then(|point| point.checkpoint.recover.state.communication)
-                    .map(|state| state.identity)
+                let point = manager.child_checkpoint(&path, id).await?.ok_or_else(missing)?;
+                let identity = point.checkpoint.recover.state.communication.as_ref()
+                    .map(|state| &state.identity)
                     .filter(|identity| identity.interaction == SessionInteraction::Persistent)
                     .ok_or_else(missing)?;
-                let inbox = manager.inspect_communication(&path, id, identity.agent_id.clone())
+                let inbox = manager.inspect_communication(&record, &point.checkpoint)
                     .await?.ok_or_else(missing)?;
                 let proof = ExternalCredentialIncarnation::new(*credential.witness());
                 let (receipt, key) = inbox.authenticated_external_dialogue(
@@ -499,8 +381,15 @@ impl ReplyReader {
                 ).map_err(backend)?.ok_or_else(missing)?;
                 let consumed = receipt.receipt.status == DeliveryStatus::Consumed;
                 let reply = if consumed {
-                    Store::root(&manager.config, &record.owner, id, identity.agent_id.clone())
-                        .map_err(backend)?.inspect(&identity.agent_id, &key).await.map_err(backend)?
+                    crate::storage::orchestrator::replies::AppDialogueReplies::new(
+                        manager.storage.clone(),
+                        &record.owner,
+                        id,
+                        identity.agent_id.clone(),
+                    )
+                    .load(&identity.agent_id, &key)
+                    .await
+                    .map_err(backend)?
                 } else {
                     None
                 };

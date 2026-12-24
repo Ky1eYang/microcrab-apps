@@ -332,6 +332,10 @@ impl Bridge {
             })
         });
         let start = method.is_start();
+        #[cfg(feature = "test-support")]
+        if mutation && let Some(counter) = self.test_effect_counter.lock().await.as_ref() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let result = self.dispatch(method, &ctx, &scope, &generation, &operation_id).await;
         if let Some(timer) = timer {
             timer.abort();

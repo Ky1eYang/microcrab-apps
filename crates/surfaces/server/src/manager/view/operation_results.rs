@@ -1,5 +1,5 @@
 //! Bounded operation receipts shared by live and detached snapshots.
-use microcrab_storage::OperationRecord;
+use crate::storage::domain::OperationRecord;
 use serde_json::Value;
 
 const PARTIAL_BUDGET: usize = 512 * 1024;

@@ -9,7 +9,7 @@ use microcrab_host_api::web_transport::{
     WebTransportResult as Result, WsPull, WsReceive,
 };
 use microcrab_host_protocol::{
-    BindingScope, MAX_FRAME_BYTES, WebTransportRequest, WireError, HostFrame,
+    BindingScope, HostFrame, MAX_FRAME_BYTES, WebTransportRequest, WireError,
 };
 use serde::Serialize;
 use std::{

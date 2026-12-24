@@ -20,6 +20,8 @@ export function browserHttpFailure(error, request, signal) {
   const rawMethod = String(request?.method ?? 'GET');
   const method = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(rawMethod) && rawMethod.length <= 32 ? rawMethod : '[method omitted]';
   const cancelled = signal?.aborted;
+  if (!cancelled && ['upgrade', 'negotiation', 'authentication', 'mixedContent', 'request', 'response'].includes(error?.wispStage))
+    return { code: 'io', message: bounded(`Wisp ${method} ${origin} [path omitted] failed during ${error.wispStage}`, 512) };
   const detail = cancelled ? 'cancelled by the request owner' : 'failed; the browser withheld the cause (CORS, TLS, DNS or redirect rejection cannot be distinguished without further evidence)';
   return { code: cancelled ? 'cancelled' : 'io', message: bounded(`Browser HTTP ${method} ${origin} [path omitted] ${detail}`, 512) };
 }

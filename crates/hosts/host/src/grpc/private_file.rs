@@ -174,11 +174,13 @@ impl PrivateFiles for Lane {
             .await
             .map_err(|_| Status::deadline_exceeded("private file admission timed out"))?
             .map_err(|_| Status::resource_exhausted("private file reads closed"))?;
-        let byte_permit =
-            tokio::time::timeout(budget, self.bytes.clone().acquire_many_owned(request.max_bytes))
-                .await
-                .map_err(|_| Status::deadline_exceeded("private file byte admission timed out"))?
-                .map_err(|_| Status::resource_exhausted("private file transfer closed"))?;
+        let byte_permit = tokio::time::timeout(
+            budget,
+            self.bytes.clone().acquire_many_owned(request.max_bytes),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("private file byte admission timed out"))?
+        .map_err(|_| Status::resource_exhausted("private file transfer closed"))?;
         let buffer = PrivateFileBuffer::new(max_bytes, (read_permit, byte_permit));
         let deadline = Instant::now() + budget;
         let (tx, rx) = mpsc::channel(1);

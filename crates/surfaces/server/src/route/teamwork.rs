@@ -129,6 +129,8 @@ async fn replace_members(
 struct DeleteQuery {
     #[serde(default)]
     delete_session: bool,
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -185,11 +187,12 @@ async fn remove(
         .auth
         .check_origin(request.headers())
         .map_err(super::provenance::auth_error)?;
-    let value = crud::delete_teamwork(
+    let value = crud::delete_teamwork_with_op(
         &state.manager,
         &principal.owner,
         &teamwork_id,
         query.delete_session,
+        query.operation_id.as_deref(),
     )
     .await
     .map_err(|e| Error::from(e).into_response())?;

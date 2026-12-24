@@ -21,7 +21,7 @@ const {WorkspacePicker}=await import('/src/features/home/WorkspacePicker/index.t
 for (const style of ['client-plugins','plugins','tokens','chrome','components','interaction-polish','dashboard']) await import('/src/styles/' + style + '.css');
 const projects = Array.from({length:18},(_,i)=>({id:'p'+i,name:i===0?'设计系统 / Long project name with preserved identity':'Project '+i,root:'/work/tree-'+i,host_id:i===17?undefined:i<3?'host-a':'host-b',host_connected:i===0?true:i===4?false:undefined}));
 AppStore.prototype.start=function(){
- this.update({authSession:{authenticated:true,principal:{owner:'picker-owner'}},projects,connection:'ws',draftWorkspace:{kind:'chat_only'},sessions:[{id:'session-fixed',title:'Recent',projectID:'p0',status:'idle',lastActiveAt:10}],hostConnection:{projectId:'p0',state:'ready',connected:true,catalogReady:true}});
+ this.update({authSession:{authenticated:true,principal:{owner:'picker-owner'}},projects,connection:'ws',draftWorkspace:{kind:'browser_sandbox'},sessions:[{id:'session-fixed',title:'Recent',projectID:'p0',status:'idle',lastActiveAt:10}],hostConnection:{projectId:'p0',state:'ready',connected:true,catalogReady:true}});
  const store=this,calls=[],actions=[];
  this.api.request=async(method)=>{calls.push(method);throw Error('unexpected API '+method)};
  this.api.disconnectHost=async()=>calls.push('disconnect');
@@ -181,9 +181,10 @@ for (const width of [390, 1440]) {
     const sandbox = page.locator('[data-host-flavor="browser_sandbox"]');
     await sandbox.scrollIntoViewIfNeeded();
     await expect(sandbox).toBeInViewport();
+    await expect(sandbox).toHaveAttribute("data-active", "true");
     await expect(
       page.locator('[data-host-flavor="chat_only"]'),
-    ).toHaveAttribute("data-active", "true");
+    ).toHaveCount(0);
     await sandbox.click();
     expect(
       await page.evaluate(() =>

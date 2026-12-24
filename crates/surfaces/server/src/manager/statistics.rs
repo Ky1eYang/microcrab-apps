@@ -5,17 +5,14 @@ use crate::config::Config;
 use microcrab_auditor::{
     AuditBody, Auditor, AuditorError, BoxFuture, HookContext, Injection, Moment,
 };
-use microcrab_creator::{
-    UsageLedger,
-    audit::{AuditAttempt, AuditQuery, query_attempt_metadata},
-};
+use microcrab_creator::audit::{AuditAttempt, AuditQuery, query_attempt_metadata};
 use microcrab_protocol::Usage;
 use microcrab_session::{Error, context::ContextMeasurement};
-use microcrab_storage::{ModelSelection, OperationRecord, SessionRecord};
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{OperationRecord, SessionRecord};
 use microcrab_generate_transport::Content;
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -214,43 +211,48 @@ struct Cache {
     available: bool,
 }
 pub(super) struct Statistics {
-    directory: PathBuf,
     owner: String,
+    session_id: String,
     cache: Mutex<Cache>,
     config: Config,
+    storage: crate::storage::app::AppStorage,
     model_metadata: Option<std::sync::Arc<super::model_metadata::ModelMetadata>>,
 }
 impl Statistics {
-    pub(super) fn new(config: &Config, id: &str) -> Self {
+    pub(super) fn new(
+        config: &Config,
+        storage: crate::storage::app::AppStorage,
+        owner: &str,
+        session_id: &str,
+    ) -> Self {
         Self {
-            directory: config.data_dir.join("sessions").join(id),
-            owner: String::new(),
+            owner: owner.into(),
+            session_id: session_id.into(),
             cache: Mutex::new(Cache::default()),
             config: config.clone(),
+            storage,
             model_metadata: None,
         }
     }
     pub(super) fn with_metadata(
         config: &Config,
-        id: &str,
+        storage: crate::storage::app::AppStorage,
+        owner: &str,
+        session_id: &str,
         metadata: std::sync::Arc<super::model_metadata::ModelMetadata>,
     ) -> Self {
         Self {
             model_metadata: Some(metadata),
-            ..Self::new(config, id)
+            ..Self::new(config, storage, owner, session_id)
         }
     }
-    pub(super) fn scoped(mut self, owner: &str) -> Self {
-        self.owner = owner.into();
-        self
-    }
-    fn audit_source(&self) -> microcrab_storage::audit::AuditSource {
-        let id = self
-            .directory
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        super::audit::source(&self.config, &self.owner, id, id, self.directory.clone())
+    fn audit_source(&self) -> microcrab_storage::audit::AuditHandle {
+        super::audit::source_with_storage(
+            &self.storage,
+            &self.owner,
+            &self.session_id,
+            &self.session_id,
+        )
     }
     fn enrich(&self, record: &SessionRecord, mut value: Value) -> Value {
         if record.model_selection.is_some()
@@ -274,9 +276,8 @@ impl Statistics {
             ));
         }
         let measurement = &witness.measurement;
-        let path = self.directory.clone();
         let cache = self
-            .read_attempt(path, witness.request_head.clone(), measurement.epoch)
+            .read_attempt(witness.request_head.clone(), measurement.epoch)
             .await?;
         let main = managed.ledger.snapshot();
         let aggregate = managed.aggregate.snapshot();
@@ -297,25 +298,10 @@ impl Statistics {
         reported_cache(&mut value, &main, &aggregate)?;
         Ok(self.enrich(&applied_record, value))
     }
-    async fn read_attempt(
-        &self,
-        directory: PathBuf,
-        head: Option<String>,
-        epoch: u64,
-    ) -> Result<Cache, Error> {
-        // The query snapshot supplies its committed sequence. File lengths are
-        // neither SQLite witnesses nor evidence that an append is committed.
-        let source = if self.config.storage == crate::config::Storage::File {
-            microcrab_storage::audit::AuditSource::File(directory)
-        } else {
-            self.audit_source()
-        };
-        let revision_source = source.clone();
-        let revision = tokio::task::spawn_blocking(move || revision_source.revision())
-            .await
-            .map_err(|_| Error::protocol("statistics revision worker failed"))?
-            .ok()
-            .flatten();
+    async fn read_attempt(&self, head: Option<String>, epoch: u64) -> Result<Cache, Error> {
+        // Use the committed sequence from the query snapshot as the cache witness.
+        let source = self.audit_source();
+        let revision = source.revision().await.ok().flatten();
         if let Some(sequence) = revision {
             let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
             if cache.key.as_ref() == Some(&(sequence, head.clone(), epoch)) {
@@ -324,23 +310,20 @@ impl Statistics {
         }
         let timing_head = head.clone();
         let result = if let Some(head) = head {
-            tokio::task::spawn_blocking(move || {
-                query_attempt_metadata(
-                    source,
-                    &AuditQuery {
-                        epoch,
-                        turn: None,
-                        round: None,
-                        request_hash: Some(head),
-                        history_head: None,
-                        subagent: None,
-                        call_id: None,
-                        tool_call_id: None,
-                    },
-                )
-            })
+            query_attempt_metadata(
+                source,
+                &AuditQuery {
+                    epoch,
+                    turn: None,
+                    round: None,
+                    request_hash: Some(head),
+                    history_head: None,
+                    subagent: None,
+                    call_id: None,
+                    tool_call_id: None,
+                },
+            )
             .await
-            .map_err(|_| Error::protocol("statistics audit worker failed"))?
             .ok()
         } else {
             None
@@ -393,43 +376,14 @@ impl Statistics {
         operations: &[OperationRecord],
         selected_model: Option<&microcrab_storage::ModelSelection>,
     ) -> Result<Value, Error> {
-        let path = self.directory.clone();
-        let config = self.config.clone();
-        #[cfg(feature = "storage-sqlite")]
-        let scope =
-            microcrab_storage::audit::AuditScope::new(&record.owner, &record.id, &record.id);
-        let (main, aggregate) = tokio::task::spawn_blocking(move || {
-            let (main, aggregate) = match config.storage {
-                crate::config::Storage::File => (
-                    UsageLedger::read_snapshot_named(&path, "usage.jsonl")?,
-                    UsageLedger::read_snapshot_named(&path, "aggregate_usage.jsonl")?,
-                ),
-                crate::config::Storage::Sqlite => {
-                    #[cfg(feature = "storage-sqlite")]
-                    {
-                        let database = config.data_dir.join("storage.sqlite");
-                        (
-                            UsageLedger::read_snapshot_sqlite(&database, &scope, "usage.jsonl")?,
-                            UsageLedger::read_snapshot_sqlite(
-                                &database,
-                                &scope,
-                                "aggregate_usage.jsonl",
-                            )?,
-                        )
-                    }
-                    #[cfg(not(feature = "storage-sqlite"))]
-                    {
-                        return Err(Error::config("SQLite support is not compiled"));
-                    }
-                }
-            };
-            Ok::<_, Error>((main, aggregate))
-        })
-        .await
-        .map_err(|_| Error::protocol("statistics usage worker failed"))??;
-        let cache = self
-            .read_attempt(self.directory.clone(), head, measurement.epoch)
-            .await?;
+        let mut handle = crate::storage::usage_bridge::usage_handle(
+            &self.storage,
+            self.owner.clone(),
+            self.session_id.clone(),
+            "usage.jsonl",
+        );
+        let (main, aggregate) = microcrab_creator::UsageLedger::read_group(&mut handle).await?;
+        let cache = self.read_attempt(head, measurement.epoch).await?;
         let mut applied_record = record.clone();
         applied_record.model_selection = selected_model.cloned();
         let mut value = project(

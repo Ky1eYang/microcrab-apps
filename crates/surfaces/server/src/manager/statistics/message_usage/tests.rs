@@ -10,7 +10,7 @@ fn project(messages: &mut [Value], attempts: &[AuditAttempt]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record(
+async fn record(
     recorder: &mut Recorder,
     call: &str,
     parent: Option<String>,
@@ -31,23 +31,26 @@ fn record(
             subagent: subagent.map(str::to_owned),
             request_body: "private provider request".into(),
         })
+        .await
         .unwrap();
     recorder
         .publish(
             json!({"event":"request_prepared","call_id":call,"sent_request":"private wire body"}),
         )
+        .await
         .unwrap();
-    recorder.publish(json!({"event":"round_completed","call_id":call,"outcome":outcome,"usage":usage,"response":{"content":"private answer"}})).unwrap();
+    recorder.publish(json!({"event":"round_completed","call_id":call,"outcome":outcome,"usage":usage,"response":{"content":"private answer"}})).await.unwrap();
     hash
 }
 fn message(epoch: u64, round: u64) -> Value {
     json!({"role":"assistant","position":{"epoch":epoch,"turn":1,"round":round}})
 }
 
-#[test]
-fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_and_failures() {
+#[tokio::test]
+async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_and_failures() {
     let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+    let source = crate::manager::audit::fixture::source(directory.path()).await;
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let root = record(
         &mut recorder,
         "root",
@@ -57,7 +60,7 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":0,"samples":1}),
-    );
+    ).await;
     let selected = record(
         &mut recorder,
         "selected",
@@ -67,7 +70,7 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
         None,
         "accepted",
         json!({"input_tokens":20,"output_tokens":3,"total_tokens":null,"samples":1}),
-    );
+    ).await;
     record(
         &mut recorder,
         "sibling",
@@ -77,7 +80,7 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
         None,
         "accepted",
         json!({"input_tokens":999}),
-    );
+    ).await;
     record(
         &mut recorder,
         "helper",
@@ -87,7 +90,7 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
         Some("action_review"),
         "accepted",
         json!({"input_tokens":888}),
-    );
+    ).await;
     let failed = record(
         &mut recorder,
         "failed",
@@ -97,12 +100,13 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
         None,
         "rejected",
         json!({"output_tokens":777}),
-    );
+    ).await;
     let result = query_selected_attempt_metadata(
-        directory.path(),
+        source.clone(),
         &failed,
         &[(1, 1, 1), (2, 1, 1), (2, 1, 2)],
     )
+    .await
     .unwrap();
     assert_eq!(result.attempts.len(), 2);
     assert!(
@@ -129,10 +133,11 @@ fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_a
     assert!(messages[3]["usage"].is_null());
 }
 
-#[test]
-fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_addition() {
+#[tokio::test]
+async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_addition() {
     let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+    let source = crate::manager::audit::fixture::source(directory.path()).await;
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let first = record(
         &mut recorder,
         "tool-round",
@@ -142,7 +147,7 @@ fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":3,"total_tokens":13}),
-    );
+    ).await;
     let rejected = record(
         &mut recorder,
         "rejected-attempt",
@@ -152,7 +157,7 @@ fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_
         None,
         "rejected",
         json!({"input_tokens":700,"output_tokens":77,"total_tokens":777}),
-    );
+    ).await;
     let accepted = record(
         &mut recorder,
         "accepted-output",
@@ -163,7 +168,7 @@ fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_
         "accepted",
         json!({"input_tokens":20,"output_tokens":4,"total_tokens":24,
             "cache_read_tokens":18,"cache_write_tokens":1,"reasoning_tokens":2}),
-    );
+    ).await;
     let helper = record(
         &mut recorder,
         "helper",
@@ -173,9 +178,10 @@ fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_
         Some("action_review"),
         "accepted",
         json!({"input_tokens":900,"output_tokens":99,"total_tokens":999}),
-    );
+    ).await;
     let attempts =
-        query_selected_attempt_metadata(directory.path(), &helper, &[(1, 1, 1), (1, 1, 2)])
+        query_selected_attempt_metadata(source.clone(), &helper, &[(1, 1, 1), (1, 1, 2)])
+            .await
             .unwrap()
             .attempts;
     let mut messages = vec![message(1, 1), message(1, 2)];
@@ -187,10 +193,11 @@ fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_
     assert_eq!(messages[1]["usage"]["reasoning_tokens"], 2);
 }
 
-#[test]
-fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() {
+#[tokio::test]
+async fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() {
     let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+    let source = crate::manager::audit::fixture::source(directory.path()).await;
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let root = record(
         &mut recorder,
         "root",
@@ -200,7 +207,7 @@ fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() 
         None,
         "accepted",
         json!({"input_tokens":10}),
-    );
+    ).await;
     let selected = record(
         &mut recorder,
         "selected",
@@ -210,9 +217,10 @@ fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() 
         None,
         "accepted",
         json!({"input_tokens":20}),
-    );
+    ).await;
     let mut attempts =
-        query_selected_attempt_metadata(directory.path(), &selected, &[(1, 1, 1), (1, 1, 2)])
+        query_selected_attempt_metadata(source.clone(), &selected, &[(1, 1, 1), (1, 1, 2)])
+            .await
             .unwrap()
             .attempts;
     let mut messages = vec![message(1, 1), message(1, 1), message(1, 2)];
@@ -235,10 +243,11 @@ fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() 
     assert!(messages[0]["usage"].is_null());
 }
 
-#[test]
-fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
+#[tokio::test]
+async fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
     let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+    let source = crate::manager::audit::fixture::source(directory.path()).await;
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let mut head = None;
     for round in 1..=300 {
         head = Some(record(
@@ -250,17 +259,17 @@ fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
             None,
             "accepted",
             json!({"input_tokens":round,"output_tokens":0}),
-        ));
+        ).await);
     }
     let head = head.unwrap();
-    let latest = query_selected_attempt_metadata(directory.path(), &head, &[(1, 1, 300)]).unwrap();
+    let latest = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 300)]).await.unwrap();
     assert_eq!(latest.attempts.len(), 1);
     let canonical: Vec<_> = (1..=300).map(|round| message(1, round)).collect();
     let mut page = vec![message(1, 300)];
     super::project(&mut page, &latest.attempts, &canonical);
     assert_eq!(page[0]["usage"]["input_tokens"], 300);
     assert_eq!(page[0]["usage"]["output_tokens"], 0);
-    let older = query_selected_attempt_metadata(directory.path(), &head, &[(1, 1, 10)]).unwrap();
+    let older = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 10)]).await.unwrap();
     assert_eq!(older.attempts.len(), 1);
     let mut page = vec![message(1, 10)];
     super::project(&mut page, &older.attempts, &canonical);
@@ -280,9 +289,10 @@ fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
         None,
         "accepted",
         json!({"input_tokens":999}),
-    );
+    ).await;
     let filtered =
-        query_selected_attempt_metadata(directory.path(), &head, &[(1, 1, 10), (1, 1, 300)])
+        query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 10), (1, 1, 300)])
+            .await
             .unwrap();
     assert_eq!(filtered.attempts.len(), 1);
     assert_eq!(filtered.attempts[0].round, Some(300));
@@ -299,13 +309,14 @@ fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
             None,
             "accepted",
             json!({"input_tokens":999}),
-        ));
+        ).await);
     }
     let filtered = query_selected_attempt_metadata(
-        directory.path(),
+        source.clone(),
         &head.unwrap(),
         &[(1, 1, 20), (1, 1, 300)],
     )
+    .await
     .unwrap();
     assert_eq!(filtered.attempts.len(), 1);
     assert_eq!(filtered.attempts[0].round, Some(300));

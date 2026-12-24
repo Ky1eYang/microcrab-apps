@@ -1,27 +1,34 @@
 //! History inspection never assembles an agent or touches a remote workspace.
 use super::{Manager, hub::Hub, safe, view};
-use crate::config::Storage;
+use crate::storage::recovery::ProjectionRevision;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{Error, Journal};
-use microcrab_storage::{CreatorJournal, SessionRecord};
+use microcrab_storage::{CreatorJournal};
+use crate::storage::domain::{SessionRecord};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Projection budget: at most this many dormant sessions, and only heads whose
-/// checkpoint file is at most `DORMANT_NODE_BYTES`, stay resident.
+/// Bound both the number of views and the serialized size of each cold projection.
 const DORMANT_VIEWS: usize = 8;
-const DORMANT_NODE_BYTES: u64 = 16 * 1024 * 1024;
+const DORMANT_NODE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The journal-derived part of a dormant view at one published manifest.
-/// Every field is a pure function of the manifest bytes and the immutable,
-/// content-addressed checkpoint nodes they name, so a byte-equal manifest proves
-/// an entry current without opening (restoring, hashing and projecting) the
-/// journal again. Undo/redo availability also depends only on those nodes and
-/// the manifest's redo stack; it is filled lazily.
+fn fits_dormant_budget(recover: &Option<microcrab_session::Recover>, messages: &[Value]) -> bool {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.checked_sub(buf.len()).ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    serde_json::to_writer(Budget(DORMANT_NODE_BYTES), &(recover, messages)).is_ok()
+}
+
+/// Cached only when the same owner-scoped revision surrounds the cold restore.
 #[derive(Default)]
 pub(super) struct Dormant {
     session_id: String,
-    manifest: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    revision: Option<ProjectionRevision>,
     recover: Option<microcrab_session::Recover>,
     history: Option<microcrab_storage::JournalCursor>,
     travel_failure: Option<microcrab_session::runtime::journal::TravelFailureRecord>,
@@ -123,8 +130,12 @@ impl Manager {
             params.after_message_id.as_deref(),
         )?;
         if let Some(page_items) = page["items"].as_array_mut() {
-            super::statistics::Statistics::new(&self.config, &record.id)
-                .scoped(&record.owner)
+            super::statistics::Statistics::new(
+                &self.config,
+                self.storage.clone(),
+                &record.owner,
+                &record.id,
+            )
                 .message_usage(
                     head.clone(),
                     &items,
@@ -133,8 +144,12 @@ impl Manager {
                 )
                 .await;
         }
-        super::statistics::Statistics::new(&self.config, &record.id)
-            .scoped(&record.owner)
+        super::statistics::Statistics::new(
+            &self.config,
+            self.storage.clone(),
+            &record.owner,
+            &record.id,
+        )
             .turn_usage(
                 head,
                 &display.historical_heads,
@@ -237,12 +252,11 @@ impl Manager {
         if messages.is_empty() {
             return Default::default();
         }
-        let source = super::display::source(
-            &self.config,
+        let source = super::display::source_with_storage(
+            &self.storage,
             &record.owner,
             &record.id,
             &record.id,
-            self.config.data_dir.join("sessions").join(&record.id),
         );
         match super::display::anchors::annotate_messages(source, messages).await {
             Ok(evidence) => evidence,
@@ -252,71 +266,10 @@ impl Manager {
             }
         }
     }
-    /// Published manifest and optional mutation-ledger bytes of a file journal;
-    /// `None` (never cached) for SQLite storage, a missing journal, or a linked file.
-    async fn dormant_manifest(&self, id: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-        if !matches!(self.config.storage, Storage::File) {
-            return None;
-        }
-        let journal = self
-            .config
-            .data_dir
-            .join("sessions")
-            .join(id)
-            .join("journal");
-        let path = journal.join("manifest.json");
-        let metadata = tokio::fs::symlink_metadata(&path).await.ok()?;
-        if !metadata.is_file() || metadata.len() > 64 * 1024 {
-            return None;
-        }
-        let manifest = tokio::fs::read(path).await.ok()?;
-        let ledger_witness = Self::mutation_ledger_witness(&journal).await?;
-        Some((manifest, ledger_witness))
-    }
-    /// Build an O(1) cache-invalidation witness across mutation-ledger.json and
-    /// mutation-ledger.wal using file metadata plus the WAL's trailing 64 bytes.
-    async fn mutation_ledger_witness(journal: &std::path::Path) -> Option<Option<Vec<u8>>> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let mut witness = Vec::new();
-        let mut any = false;
-        for name in ["mutation-ledger.json", "mutation_ledger.wal"] {
-            let file_path = journal.join(name);
-            match tokio::fs::symlink_metadata(&file_path).await {
-                Ok(meta) => {
-                    if !meta.is_file() {
-                        return None;
-                    }
-                    any = true;
-                    witness.extend_from_slice(&meta.len().to_le_bytes());
-                    let nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0u128, |d| d.as_nanos());
-                    witness.extend_from_slice(&nanos.to_le_bytes());
-                    if name == "mutation-ledger.json" && meta.len() <= 64 * 1024 {
-                        witness.extend_from_slice(&tokio::fs::read(&file_path).await.ok()?);
-                    } else if let Ok(mut file) = tokio::fs::File::open(&file_path).await {
-                        let tail_start = meta.len().saturating_sub(64);
-                        if file
-                            .seek(std::io::SeekFrom::Start(tail_start))
-                            .await
-                            .is_ok()
-                        {
-                            let mut tail = Vec::new();
-                            let _ = file.read_to_end(&mut tail).await;
-                            witness.extend_from_slice(&tail);
-                        }
-                    }
-                    witness.push(0xff);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    witness.push(0x00);
-                }
-                Err(_) => return None,
-            }
-        }
-        Some(any.then_some(witness))
+    async fn dormant_revision(&self, record: &SessionRecord) -> Result<Option<ProjectionRevision>, Error> {
+        use crate::storage::orchestrator::map_store_error;
+        let owner = microcrab_storage::ir::OwnerScope::new(&record.owner).map_err(map_store_error)?;
+        self.storage.backend().projection_revision(&owner, &record.id).await.map_err(map_store_error)
     }
     /// Drop a session's resident projection (deletion, privacy).
     pub(super) fn forget_dormant(&self, id: &str) {
@@ -325,11 +278,18 @@ impl Manager {
             .unwrap_or_else(|error| error.into_inner())
             .retain(|entry| entry.session_id != id);
     }
-    /// The dormant journal projection, from the manifest-keyed cache when the
-    /// published manifest is byte-equal; otherwise one journal open computes it.
+    /// One bounded revision read validates a resident projection on warm attaches.
     /// With `history`, undo/redo availability is resolved too. Callers own
     /// journal-open admission and have already excluded an active runtime.
     pub(super) async fn dormant(
+        &self,
+        record: &SessionRecord,
+        history: bool,
+    ) -> Result<Arc<Dormant>, Error> {
+        Box::pin(self.dormant_inner(record, history)).await
+    }
+
+    async fn dormant_inner(
         &self,
         record: &SessionRecord,
         history: bool,
@@ -345,14 +305,14 @@ impl Manager {
                 ..Default::default()
             }));
         }
-        let manifest = self.dormant_manifest(&record.id).await;
-        let cached = manifest.as_ref().and_then(|manifest| {
+        let revision = self.dormant_revision(record).await?;
+        let cached = revision.as_ref().and_then(|revision| {
             let mut views = self
                 .dormant_views
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let index = views.iter().position(|entry| {
-                entry.session_id == record.id && entry.manifest.as_ref() == Some(manifest)
+                entry.session_id == record.id && entry.revision.as_ref() == Some(revision)
             })?;
             let entry = views.remove(index)?;
             views.push_front(entry.clone());
@@ -364,11 +324,9 @@ impl Manager {
             return Ok(entry.clone());
         }
         let (journal, recover) = self.inspect_journal(record).await?;
-        // The opened journal holds its exclusive lock: these bytes name exactly
-        // the head that was restored.
-        let opened = self.dormant_manifest(&record.id).await;
+        let opened = self.dormant_revision(record).await?;
         let entry = match cached {
-            Some(entry) if opened.is_some() && entry.manifest == opened => entry,
+            Some(entry) if opened.is_some() && entry.revision == opened => entry,
             _ => {
                 let history_cursor = journal.cursor().await;
                 let travel_failure = journal.travel_failure().await?;
@@ -392,7 +350,7 @@ impl Manager {
                         view::display_messages(
                             &journal,
                             recover.context.compaction.as_ref(),
-                            recover.context.items.clone(),
+                            recover.context.items.to_vec(),
                             recover.state.epoch_id,
                             &record.id,
                         )
@@ -408,24 +366,14 @@ impl Manager {
                     ),
                     None => None,
                 };
-                let resident = match (opened.as_ref(), history_cursor.as_ref()) {
-                    (Some(_), Some(cursor)) => tokio::fs::metadata(
-                        self.config
-                            .data_dir
-                            .join("sessions")
-                            .join(&record.id)
-                            .join("journal")
-                            .join("nodes")
-                            .join(format!("{}.json", cursor.checkpoint_id)),
-                    )
-                    .await
-                    .is_ok_and(|metadata| metadata.len() <= DORMANT_NODE_BYTES),
-                    (Some(_), None) => true,
-                    _ => false,
-                };
+                let resident = opened.is_some() && opened == revision
+                    && opened.as_ref().zip(history_cursor.as_ref()).is_some_and(|(key, cursor)| {
+                        key.selected.to_hex() == cursor.checkpoint_id
+                    })
+                    && fits_dormant_budget(&recover, &display.messages);
                 Arc::new(Dormant {
                     session_id: record.id.clone(),
-                    manifest: if resident { opened } else { None },
+                    revision: if resident { opened } else { None },
                     recover,
                     history: history_cursor,
                     travel_failure,
@@ -446,7 +394,7 @@ impl Manager {
         } else {
             journal.close().await?;
         }
-        if entry.manifest.is_some() {
+        if entry.revision.is_some() {
             let mut views = self
                 .dormant_views
                 .lock()
@@ -526,6 +474,14 @@ impl Manager {
         record: &SessionRecord,
         lazy_history: bool,
     ) -> Result<Value, WireError> {
+        Box::pin(self.inspect_view_inner(record, lazy_history)).await
+    }
+
+    async fn inspect_view_inner(
+        &self,
+        record: &SessionRecord,
+        lazy_history: bool,
+    ) -> Result<Value, WireError> {
         // Archive owns journal-open admission through cleanup and publication.
         // A read may have captured its record before waiting for that owner;
         // reload only after the fence so reconciliation observes the settled fact.
@@ -553,12 +509,11 @@ impl Manager {
         }
         // Journal projection, pins, client tools, operation receipts and display
         // metadata are independent reads; answer from whichever is slowest.
-        let display_source = super::display::source(
-            &self.config,
+        let display_source = super::display::source_with_storage(
+            &self.storage,
             &record.owner,
             &record.id,
             &record.id,
-            self.config.data_dir.join("sessions").join(&record.id),
         );
         let (dormant, pin, conversation_pin, bridge, operations, display_revision) = tokio::try_join!(
             async { Ok::<_, WireError>(self.dormant(record, !lazy_history).await) },
@@ -576,23 +531,13 @@ impl Manager {
                     .await
                     .map_err(safe)
             },
-            async {
-                tokio::task::spawn_blocking(move || display_source.revision())
-                    .await
-                    .map_err(|_| {
-                        WireError::new("display_unavailable", "Display metadata worker failed")
-                    })
-            },
+            async { Ok(display_source.revision().await) },
         )?;
         let dormant = match dormant {
             Ok(dormant) => dormant,
             Err(error) if lazy_history => {
                 let diagnostic = view::history_diagnostic(error, "recovery");
-                let status = if diagnostic["code"] == "history_format_unsupported" {
-                    "closed"
-                } else {
-                    "faulted"
-                };
+                let status = "faulted";
                 let mut session = view::session(self, record, &self.config.provider.model, status);
                 view::project_pending_resolution(self, record, &mut session).await?;
                 session["accepts_user_input"] = json!(false);
@@ -691,10 +636,11 @@ impl Manager {
         let statistics = if !lazy_history && let Some(measurement) = measurement {
             super::statistics::Statistics::with_metadata(
                 &self.config,
+                self.storage.clone(),
+                &record.owner,
                 &record.id,
                 self.model_metadata.clone(),
             )
-            .scoped(&record.owner)
             .detached(
                 record,
                 measurement,
@@ -768,16 +714,24 @@ impl Manager {
         }
         let mut page = view::page(messages.clone(), None, 64);
         if let Some(items) = page["items"].as_array_mut() {
-            super::statistics::Statistics::new(&self.config, &record.id)
-                .scoped(&record.owner)
+            super::statistics::Statistics::new(
+                &self.config,
+                self.storage.clone(),
+                &record.owner,
+                &record.id,
+            )
                 .message_usage(request_head.clone(), &messages, items, &legacy_completions)
                 .await;
         }
         let lineage = dormant.lineage(&self.instance);
         let epoch = recover.map_or(0, |recover| recover.state.epoch_id);
         let mut history_view = view::history_view(&messages, &page, &lineage, epoch, None);
-        super::statistics::Statistics::new(&self.config, &record.id)
-            .scoped(&record.owner)
+        super::statistics::Statistics::new(
+            &self.config,
+            self.storage.clone(),
+            &record.owner,
+            &record.id,
+        )
             .turn_usage(
                 request_head,
                 &display.historical_heads,
@@ -811,31 +765,33 @@ impl Manager {
         &self,
         id: &str,
     ) -> Result<Option<microcrab_storage::JournalCursor>, Error> {
-        let cursor = match self.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    let directory = self.config.data_dir.join("sessions").join(id);
-                    if !tokio::fs::try_exists(&directory).await? {
-                        return Ok(None);
-                    }
-                    microcrab_storage::history::FileJournal::inspect_cursor(directory).await?
-                }
-                #[cfg(not(feature = "storage-file"))]
-                return Err(Error::config("File storage is not compiled"));
+        let Some(owner) = self.directory.session_owner(id).await? else {
+            return Ok(None);
+        };
+        let scope = microcrab_storage::ir::OwnerScope::new(&owner)
+            .map_err(crate::storage::orchestrator::map_store_error)?;
+        let head = microcrab_storage::ir::JournalPort::get_head(
+            self.storage.backend().as_ref(),
+            &scope,
+            id,
+        )
+        .await
+        .map_err(crate::storage::orchestrator::map_store_error)?;
+        let cursor = match head.and_then(|h| h.selected) {
+            Some(node_d) => {
+                let node = self
+                    .storage
+                    .backend()
+                    .get_node(&scope, id, node_d)
+                    .await
+                    .map_err(crate::storage::orchestrator::map_store_error)?;
+                node.map(|n| microcrab_storage::JournalCursor {
+                    session_id: id.to_owned(),
+                    checkpoint_id: n.node.to_hex(),
+                    epoch: n.epoch,
+                })
             }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_cursor(
-                        self.config.data_dir.join("storage.sqlite"),
-                        id.to_owned(),
-                    )
-                    .await?
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                return Err(Error::config("SQLite storage is not compiled"));
-            }
+            None => None,
         };
         if cursor
             .as_ref()
@@ -931,67 +887,51 @@ impl Manager {
         &self,
         id: &str,
     ) -> Result<Option<microcrab_storage::history::RestorePoint>, Error> {
-        match self.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    let directory = self.config.data_dir.join("sessions").join(id);
-                    // Owner records without a journal directory are valid and
-                    // don't authorize constructing one on a history read.
-                    if !tokio::fs::try_exists(&directory).await? {
-                        return Ok(None);
-                    }
-                    microcrab_storage::history::FileJournal::inspect_head(directory).await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                Err(Error::config("File storage is not compiled"))
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_head(
-                        self.config.data_dir.join("storage.sqlite"),
-                        id.to_owned(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                Err(Error::config("SQLite storage is not compiled"))
-            }
-        }
+        let Some(owner) = self.directory.session_owner(id).await? else {
+            return Ok(None);
+        };
+        let scope = microcrab_storage::ir::OwnerScope::new(&owner)
+            .map_err(crate::storage::orchestrator::map_store_error)?;
+        let head = microcrab_storage::ir::JournalPort::get_head(
+            self.storage.backend().as_ref(),
+            &scope,
+            id,
+        )
+        .await
+        .map_err(crate::storage::orchestrator::map_store_error)?;
+        let Some(node_d) = head.and_then(|h| h.selected) else {
+            return Ok(None);
+        };
+        microcrab_storage::load_history_point(self.storage.runtime_port(), &owner, id, node_d)
+            .await
+            .map(Some)
     }
 
     pub(super) async fn inspect_last_travel(
         &self,
         id: &str,
     ) -> Result<Option<microcrab_storage::history::TravelCommit>, Error> {
-        match self.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    let directory = self.config.data_dir.join("sessions").join(id);
-                    microcrab_storage::history::FileJournal::inspect_last_travel(
-                        directory,
-                        id.to_owned(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                Err(Error::config("File storage is not compiled"))
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_last_travel(
-                        self.config.data_dir.join("storage.sqlite"),
-                        id.to_owned(),
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                Err(Error::config("SQLite storage is not compiled"))
-            }
-        }
+        let Some(owner) = self
+            .storage
+            .backend()
+            .session_owner_global(id)
+            .await
+            .map_err(crate::storage::orchestrator::map_store_error)?
+        else {
+            return Ok(None);
+        };
+        let scope = microcrab_storage::ir::OwnerScope::new(&owner)
+            .map_err(crate::storage::orchestrator::map_store_error)?;
+        let Some(intent) = self
+            .storage
+            .backend()
+            .get_latest_travel_intent(&scope, id)
+            .await
+            .map_err(crate::storage::orchestrator::map_store_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&intent.direction).ok())
     }
 
     /// Both callers retain journal-open admission until the returned Journal is
@@ -1000,48 +940,13 @@ impl Manager {
         &self,
         record: &SessionRecord,
     ) -> Result<(CreatorJournal, Option<microcrab_session::Recover>), Error> {
-        match self.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    let directory = self.config.data_dir.join("sessions").join(&record.id);
-                    CreatorJournal::open_with_options(
-                        directory
-                            .to_str()
-                            .ok_or_else(|| Error::config("storage path is not UTF8"))?,
-                        record.id.clone(),
-                        true,
-                        true,
-                        microcrab_storage::history::JournalOptions {
-                            max_frame_bytes: self.config.max_frame_bytes,
-                        },
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(Error::config("File storage is not compiled"))
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    CreatorJournal::open_sqlite_with_options(
-                        self.config.data_dir.join("storage.sqlite"),
-                        record.id.clone(),
-                        true,
-                        microcrab_storage::history::JournalOptions {
-                            max_frame_bytes: self.config.max_frame_bytes,
-                        },
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(Error::config("SQLite storage is not compiled"))
-                }
-            }
-        }
+        CreatorJournal::open(
+            self.storage.runtime_port(),
+            record.owner.clone(),
+            record.id.clone(),
+            true,
+        )
+        .await
     }
     #[cfg(test)]
     pub(super) async fn inspect_subscription(
@@ -1052,6 +957,14 @@ impl Manager {
     }
 
     pub(super) async fn inspect_subscription_with_lineage(
+        &self,
+        record: &SessionRecord,
+        lineage: Option<&str>,
+    ) -> Result<super::Subscription, WireError> {
+        Box::pin(self.inspect_subscription_with_lineage_inner(record, lineage)).await
+    }
+
+    async fn inspect_subscription_with_lineage_inner(
         &self,
         record: &SessionRecord,
         lineage: Option<&str>,
@@ -1246,8 +1159,9 @@ impl Manager {
             let optional = async {
                 let operations = manager.directory.list_operations(&record.owner, &record.id).await?;
                 super::statistics::Statistics::with_metadata(
-                    &manager.config, &record.id, manager.model_metadata.clone(),
-                ).scoped(&record.owner).detached(
+                    &manager.config, manager.storage.clone(), &record.owner, &record.id,
+                    manager.model_metadata.clone(),
+                ).detached(
                     &record, measurement, dormant.request_head.clone(), &operations,
                     dormant.model_selection.as_ref(),
                 ).await

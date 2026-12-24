@@ -540,6 +540,10 @@ fn replay_1_incident_4096_fixture_reconciles_2_unresolved_admits_4097_and_reject
     // Irreconcilable truncated/corrupted receipt log surfaces a concrete error instead of hanging.
     let bad_dir = tempfile::tempdir().unwrap();
     let _ = open(bad_dir.path());
-    std::fs::write(bad_dir.path().join("receipts/active.log"), b"corrupt-incident-log").unwrap();
+    std::fs::write(
+        bad_dir.path().join("receipts/active.log"),
+        b"corrupt-incident-log",
+    )
+    .unwrap();
     assert!(ReceiptStore::open(bad_dir.path(), WORKSPACE).is_err());
 }

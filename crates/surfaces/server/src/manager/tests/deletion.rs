@@ -1,5 +1,23 @@
 //! Cascade, owner isolation, hard deletion and activation/archive lifecycle regressions.
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+mod dashboard_purge;
+
 use super::*;
+
+async fn has_unpurged_storage(manager: &Manager, owner: &str, id: &str) -> bool {
+    let scope = microcrab_storage::ir::OwnerScope::new(owner).unwrap();
+    manager
+        .storage
+        .backend()
+        .get_session(&scope, id)
+        .await
+        .unwrap()
+        .is_some_and(|row| {
+            row.state != microcrab_storage::ir::SessionStateKind::Retired
+                || !row.title.is_empty()
+                || row.settings.is_some()
+        })
+}
 
 async fn cascade(storage: &str) {
     let model = Arc::new(Model {
@@ -137,8 +155,7 @@ async fn delete_session_is_revision_fenced_and_removes_bytes_records_and_receipt
         serde_json::json!({"operation_id":operation,"input":microcrab_session::SessionInput::text("blocked provider")})))
         .await.unwrap();
     model.entered.notified().await;
-    let directory = manager.config.data_dir.join("sessions").join(&id);
-    assert!(directory.exists());
+    assert!(has_unpurged_storage(&manager, "owner", &id).await);
     // A stale revision and a foreign owner destroy nothing.
     assert_eq!(
         super::super::deletion::delete_session(&manager, "owner", &id, Some(record.revision + 7))
@@ -152,7 +169,7 @@ async fn delete_session_is_revision_fenced_and_removes_bytes_records_and_receipt
             .await
             .is_err()
     );
-    assert!(directory.exists());
+    assert!(has_unpurged_storage(&manager, "owner", &id).await);
     let revision = manager
         .directory
         .get("owner", &id)
@@ -176,7 +193,10 @@ async fn delete_session_is_revision_fenced_and_removes_bytes_records_and_receipt
         None
     );
     assert!(super::super::deletion::cleanup_settled(&manager, &id).await);
-    assert!(!directory.exists(), "hard deletion removes the byte tree");
+    assert!(
+        !has_unpurged_storage(&manager, "owner", &id).await,
+        "hard deletion purges the durable session bytes"
+    );
     assert!(!manager.registry.lock().unwrap().contains_key(&id));
     manager.close().await.unwrap();
 }
@@ -589,7 +609,7 @@ async fn explicit_delete_reconciles_exact_cleanup_ack_without_losing_quarantine(
             details["session_cleanup_failure"]["code"],
             "operation_failed"
         );
-        assert!(tree.exists());
+        assert!(has_unpurged_storage(&manager, "owner", id).await);
         assert!(manager.registry.lock().unwrap().contains_key(id));
         assert!(managed.session.process_control().owns_process(handle));
     }
@@ -613,7 +633,7 @@ async fn explicit_delete_reconciles_exact_cleanup_ack_without_losing_quarantine(
     host.unresolved.store(true, Ordering::Release);
     deleted_with_failure(&manager, id, record.revision).await;
     assert_eq!(*host.released.lock().unwrap(), vec![handle]);
-    assert!(tree.exists());
+    assert!(has_unpurged_storage(&manager, "owner", id).await);
     host.unresolved.store(false, Ordering::Release);
     let deleted =
         super::super::deletion::delete_session(&manager, "owner", id, Some(record.revision))
@@ -672,7 +692,7 @@ async fn cleanup_failure_snapshot_survives_later_successful_reconciliation() {
         before["details"]["session_cleanup_failure"]["code"],
         "operation_failed"
     );
-    assert!(tree.exists());
+    assert!(has_unpurged_storage(&manager, "owner", id).await);
 
     host.unresolved.store(false, Ordering::Release);
     let principal = crate::auth::Principal::for_test("owner");
@@ -694,8 +714,8 @@ async fn cleanup_failure_snapshot_survives_later_successful_reconciliation() {
     // Delay wire projection until after reconciliation, as the racing caller can.
     assert_eq!(serde_json::to_value(failure.wire_error()).unwrap(), before);
     assert!(
-        tree.exists(),
-        "reconciliation alone must retain the byte tree"
+        has_unpurged_storage(&manager, "owner", id).await,
+        "reconciliation alone must retain durable storage"
     );
     assert_eq!(
         manager.directory.get("owner", id).await.unwrap(),
@@ -779,7 +799,7 @@ async fn sticky_owner_failure_diagnostics(simultaneous: bool) {
             first_failures = Some(details["cleanup_failures"].clone());
         }
         assert!(manager.registry.lock().unwrap().contains_key(&id));
-        assert!(manager.config.data_dir.join("sessions").join(&id).exists());
+        assert!(has_unpurged_storage(&manager, "owner", &id).await);
         // Later stages still ran despite the failed earlier join(s).
         assert!(managed.tool_task_events.lock().await.is_none());
         assert!(managed.statistics_events.lock().await.is_none());
@@ -909,7 +929,7 @@ async fn delete_with_failed_final_snapshot(retry_cleanup: bool) {
                 .await
                 .is_err()
         );
-        assert!(tree.exists());
+        assert!(has_unpurged_storage(&manager, "owner", id).await);
         assert!(managed.session.process_control().owns_process(handle));
     }
     assert_eq!(host.kills.load(Ordering::SeqCst), 0);
@@ -919,7 +939,7 @@ async fn delete_with_failed_final_snapshot(retry_cleanup: bool) {
         // Destructive close never writes the terminal checkpoint.
         assert_eq!(journal.commits.load(Ordering::SeqCst), 0);
         assert_eq!(journal.closes.load(Ordering::SeqCst), 1);
-        assert!(tree.exists());
+        assert!(has_unpurged_storage(&manager, "owner", id).await);
         assert!(managed.session.process_control().owns_process(handle));
         assert!(manager.registry.lock().unwrap().contains_key(id));
         assert!(managed.session.close().await.is_err());
@@ -1407,6 +1427,11 @@ async fn force_delete_session_and_project_do_not_deadlock_on_stuck_journal_gate(
     drop(stuck_second);
 
     assert!(super::super::deletion::cleanup_settled(&manager, &first).await);
-    assert!(super::super::deletion::cleanup_settled(&manager, &second).await);
+    let second_outcome = super::super::deletion::cleanup_outcome(&manager, &second).await;
+    assert!(
+        second_outcome.as_ref().is_some_and(|s| s.state == "deleted"),
+        "second cleanup_outcome: {:?}",
+        second_outcome.map(|s| (s.state, s.failure))
+    );
     manager.close().await.unwrap();
 }

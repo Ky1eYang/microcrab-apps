@@ -61,24 +61,12 @@ async fn deferred_receipt_link_requires_exact_task_and_selected_tool_result() {
 async fn linked_child_directory_cannot_escape_the_authorized_parent() {
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
-    let directory = parent(&manager, "parent").await;
+    parent(&manager, "parent").await;
     let other = parent(&manager, "other").await;
-    let (id, outside) = microcrab_creator::paths::reserve_child(&other).unwrap();
-    let children = directory.join("subsessions");
-    std::fs::create_dir(&children).unwrap();
-    let link = children.join(&id);
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&outside)
-            .status()
-            .unwrap();
-        assert!(status.success(), "junction fixture creation failed");
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let id = "abcdef0123456789".to_owned();
+    register_child(&manager, "owner", "other", &id).await;
+    // A child row attached to another parent cannot be inspected here.
+    assert!(other.exists());
     assert!(
         manager
             .inspect_child("owner", detail("parent", &id))
@@ -89,7 +77,7 @@ async fn linked_child_directory_cannot_escape_the_authorized_parent() {
         .inspect_children("owner", list("parent"))
         .await
         .unwrap();
-    assert_eq!(listed["children"][0]["availability"], "unavailable");
+    assert_eq!(listed["children"], json!([]));
     manager.close().await.unwrap();
 }
 
@@ -107,37 +95,11 @@ async fn linked_parent_to_foreign_sibling_cannot_disclose_children() {
     foreign.id = "foreign".into();
     foreign.owner = "intruder".into();
     manager.directory.create(foreign).await.unwrap();
-    let outside = manager.config.data_dir.join("sessions").join("foreign");
-    std::fs::create_dir(&outside).unwrap();
-    let (id, _) = microcrab_creator::paths::reserve_child(&outside).unwrap();
-    let expected = manager
-        .config
-        .data_dir
-        .join("sessions")
-        .canonicalize()
-        .unwrap()
-        .join("parent");
-    assert_eq!(directory.canonicalize().unwrap(), expected);
-    assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
-    std::fs::remove_dir(&directory).unwrap();
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&directory)
-            .arg(&outside)
-            .status()
-            .unwrap();
-        assert!(status.success(), "parent junction fixture creation failed");
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, &directory).unwrap();
-    assert!(
-        manager
-            .inspect_children("owner", list("parent"))
-            .await
-            .is_err()
-    );
+    let id = "abcdef0123456789".to_owned();
+    register_child(&manager, "intruder", "foreign", &id).await;
+    std::fs::create_dir_all(directory.join("subsessions").join(&id)).unwrap();
+    let page = manager.inspect_children("owner", list("parent")).await.unwrap();
+    assert_eq!(page["children"], json!([]));
     assert!(
         manager
             .inspect_child("owner", detail("parent", &id))
@@ -161,14 +123,11 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
-    let child_journal = journal(&child, &id, recover("durable child body")).await;
+    let (id, _child) = reserve(&manager, &directory).await;
+    let child_journal = journal(&manager, &id, recover("durable child body")).await;
     child_journal.close().await.unwrap();
-    std::fs::write(
-        child.join("usage.jsonl"),
-        b"{\"input_tokens\":17,\"output_tokens\":3,\"samples\":1}\n",
-    )
-    .unwrap();
+    let mut usage = microcrab_storage::usage::UsageStreamHandle::new(manager.storage.runtime_port(), "owner", id.clone(), "usage.jsonl");
+    usage.append_with_metrics("fixture", br#"{"input_tokens":17,"output_tokens":3,"samples":1}"#, None).await.unwrap();
     let mut checkpoint = recover("work");
     checkpoint.context.items.push(ContentItem::Assistant {
         provider_metadata: None,
@@ -231,7 +190,7 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
     );
     assert!(receipts(&checkpoint).is_empty());
     let selected = checkpoint.clone();
-    let parent_journal = journal(&directory, "parent", checkpoint).await;
+    let parent_journal = journal(&manager, "parent", checkpoint).await;
     let before = files(&directory);
     let result = manager
         .inspect_selected_child("owner", detail("parent", &id))
@@ -282,7 +241,7 @@ async fn selected_child_communication_correspondent_authorizes_without_context_r
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let (id, _child) = reserve(&manager, &directory).await;
     let parent_agent = "agt_1111111111111111";
     let child_agent = "agt_2222222222222222";
     let mut child_recover = recover("compacted or subordinate child body");
@@ -306,7 +265,7 @@ async fn selected_child_communication_correspondent_authorizes_without_context_r
         }))
         .unwrap(),
     );
-    journal(&child, &id, child_recover)
+    journal(&manager, &id, child_recover)
         .await
         .close()
         .await
@@ -334,7 +293,7 @@ async fn selected_child_communication_correspondent_authorizes_without_context_r
         }))
         .unwrap(),
     );
-    let parent_journal = journal(&directory, "parent", parent_recover.clone()).await;
+    let parent_journal = journal(&manager, "parent", parent_recover.clone()).await;
 
     let result = manager
         .inspect_selected_child("owner", detail("parent", &id))

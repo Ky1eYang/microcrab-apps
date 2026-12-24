@@ -225,6 +225,7 @@ export function OwnerSettings({
       const saved = await request("set", {
         expected_revision: snapshot.revision,
         overrides: next,
+        operation_id: crypto.randomUUID(),
       });
       if (ticket === generation.current) {
         install(saved);

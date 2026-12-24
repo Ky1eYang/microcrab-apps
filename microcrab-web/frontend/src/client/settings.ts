@@ -84,7 +84,7 @@ export interface SettingsSnapshot {
   };
   desired_effective: SettingsValues;
   applied_revision: number;
-  application: "defaults_saved" | "applied" | "deferred";
+  application: "defaults_saved" | "applied" | "deferred" | "superseded";
   reason: string | null;
 }
 export interface ReferencesSnapshot {
@@ -272,7 +272,7 @@ export function validateSettingsSnapshot(
       throw Error(`settings.sources.${field}: unknown source`);
   }
   if (
-    !["defaults_saved", "applied", "deferred"].includes(
+    !["defaults_saved", "applied", "deferred", "superseded"].includes(
       String(value.application),
     )
   )

@@ -10,7 +10,7 @@ pub(crate) mod tools;
 pub(in crate::manager) use broker::BrokerState;
 
 use super::Manager;
-use microcrab_storage::TeamworkRecord;
+use crate::storage::domain::TeamworkRecord;
 
 pub(in crate::manager) fn teamwork_reply_source_identity(alias: &str) -> String {
     const PREFIX: &str = "teamwork_";

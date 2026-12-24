@@ -3,7 +3,7 @@
 mod tests;
 use microcrab_creator::audit::{AuditQueryResult, AuditStatus, query_selected_attempt_metadata};
 use microcrab_storage::{
-    audit::AuditSource,
+    audit::AuditHandle,
     display::{ArchiveRecord, DisplayGraph},
 };
 use serde_json::{Value, json};
@@ -94,7 +94,7 @@ impl ReplayCompletion {
 
     pub(in crate::manager::display) async fn project_legacy(
         &self,
-        directory: AuditSource,
+        directory: AuditHandle,
         head: Option<String>,
         records: &mut [ArchiveRecord],
     ) {
@@ -482,7 +482,7 @@ fn binding(
 /// Display source selects the canonical producer; positions only corroborate.
 pub(in crate::manager) async fn project_legacy_completion(
     evidence: &LegacyCompletions,
-    directory: AuditSource,
+    directory: AuditHandle,
     head: Option<String>,
     canonical: &[Value],
     messages: &mut [Value],
@@ -496,11 +496,7 @@ pub(in crate::manager) async fn project_legacy_completion(
         return;
     }
     let positions: Vec<_> = positions.into_iter().collect();
-    let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
-        query_selected_attempt_metadata(directory, &head, &positions)
-    })
-    .await
-    else {
+    let Ok(result) = query_selected_attempt_metadata(directory, &head, &positions).await else {
         return;
     };
     project(evidence, &result, canonical, messages);

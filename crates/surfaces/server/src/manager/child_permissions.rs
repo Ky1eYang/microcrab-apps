@@ -7,12 +7,12 @@ use microcrab_session::{
     policy::{PermissionController, PermissionError},
     state::communication::SessionInteraction,
 };
-use microcrab_storage::{configuration::Configuration, history::RestorePoint};
+use microcrab_storage::{history::RestorePoint};
+use crate::storage::domain::{configuration::Configuration};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -184,9 +184,10 @@ fn effective_summary(
 }
 
 async fn decisions_for_child(
-    _manager: &Manager,
+    manager: &Manager,
     parent_managed: Option<&Arc<super::Managed>>,
-    parent_dir: &Path,
+    owner: &str,
+    parent_id: &str,
     child_id: &str,
 ) -> Vec<Value> {
     if let Some(managed) = parent_managed {
@@ -194,17 +195,18 @@ async fn decisions_for_child(
             .client_tools
             .decisions_for_session("permission", child_id);
     }
-    let dir = parent_dir.to_owned();
-    let cid = child_id.to_owned();
-    tokio::task::spawn_blocking(move || super::client_tools::decisions_in_dir(&dir, "permission", &cid))
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .unwrap_or_default()
+    super::client_tools::decisions_for_session_storage(
+        &manager.storage,
+        owner,
+        parent_id,
+        "permission",
+        child_id,
+    )
+    .await
+    .unwrap_or_default()
 }
 
 struct ChildPolicyContext {
-    parent_dir: PathBuf,
     parent_managed: Option<Arc<super::Managed>>,
     _live_session: Option<Session>,
     live_controller: Option<Arc<PermissionController>>,
@@ -223,30 +225,17 @@ async fn resolve_child_context(
     parent_id: &str,
     child_id: &str,
 ) -> Result<ChildPolicyContext, WireError> {
-    if !super::child_inspection::valid_child(child_id) {
-        return Err(WireError::new(
-            "invalid_params",
-            "Invalid child Session identity",
-        ));
-    }
-    let record = manager.child_parent(owner, parent_id).await?;
-    let sessions = manager.config.data_dir.join("sessions");
-    let pid = record.id.clone();
-    let cid = child_id.to_owned();
-    let (parent_dir, child_dir) = tokio::task::spawn_blocking(move || {
-        let parent = super::child_inspection::parent_path(&sessions, &pid)?;
-        let child = super::child_inspection::child_path(&parent, &cid);
-        Ok::<_, WireError>((parent, child))
-    })
-    .await
-    .map_err(|_| super::child_inspection::read_error())??;
+    // The owner-scoped Directory verifies project visibility, direct parentage and
+    // retirement before any checkpoint, controller or permission record is read.
+    let child_dir = manager.verified_child_path(owner, parent_id, child_id).await?;
+    let parent_dir = manager.config.data_dir.join("sessions").join(parent_id);
 
     let parent_managed = {
         let slot = manager
             .registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&record.id)
+            .get(parent_id)
             .cloned();
         if let Some(slot) = slot {
             slot.active.lock().await.clone()
@@ -255,18 +244,15 @@ async fn resolve_child_context(
         }
     };
 
-    let parent_point = manager.child_checkpoint(&parent_dir, &record.id).await.ok().flatten();
+    let parent_point = manager.child_checkpoint(&parent_dir, parent_id).await.ok().flatten();
     let binding = manager
-        .parent_child_executions(&record.id, parent_point.as_ref())
+        .parent_child_executions(parent_id, parent_point.as_ref())
         .await
         .remove(child_id);
     let receipt = parent_point
         .as_ref()
         .and_then(|point| super::child_inspection::receipts(&point.checkpoint.recover).remove(child_id));
-    let checkpoint_point = match child_dir {
-        Ok(ref dir) => manager.child_checkpoint(dir, child_id).await.ok().flatten(),
-        Err(_) => None,
-    };
+    let checkpoint_point = manager.child_checkpoint(&child_dir, child_id).await.ok().flatten();
 
     let live_ctrl = parent_managed
         .as_ref()
@@ -332,7 +318,6 @@ async fn resolve_child_context(
         });
 
     Ok(ChildPolicyContext {
-        parent_dir,
         parent_managed,
         _live_session: live_session,
         live_controller: live_ctrl,
@@ -392,7 +377,8 @@ pub(super) async fn inspect_child_permission(
     let recorded_decisions = decisions_for_child(
         manager,
         ctx.parent_managed.as_ref(),
-        &ctx.parent_dir,
+        owner,
+        parent_id,
         child_id,
     )
     .await;

@@ -185,15 +185,15 @@ pub struct PersonalLibraryConfig {
 impl Default for PersonalLibraryConfig {
     fn default() -> Self {
         Self {
-            max_user_bytes: microcrab_storage::library::DEFAULT_MAX_USER_BYTES,
-            max_user_entries: microcrab_storage::library::DEFAULT_MAX_USER_ENTRIES,
-            max_object_bytes: microcrab_storage::library::DEFAULT_MAX_OBJECT_BYTES,
+            max_user_bytes: crate::storage::domain::library::DEFAULT_MAX_USER_BYTES,
+            max_user_entries: crate::storage::domain::library::DEFAULT_MAX_USER_ENTRIES,
+            max_object_bytes: crate::storage::domain::library::DEFAULT_MAX_OBJECT_BYTES,
         }
     }
 }
 impl PersonalLibraryConfig {
-    pub(crate) fn limits(self) -> microcrab_storage::library::LibraryLimits {
-        microcrab_storage::library::LibraryLimits {
+    pub(crate) fn limits(self) -> crate::storage::domain::library::LibraryLimits {
+        crate::storage::domain::library::LibraryLimits {
             max_user_bytes: self.max_user_bytes,
             max_user_entries: self.max_user_entries,
             max_object_bytes: self.max_object_bytes,
@@ -223,6 +223,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub storage: Storage,
+    #[serde(default)]
+    pub postgres: Option<PostgresConfig>,
     #[serde(default)]
     pub personal_library: PersonalLibraryConfig,
     #[serde(default)]
@@ -308,6 +310,47 @@ fn frontend_dir() -> PathBuf {
 fn max_sessions() -> usize {
     64
 }
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresConfig {
+    pub url: String,
+    #[serde(default = "default_pg_schema")]
+    pub schema: String,
+    #[serde(default = "default_pg_max_conns")]
+    pub max_conns: usize,
+}
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConfig")
+            .field("url", &"<redacted>")
+            .field("schema", &self.schema)
+            .field("max_conns", &self.max_conns)
+            .finish()
+    }
+}
+fn default_pg_schema() -> String {
+    "microcrab".into()
+}
+fn default_pg_max_conns() -> usize {
+    8
+}
+impl PostgresConfig {
+    pub(crate) fn resolved_url(&self) -> Result<String, ConfigError> {
+        resolve_secret(&self.url).map_err(|err| {
+            ConfigError::with_cause("postgres", "invalid_url", &err.to_string())
+        })
+    }
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.url.trim().is_empty() {
+            return Err(ConfigError::new("postgres", "url_required"));
+        }
+        if self.max_conns == 0 || self.max_conns > 256 {
+            return Err(ConfigError::new("postgres", "invalid_max_conns"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
@@ -315,6 +358,7 @@ pub enum Storage {
     File,
     #[cfg_attr(feature = "storage-sqlite", default)]
     Sqlite,
+    Postgres,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -712,15 +756,24 @@ impl Config {
     /// A backend switch never imports, rewrites or silently hides old evidence.
     /// Metadata-only bounded traversal deliberately does not read private bodies.
     pub(crate) fn validate_storage_namespace(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.storage != Storage::Sqlite {
-            return Ok(());
-        }
+        let backend_label = match self.storage {
+            Storage::Postgres => {
+                let pg = self
+                    .postgres
+                    .as_ref()
+                    .ok_or("postgres configuration is required when storage = \"postgres\"")?;
+                pg.validate()?;
+                "PostgreSQL"
+            }
+            Storage::Sqlite => "SQLite",
+            Storage::File => return Ok(()),
+        };
         if self
             .data_dir
             .join("directory/directory.json")
             .try_exists()?
         {
-            return Err("SQLite backend would hide an existing file directory; explicitly select storage=file or request a verified migration; source bytes are unchanged".into());
+            return Err(format!("{backend_label} backend would hide an existing file directory; explicitly select storage=file or request a verified migration; source bytes are unchanged").into());
         }
         let root = self.data_dir.join("sessions");
         if !root.try_exists()? {
@@ -762,7 +815,7 @@ impl Config {
                         Err(error) => return Err(error.into()),
                     };
                     if exists {
-                        return Err("SQLite backend found historical file audit/usage/Journal evidence; select storage=file for a file namespace or request an explicit byte-preserving migration for mixed SQLite history; no data was imported or changed".into());
+                        return Err(format!("{backend_label} backend found historical file audit/usage/Journal evidence; select storage=file for a file namespace or request an explicit byte-preserving migration for mixed SQLite history; no data was imported or changed").into());
                     }
                 }
                 let children = session.join("subsessions");

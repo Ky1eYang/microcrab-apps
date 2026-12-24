@@ -4,7 +4,7 @@ mod variables;
 use super::{Managed, Manager, safe};
 use crate::config::settings::{OWNER_LIMIT_FIELDS, SettingsOverrides, limits, projected_limits};
 use microcrab_protocol::application::{Command, WireError};
-use microcrab_storage::{SessionRecord, configuration::ConfigurationRecord};
+use crate::storage::domain::{SessionRecord, configuration::ConfigurationRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -21,6 +21,8 @@ struct Write {
     overrides: SettingsOverrides,
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,8 @@ struct ReferencesWrite {
     ref_ids: Vec<String>,
     #[serde(default)]
     expected_revision: Option<u64>,
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -198,7 +202,7 @@ const PROMPT_KEYS: &[&str] = &[
 async fn freeze_prompts(
     manager: &Manager,
     settings: &mut SettingsOverrides,
-    record: &microcrab_storage::SessionRecord,
+    record: &crate::storage::domain::SessionRecord,
 ) -> Result<(), WireError> {
     let _open = manager.journal_open_gate(&record.id).lock_owned().await;
     let frozen = if let Some(managed) = active(manager, &record.id).await {
@@ -297,7 +301,7 @@ async fn session_record(
     manager: &Manager,
     owner: &str,
     id: &str,
-) -> Result<microcrab_storage::SessionRecord, WireError> {
+) -> Result<crate::storage::domain::SessionRecord, WireError> {
     manager
         .directory
         .get(owner, id)
@@ -317,18 +321,20 @@ pub(super) async fn command(
 ) -> Result<Value, WireError> {
     let method = command.method.as_str();
     if method.starts_with("project.references.") {
-        let (project, next_ids) = if method.ends_with(".set") {
+        let (project, next_ids, op_id) = if method.ends_with(".set") {
             let p: ReferencesWrite = parse(command.params.clone())?;
             let _ = p.expected_revision;
-            (p.project_id, Some(p.ref_ids))
+            (p.project_id, Some(p.ref_ids), p.operation_id)
         } else {
             let p: Read = parse(command.params.clone())?;
             (
                 p.project_id.ok_or_else(|| invalid("project_id required"))?,
                 None,
+                None,
             )
         };
         manager.editable_project(owner, &project).await?;
+        let mut acknowledgement = None;
         if let Some(ref_ids) = next_ids {
             if ref_ids.len() > 256 {
                 return Err(invalid("Project references exceed 256 mounts"));
@@ -337,34 +343,34 @@ pub(super) async fn command(
                 if !microcrab_session::state::reference::valid_library_id(ref_id) {
                     return Err(invalid("Invalid personal library reference id"));
                 }
-                manager
-                    .personal_library
-                    .get(owner, ref_id)
-                    .await
-                    .map_err(super::library::library_wire_error)?
-                    .ok_or_else(|| invalid("Personal library reference not found for owner"))?;
             }
-            let current = manager
-                .personal_library
-                .list_project_mounts(owner, &project)
+            // Legacy callers lack a stable retry key, but still replace the whole
+            // set under the same transaction and owner fence as keyed requests.
+            let requested = op_id.as_ref().map(|_| {
+                ref_ids.iter().cloned().collect::<std::collections::BTreeSet<_>>()
+            });
+            let op_id = op_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let mutation = crate::storage::orchestrator::receipts::OwnerMutation::ProjectReferencesSet {
+                project_id: project.clone(),
+                ref_ids,
+            };
+            let wire_error = |e| match e {
+                microcrab_storage::ir::StoreError::Conflict(_) => WireError::new(
+                    "conflict",
+                    "Operation is already bound to a different request",
+                ),
+                other => super::library::library_wire_error(
+                    crate::storage::orchestrator::map_store_error(other),
+                ),
+            };
+            let binding = mutation.canonical_binding(&op_id, owner).map_err(wire_error)?;
+            let outcome = manager
+                .storage
+                .backend()
+                .execute_owner_mutation_with_op(binding, mutation, super::now())
                 .await
-                .map_err(super::library::library_wire_error)?;
-            for item in current {
-                if !ref_ids.iter().any(|id| id == &item.id) {
-                    manager
-                        .personal_library
-                        .unmount_project(owner, &item.id, &project)
-                        .await
-                        .map_err(super::library::library_wire_error)?;
-                }
-            }
-            for ref_id in &ref_ids {
-                manager
-                    .personal_library
-                    .mount_project(owner, ref_id, &project)
-                    .await
-                    .map_err(super::library::library_wire_error)?;
-            }
+                .map_err(wire_error)?;
+            acknowledgement = requested.map(|ids| (op_id, outcome.replayed, ids));
         }
         let items = manager
             .personal_library
@@ -372,11 +378,21 @@ pub(super) async fn command(
             .await
             .map_err(super::library::library_wire_error)?;
         let ref_ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
-        return Ok(json!({
+        let mut view = json!({
             "project_id": project,
             "items": items,
             "ref_ids": ref_ids,
-        }));
+        });
+        if let Some((op_id, replayed, requested)) = acknowledgement {
+            // The immutable receipt proves the write. The returned view is a
+            // fresh read and may already include another replacement.
+            let matches = requested.len() == ref_ids.len()
+                && ref_ids.iter().all(|id| requested.contains(id));
+            view["operation_id"] = json!(op_id);
+            view["replayed"] = json!(replayed);
+            view["application"] = json!(if matches { "applied" } else { "superseded" });
+        }
+        return Ok(view);
     }
     if method == "session.references.refresh" {
         let p: Refresh = parse(command.params.clone())?;
@@ -416,12 +432,12 @@ pub(super) async fn command(
     let is_session = method.starts_with("session.");
     let is_project = method.starts_with("project.");
     let write = method.ends_with(".set");
-    let (project_id, write) = if write {
+    let (project_id, write, op_id) = if write {
         let p: Write = parse(command.params.clone())?;
-        (p.project_id, Some((p.expected_revision, p.overrides)))
+        (p.project_id, Some((p.expected_revision, p.overrides)), p.operation_id)
     } else {
         let p: Read = parse(command.params.clone())?;
-        (p.project_id, None)
+        (p.project_id, None, None)
     };
     let id = if is_session {
         Some(
@@ -478,7 +494,22 @@ pub(super) async fn command(
                 .get(owner, kind, target)
                 .await
                 .map_err(configuration_error)?;
-            if current.as_ref().map_or(0, |value| value.revision) != expected {
+            // If an operation_id is supplied and already committed, let the canonical
+            // receipt check below observe the original outcome before enforcing current rev.
+            let has_committed_op = if let Some(op_id) = op_id.as_deref()
+                && let Ok(scope) = microcrab_storage::ir::OwnerScope::new(owner)
+            {
+                manager
+                    .storage
+                    .backend()
+                    .get_operation(&scope, op_id)
+                    .await
+                    .map_err(|e| configuration_error(crate::storage::orchestrator::map_store_error(e)))?
+                    .is_some()
+            } else {
+                false
+            };
+            if !has_committed_op && current.as_ref().map_or(0, |value| value.revision) != expected {
                 return Err(WireError::new(
                     "revision_conflict",
                     "configuration revision conflict; reload before saving",
@@ -558,13 +589,79 @@ pub(super) async fn command(
             None
         };
         let effective = values(manager, &candidate)?;
-        let stored = manager
-            .configuration
-            .compare_exchange(owner, kind, target, expected, Some(json!(next)))
-            .await
-            .map_err(configuration_error)?;
+        let (stored, replayed, committed_rev) = if let Some(op_id) = op_id.as_deref() {
+            let app_cfg = crate::storage::orchestrator::configuration::AppConfiguration::new(
+                manager.storage.clone(),
+            );
+            let (receipt, replayed) = app_cfg
+                .compare_exchange_with_op(
+                    op_id,
+                    owner,
+                    kind,
+                    target,
+                    expected,
+                    Some(json!(next)),
+                    super::now(),
+                )
+                .await
+                .map_err(|error| {
+                    if let microcrab_session::Error::Protocol(reason) = &error
+                        && matches!(
+                            reason.public_reason(),
+                            Some("stale configuration rev")
+                                | Some("owner operation id bound to different request")
+                                | Some("configuration revision conflict; reload before saving")
+                        )
+                    {
+                        return WireError::new("revision_conflict", error.diagnostic_reason());
+                    }
+                    configuration_error(error)
+                })?;
+            let rec = manager
+                .configuration
+                .get(owner, kind, target)
+                .await
+                .map_err(configuration_error)?;
+            let stored = rec.unwrap_or(crate::storage::domain::configuration::ConfigurationRecord {
+                owner: owner.to_owned(),
+                kind: kind.to_owned(),
+                target: target.to_owned(),
+                revision: receipt.committed_rev,
+                value: Some(json!(next)),
+            });
+            (stored, replayed, receipt.committed_rev)
+        } else {
+            let saved = manager
+                .configuration
+                .compare_exchange(owner, kind, target, expected, Some(json!(next)))
+                .await
+                .map_err(configuration_error)?;
+            let rev = saved.revision;
+            (saved, false, rev)
+        };
         if let Some(id) = id {
-            if let Some(managed) = applying.as_ref() {
+            if replayed {
+                // Replaying an already-committed operation MUST NOT overwrite a newer live
+                // runtime configuration or claim "applied" without verifying `session_settings_applied`.
+                let applied_rev = manager
+                    .configuration
+                    .get(owner, "session_settings_applied", id)
+                    .await
+                    .map_err(configuration_error)?
+                    .and_then(|r| r.value)
+                    .and_then(|v| v["revision"].as_u64())
+                    .unwrap_or(0);
+                if stored.revision > committed_rev {
+                    application = "superseded";
+                } else if applied_rev >= committed_rev {
+                    application = "applied";
+                } else {
+                    application = "deferred";
+                    reason = Some(
+                        "Committed settings were not yet applied to an active runtime".into(),
+                    );
+                }
+            } else if let Some(managed) = applying.as_ref() {
                 match apply(manager, managed, &candidate, &effective).await {
                     Ok(()) => {
                         let publication = async {
@@ -828,7 +925,7 @@ async fn apply(
             .validate_mode(mode)
             .map_err(configuration_error)?;
     }
-    let roles = super::model::model_roles(manager, &current.owner, &current.id, settings, managed.hub.clone())
+    let roles = super::model::model_roles(manager, &current.owner, &managed.routing, settings, managed.hub.clone())
         .await.map_err(configuration_error)?;
     let before = managed.session.state().limits;
     let mut desired_limits =

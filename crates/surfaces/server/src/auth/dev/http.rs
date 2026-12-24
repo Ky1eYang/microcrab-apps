@@ -117,7 +117,7 @@ async fn token(
             .into_response(),
     }
 }
-fn parse_token(headers: &HeaderMap, body: &[u8]) -> Result<Token, AuthError> {
+pub(super) fn parse_token(headers: &HeaderMap, body: &[u8]) -> Result<Token, AuthError> {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     if types
         .next()

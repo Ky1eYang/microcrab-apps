@@ -764,6 +764,20 @@ fn sqlite_selection_diagnoses_old_namespaces_without_changing_source_bytes() {
     );
     assert_eq!(std::fs::read(&old).unwrap(), frozen);
     assert!(!config.data_dir.join("storage.sqlite").exists());
+    config.storage = Storage::Postgres;
+    config.postgres = Some(PostgresConfig {
+        url: "postgres://127.0.0.1:5432/microcrab".into(),
+        schema: "public".into(),
+        max_conns: 4,
+    });
+    assert!(
+        config
+            .validate_storage_namespace()
+            .unwrap_err()
+            .to_string()
+            .contains("PostgreSQL backend found historical file audit/usage/Journal evidence")
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), frozen);
     config.storage = Storage::File;
     config.validate_storage_namespace().unwrap();
 }

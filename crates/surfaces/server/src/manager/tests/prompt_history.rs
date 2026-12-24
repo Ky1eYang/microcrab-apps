@@ -17,7 +17,7 @@ async fn prompt(
 
 #[tokio::test]
 async fn frozen_prompt_for_missing_dormant_head_never_creates_history_or_migrates_a_record() {
-    use microcrab_storage::{RECORD_VERSION, SessionRecord};
+    use crate::storage::domain::{RECORD_VERSION, SessionRecord};
 
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),

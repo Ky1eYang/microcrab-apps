@@ -284,8 +284,8 @@ pub(crate) async fn remember_legacy_route(
     let timestamp = super::super::now();
     manager
         .directory
-        .create_operation(microcrab_storage::OperationRecord {
-            version: microcrab_storage::RECORD_VERSION,
+        .create_operation(crate::storage::domain::OperationRecord {
+            version: crate::storage::domain::RECORD_VERSION,
             id: legacy_receipt_id(&cursor),
             session_id: record.id,
             owner: record.owner,

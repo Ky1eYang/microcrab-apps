@@ -9,7 +9,7 @@ use microcrab_agent_types::{AgentInfo, catalog::{AgentIdentity, StaticCatalog}};
 use microcrab_host_api::{FsApi, Host, HostAPI, HostInfo, NetApi, OsFamily, ProcessApi, ShellApi};
 use microcrab_protocol::application::WireError;
 use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits, WasmProbeReport};
-use microcrab_storage::library::{LibrarySource, LocalBlobOrigin};
+use crate::storage::domain::library::{LibrarySource, LocalBlobOrigin};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -225,7 +225,7 @@ impl Manager {
     pub(crate) async fn effective_library_limits(
         &self,
         owner: &str,
-    ) -> microcrab_storage::library::LibraryLimits {
+    ) -> crate::storage::domain::library::LibraryLimits {
         let mut limits = self.config.personal_library.limits();
         let used_by_agents = self.user_agent_storage_bytes(owner).await;
         limits.max_user_bytes = limits.max_user_bytes.saturating_sub(used_by_agents);

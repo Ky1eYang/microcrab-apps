@@ -1,7 +1,7 @@
 //! Client-owned immutable conversation flavor, bound to the complete Core grant.
 //! Both file and SQLite deployments already keep execution identities on disk.
 use microcrab_session::Error;
-use microcrab_storage::execution::ConversationGrant;
+use crate::storage::domain::execution::{ConversationBinding, ConversationGrant};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -13,8 +13,14 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HostFlavor {
-    ChatOnly,
+    #[serde(rename = "chat_only")]
+    RetiredChatOnly,
     BrowserSandbox,
+}
+impl HostFlavor {
+    pub(crate) fn is_retired(self) -> bool {
+        matches!(self, Self::RetiredChatOnly)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +31,6 @@ struct Pin {
 pub(super) struct Flavors {
     root: PathBuf,
     pins: Mutex<HashMap<String, Pin>>,
-    chat_hosts: Mutex<HashMap<String, std::sync::Arc<dyn microcrab_host_api::Host>>>,
 }
 impl Flavors {
     pub(super) fn open(data: &Path) -> Result<Self, Error> {
@@ -48,12 +53,13 @@ impl Flavors {
                 }
             }
         }
-        // Only an actual browser grant is historical browser evidence. A
-        // projectless delegated/one-shot Session alone is not such evidence.
+        // Only a grant paired with positive browser execution evidence is
+        // accepted without a sidecar. Retired /chat bindings stay inert, and
+        // grants lacking positive evidence are never inferred as Sandbox.
         let execution = data.join("execution");
         if execution.try_exists()? {
             directory(&execution)?;
-            for entry in std::fs::read_dir(execution)? {
+            for entry in std::fs::read_dir(&execution)? {
                 let path = entry?.path();
                 if path
                     .file_name()
@@ -66,13 +72,36 @@ impl Flavors {
                             return Err(Error::config("conversation flavor grant differs"));
                         }
                     } else {
-                        pins.insert(
-                            grant.conversation_id.clone(),
-                            Pin {
-                                grant,
-                                host_flavor: HostFlavor::BrowserSandbox,
-                            },
-                        );
+                        let key = microcrab_storage::history::content_hash(&(
+                            "conversation",
+                            grant.conversation_id.as_str(),
+                        ))?;
+                        let binding_path = execution.join(format!("conversation-{key}.json"));
+                        if binding_path.try_exists()? {
+                            let binding: ConversationBinding = read(&binding_path)?;
+                            if binding.workspace_root == "/chat" {
+                                pins.insert(
+                                    grant.conversation_id.clone(),
+                                    Pin {
+                                        grant,
+                                        host_flavor: HostFlavor::RetiredChatOnly,
+                                    },
+                                );
+                            } else if binding.workspace_root == "/workspace"
+                                && binding.conversation_id == grant.conversation_id
+                                && binding.owner == grant.owner
+                                && binding.host_id == grant.browser_id
+                                && binding.workspace_id == grant.workspace_id
+                            {
+                                pins.insert(
+                                    grant.conversation_id.clone(),
+                                    Pin {
+                                        grant,
+                                        host_flavor: HostFlavor::BrowserSandbox,
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -80,28 +109,47 @@ impl Flavors {
         Ok(Self {
             root,
             pins: Mutex::new(pins),
-            chat_hosts: Mutex::new(HashMap::new()),
         })
     }
-    pub(super) fn chat_host(
-        &self,
-        grant: &ConversationGrant,
-        candidate: std::sync::Arc<dyn microcrab_host_api::Host>,
-    ) -> Result<std::sync::Arc<dyn microcrab_host_api::Host>, Error> {
-        if self
-            .pins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&grant.conversation_id)
-            .is_none_or(|pin| pin.grant != *grant || pin.host_flavor != HostFlavor::ChatOnly)
-        {
-            return Err(Error::config("Chat Only Host grant differs"));
+    pub(super) async fn open_with_pins(
+        data: &Path,
+        pins_store: &crate::storage::orchestrator::execution::AppExecutionPins,
+    ) -> Result<Self, Error> {
+        let flavors = Self::open(data)?;
+        let grants = pins_store.conversation_grants().await?;
+        let mut guard = flavors.pins.lock().unwrap_or_else(|e| e.into_inner());
+        for grant in grants {
+            if let Some(pin) = guard.get(&grant.conversation_id) {
+                if pin.grant != grant {
+                    return Err(Error::config("conversation flavor grant differs"));
+                }
+            } else if let Some(binding) = pins_store.conversation(&grant.conversation_id).await? {
+                if binding.workspace_root == "/chat" {
+                    guard.insert(
+                        grant.conversation_id.clone(),
+                        Pin {
+                            grant,
+                            host_flavor: HostFlavor::RetiredChatOnly,
+                        },
+                    );
+                } else if binding.workspace_root == "/workspace"
+                    && binding.conversation_id == grant.conversation_id
+                    && binding.owner == grant.owner
+                    && binding.host_id == grant.browser_id
+                    && binding.workspace_id == grant.workspace_id
+                {
+                    guard.insert(
+                        grant.conversation_id.clone(),
+                        Pin {
+                            grant,
+                            host_flavor: HostFlavor::BrowserSandbox,
+                        },
+                    );
+                }
+            }
         }
-        let mut hosts = self.chat_hosts.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(hosts
-            .entry(grant.conversation_id.clone())
-            .or_insert(candidate)
-            .clone())
+        drop(guard);
+        Ok(flavors)
     }
     pub(super) fn get(&self, owner: &str, id: &str) -> Option<HostFlavor> {
         self.pins
@@ -113,24 +161,33 @@ impl Flavors {
     }
     pub(super) fn resolve(&self, grant: &ConversationGrant) -> Result<HostFlavor, Error> {
         let path = self.root.join(format!("{}.json", grant.conversation_id));
-        let current = if path.try_exists()? {
+        if path.try_exists()? {
             let pin: Pin = read(&path)?;
             if pin.grant != *grant {
                 return Err(Error::config("conversation flavor grant differs"));
             }
-            pin
-        } else {
-            Pin {
-                grant: grant.clone(),
-                host_flavor: HostFlavor::BrowserSandbox,
-            }
-        };
-        let flavor = current.host_flavor;
-        self.pins
+            let flavor = pin.host_flavor;
+            self.pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(grant.conversation_id.clone(), pin);
+            return Ok(flavor);
+        }
+        if let Some(pin) = self
+            .pins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(grant.conversation_id.clone(), current);
-        Ok(flavor)
+            .get(&grant.conversation_id)
+            .cloned()
+        {
+            if pin.grant != *grant {
+                return Err(Error::config("conversation flavor grant differs"));
+            }
+            return Ok(pin.host_flavor);
+        }
+        Err(Error::config(
+            "conversation execution identity lacks positive browser evidence",
+        ))
     }
     /// Reuse a staged grant after a crash between flavor and Core grant
     /// publication, retaining the original binding ID instead of creating a new one.
@@ -148,6 +205,9 @@ impl Flavors {
         grant: ConversationGrant,
         host_flavor: HostFlavor,
     ) -> Result<(), Error> {
+        if host_flavor.is_retired() {
+            return Err(Error::config("Chat Only conversation flavor is retired"));
+        }
         uuid::Uuid::parse_str(&grant.conversation_id)
             .map_err(|_| Error::config("invalid conversation identity"))?;
         let value = Pin { grant, host_flavor };
@@ -232,85 +292,105 @@ mod tests {
     fn published_flavor_sidecars_preserve_the_grant_and_wire_names() {
         let root = tempfile::tempdir().unwrap();
         let store = Flavors::open(root.path()).unwrap();
-        let cases = [
-            (grant(), HostFlavor::ChatOnly, "chat_only"),
-            (grant(), HostFlavor::BrowserSandbox, "browser_sandbox"),
-        ];
-        for (grant, flavor, wire_name) in &cases {
-            store.pin(grant.clone(), *flavor).unwrap();
-            let sidecar = root
-                .path()
-                .join("conversation-flavors")
-                .join(format!("{}.json", grant.conversation_id));
-            let bytes = std::fs::read(sidecar).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                serde_json::json!({
-                    "grant": {
-                        "conversation_id": grant.conversation_id,
-                        "browser_id": grant.browser_id,
-                        "workspace_id": grant.workspace_id,
-                        "owner": grant.owner,
-                        "backend_id": grant.backend_id,
-                        "binding_id": grant.binding_id,
-                    },
-                    "host_flavor": wire_name,
-                }),
-            );
-        }
+        let sandbox = grant();
+        store
+            .pin(sandbox.clone(), HostFlavor::BrowserSandbox)
+            .unwrap();
+        assert!(store.pin(grant(), HostFlavor::RetiredChatOnly).is_err());
+        let sidecar = root
+            .path()
+            .join("conversation-flavors")
+            .join(format!("{}.json", sandbox.conversation_id));
+        let bytes = std::fs::read(sidecar).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({
+                "grant": {
+                    "conversation_id": sandbox.conversation_id,
+                    "browser_id": sandbox.browser_id,
+                    "workspace_id": sandbox.workspace_id,
+                    "owner": sandbox.owner,
+                    "backend_id": sandbox.backend_id,
+                    "binding_id": sandbox.binding_id,
+                },
+                "host_flavor": "browser_sandbox",
+            }),
+        );
         let reopened = Flavors::open(root.path()).unwrap();
-        for (grant, flavor, _) in cases {
-            assert_eq!(reopened.grant(&grant.conversation_id), Some(grant.clone()));
-            assert_eq!(
-                reopened.get(&grant.owner, &grant.conversation_id),
-                Some(flavor),
-            );
-        }
+        assert_eq!(
+            reopened.grant(&sandbox.conversation_id),
+            Some(sandbox.clone())
+        );
+        assert_eq!(
+            reopened.get(&sandbox.owner, &sandbox.conversation_id),
+            Some(HostFlavor::BrowserSandbox),
+        );
     }
 
     #[test]
-    fn staged_grant_survives_crash_without_becoming_legacy_sandbox() {
+    fn staged_retired_and_sandbox_sidecars_survive_restart_immutably() {
         let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("conversation-flavors");
+        std::fs::create_dir_all(&dir).unwrap();
+        let retired = grant();
+        std::fs::write(
+            dir.join(format!("{}.json", retired.conversation_id)),
+            serde_json::to_vec(&serde_json::json!({
+                "grant": retired,
+                "host_flavor": "chat_only",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let store = Flavors::open(root.path()).unwrap();
-        let grant = grant();
-        store.pin(grant.clone(), HostFlavor::ChatOnly).unwrap();
-        // Deliberately no Core grant: this is the crash boundary.
+        let sandbox = grant();
+        store
+            .pin(sandbox.clone(), HostFlavor::BrowserSandbox)
+            .unwrap();
         let restarted = Flavors::open(root.path()).unwrap();
-        assert_eq!(restarted.grant(&grant.conversation_id), Some(grant.clone()));
         assert_eq!(
-            restarted.get("owner", &grant.conversation_id),
-            Some(HostFlavor::ChatOnly)
+            restarted.grant(&retired.conversation_id),
+            Some(retired.clone())
+        );
+        assert_eq!(
+            restarted.get("owner", &retired.conversation_id),
+            Some(HostFlavor::RetiredChatOnly)
         );
         assert!(
             restarted
-                .pin(grant.clone(), HostFlavor::BrowserSandbox)
+                .pin(retired.clone(), HostFlavor::BrowserSandbox)
                 .is_err()
         );
-        let mut changed = grant.clone();
+        assert_eq!(
+            restarted.get("owner", &sandbox.conversation_id),
+            Some(HostFlavor::BrowserSandbox)
+        );
+        let mut changed = sandbox.clone();
         changed.workspace_id = uuid::Uuid::new_v4().to_string();
-        assert!(restarted.pin(changed, HostFlavor::ChatOnly).is_err());
-        let mut changed = grant.clone();
+        assert!(restarted.pin(changed, HostFlavor::BrowserSandbox).is_err());
+        let mut changed = sandbox.clone();
         changed.owner = "other".into();
-        assert!(restarted.pin(changed, HostFlavor::ChatOnly).is_err());
-        assert_eq!(restarted.get("other", &grant.conversation_id), None);
-        restarted.pin(grant, HostFlavor::ChatOnly).unwrap();
+        assert!(restarted.pin(changed, HostFlavor::BrowserSandbox).is_err());
+        assert_eq!(restarted.get("other", &sandbox.conversation_id), None);
+        restarted.pin(sandbox, HostFlavor::BrowserSandbox).unwrap();
     }
     #[test]
     fn independent_writers_publish_one_complete_immutable_winner() {
         let root = tempfile::tempdir().unwrap();
         let a = Flavors::open(root.path()).unwrap();
         let b = Flavors::open(root.path()).unwrap();
-        let grant = grant();
-        let other = grant.clone();
+        let grant_a = grant();
+        let mut grant_b = grant_a.clone();
+        grant_b.workspace_id = uuid::Uuid::new_v4().to_string();
         let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
         let other_gate = gate.clone();
         let first = std::thread::spawn(move || {
             gate.wait();
-            a.pin(grant, HostFlavor::ChatOnly)
+            a.pin(grant_a, HostFlavor::BrowserSandbox)
         });
         let second = std::thread::spawn(move || {
             other_gate.wait();
-            b.pin(other, HostFlavor::BrowserSandbox)
+            b.pin(grant_b, HostFlavor::BrowserSandbox)
         });
         let outcomes = [
             first.join().unwrap().is_ok(),
@@ -329,20 +409,59 @@ mod tests {
                     .is_some_and(|ext| ext == "json"))
         );
     }
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
-    async fn only_actual_legacy_conversation_grants_classify_as_sandbox() {
+    async fn sidecarless_grants_require_positive_browser_evidence() {
         let root = tempfile::tempdir().unwrap();
-        let grant = grant();
-        microcrab_storage::execution::ExecutionPins::new(root.path().join("execution"))
-            .pin_conversation_grant(grant.clone())
-            .await
-            .unwrap();
-        let store = Flavors::open(root.path()).unwrap();
+        let db = crate::storage::app::AppStorage::open_sqlite(
+            root.path().join("pins.sqlite"), "pins", 65536,
+        ).unwrap();
+        let pins = crate::storage::orchestrator::execution::AppExecutionPins::new(db);
+        let sandbox = grant();
+        pins.pin_conversation_grant(sandbox.clone()).await.unwrap();
+        pins.pin_conversation(ConversationBinding {
+            conversation_id: sandbox.conversation_id.clone(),
+            owner: sandbox.owner.clone(),
+            host_id: sandbox.browser_id.clone(),
+            workspace_id: sandbox.workspace_id.clone(),
+            workspace_root: "/workspace".into(),
+            descriptor_digest: "a".repeat(64),
+        })
+        .await
+        .unwrap();
+        let retired = grant();
+        pins.pin_conversation_grant(retired.clone()).await.unwrap();
+        pins.pin_conversation(ConversationBinding {
+            conversation_id: retired.conversation_id.clone(),
+            owner: retired.owner.clone(),
+            host_id: retired.browser_id.clone(),
+            workspace_id: retired.workspace_id.clone(),
+            workspace_root: "/chat".into(),
+            descriptor_digest: "b".repeat(64),
+        })
+        .await
+        .unwrap();
+        let orphan = grant();
+        pins.pin_conversation_grant(orphan.clone()).await.unwrap();
+        let store = Flavors::open_with_pins(root.path(), &pins).await.unwrap();
         assert_eq!(
-            store.get("owner", &grant.conversation_id),
+            store.get("owner", &sandbox.conversation_id),
             Some(HostFlavor::BrowserSandbox)
         );
+        assert_eq!(
+            store.resolve(&sandbox).unwrap(),
+            HostFlavor::BrowserSandbox
+        );
+        assert_eq!(
+            store.get("owner", &retired.conversation_id),
+            Some(HostFlavor::RetiredChatOnly)
+        );
+        assert_eq!(
+            store.resolve(&retired).unwrap(),
+            HostFlavor::RetiredChatOnly
+        );
+        assert_eq!(store.get("owner", &orphan.conversation_id), None);
+        assert!(store.resolve(&orphan).is_err());
         assert_eq!(store.get("owner", "unrelated-projectless-session"), None);
-        assert!(store.pin(grant, HostFlavor::ChatOnly).is_err());
     }
 }

@@ -7,7 +7,7 @@ use microcrab_session::{
     Session,
     runtime::journal::{AgentInitRecord, AgentInitStatus},
 };
-use microcrab_storage::{OperationRecord, RECORD_VERSION, SessionRecord};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION, SessionRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -87,11 +87,9 @@ pub(super) fn deferred(managed: &super::Managed) -> bool {
         .upgrade()
         .is_some_and(|slot| slot.initialization_deferred.load(Ordering::Acquire))
 }
-/// Only the execution route determines whether startup needs a bound executor.
-pub(super) fn defer_for_record(manager: &Manager, record: &SessionRecord) -> bool {
-    record.project_id.is_some()
-        || manager.conversation_flavors.get(&record.owner, &record.id)
-            != Some(super::conversation_flavors::HostFlavor::ChatOnly)
+/// Project and Browser Sandbox Hosts both require an explicit open with a bound executor.
+pub(super) fn defer_for_record(_manager: &Manager, _record: &SessionRecord) -> bool {
+    true
 }
 
 pub(super) fn deferred_error() -> WireError {
@@ -329,9 +327,7 @@ async fn require_execution_route(
     if !manager.embedded && record.project_id.is_some() {
         return Ok(());
     }
-    if managed.host_flavor != Some(super::conversation_flavors::HostFlavor::ChatOnly)
-        && !managed.client_tools.with_executor(|executor| executor.is_some()).await
-    {
+    if !managed.client_tools.with_executor(|executor| executor.is_some()).await {
         return Err(executor_required());
     }
     Ok(())

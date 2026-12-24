@@ -1123,7 +1123,7 @@ export async function nativeBackend(
         return;
       }
       const flavor = command.params.host_flavor;
-      if (flavor !== "chat_only" && flavor !== "browser_sandbox") {
+      if (flavor !== "browser_sandbox") {
         socket.send(
           JSON.stringify({
             v: 1,
@@ -1151,7 +1151,7 @@ export async function nativeBackend(
             binding_id: "11111111-1111-4111-8111-111111111111",
             backend_id: "22222222-2222-4222-8222-222222222222",
             host_flavor: flavor,
-            server_owned: flavor === "chat_only",
+            server_owned: false,
           },
         }),
       );

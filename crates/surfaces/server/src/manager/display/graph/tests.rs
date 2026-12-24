@@ -5,7 +5,7 @@ use microcrab_storage::display::DisplayScope;
 use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 use std::sync::{Arc, Mutex};
 
-async fn produced_graph(source: DisplaySource) {
+async fn produced_graph(source: DisplayArchive) {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let committed = frames.clone();
     let recorder = DisplayRecorder::open(
@@ -38,7 +38,7 @@ async fn produced_graph(source: DisplaySource) {
     ] {
         recorder.record(observation("first", state)).await.unwrap();
     }
-    let graph = source.graph_at(None).unwrap().unwrap();
+    let graph = source.graph_at(None).await.unwrap().unwrap();
     let initial = envelope(&graph).unwrap();
     assert_eq!(
         initial["nodes"]
@@ -90,8 +90,8 @@ async fn produced_graph(source: DisplaySource) {
         .await
         .unwrap();
     recorder.flush().await.unwrap();
-    assert_cached_pages_match_reference(&source);
-    let replayed = page(&source, 0, None, 128).unwrap().unwrap();
+    assert_cached_pages_match_reference(&source).await;
+    let replayed = page(&source, 0, None, 128).await.unwrap().unwrap();
     let nodes = replayed["graph"]["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 4);
     assert_eq!(nodes[2]["parent_block_id"], retained);
@@ -127,7 +127,7 @@ async fn produced_graph(source: DisplaySource) {
         retained
     );
     let high = replayed["high_water"].as_u64().unwrap();
-    let settled = page(&source, high, Some(high), 1).unwrap().unwrap();
+    let settled = page(&source, high, Some(high), 1).await.unwrap().unwrap();
     assert!(settled["records"].as_array().unwrap().is_empty());
     assert_eq!(
         settled["graph"]["selected_head"],
@@ -155,19 +155,20 @@ async fn produced_graph(source: DisplaySource) {
         "Native producer frames and browser fixture diverged"
     );
     recorder.close().await.unwrap();
-    assert_eq!(page(&source, 0, None, 128).unwrap().unwrap(), replayed);
-    immutable_high_water_survives_suffix(&source);
+    assert_eq!(page(&source, 0, None, 128).await.unwrap().unwrap(), replayed);
+    immutable_high_water_survives_suffix(&source).await;
 }
 
-fn immutable_high_water_survives_suffix(source: &DisplaySource) {
+async fn immutable_high_water_survives_suffix(source: &DisplayArchive) {
     use microcrab_storage::display::ArchiveRecord;
-    let mut graph = source.graph_at(None).unwrap().unwrap();
+    let mut graph = source.graph_at(None).await.unwrap().unwrap();
     let prepared = PreparedGraph::new(&graph).unwrap();
     let frozen = page_from_prepared(source, &prepared, 0, 128)
+        .await
         .unwrap()
         .unwrap();
     let selected_id = envelope(&graph).unwrap()["nodes"][0]["block_id"].clone();
-    let mut store = source.open().unwrap();
+    let mut store = source.open().await.unwrap();
     let large_text = "x".repeat(256 * 1024);
     for event in [
         json!({"phase":"display_fork_remap","target_session_id":"different-session"}),
@@ -182,27 +183,31 @@ fn immutable_high_water_survives_suffix(source: &DisplaySource) {
             event,
         };
         graph.decorate(&mut row, 0).unwrap();
-        store.append(graph.high_water, &row).unwrap();
+        store.append(graph.high_water, &row).await.unwrap();
         graph.apply(&row).unwrap();
     }
-    store.flush().unwrap();
+    store.flush().await.unwrap();
     drop(store);
     assert_eq!(
         page_from_prepared(source, &prepared, 0, 128)
+            .await
             .unwrap()
             .unwrap(),
         frozen
     );
-    let suffix = PreparedGraph::new(&source.graph_at(None).unwrap().unwrap()).unwrap();
+    let suffix = PreparedGraph::new(&source.graph_at(None).await.unwrap().unwrap()).unwrap();
     let remap = page_from_prepared(source, &suffix, prepared.high_water + 1, 1)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(remap["records"][0]["event"]["phase"], "display_fork_remap");
     let reference = page_from_prepared(source, &suffix, prepared.high_water + 2, 1)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(reference["graph"]["nodes"][0]["block_id"], selected_id);
     let large = page_from_prepared(source, &suffix, suffix.high_water - 1, 1)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -210,12 +215,12 @@ fn immutable_high_water_survives_suffix(source: &DisplaySource) {
         256 * 1024
     );
     assert_eq!(large["next_cursor"], Value::Null);
-    assert_cached_pages_match_reference(source);
+    assert_cached_pages_match_reference(source).await;
 }
 
 /// Frozen full-chain page projection used before the catch-up cache. Keep this
 /// deliberately linear so comparisons exercise the optimized lookup independently.
-fn reference_page(source: &DisplaySource, graph: &DisplayGraph, after: u64, limit: usize) -> Value {
+async fn reference_page(source: &DisplayArchive, graph: &DisplayGraph, after: u64, limit: usize) -> Value {
     let mut selected = envelope(graph).unwrap();
     let nodes = selected["nodes"].as_array().unwrap();
     let ids: HashSet<_> = nodes
@@ -228,6 +233,7 @@ fn reference_page(source: &DisplaySource, graph: &DisplayGraph, after: u64, limi
         .collect();
     let page = source
         .query(after, Some(graph.high_water), limit)
+        .await
         .unwrap()
         .unwrap();
     let records: Vec<_> = page
@@ -235,9 +241,7 @@ fn reference_page(source: &DisplaySource, graph: &DisplayGraph, after: u64, limi
         .into_iter()
         .filter(|record| {
             if record.event["phase"] == "display_fork_remap" {
-                let (DisplaySource::File { scope, .. } | DisplaySource::Sqlite { scope, .. }) =
-                    source;
-                return record.event["target_session_id"].as_str() == Some(scope.session.as_str());
+                return record.event["target_session_id"].as_str() == Some(source.scope().session.as_str());
             }
             if let Some(id) = record.event["display_block"]["block_id"]
                 .as_str()
@@ -282,8 +286,8 @@ fn reference_page(source: &DisplaySource, graph: &DisplayGraph, after: u64, limi
         "coverage":if selected["complete"] == true {"available"} else {"unavailable"},"graph":selected})
 }
 
-fn assert_cached_pages_match_reference(source: &DisplaySource) {
-    let graph = source.graph_at(None).unwrap().unwrap();
+async fn assert_cached_pages_match_reference(source: &DisplayArchive) {
+    let graph = source.graph_at(None).await.unwrap().unwrap();
     let prepared = Arc::new(PreparedGraph::new(&graph).unwrap());
     let frozen_header = prepared.header.clone();
     let frozen_nodes = prepared.nodes.clone();
@@ -291,8 +295,9 @@ fn assert_cached_pages_match_reference(source: &DisplaySource) {
     for limit in [1, 2, 7, 128] {
         let mut after = 0;
         loop {
-            let expected = reference_page(source, &graph, after, limit);
+            let expected = reference_page(source, &graph, after, limit).await;
             let actual = page_from_prepared(source, &prepared, after, limit)
+                .await
                 .unwrap()
                 .unwrap();
             assert_eq!(actual, expected, "cursor={after}, limit={limit}");
@@ -310,9 +315,10 @@ fn assert_cached_pages_match_reference(source: &DisplaySource) {
         }
         assert_eq!(
             page_from_prepared(source, &prepared, graph.high_water, limit)
+                .await
                 .unwrap()
                 .unwrap(),
-            reference_page(source, &graph, graph.high_water, limit)
+            reference_page(source, &graph, graph.high_water, limit).await
         );
     }
     assert!(
@@ -441,23 +447,59 @@ fn normalize_timestamps(value: &mut Value) {
     }
 }
 
+async fn seed_root(storage: &crate::storage::app::AppStorage, owner: &str, sid: &str) {
+    storage
+        .backend()
+        .upsert_directory_session(
+            microcrab_storage::ir::SessionScope {
+                owner: owner.to_owned(),
+                root_session: sid.to_owned(),
+                session_id: sid.to_owned(),
+                parent_session: None,
+                project_id: None,
+            },
+            Some("agent".into()),
+            "test".into(),
+            None,
+            false,
+            microcrab_storage::ir::SessionStateKind::Ready,
+            true,
+            0,
+            0,
+            b"{}".to_vec().into(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+}
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn file_produced_frames_replay_chronologically_and_exclude_retry_sibling() {
     let root = tempfile::tempdir().unwrap();
-    produced_graph(DisplaySource::File {
-        directory: root.path().to_owned(),
-        scope: DisplayScope::new("owner", "root", "root"),
-    })
+    let scope = DisplayScope::new("owner", "root", "root");
+    let storage = crate::storage::app::AppStorage::open_file(
+        root.path(),
+        "test-display-graph",
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    seed_root(&storage, "owner", "root").await;
+    produced_graph(DisplayArchive::new(storage.runtime_port(), scope))
     .await;
 }
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sqlite_produced_frames_replay_chronologically_and_exclude_retry_sibling() {
     let root = tempfile::tempdir().unwrap();
-    produced_graph(DisplaySource::Sqlite {
-        database: root.path().join("display.sqlite"),
-        scope: DisplayScope::new("owner", "root", "root"),
-    })
+    let scope = DisplayScope::new("owner", "root", "root");
+    let storage = crate::storage::app::AppStorage::open_sqlite(
+        root.path().join("display.sqlite"),
+        "test-display-graph",
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    seed_root(&storage, "owner", "root").await;
+    produced_graph(DisplayArchive::new(storage.runtime_port(), scope))
     .await;
 }

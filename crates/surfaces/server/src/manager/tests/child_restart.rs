@@ -316,8 +316,27 @@ fn server_collab_component_bytes() -> Vec<u8> {
 }
 
 #[cfg(feature = "storage-file")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn server_parent_child_flow_delivers_collaboration_lifecycle_events() {
+#[test]
+fn server_parent_child_flow_delivers_collaboration_lifecycle_events() {
+    std::thread::Builder::new()
+        .name("server-child-lifecycle-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(server_parent_child_flow_delivers_collaboration_lifecycle_events_inner())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+async fn server_parent_child_flow_delivers_collaboration_lifecycle_events_inner() {
     struct ServerCollabClient(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
     impl microcrab_session::Client for ServerCollabClient {

@@ -2,7 +2,7 @@
 //! never become UI messages. Socket subscribe clones only the settled hub snapshot.
 use super::Managed;
 use microcrab_session::{Error, context::ContentItem};
-use microcrab_storage::{Directory, OperationRecord, SessionRecord};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::atomic::Ordering};
 mod history;
@@ -244,7 +244,7 @@ pub(super) async fn display_messages(
         let recover = checkpoint.recover;
         historical_heads.push((recover.state.epoch_id, checkpoint.request_head));
         let mut previous = marked(
-            recover.context.items,
+            recover.context.items.to_vec(),
             recover.state.epoch_id,
             session_id,
             recover.context.compaction.as_ref(),
@@ -639,9 +639,6 @@ pub(super) async fn snapshot(
 
 pub(super) fn history_diagnostic(error: Error, stage: &'static str) -> Value {
     tracing::debug!(reason = %error.diagnostic_reason(), stage, "Session history read failed");
-    if error.public_reason() == Some(microcrab_storage::history::UNSUPPORTED_V5_FORMAT) {
-        return json!({"code":"history_format_unsupported","stage":stage,"format":5,"required_format":6});
-    }
     let code = match (stage, &error) {
         ("availability", Error::Limit(_)) => "history_probe_limit",
         ("availability", _) => "history_probe_failed",

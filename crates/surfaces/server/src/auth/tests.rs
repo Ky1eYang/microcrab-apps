@@ -466,3 +466,34 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
     assert!(session_cookie.contains("SameSite=None; Secure"));
     assert!(!session_cookie.contains("Partitioned"));
 }
+
+#[tokio::test]
+async fn external_token_endpoint_connection_failure_returns_unavailable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut cfg = config();
+    cfg.issuer = format!("http://{addr}");
+    cfg.authorization_endpoint = Some(format!("http://{addr}/authorize"));
+    cfg.token_endpoint = Some(format!("http://{addr}/token"));
+    cfg.jwks_uri = Some(format!("http://{addr}/jwks"));
+    let mut auth = Auth::new(cfg).unwrap();
+    Arc::get_mut(&mut auth.inner).unwrap().http =
+        microcrab_generate_transport::http::client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+    let err = auth
+        .exchange("code".into(), "a".repeat(43), "nonce")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        AuthError::UnavailableReason("identity provider token endpoint connection failed")
+    );
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

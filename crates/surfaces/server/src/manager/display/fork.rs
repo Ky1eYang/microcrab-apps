@@ -1,6 +1,6 @@
 //! Fork owns immutable display references; it never duplicates thought bodies or
 //! injects them into the freshly materialized model Context.
-use super::{selected_attempts, source};
+use super::{selected_attempts, source_with_storage};
 use crate::manager::{Managed, Manager, safe};
 use microcrab_protocol::application::WireError;
 use microcrab_storage::display::ArchiveRecord;
@@ -24,18 +24,16 @@ pub(in crate::manager) async fn record_fork(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    let directory = manager.config.data_dir.join("sessions").join(&record.id);
-    let graph_source = source(
-        &manager.config,
+    let graph_source = source_with_storage(
+        &manager.storage,
         owner,
         &record.id,
         &record.id,
-        directory.clone(),
     );
     let high_water = original.hub.display_high_water();
-    let graph = tokio::task::spawn_blocking(move || graph_source.graph_at(Some(high_water)))
+    let graph = graph_source
+        .graph_at(Some(high_water))
         .await
-        .map_err(|_| WireError::new("display_unavailable", "Fork graph worker failed"))?
         .map_err(safe)?;
     let graph_only = graph
         .as_ref()
@@ -43,76 +41,53 @@ pub(in crate::manager) async fn record_fork(
     let mut heads: HashSet<String> = anchor.request_head.into_iter().collect();
     let mut checkpoints = HashSet::new();
     if !graph_only && let Some(head) = anchor.history_head {
-        let ancestry = match manager.config.storage {
-            crate::config::Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::inspect_request_heads(
-                        &directory,
-                        record.id.clone(),
-                        head,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(microcrab_session::Error::config("File storage unavailable"))
-                }
-            }
-            crate::config::Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_request_heads(
-                        manager.config.data_dir.join("storage.sqlite"),
-                        record.id.clone(),
-                        head,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "SQLite storage unavailable",
-                    ))
-                }
-            }
-        }
+        let ancestry = microcrab_storage::inspect_request_heads(
+            manager.storage.runtime_port(),
+            &record.owner,
+            &record.id,
+            &head,
+        )
+        .await
         .map_err(safe)?;
         for (checkpoint, request_head) in ancestry {
             checkpoints.insert(checkpoint);
             heads.extend(request_head);
         }
     }
-    let source_archive = source(&manager.config, owner, &record.id, &record.id, directory);
-    let target_archive = source(
-        &manager.config,
+    let source_archive = source_with_storage(&manager.storage, owner, &record.id, &record.id);
+    let target_archive = source_with_storage(
+        &manager.storage,
         owner,
         target,
         target,
-        manager.config.data_dir.join("sessions").join(target),
     );
     let target = target.to_owned();
-    tokio::task::spawn_blocking(move || {
+    async {
         // Old Sessions with no display archive remain a truthful missing source.
-        let Some(first) = source_archive.query(0, Some(high_water), 128)? else {
+        let Some(first) = source_archive.query(0, Some(high_water), 128).await? else {
             return Ok::<_, microcrab_session::Error>(());
         };
         if graph.as_ref().is_some_and(|graph| !graph.selection_known) {
             // Context fork remains supported. Persist the missing display prefix
             // before activation so reopening the destination cannot claim coverage.
-            let mut writer = target_archive.open()?;
-            if writer.revision()? != 0 {
+            let mut writer = target_archive.open().await?;
+            if writer.revision().await? != 0 {
                 return Err(microcrab_session::Error::audit(
                     "Fork display destination requires reconciliation",
                 ));
             }
-            writer.append(0, &ArchiveRecord {
-                sequence: 1,
-                attempt_id: format!("fork-unavailable:{target}"),
-                event: json!({"phase":"display_projection_unavailable", "display_graph_version":1,
-                    "reason":"fork_historical_display_ordering_unavailable"}),
-            })?;
-            writer.flush()?;
+            writer
+                .append(
+                    0,
+                    &ArchiveRecord {
+                        sequence: 1,
+                        attempt_id: format!("fork-unavailable:{target}"),
+                        event: json!({"phase":"display_projection_unavailable", "display_graph_version":1,
+                            "reason":"fork_historical_display_ordering_unavailable"}),
+                    },
+                )
+                .await?;
+            writer.flush().await?;
             return Err(microcrab_session::Error::audit(
                 "Fork historical display ordering is unavailable",
             ));
@@ -148,7 +123,8 @@ pub(in crate::manager) async fn record_fork(
                 break;
             };
             page = source_archive
-                .query(cursor, Some(high_water), 128)?
+                .query(cursor, Some(high_water), 128)
+                .await?
                 .ok_or_else(|| {
                     microcrab_session::Error::audit("Fork display source disappeared")
                 })?;
@@ -206,8 +182,8 @@ pub(in crate::manager) async fn record_fork(
             .flat_map(|graph| graph.blocks.values())
             .map(|block| block.attempt_id.clone())
             .collect();
-        let mut writer = target_archive.open()?;
-        let mut sequence = writer.revision()?;
+        let mut writer = target_archive.open().await?;
+        let mut sequence = writer.revision().await?;
         // A fork destination must be fresh; do not recapture a newer source for
         // an interrupted receipt or append another independent inherited prefix.
         if sequence != 0 {
@@ -218,7 +194,8 @@ pub(in crate::manager) async fn record_fork(
         let mut cursor = 0;
         loop {
             let page = source_archive
-                .query(cursor, Some(high_water), 128)?
+                .query(cursor, Some(high_water), 128)
+                .await?
                 .ok_or_else(|| {
                     microcrab_session::Error::audit("Fork display source disappeared")
                 })?;
@@ -264,7 +241,7 @@ pub(in crate::manager) async fn record_fork(
                         "source_record_hash":microcrab_storage::history::content_hash(&row)?,
                     }),
                 };
-                writer.append(sequence, &pointer)?;
+                writer.append(sequence, &pointer).await?;
                 sequence = next;
             }
             let Some(next) = page.next_cursor else {
@@ -285,7 +262,7 @@ pub(in crate::manager) async fn record_fork(
                 "pointer_count":sequence,
             }),
         };
-        writer.append(sequence, &seal)?;
+        writer.append(sequence, &seal).await?;
         sequence = seal.sequence;
         if let Some(graph) = graph.filter(|graph| !graph.blocks.is_empty()) {
             let imported = ArchiveRecord {
@@ -295,7 +272,7 @@ pub(in crate::manager) async fn record_fork(
                 attempt_id: format!("fork-graph:{target}"),
                 event: graph.import_event()?,
             };
-            writer.append(sequence, &imported)?;
+            writer.append(sequence, &imported).await?;
             sequence = imported.sequence;
         }
         let remapping = ArchiveRecord {
@@ -305,10 +282,9 @@ pub(in crate::manager) async fn record_fork(
             attempt_id: format!("fork-remap:{target}"),
             event: remap,
         };
-        writer.append(sequence, &remapping)?;
-        writer.flush()
-    })
+        writer.append(sequence, &remapping).await?;
+        writer.flush().await
+    }
     .await
-    .map_err(|_| WireError::new("display_unavailable", "Fork display worker failed"))?
     .map_err(safe)
 }

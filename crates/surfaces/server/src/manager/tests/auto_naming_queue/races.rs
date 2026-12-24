@@ -1,8 +1,6 @@
 //! Submitted Directory writes settle before deletion acknowledges removal.
 use super::*;
-use microcrab_storage::{
-    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
-};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
 
 struct TitleDirectory {
     inner: Arc<dyn Directory>,
@@ -13,6 +11,9 @@ struct TitleDirectory {
 }
 #[async_trait::async_trait]
 impl Directory for TitleDirectory {
+    async fn session_owner(&self, id: &str) -> Result<Option<String>, Error> {
+        self.inner.session_owner(id).await
+    }
     async fn get(&self, owner: &str, id: &str) -> Result<Option<SessionRecord>, Error> {
         self.inner.get(owner, id).await
     }
@@ -79,27 +80,26 @@ async fn delete_joins_submitted_title_compare_before_directory_removal() {
     let mut config = bootstrap.config.clone();
     config.auto_rename = true;
     bootstrap.close().await.unwrap();
+    drop(bootstrap);
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(TitleDirectory {
-        inner: Arc::new(
-            microcrab_storage::FileDirectory::open_with_history(
-                config.data_dir.join("directory"),
-                config.data_dir.join("sessions"),
-            )
-            .await
-            .unwrap(),
-        ),
+        inner: Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        )),
         title_entered: Semaphore::new(0),
         title_release: Semaphore::new(0),
         removed: AtomicBool::new(false),
         late_writes: AtomicUsize::new(0),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
-    let manager = Manager::initialize_with_directory(
+    let manager = Manager::initialize_storage(
         config,
         host,
         Some(model.clone()),
         true,
+        storage,
         directory.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -196,7 +196,22 @@ async fn terminal_cancels_model(storage: &str) {
                 .await
                 .unwrap();
             assert!(manager.directory.get("owner", &id).await.unwrap().is_none());
-            assert!(super::super::super::deletion::cleanup_settled(&manager, &id).await);
+            let outcome = super::super::super::deletion::cleanup_outcome(&manager, &id)
+                .await
+                .unwrap_or_else(|| {
+                    panic!("{storage} cleanup timed out or lost its receipt for {id}")
+                });
+            assert_eq!(outcome.owner, "owner");
+            assert_eq!(
+                outcome.state,
+                super::super::super::deletion::tombstone::DELETED,
+                "{storage} cleanup for {id} failed with {:?}",
+                outcome.failure
+            );
+            assert!(
+                outcome.failure.is_none(),
+                "{storage} retained a cleanup failure for {id}"
+            );
         }
         assert!(managed.naming.task.lock().await.is_none());
         assert_eq!(model.renames.load(Ordering::SeqCst), 1);

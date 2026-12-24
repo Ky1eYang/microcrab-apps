@@ -2,7 +2,7 @@
 use super::{Manager, now, safe};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, SessionEvent, SessionInput};
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -215,8 +215,8 @@ async fn ensure_child(
             "Only a recorded persistent child can be reattached",
         ));
     }
-    let path = manager.verified_child_path(owner, parent_id, child).await?;
-    super::assembly::restore_child(manager, parent, &path, child)
+    let _ = manager.verified_child_path(owner, parent_id, child).await?;
+    super::assembly::restore_child(manager, parent, child)
         .await
         .map_err(safe)?;
     Ok(())
@@ -425,7 +425,7 @@ pub(super) async fn command(
 }
 
 pub(super) async fn drive_child(
-    directory: std::sync::Arc<dyn microcrab_storage::Directory>,
+    directory: std::sync::Arc<dyn crate::storage::domain::Directory>,
     parent: std::sync::Arc<super::Managed>,
     child: String,
     mut receipt: OperationRecord,

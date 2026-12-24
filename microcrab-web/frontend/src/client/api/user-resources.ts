@@ -590,6 +590,7 @@ export class UserResourceClient {
       title?: string;
       mountSessionId?: string;
       mountProjectId?: string;
+      operationId?: string;
     },
   ) {
     if (this.deps.pendingCount() >= MAX_PENDING)
@@ -600,6 +601,7 @@ export class UserResourceClient {
       query.set("mount_session_id", opts.mountSessionId);
     if (opts?.mountProjectId)
       query.set("mount_project_id", opts.mountProjectId);
+    if (opts?.operationId) query.set("operation_id", opts.operationId);
     const qs = query.toString();
     return this.deps.http<import("../library").PersonalLibraryObject>(
       this.deps.url(
@@ -622,6 +624,7 @@ export class UserResourceClient {
       base64?: string;
       mount_session_id?: string;
       mount_project_id?: string;
+      operation_id?: string;
     },
   ) {
     return this.deps.http<import("../library").PersonalLibraryObject>(
@@ -645,6 +648,7 @@ export class UserResourceClient {
       text?: string;
       base64?: string;
       target?: import("../library").PersonalLibraryShortcutTarget;
+      operation_id?: string;
     },
   ) {
     return this.deps.http<import("../library").PersonalLibraryObject>(
@@ -658,14 +662,17 @@ export class UserResourceClient {
     );
   }
 
-  async libraryDelete(userId: string, refId: string) {
+  async libraryDelete(userId: string, refId: string, operationId?: string) {
+    const qs = operationId
+      ? `?${new URLSearchParams({ operation_id: operationId }).toString()}`
+      : "";
     return this.deps.http<{
       deleted: boolean;
       id: string;
       quota: import("../library").PersonalLibraryQuota;
     }>(
       this.deps.url(
-        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}`,
+        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}${qs}`,
       ),
       "DELETE",
       undefined,
@@ -678,10 +685,14 @@ export class UserResourceClient {
     refId: string,
     sessionId: string,
     mount: boolean,
+    operationId?: string,
   ) {
+    const qs = operationId
+      ? `?${new URLSearchParams({ operation_id: operationId }).toString()}`
+      : "";
     return this.deps.http<import("../library").PersonalLibraryObject>(
       this.deps.url(
-        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}/mounts/sessions/${encodeURIComponent(sessionId)}`,
+        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}/mounts/sessions/${encodeURIComponent(sessionId)}${qs}`,
       ),
       mount ? "PUT" : "DELETE",
       undefined,
@@ -694,10 +705,14 @@ export class UserResourceClient {
     refId: string,
     projectId: string,
     mount: boolean,
+    operationId?: string,
   ) {
+    const qs = operationId
+      ? `?${new URLSearchParams({ operation_id: operationId }).toString()}`
+      : "";
     return this.deps.http<import("../library").PersonalLibraryObject>(
       this.deps.url(
-        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}/mounts/projects/${encodeURIComponent(projectId)}`,
+        `api/v1/users/${encodeURIComponent(userId)}/library/objects/${encodeURIComponent(refId)}/mounts/projects/${encodeURIComponent(projectId)}${qs}`,
       ),
       mount ? "PUT" : "DELETE",
       undefined,
@@ -820,10 +835,15 @@ export class UserResourceClient {
     teamworkId: string,
     deleteSession = false,
     signal?: AbortSignal,
+    operationId?: string,
   ): Promise<{ deleted: boolean; teamwork_id: string }> {
     if (this.deps.pendingCount() >= MAX_PENDING)
       throw new CommandError("overloaded", "Too many pending requests");
-    const suffix = deleteSession ? "?delete_session=true" : "";
+    const query = new URLSearchParams();
+    if (deleteSession) query.set("delete_session", "true");
+    if (operationId) query.set("operation_id", operationId);
+    const qs = query.toString();
+    const suffix = qs ? `?${qs}` : "";
     return this.deps.http<{ deleted: boolean; teamwork_id: string }>(
       this.deps.url(`${teamworkPath(teamworkId)}${suffix}`),
       "DELETE",

@@ -471,10 +471,11 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     let config = original.config.clone();
     let host = original.host.clone();
     original.close().await.unwrap();
-    let record = source.record.lock().await.clone();
-    let (journal, _) = original.inspect_journal(&record).await.unwrap();
+    drop(source);
+    drop(original);
+    let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
     journal.commit(old.clone()).await.unwrap();
-    journal.close().await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let manager = Manager::with_host(config, host).await.unwrap();
     let saved = manager.record("owner", &id).await.unwrap();
     let source = crate::manager::agent_init::open_with_test_executor(&manager, &saved).await;

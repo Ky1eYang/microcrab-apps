@@ -159,7 +159,7 @@ test("Home WorkspacePicker opens single-Host flyout with compact root paths with
           this.update({
             authSession: { authenticated: true, principal: { owner: 'owner-1' } },
             connection: 'ws',
-            draftWorkspace: { kind: 'chat_only' },
+            draftWorkspace: { kind: 'browser_sandbox' },
             projects: [
               { id: 'p-old', name: 'Older App', root: '/srv/work/org/older-app', host_id: 'h1', host_connected: true },
               { id: 'p-new', name: 'Active App', root: '/home/dev/code/active-app', host_id: 'h1', host_connected: true },

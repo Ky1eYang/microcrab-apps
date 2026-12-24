@@ -10,7 +10,7 @@ use microcrab_protocol::{
     application::{Command, WireError},
 };
 use microcrab_session::{Error, SessionEvent, SlashArgSpec, SlashCommandSpec, SlashInvocation};
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};

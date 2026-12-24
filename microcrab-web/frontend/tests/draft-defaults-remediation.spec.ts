@@ -15,11 +15,11 @@ for (const change of ["none", "flavor", "identity"] as const) {
         authenticated: true,
         principal: { owner: "owner" },
       };
-      store.state.draftWorkspace = { kind: "chat_only" };
+      store.state.draftWorkspace = { kind: "browser_sandbox" };
       store.host.setDraftConversationId("initial-conversation");
       store.state.hostConnection = {
         conversationId: "initial-conversation",
-        hostFlavor: "chat_only",
+        hostFlavor: "browser_sandbox",
         state: "ready",
         connected: true,
         catalogReady: true,

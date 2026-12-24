@@ -482,10 +482,10 @@ impl super::super::Manager {
         let mut unavailable = 0;
         for session in &sessions {
             match session {
-                microcrab_storage::directory::SessionEntry::Available { record } => {
+                crate::storage::domain::directory::SessionEntry::Available { record } => {
                     active += usize::from(!record.archived)
                 }
-                microcrab_storage::directory::SessionEntry::Unavailable { .. } => unavailable += 1,
+                crate::storage::domain::directory::SessionEntry::Unavailable { .. } => unavailable += 1,
             }
         }
         result["kpi"]["total_sessions"] = json!(sessions.len());

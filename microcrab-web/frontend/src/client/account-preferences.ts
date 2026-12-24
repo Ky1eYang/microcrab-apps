@@ -4,7 +4,7 @@ import type { LocalePreference } from "../i18n";
 import type { ThemePreference } from "./theme";
 import type { NativeModelSelection } from "./types";
 
-export type DefaultConversationFlavor = "chat_only" | "browser_sandbox" | "project";
+export type DefaultConversationFlavor = "browser_sandbox" | "project";
 
 export interface AccountPreferences {
   revision: number;
@@ -92,7 +92,6 @@ export function validateAccountPreferences(
     low_cache_hit_warn_pct: obj.low_cache_hit_warn_pct as number | null,
     relay_default_selection: obj.relay_default_selection as NativeModelSelection | null,
     default_conversation_flavor:
-      obj.default_conversation_flavor === "chat_only" ||
       obj.default_conversation_flavor === "browser_sandbox" ||
       obj.default_conversation_flavor === "project"
         ? obj.default_conversation_flavor

@@ -2,6 +2,8 @@
 //! sockets own subscriptions only. Registry/admission locks never cover async IO.
 mod agent_init;
 mod assembly;
+#[cfg(test)]
+pub(crate) use assembly::test_child_journals;
 mod attachments;
 mod audit;
 mod auto_compaction;
@@ -54,9 +56,9 @@ pub(crate) mod relay_runtime;
 mod round_limit;
 pub(crate) mod session_watch;
 pub(crate) mod settings;
-#[cfg(feature = "storage-sqlite")]
-mod sqlite;
 mod statistics;
+#[cfg(test)]
+mod storage_fixture;
 pub(crate) mod teamwork;
 pub(crate) mod user_agents;
 #[cfg(test)]
@@ -82,7 +84,8 @@ use microcrab_creator::{Children, UsageLedger, audit::NativeAuditor};
 use microcrab_host_api::Host;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, Session};
-use microcrab_storage::{CreatorJournal, Directory, SessionRecord};
+use microcrab_storage::{CreatorJournal};
+use crate::storage::domain::{Directory, SessionRecord};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -140,6 +143,75 @@ struct ManagedFlags {
     suspended: AtomicBool,
 }
 
+pub(crate) async fn open_app_storage(
+    config: &Config,
+) -> Result<crate::storage::app::AppStorage, Error> {
+    let namespace = config.data_dir.to_string_lossy().into_owned();
+    let frame_cap = config.max_frame_bytes;
+    let res = match config.storage {
+        Storage::File => {
+            #[cfg(feature = "storage-file")]
+            {
+                crate::storage::app::AppStorage::open_file(
+                    config.data_dir.join("storage"),
+                    namespace,
+                    frame_cap,
+                )
+            }
+            #[cfg(not(feature = "storage-file"))]
+            {
+                return Err(Error::config("File storage support is not compiled"));
+            }
+        }
+        Storage::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                crate::storage::app::AppStorage::open_sqlite(
+                    config.data_dir.join("storage.sqlite"),
+                    namespace,
+                    frame_cap,
+                )
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                return Err(Error::config("SQLite support is not compiled"));
+            }
+        }
+        Storage::Postgres => {
+            #[cfg(feature = "storage-postgres")]
+            {
+                let pg = config.postgres.as_ref().ok_or_else(|| {
+                    Error::config(
+                        "postgres configuration is required when storage = \"postgres\"",
+                    )
+                })?;
+                pg.validate().map_err(|e| {
+                    Error::config_with_private("Invalid postgres configuration", e.to_string())
+                })?;
+                let url = pg
+                    .resolved_url()
+                    .map_err(|e| Error::config_with_private("Invalid postgres URL", e.to_string()))?;
+                crate::storage::app::AppStorage::open_postgres(
+                    crate::storage::app::PostgresOpenOptions {
+                        url,
+                        schema: pg.schema.clone(),
+                        namespace,
+                        frame_cap,
+                        max_conns: pg.max_conns,
+                        read_only: false,
+                    },
+                )
+                .await
+            }
+            #[cfg(not(feature = "storage-postgres"))]
+            {
+                return Err(Error::config("PostgreSQL support is not compiled"));
+            }
+        }
+    };
+    res.map_err(crate::storage::orchestrator::map_store_error)
+}
+
 pub struct Manager {
     pub(crate) config: Config,
     model_metadata: Arc<model_metadata::ModelMetadata>,
@@ -149,7 +221,8 @@ pub struct Manager {
     pub(crate) projects: crate::project::ProjectRegistry,
     host: Arc<dyn Host>,
     embedded: bool,
-    pins: microcrab_storage::execution::ExecutionPins,
+    pub(crate) storage: crate::storage::app::AppStorage,
+    pins: crate::storage::orchestrator::execution::AppExecutionPins,
     conversation_flavors: Arc<conversation_flavors::Flavors>,
     routes: AsyncMutex<HashMap<String, bindings::Route<bindings::ProjectCarrier>>>,
     project_host_changes: tokio::sync::broadcast::Sender<String>,
@@ -161,7 +234,7 @@ pub struct Manager {
     deployment: Mutex<Option<crate::deployment::DeploymentGuard>>,
     next_route: AtomicU64,
     directory: Arc<dyn Directory>,
-    pub(crate) configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
+    pub(crate) configuration: Arc<dyn crate::storage::domain::configuration::Configuration>,
     registry: Mutex<HashMap<String, Arc<Slot>>>,
     resolution_cleanup: Mutex<HashMap<(String, String), Arc<assembly::resolution::PendingCleanup>>>,
     journal_open_gates: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
@@ -173,7 +246,6 @@ pub struct Manager {
     )]
     child_journals:
         Arc<Mutex<HashMap<(String, String, String), microcrab_storage::CreatorJournal>>>,
-    child_indexes: Arc<Mutex<HashMap<String, child_inspection::ChildIndex>>>,
     /// Dormant journal projections keyed by exact manifest bytes (bounded LRU).
     dormant_views: Mutex<std::collections::VecDeque<Arc<detached::Dormant>>>,
     display_windows: Arc<display::window::Cache>,
@@ -184,8 +256,8 @@ pub struct Manager {
     instance: String,
     self_ref: std::sync::Weak<Manager>,
     client_override: Option<Arc<dyn microcrab_session::Client>>,
-    pub(crate) personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary>,
-    pub(crate) teamworks: Arc<dyn microcrab_storage::TeamworkStore>,
+    pub(crate) personal_library: Arc<dyn crate::storage::domain::library::PersonalLibrary>,
+    pub(crate) teamworks: Arc<dyn crate::storage::domain::TeamworkStore>,
     pub(in crate::manager) teamwork_broker: teamwork::BrokerState,
     pub(in crate::manager) user_agents: user_agents::UserAgentsState,
     pub(crate) git_skills: git_skills::GitSkillsService,
@@ -384,9 +456,18 @@ impl Manager {
                 .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
                 .clone()
         };
-        cell.get_or_try_init(|| client_tools::ClientTools::open(&self.config.data_dir, session_id))
-            .await
-            .cloned()
+        let storage = self.storage.clone();
+        cell.get_or_try_init(|| async move {
+            let owner = storage
+                .backend()
+                .session_owner_global(session_id)
+                .await
+                .map_err(crate::storage::orchestrator::map_store_error)?
+                .unwrap_or_else(|| "owner".into());
+            client_tools::ClientTools::open_with_storage(storage, owner, session_id).await
+        })
+        .await
+        .cloned()
     }
 
     pub(crate) async fn client_tool_command(
@@ -572,167 +653,39 @@ impl Manager {
         config.validate_storage_namespace().map_err(|error| {
             Error::config_with_private("Server storage namespace is invalid", error.to_string())
         })?;
-        let directory: Arc<dyn Directory> = match config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    Arc::new(
-                        microcrab_storage::FileDirectory::open_with_history_and_frame_bytes(
-                            config.data_dir.join("directory"),
-                            config.data_dir.join("sessions"),
-                            config.max_frame_bytes,
-                        )
-                        .await?,
-                    )
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    return Err(Error::config("File storage support is not compiled"));
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    Arc::new(
-                        microcrab_storage::SqliteDirectory::open_with_frame_bytes(
-                            config.data_dir.join("storage.sqlite"),
-                            config.max_frame_bytes,
-                        )
-                        .await?,
-                    )
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    return Err(Error::config("SQLite support is not compiled"));
-                }
-            }
-        };
+        let storage = open_app_storage(&config).await?;
+        let directory: Arc<dyn Directory> = Arc::new(
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
+        );
         Self::initialize_storage(
             config,
             host,
             client_override,
             embedded,
+            storage,
             directory,
             deployment,
         )
         .await
-    }
-    #[cfg(test)]
-    async fn initialize_with_directory(
-        config: Config,
-        host: Arc<dyn Host>,
-        client_override: Option<Arc<dyn microcrab_session::Client>>,
-        embedded: bool,
-        directory: Arc<dyn Directory>,
-    ) -> Result<Arc<Self>, Error> {
-        Self::initialize_storage(config, host, client_override, embedded, directory, None).await
     }
     async fn initialize_storage(
         config: Config,
         host: Arc<dyn Host>,
         client_override: Option<Arc<dyn microcrab_session::Client>>,
         embedded: bool,
+        storage: crate::storage::app::AppStorage,
         directory: Arc<dyn Directory>,
         deployment: Option<crate::deployment::DeploymentGuard>,
     ) -> Result<Arc<Self>, Error> {
-        let configuration: Arc<dyn microcrab_storage::configuration::Configuration> =
-            match config.storage {
-                Storage::File => {
-                    #[cfg(feature = "storage-file")]
-                    {
-                        Arc::new(
-                            microcrab_storage::configuration::FileConfiguration::open(
-                                config.data_dir.join("configuration"),
-                            )
-                            .await?,
-                        )
-                    }
-                    #[cfg(not(feature = "storage-file"))]
-                    {
-                        return Err(Error::config("File storage support is not compiled"));
-                    }
-                }
-                Storage::Sqlite => {
-                    #[cfg(feature = "storage-sqlite")]
-                    {
-                        Arc::new(
-                            microcrab_storage::configuration::SqliteConfiguration::open(
-                                config.data_dir.join("storage.sqlite"),
-                            )
-                            .await?,
-                        )
-                    }
-                    #[cfg(not(feature = "storage-sqlite"))]
-                    {
-                        return Err(Error::config("SQLite support is not compiled"));
-                    }
-                }
-            };
-        let personal_library: Arc<dyn microcrab_storage::library::PersonalLibrary> =
-            match config.storage {
-                Storage::File => {
-                    #[cfg(feature = "storage-file")]
-                    {
-                        Arc::new(
-                            microcrab_storage::library::FilePersonalLibrary::open(
-                                config.data_dir.join("storage"),
-                            )
-                            .await?,
-                        )
-                    }
-                    #[cfg(not(feature = "storage-file"))]
-                    {
-                        return Err(Error::config("File storage support is not compiled"));
-                    }
-                }
-                Storage::Sqlite => {
-                    #[cfg(feature = "storage-sqlite")]
-                    {
-                        Arc::new(
-                            microcrab_storage::library::SqlitePersonalLibrary::open(
-                                config.data_dir.join("storage.sqlite"),
-                            )
-                            .await?,
-                        )
-                    }
-                    #[cfg(not(feature = "storage-sqlite"))]
-                    {
-                        return Err(Error::config("SQLite support is not compiled"));
-                    }
-                }
-            };
-        let teamworks: Arc<dyn microcrab_storage::TeamworkStore> = match config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    Arc::new(
-                        microcrab_storage::FileTeamworkStore::open(
-                            config.data_dir.join("teamworks"),
-                        )
-                        .await?,
-                    )
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    return Err(Error::config("File storage support is not compiled"));
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    Arc::new(
-                        microcrab_storage::SqliteTeamworkStore::open(
-                            config.data_dir.join("storage.sqlite"),
-                        )
-                        .await?,
-                    )
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    return Err(Error::config("SQLite support is not compiled"));
-                }
-            }
-        };
+        let configuration: Arc<dyn crate::storage::domain::configuration::Configuration> = Arc::new(
+            crate::storage::orchestrator::configuration::AppConfiguration::new(storage.clone()),
+        );
+        let personal_library: Arc<dyn crate::storage::domain::library::PersonalLibrary> = Arc::new(
+            crate::storage::orchestrator::library::AppPersonalLibrary::new(storage.clone()),
+        );
+        let teamworks: Arc<dyn crate::storage::domain::TeamworkStore> = Arc::new(
+            crate::storage::orchestrator::teamwork::AppTeamworkStore::new(storage.clone()),
+        );
         config
             .session_defaults
             .validate(&config.limit_ceilings)
@@ -754,13 +707,13 @@ impl Manager {
             let _ = directory.close().await;
             return Err(error);
         }
-        let pins =
-            microcrab_storage::execution::ExecutionPins::new(config.data_dir.join("execution"));
-        let conversation_flavors = Arc::new(conversation_flavors::Flavors::open(&config.data_dir)?);
+        let pins = crate::storage::orchestrator::execution::AppExecutionPins::new(storage.clone());
+        let conversation_flavors =
+            Arc::new(conversation_flavors::Flavors::open_with_pins(&config.data_dir, &pins).await?);
         let projects = crate::project::ProjectRegistry::new(&config.data_dir)?;
         let model_metadata = model_metadata::ModelMetadata::open(&config).await?;
-        let dashboard = dashboard::Dashboard::open(&config).await?;
-        let relay_keys = relay_keys::RelayKeys::open(&config).await?;
+        let dashboard = dashboard::Dashboard::open_with_storage(storage.clone()).await?;
+        let relay_keys = relay_keys::RelayKeys::open_with_storage(storage.clone());
         let relay_runtime = relay_runtime::RelayRuntime::new(&config.relay);
         let session_watch = session_watch::SessionWatch::new();
         let directory: Arc<dyn Directory> = Arc::new(session_watch::WatchedDirectory {
@@ -776,6 +729,7 @@ impl Manager {
             projects,
             host,
             embedded,
+            storage,
             pins,
             conversation_flavors,
             routes: AsyncMutex::new(HashMap::new()),
@@ -799,7 +753,6 @@ impl Manager {
             journal_open_gates: Mutex::new(HashMap::new()),
             read_hubs: Mutex::new(HashMap::new()),
             child_journals: Arc::new(Mutex::new(HashMap::new())),
-            child_indexes: Arc::new(Mutex::new(HashMap::new())),
             dormant_views: Mutex::new(std::collections::VecDeque::new()),
             display_windows: Arc::default(),
             session_watch,
@@ -932,12 +885,11 @@ impl Manager {
         if !crate::config::valid_id(id) {
             return Err(unavailable());
         }
-        let record = self
-            .directory
-            .get(owner, id)
-            .await
-            .map_err(safe)?
-            .ok_or_else(unavailable)?;
+        let record = match self.directory.get(owner, id).await {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(Error::Denied(_)) => return Err(unavailable()),
+            Err(error) => return Err(safe(error)),
+        };
         if !self.project_visible(&record).await {
             return Err(unavailable());
         }
@@ -1592,7 +1544,13 @@ impl Manager {
     async fn close_managed(&self, managed: &Managed) -> Result<(), Error> {
         self.close_managed_owned(managed, false)
             .await
-            .map_err(|_| Error::lifecycle("Session cleanup failed"))
+            .map_err(|cleanup| {
+                tracing::warn!(
+                    cleanup = ?cleanup.wire_error(),
+                    "session cleanup failed during close_managed"
+                );
+                Error::lifecycle("Session cleanup failed")
+            })
     }
     async fn cleanup_route_generation(&self, managed: &Managed) -> Result<u64, CleanupDetail> {
         let record = managed.record.lock().await.clone();
@@ -1761,21 +1719,33 @@ impl Manager {
             CleanupStage::ClientTools,
             managed.client_tools.settle_all("session_closed").await,
         );
-        result.retain(CleanupStage::Ledger, managed.ledger.close().await);
-        result.retain(CleanupStage::Aggregate, managed.aggregate.close().await);
+        if let Err(error) = managed.ledger.close().await
+            && !(discard_snapshot && matches!(error, Error::Closed))
+        {
+            result.retain(CleanupStage::Ledger, Err(error));
+        }
+        if let Err(error) = managed.aggregate.close().await
+            && !(discard_snapshot && matches!(error, Error::Closed))
+        {
+            result.retain(CleanupStage::Aggregate, Err(error));
+        }
         if let Some(recorder) = managed.hub.recording()
             && let Err(error) = recorder.close().await
+            && !(discard_snapshot && matches!(error, Error::Closed))
         {
             managed.hub.display_failed(safe(error).message);
         }
-        result.retain(
-            CleanupStage::Auditor,
-            managed
-                .auditor
-                .close()
-                .await
-                .map_err(|_| Error::audit("audit cleanup failed")),
-        );
+        if let Err(error) = managed.auditor.close().await
+            && !(discard_snapshot && error.0 == microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL)
+        {
+            result.retain(
+                CleanupStage::Auditor,
+                Err(Error::audit_with_private(
+                    "audit cleanup failed",
+                    microcrab_protocol::diagnostic::describe(&error, 1800),
+                )),
+            );
+        }
         let outcome = if result.sticky_failure() || result.session_failure.is_some() {
             Err(result.clone())
         } else {
@@ -1887,17 +1857,17 @@ impl Manager {
                 route.remote.detach(route.generation);
             }
         }
-        if let Err(error) = self.relay_keys.close().await
-            && failure.is_none()
-        {
-            failure = Some(error);
-        }
         if let Err(error) = self.dashboard.close().await
             && failure.is_none()
         {
             failure = Some(error);
         }
         if let Err(error) = self.model_metadata.close().await
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.relay_keys.close().await
             && failure.is_none()
         {
             failure = Some(error);
@@ -1921,6 +1891,11 @@ impl Manager {
             && failure.is_none()
         {
             failure = Some(error);
+        }
+        if let Err(error) = self.storage.drain().await
+            && failure.is_none()
+        {
+            failure = Some(crate::storage::orchestrator::map_store_error(error));
         }
         let result = failure.map_or(Ok(()), Err);
         if result.is_ok() {
@@ -1950,7 +1925,7 @@ pub(crate) fn now() -> u64 {
 fn unavailable() -> WireError {
     WireError::new("not_found", "Session unavailable")
 }
-fn safe(error: Error) -> WireError {
+pub(crate) fn safe(error: Error) -> WireError {
     use microcrab_protocol::diagnostic::{json_reason, sanitize};
     let description = error.diagnostic_reason();
     let mut wire = match &error {
@@ -1973,6 +1948,7 @@ fn safe(error: Error) -> WireError {
             ));
             wire
         }
+        Error::ExpiredResult(_) => WireError::new("result_expired", &description),
         Error::VariableConflict => WireError::new("variable_conflict", &description),
         Error::VariableForbidden(_) => WireError::new("variable_forbidden", &description),
         Error::Busy => WireError::new("busy", &description),
@@ -1989,16 +1965,6 @@ fn safe(error: Error) -> WireError {
             if reason.public_reason() == Some("session faulted; create a new session") =>
         {
             WireError::new("session_faulted", "Session recovery is required")
-        }
-        Error::Config(reason)
-            if reason.public_reason()
-                == Some(microcrab_storage::history::UNSUPPORTED_V5_FORMAT) =>
-        {
-            let mut error = WireError::new("history_format_unsupported", &description);
-            error.details = Some(Box::new(
-                serde_json::json!({"format":5,"required_format":6}),
-            ));
-            error
         }
         Error::Config(_) => WireError::new("invalid_request", &description),
         Error::Denied(_) => WireError::new("permission_denied", &description),

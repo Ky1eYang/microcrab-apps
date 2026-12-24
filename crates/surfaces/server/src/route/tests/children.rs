@@ -13,14 +13,18 @@ async fn child_resources_are_parent_scoped_readonly_and_validate_query_limits() 
     assert_eq!(created.status(), StatusCode::OK);
     let created = body(created).await;
     let id = created["id"].as_str().unwrap();
-    let parent = fixture
-        .state
-        .manager
-        .config
-        .data_dir
-        .join("sessions")
-        .join(id);
-    let (child, _) = microcrab_creator::paths::reserve_child(&parent).unwrap();
+    let owner = fixture.owner_of(&fixture.token);
+    let parent = microcrab_creator::delegate::ParentLineageScope::new(&owner, id, id);
+    let child_scope = crate::manager::test_child_journals(
+        fixture.state.manager.storage.clone(),
+        &owner,
+        id,
+    )
+    .reserve(&parent)
+    .await
+    .unwrap()
+    .expect("reserved child in the configured store");
+    let child = child_scope.child_session;
     let path = format!("/api/v1/sessions/{id}/children");
     let response = fixture.request("GET", &path, None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -125,12 +129,23 @@ async fn child_resources_are_parent_scoped_readonly_and_validate_query_limits() 
         .await
         .unwrap();
     assert_eq!(foreign_perm.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        fixture
-            .request("GET", &format!("{path}/0123456789abcdef/permission"), None)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let capture = crate::route::provenance::testing::capture();
+    let start = capture.text().len();
+    let missing = fixture
+        .request("GET", &format!("{path}/0123456789abcdef/permission"), None)
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let request_id = missing.headers()["x-request-id"].to_str().unwrap();
+    let owner = fixture.owner_of(&fixture.token);
+    let text = capture.text();
+    let diagnostics = &text[start..];
+    let prefix = crate::route::provenance::owner_prefix(&owner);
+    assert!(diagnostics.lines().any(|line| {
+        line.contains(request_id)
+            && line.contains("HTTP API request completed")
+            && line.contains(&prefix)
+    }));
+    assert!(!diagnostics.contains(&owner), "raw child owner in diagnostics");
+    assert!(!diagnostics.contains(&fixture.token), "child credential in diagnostics");
     fixture.state.manager.close().await.unwrap();
 }

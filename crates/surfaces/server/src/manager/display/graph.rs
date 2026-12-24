@@ -1,6 +1,6 @@
 //! Selected display ancestry is reconstructed solely from durable display records.
 use microcrab_session::Error;
-use microcrab_storage::display::{DisplayGraph, DisplaySource};
+use microcrab_storage::display::{DisplayArchive, DisplayGraph};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -151,30 +151,30 @@ impl PreparedGraph {
 /// None means an old archive without graph identities; callers retain its read-only
 /// historical query. New graph selection never asks Context or request ancestry.
 #[cfg(test)]
-pub(super) fn page(
-    source: &DisplaySource,
+pub(super) async fn page(
+    source: &DisplayArchive,
     after: u64,
     high: Option<u64>,
     limit: usize,
 ) -> Result<Option<Value>, Error> {
-    let Some(graph) = source.graph_at(high)? else {
+    let Some(graph) = source.graph_at(high).await? else {
         return Ok(None);
     };
-    page_from_graph(source, &graph, after, limit)
+    page_from_graph(source, &graph, after, limit).await
 }
 
 #[cfg(test)]
-pub(super) fn page_from_graph(
-    source: &DisplaySource,
+pub(super) async fn page_from_graph(
+    source: &DisplayArchive,
     graph: &DisplayGraph,
     after: u64,
     limit: usize,
 ) -> Result<Option<Value>, Error> {
-    page_from_prepared(source, &PreparedGraph::new(graph)?, after, limit)
+    page_from_prepared(source, &PreparedGraph::new(graph)?, after, limit).await
 }
 
-pub(super) fn page_from_prepared(
-    source: &DisplaySource,
+pub(super) async fn page_from_prepared(
+    source: &DisplayArchive,
     graph: &PreparedGraph,
     after: u64,
     limit: usize,
@@ -183,16 +183,16 @@ pub(super) fn page_from_prepared(
         return Ok(None);
     }
     let page = source
-        .query(after, Some(graph.high_water), limit)?
+        .query(after, Some(graph.high_water), limit)
+        .await?
         .ok_or_else(|| Error::audit("Display graph archive disappeared"))?;
     let records: Vec<_> = page
         .records
         .into_iter()
         .filter(|record| {
             if record.event["phase"] == "display_fork_remap" {
-                let (DisplaySource::File { scope, .. } | DisplaySource::Sqlite { scope, .. }) =
-                    source;
-                return record.event["target_session_id"].as_str() == Some(scope.session.as_str());
+                return record.event["target_session_id"].as_str()
+                    == Some(source.scope().session.as_str());
             }
             if let Some(id) = record.event["display_block"]["block_id"]
                 .as_str()

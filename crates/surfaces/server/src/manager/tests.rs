@@ -133,7 +133,7 @@ async fn manager(
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn create_operation_lookup_observes_accepted_during_owned_activation() {
-    use microcrab_storage::OperationRecord;
+    use crate::storage::domain::OperationRecord;
     use serde_json::json;
 
     let model = Arc::new(Model {

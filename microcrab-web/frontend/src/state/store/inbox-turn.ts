@@ -1171,14 +1171,7 @@ export class InboxAndSubmissionController {
             this.deps.retireImageFallbacks(opId);
             return;
           }
-          // Chat Only can persist the Session before its first Resolve fails.
-          // Select only this draft's identity, without activating or sending.
-          if (flavor !== "chat_only" || !conversationId ||
-              !(error instanceof CommandError) ||
-              error.details?.creation_session_id !== conversationId)
-            throw error;
-          creationFailure = error;
-          id = conversationId;
+          throw error;
         }
         if (!currentCreation() || (!session && !creationFailure)) {
           this.deps.retireImageFallbacks(opId);

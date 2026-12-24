@@ -206,7 +206,7 @@ impl Manager {
             .await
             .map_err(safe)
     }
-    async fn synchronize_live_speakers(&self, owner: &str, toggled_project: Option<&str>) {
+    pub(super) async fn synchronize_live_speakers(&self, owner: &str, toggled_project: Option<&str>) {
         let slots: Vec<_> = self
             .registry
             .lock()
@@ -294,7 +294,7 @@ impl Manager {
         session_id: &str,
     ) -> Result<
         (
-            microcrab_storage::directory::SessionRecord,
+            crate::storage::domain::directory::SessionRecord,
             tokio::sync::OwnedMutexGuard<()>,
         ),
         WireError,
@@ -337,7 +337,7 @@ impl Manager {
     /// Requires the owner speaker gate and the exact record from the canonical directory.
     pub(super) async fn external_speaker_credential_locked(
         &self,
-        record: &microcrab_storage::directory::SessionRecord,
+        record: &crate::storage::domain::directory::SessionRecord,
         bearer: &str,
         usage: CredentialUse,
     ) -> Result<Option<SpeakerCredential>, WireError> {
@@ -386,19 +386,17 @@ impl Manager {
         Ok(record.project_id)
     }
 
-    /// Provision or revoke Server-managed `tw_*` external speakers for Teamwork
-    /// members under the owner fence. Requires explicit confirmation to enable
-    /// external messaging on any Project that currently has it disabled.
-    pub(in crate::manager) async fn sync_teamwork_speakers(
+    /// Prepare the speaker CAS under the caller-held owner gate. Publish it with membership.
+    pub(in crate::manager) async fn prepare_teamwork_speakers(
         &self,
         owner: &str,
         desired: &[(String, String, String)],
         removed: &[(String, String)],
         enable_projects: &[String],
-    ) -> Result<(), WireError> {
+    ) -> Result<Option<crate::storage::orchestrator::receipts::SpeakerUpdate>, WireError> {
         self.ensure_external_messaging_available(owner)?;
-        let gate = self.speaker_gate(owner).lock_owned().await;
         let (revision, mut config) = store::load(self.configuration.as_ref(), owner).await?;
+        let before = store::configuration_value(&config)?;
         let mut unconfirmed: Vec<String> = Vec::new();
         for (project_id, _, _) in desired {
             if !config.enabled(Some(project_id))
@@ -419,50 +417,17 @@ impl Manager {
             return Err(err);
         }
         config.provision_teamwork_speakers(desired, removed, enable_projects)?;
-        let op_id = uuid::Uuid::new_v4().to_string();
-        if let Err(error) =
-            store::save(self.configuration.as_ref(), owner, revision, &config, &op_id).await
-        {
-            if error.code == "outcome_unknown" {
-                self.mark_external_messaging_uncertain(owner);
-            }
-            return Err(error);
-        }
-        drop(gate);
-        for project_id in enable_projects {
-            self.synchronize_live_speakers(owner, Some(project_id.as_str()))
-                .await;
-        }
-        if enable_projects.is_empty() {
-            self.synchronize_live_speakers(owner, None).await;
-        }
-        Ok(())
-    }
-
-    pub(in crate::manager) async fn revoke_teamwork_speakers(
-        &self,
-        owner: &str,
-        removed: &[(String, String)],
-    ) -> Result<(), WireError> {
-        if removed.is_empty() {
-            return Ok(());
-        }
-        self.ensure_external_messaging_available(owner)?;
-        let gate = self.speaker_gate(owner).lock_owned().await;
-        let (revision, mut config) = store::load(self.configuration.as_ref(), owner).await?;
-        config.provision_teamwork_speakers(&[], removed, &[])?;
-        let op_id = uuid::Uuid::new_v4().to_string();
-        if let Err(error) =
-            store::save(self.configuration.as_ref(), owner, revision, &config, &op_id).await
-        {
-            if error.code == "outcome_unknown" {
-                self.mark_external_messaging_uncertain(owner);
-            }
-            return Err(error);
-        }
-        drop(gate);
-        self.synchronize_live_speakers(owner, None).await;
-        Ok(())
+        let next = store::configuration_value(&config)?;
+        // A no-op still depends on the configuration we read. Fence that revision without
+        // incrementing it or rotating a key just to acknowledge unchanged membership.
+        let bytes = (next != before)
+            .then(|| serde_json::to_vec(&next))
+            .transpose()
+            .map_err(|_| WireError::new("serialization_error", "Cannot encode speaker configuration"))?;
+        Ok(Some(crate::storage::orchestrator::receipts::SpeakerUpdate {
+            expected_rev: revision,
+            bytes,
+        }))
     }
 
     /// Internal-only bearer lookup for Mode-A Teamwork dispatch. Never exposed to models or UI.
@@ -515,7 +480,7 @@ fn check_receipt_scope(
     Ok(receipt)
 }
 async fn find_receipt(
-    storage: &dyn microcrab_storage::configuration::Configuration,
+    storage: &dyn crate::storage::domain::configuration::Configuration,
     owner: &str,
     config: &Configuration,
     operation: &str,

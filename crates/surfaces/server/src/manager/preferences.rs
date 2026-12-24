@@ -3,7 +3,8 @@
 //! and cross-device synced theme/locale preferences.
 use super::{Manager, dashboard::Range, providers};
 use microcrab_session::Error;
-use microcrab_storage::{ModelSelection, configuration::Configuration};
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{configuration::Configuration};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -14,9 +15,25 @@ const MAX_CLIENT_REVISION: u64 = (1 << 53) - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ConversationFlavor {
+    BrowserSandbox,
+    Project,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredConversationFlavor {
     ChatOnly,
     BrowserSandbox,
     Project,
+}
+impl StoredConversationFlavor {
+    fn into_active(self) -> Option<ConversationFlavor> {
+        match self {
+            Self::ChatOnly => None,
+            Self::BrowserSandbox => Some(ConversationFlavor::BrowserSandbox),
+            Self::Project => Some(ConversationFlavor::Project),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -113,8 +130,44 @@ impl PreferencesUpdate {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredPreferences {
+    dashboard_default_range: Range,
+    #[serde(deserialize_with = "nullable")]
+    low_cache_hit_warn_pct: Option<u8>,
+    #[serde(deserialize_with = "nullable")]
+    relay_default_selection: Option<ModelSelection>,
+    #[serde(deserialize_with = "nullable")]
+    default_conversation_flavor: Option<StoredConversationFlavor>,
+    #[serde(deserialize_with = "nullable")]
+    theme: Option<ThemePreference>,
+    #[serde(deserialize_with = "nullable")]
+    locale: Option<LocalePreference>,
+}
+impl From<StoredPreferences> for Preferences {
+    fn from(stored: StoredPreferences) -> Self {
+        Self {
+            dashboard_default_range: stored.dashboard_default_range,
+            low_cache_hit_warn_pct: stored.low_cache_hit_warn_pct,
+            relay_default_selection: stored.relay_default_selection,
+            default_conversation_flavor: stored
+                .default_conversation_flavor
+                .and_then(StoredConversationFlavor::into_active),
+            theme: stored.theme,
+            locale: stored.locale,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StoredDocument {
+    values: StoredPreferences,
+    operation_id: Option<Uuid>,
+}
+
+#[derive(Default, Serialize)]
 struct Document {
     values: Preferences,
     operation_id: Option<Uuid>,
@@ -156,7 +209,14 @@ impl Manager {
         } else {
             Vec::new()
         };
-        save(self.configuration.as_ref(), owner, input, &available).await
+        save(
+            self.configuration.as_ref(),
+            Some(&self.storage),
+            owner,
+            input,
+            &available,
+        )
+        .await
     }
 }
 
@@ -169,7 +229,7 @@ async fn load(
         .await
         .map_err(PreferencesError::Read)?;
     let revision = row.as_ref().map_or(0, |row| row.revision);
-    let document: Document = row
+    let document: StoredDocument = row
         .and_then(|row| row.value)
         .map(serde_json::from_value)
         .transpose()
@@ -177,13 +237,14 @@ async fn load(
         .unwrap_or_default();
     Ok(PreferencesSnapshot {
         revision,
-        values: document.values,
+        values: document.values.into(),
         last_operation_id: document.operation_id,
     })
 }
 
 async fn save(
     storage: &dyn Configuration,
+    app_storage: Option<&crate::storage::app::AppStorage>,
     owner: &str,
     input: PreferencesUpdate,
     available: &[ModelSelection],
@@ -226,20 +287,51 @@ async fn save(
         operation_id: input.operation_id,
     };
     let value = serde_json::to_value(&document).map_err(PreferencesError::Schema)?;
-    let row = storage
-        .compare_exchange(owner, KIND, TARGET, input.expected_revision, Some(value))
-        .await
-        .map_err(|error| match &error {
-            Error::Protocol(reason)
-                if reason.public_reason()
-                    == Some("configuration revision conflict; reload before saving") =>
-            {
-                PreferencesError::Conflict
-            }
-            _ => PreferencesError::Mutation(error),
-        })?;
+    let revision = if let (Some(app_storage), Some(op_id)) = (app_storage, input.operation_id) {
+        let cfg = crate::storage::orchestrator::configuration::AppConfiguration::new(app_storage.clone());
+        let (receipt, _replayed) = cfg
+            .compare_exchange_with_op(
+                &op_id.to_string(),
+                owner,
+                KIND,
+                TARGET,
+                input.expected_revision,
+                Some(value),
+                super::now(),
+            )
+            .await
+            .map_err(|error| match &error {
+                Error::StateObservationConflict => PreferencesError::Conflict,
+                Error::Protocol(reason)
+                    if matches!(
+                        reason.public_reason(),
+                        Some("configuration revision conflict; reload before saving")
+                            | Some("stale configuration rev")
+                            | Some("owner operation id bound to different request")
+                    ) =>
+                {
+                    PreferencesError::Conflict
+                }
+                _ => PreferencesError::Mutation(error),
+            })?;
+        receipt.committed_rev
+    } else {
+        storage
+            .compare_exchange(owner, KIND, TARGET, input.expected_revision, Some(value))
+            .await
+            .map_err(|error| match &error {
+                Error::Protocol(reason)
+                    if reason.public_reason()
+                        == Some("configuration revision conflict; reload before saving") =>
+                {
+                    PreferencesError::Conflict
+                }
+                _ => PreferencesError::Mutation(error),
+            })?
+            .revision
+    };
     Ok(PreferencesSnapshot {
-        revision: row.revision,
+        revision,
         values: document.values,
         last_operation_id: document.operation_id,
     })

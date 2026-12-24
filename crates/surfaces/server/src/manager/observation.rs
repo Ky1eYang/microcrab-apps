@@ -219,15 +219,18 @@ mod tests {
         enabled.publish_lifecycle(span.clone());
         assert_eq!(rx.drain(), vec![span]);
     }
+    #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn progress_decorator_preserves_effective_requests_and_flush_errors() {
         use microcrab_auditor::EmptyVariableView;
         use microcrab_creator::audit::{AuditQuery, AuditStatus, NativeAuditor, RecorderOptions};
         let directory = tempfile::tempdir().unwrap();
-        let native = NativeAuditor::open(
-            directory.path(),
+        let source = crate::manager::audit::fixture::source(directory.path()).await;
+        let native = NativeAuditor::open_with_observer(
+            source.clone(),
             Arc::new(Mutex::new(Default::default())),
             RecorderOptions::default(),
+            None,
         )
         .await
         .unwrap();
@@ -271,7 +274,7 @@ mod tests {
         auditor.flush().await.unwrap();
         let selector: AuditQuery =
             serde_json::from_value(json!({"epoch":0,"turn":1,"round":1})).unwrap();
-        let result = microcrab_creator::audit::query(directory.path(), &selector).unwrap();
+        let result = microcrab_creator::audit::query(source, &selector).await.unwrap();
         assert_eq!(result.status, AuditStatus::Available);
         assert_eq!(result.attempts.len(), 1);
         native.close().await.unwrap();

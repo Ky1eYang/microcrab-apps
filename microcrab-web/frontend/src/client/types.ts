@@ -50,7 +50,7 @@ export interface NativeModelCatalog {
   }[];
 }
 
-export type ConversationHostFlavor = "chat_only" | "browser_sandbox";
+export type ConversationHostFlavor = "browser_sandbox";
 
 export interface ModelOutputTokenBudget {
   configured: number;

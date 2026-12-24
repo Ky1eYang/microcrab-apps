@@ -148,15 +148,10 @@ test("projectless workspace selection reports missing runtime assets without a P
   );
   await expect(page.getByTitle("选择项目工作区")).not.toContainText("Assigned");
   expect(
-    backend.commands.filter(
-      (command) => command.method === "conversation.binding",
-    ),
-  ).toHaveLength(2);
-  expect(
     backend.commands
       .filter((command) => command.method === "conversation.binding")
       .map((command) => command.params.host_flavor),
-  ).toEqual(["chat_only", "browser_sandbox"]);
+  ).toEqual(["browser_sandbox"]);
   expect(
     backend.commands.filter((command) => command.method === "session.create"),
   ).toHaveLength(0);

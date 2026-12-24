@@ -23,6 +23,24 @@ async fn create(manager: &Manager, extra: Value) -> String {
         .unwrap()
         .to_owned()
 }
+
+#[cfg(feature = "storage-file")]
+async fn omit_creator_prompts(config: &Config, mut record: SessionRecord) {
+    let revision = record.revision;
+    record.revision += 1;
+    record.prompt_config.take().expect("resolved creator prompts");
+    // SessionRecord omits absent prompts. Only creator metadata changes, leaving
+    // the selected Journal checkpoint as the original runtime witness.
+    let bytes = serde_json::to_vec(
+        &crate::storage::orchestrator::envelopes::SettingsEnvelope::Inline { record: &record },
+    )
+    .unwrap();
+    let storage = crate::manager::open_app_storage(config).await.unwrap();
+    crate::manager::storage_fixture::write_legacy_session(&storage, &record, Some(revision), bytes)
+        .await;
+    storage.drain().await.unwrap();
+}
+
 async fn save(manager: &Manager, scope: &str, revision: u64, values: Value) -> Value {
     let mut params = json!({"expected_revision":revision,"overrides":values});
     if scope == "project.settings.set" {
@@ -88,6 +106,7 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
     let (bootstrap, _root) = manager(model.clone(), "file").await;
     let mut config = bootstrap.config.clone();
     bootstrap.close().await.unwrap();
+    drop(bootstrap);
     config.agent =
         Some(serde_json::from_value(json!({"path":component,"name":"universal"})).unwrap());
     config.session_defaults.review = Some(false);
@@ -111,25 +130,12 @@ async fn legacy_prompt_history_snapshot_reaches_main_and_real_child_factory() {
     let managed = crate::manager::agent_init::open_with_test_executor(&original, &record).await;
     let frozen = managed.session.prompt_config().clone();
     let system = managed.session.context_snapshot().unwrap().system;
-    // First open freezes the prompt via a directory WAL replacement. Compact
-    // the fixture through normal record removal before editing the base image.
-    let mut scratch = original.record("owner", &id).await.unwrap();
-    assert_eq!(scratch.prompt_config.as_ref(), Some(&frozen));
-    scratch.id = uuid::Uuid::new_v4().to_string();
-    scratch.revision = 0;
-    let scratch = original.directory.create(scratch).await.unwrap();
-    original.directory.remove("owner", &scratch.id, scratch.revision).await.unwrap();
+    let resolved = original.record("owner", &id).await.unwrap();
+    assert_eq!(resolved.prompt_config.as_ref(), Some(&frozen));
     original.close().await.unwrap();
-    // Decode-only legacy creator metadata has no prompt field. Immutable Journal
-    // bytes still witness the original runtime snapshot and are never rewritten.
-    let path = config.data_dir.join("directory/directory.json");
-    let mut directory: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    directory["sessions"][&id]
-        .as_object_mut()
-        .unwrap()
-        .remove("prompt_config")
-        .expect("the compacted record contains the resolved templates");
-    std::fs::write(&path, serde_json::to_vec(&directory).unwrap()).unwrap();
+    drop(managed);
+    drop(original);
+    omit_creator_prompts(&config, resolved).await;
     config.session_defaults.system_template = Some("NEW DEFAULT".into());
     config.session_defaults.client_prompt = Some("new client".into());
     config.session_defaults.rename_template = Some("NEW NAME {{ user_input }}".into());
@@ -379,15 +385,14 @@ async fn prompt_settings_follow_selected_history_with_legacy_creator_metadata() 
         .unwrap();
     let frozen = managed.session.prompt_config().clone();
     let config = original.config.clone();
+    let resolved = original.record("owner", &id).await.unwrap();
+    assert_eq!(resolved.prompt_config.as_ref(), Some(&frozen));
     original.close().await.unwrap();
-    let path = config.data_dir.join("directory/directory.json");
-    let mut directory: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    directory["sessions"][&id]
-        .as_object_mut()
-        .unwrap()
-        .remove("prompt_config");
-    std::fs::write(&path, serde_json::to_vec(&directory).unwrap()).unwrap();
+    drop(managed);
+    drop(original);
+    omit_creator_prompts(&config, resolved).await;
     let restored = Manager::with_client(config, model).await.unwrap();
+    assert!(restored.record("owner", &id).await.unwrap().prompt_config.is_none());
     for active in [false, true] {
         if active {
             restored

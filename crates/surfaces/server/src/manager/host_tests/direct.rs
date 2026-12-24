@@ -233,7 +233,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
             .is_some(),
         "literal directory matching remains valid before a pin exists"
     );
-    let pin = microcrab_storage::execution::ProjectBinding {
+    let pin = crate::storage::domain::execution::ProjectBinding {
         project_id: "a".into(),
         owner: owner.owner.clone(),
         host_id: descriptor.host_id,
@@ -288,7 +288,7 @@ async fn canonical_credential_directory_requires_exact_owned_project_pin() {
     );
     manager
         .pins
-        .pin_project(microcrab_storage::execution::ProjectBinding {
+        .pin_project(crate::storage::domain::execution::ProjectBinding {
             project_id: "b".into(),
             owner: "intruder".into(),
             ..pin
@@ -1552,7 +1552,7 @@ async fn grpc_direct_host_survives_ui_disconnect_transfers_and_resumes_after_res
 #[tokio::test]
 async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_traffic() {
     use crate::manager::{host_shell_fixture, typed_agent_fixture};
-    use microcrab_storage::{execution::ProjectBinding, history::FileJournal};
+    use crate::storage::domain::execution::ProjectBinding;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1684,11 +1684,10 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
         .unwrap();
     assert!(checkpoint["cursor"]["checkpoint_id"].is_string());
     manager.close().await.unwrap();
+    let saved = manager.inspect_detached_head(id).await.unwrap().unwrap();
     drop((tools, manager));
 
     // Shutdown can write a terminal checkpoint. Compare the durable head selected for open.
-    let directory = configuration.data_dir.join("sessions").join(id);
-    let saved = FileJournal::inspect_head(directory).await.unwrap().unwrap();
     configuration.agent.as_mut().unwrap().restore_only = true;
     let manager = Manager::new(configuration.clone()).await.unwrap();
     let inspection = manager

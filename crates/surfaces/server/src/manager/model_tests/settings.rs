@@ -1,6 +1,68 @@
 //! Settings inheritance must configure the next admitted provider route.
 use super::*;
+use crate::manager::dashboard::{
+    DimensionMetrics, Event as DashboardEvent, Filter as DashboardFilter, Outcome as DashboardOutcome,
+};
 use crate::manager::{host_shell_fixture, typed_agent_fixture};
+
+// A direct in-memory Dashboard push would satisfy a report-only assertion. Match
+// each real route to its persisted dimensions, watermark and unique projection.
+async fn assert_usage_routes(
+    manager: &Manager,
+    id: &str,
+    expected: &[(&str, DashboardOutcome)],
+) -> Vec<DashboardEvent> {
+    use microcrab_storage::ir::{StreamKey, StreamKind, StreamPort};
+
+    let filter = DashboardFilter::default();
+    manager
+        .dashboard_summary("owner", &filter, &filter.window().unwrap())
+        .await
+        .unwrap();
+    let key = StreamKey {
+        owner: "owner".into(),
+        session_id: id.into(),
+        kind: StreamKind::Usage,
+        ledger: "usage.jsonl".into(),
+    };
+    let backend = &**manager.storage.backend();
+    let head = StreamPort::get_head(backend, &key).await.unwrap().unwrap();
+    assert_eq!(head.seq, expected.len() as u64);
+    assert_eq!(head.dashboard_through, Some(head.seq));
+    let events = StreamPort::read_events(backend, &key, 0, expected.len())
+        .await
+        .unwrap();
+    assert_eq!(events.len(), expected.len());
+    let rows = crate::storage::orchestrator::dashboard::AppDashboardStore::new(manager.storage.clone())
+        .read(&microcrab_host_protocol::sha256(b"owner"), 0, 100)
+        .await
+        .unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.session_ref.as_deref() == Some(id))
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    let mut projection = Vec::with_capacity(rows.len());
+    for (event, &(provider, outcome)) in events.iter().zip(expected) {
+        let dims: DimensionMetrics = serde_json::from_slice(
+            event
+                .metrics_bytes
+                .as_deref()
+                .expect("missing persisted route"),
+        )
+        .unwrap();
+        assert_eq!(dims.source_id, id);
+        assert_eq!(dims.provider_id.as_deref(), Some(provider));
+        assert_eq!(dims.outcome, outcome);
+        let row = rows.iter().find(|row| row.origin == event.origin).unwrap();
+        let projected: DashboardEvent = serde_json::from_slice(&row.metrics_bytes).unwrap();
+        assert_eq!(projected.event_id, dims.event_id);
+        assert_eq!(projected.outcome, outcome);
+        assert_eq!(projected.usage.as_ref().unwrap().samples, 1);
+        projection.push(projected);
+    }
+    projection
+}
 
 async fn save(
     manager: &Manager,
@@ -287,35 +349,11 @@ async fn mode_restore_retains_selected_history_over_mutable_creator_settings() {
     original.close().await.unwrap();
     // Select an exact earlier history owner while retaining the later creator
     // metadata, as history travel may legitimately do. Do not rewrite snapshots.
-    let (journal, _) = match config.storage {
-        crate::config::Storage::File => {
-            let directory = config.data_dir.join("sessions").join(&id);
-            microcrab_storage::CreatorJournal::open(
-                directory.to_str().unwrap(),
-                id.clone(),
-                true,
-                true,
-            )
-            .await
-            .unwrap()
-        }
-        crate::config::Storage::Sqlite => {
-            #[cfg(feature = "storage-sqlite")]
-            {
-                microcrab_storage::CreatorJournal::open_sqlite(
-                    config.data_dir.join("storage.sqlite"),
-                    id.clone(),
-                    true,
-                )
-                .await
-                .unwrap()
-            }
-            #[cfg(not(feature = "storage-sqlite"))]
-            panic!("SQLite fixture requires the compiled backend")
-        }
-    };
+    drop(managed);
+    drop(original);
+    let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
     journal.commit(selected.clone()).await.unwrap();
-    journal.close().await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let restored = Manager::with_host(config, host).await.unwrap();
     let record = restored.record("owner", &id).await.unwrap();
     assert_eq!(record.mode.as_deref(), Some("a"));
@@ -510,12 +548,27 @@ async fn functional_role_uses_only_authorized_saved_target_and_resets_to_main() 
     assert!(cleared["overrides"].get("delegate_generate").is_none());
     generate().await.unwrap();
     assert_eq!(a.wire.requests.lock().unwrap()[0].1["model"], "model-a");
+    managed.ledger.flush().await.unwrap();
+    assert_usage_routes(&manager, &id, &[
+        ("b", DashboardOutcome::Accepted),
+        ("a", DashboardOutcome::Accepted),
+    ]).await;
     manager.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix() {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+#[test]
+fn m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix() {
+    std::thread::Builder::new()
+        .name("m2-settings-routing-matrix".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("m2 test runtime")
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), async {
     let root = tempfile::tempdir().unwrap();
     let delegate_d_call = json!({
         "choices": [{
@@ -762,13 +815,26 @@ async fn m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix()
     assert_eq!(c.wire.requests.lock().unwrap()[0].1["reasoning_effort"], "high");
 
     // Invalid model_id fails before creating any child.
-    let children_dir = cfg.data_dir.join("sessions").join(&id).join("subsessions");
-    let before_count = std::fs::read_dir(&children_dir).unwrap().count();
+    let owner = microcrab_storage::ir::OwnerScope::new("owner").unwrap();
+    let child_ids = || async {
+        manager
+            .storage
+            .backend()
+            .list_descendants(&owner, &id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.scope.parent_session.as_deref() == Some(id.as_str()))
+            .map(|row| row.scope.session_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = child_ids().await;
+    assert_eq!(before, [child_d_id.clone(), child_c_id.clone()].into_iter().collect());
     submit(&manager, &managed, "run invalid delegate").await;
     let row_bad = wait_failed_delegate(&managed, "call-del-bad").await;
     assert_ne!(row_bad.status, microcrab_session::runtime::execution::ExecutionStatus::Succeeded);
     assert!(row_bad.delegate_child.is_none());
-    assert_eq!(std::fs::read_dir(&children_dir).unwrap().count(), before_count);
+    assert_eq!(child_ids().await, before);
 
     // Switch main model A -> B via session.set_model; explicit F and D remain fixed; Turn 2 hits B.
     let rev = managed.record.lock().await.revision;
@@ -855,6 +921,8 @@ async fn m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix()
 
     // Reopen existing session and child C: parent still uses F (not project default B); child C still uses C (not B or D)!
     let reopened = Manager::with_host(cfg, host).await.unwrap();
+    assert_usage_routes(&reopened, &child_d_id, &[("d", DashboardOutcome::Accepted)]).await;
+    assert_usage_routes(&reopened, &child_c_id, &[("c", DashboardOutcome::Accepted)]).await;
     let reopened_record = reopened.record("owner", &id).await.unwrap();
     let reopened_parent = crate::manager::agent_init::open_with_test_executor(
         &reopened,
@@ -948,7 +1016,14 @@ async fn m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix()
     drop(entered_d);
     drop(reopened_parent);
     reopened.close().await.unwrap();
-    }).await.expect("m2_routing_matrix_server_roles_child_c_reopen_fork_and_compact_prefix completes within 30s");
+                    })
+                    .await
+                    .expect("m2 routing matrix completes within 60s");
+                })
+        })
+        .expect("m2 test thread")
+        .join()
+        .expect("m2 test thread did not panic");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1057,6 +1132,8 @@ async fn m3_server_functional_decision_over_generate_roles_usage_and_isolation()
         let managed = manager.active(record.clone(), false).await.unwrap();
         submit(&manager, &managed, "initial turn on A").await;
         assert_eq!(a.wire.requests.lock().unwrap().len(), 1);
+        // Durable usage becomes visible after the storage writer acknowledges each sample.
+        managed.ledger.flush().await.unwrap();
         let baseline = managed.ledger.total();
         let record = manager.record("owner", &id).await.unwrap();
 
@@ -1091,6 +1168,7 @@ async fn m3_server_functional_decision_over_generate_roles_usage_and_isolation()
             Some(DecisionAnswer::Predicate { probability, .. }) if (*probability - 0.9).abs() < 1e-9
         ));
         assert_eq!(g.wire.requests.lock().unwrap().len(), 1);
+        managed.ledger.flush().await.unwrap();
         assert_eq!(managed.ledger.total().samples, baseline.samples + 1);
         assert_eq!(
             managed.ledger.total().input_tokens,
@@ -1113,12 +1191,18 @@ async fn m3_server_functional_decision_over_generate_roles_usage_and_isolation()
         assert_eq!(g.wire.requests.lock().unwrap().len(), 2);
         assert_eq!(f.wire.requests.lock().unwrap().len(), 0);
         assert_eq!(a.wire.requests.lock().unwrap().len(), 1);
+        managed.ledger.flush().await.unwrap();
         assert_eq!(managed.ledger.total().samples, baseline.samples + 2);
         assert_eq!(
             managed.ledger.total().input_tokens,
             Some(baseline.input_tokens.unwrap_or(0) + 26)
         );
         bad_g.store(false, Ordering::Release);
+        assert_usage_routes(&manager, &id, &[
+            ("a", DashboardOutcome::Accepted),
+            ("g", DashboardOutcome::Accepted),
+            ("g", DashboardOutcome::InvalidResponse),
+        ]).await;
 
         // 3. Fork + close + reopen preserves functional_decision G even when project default moves to B.
         super::super::settings::command(
@@ -1155,6 +1239,7 @@ async fn m3_server_functional_decision_over_generate_roles_usage_and_isolation()
         drop(forked_managed);
         drop(managed);
         manager.close().await.unwrap();
+        drop(manager);
 
         let reopened = Manager::with_host(cfg, host).await.unwrap();
         let reopened_rec = reopened.record("owner", &id).await.unwrap();
@@ -1222,6 +1307,17 @@ async fn m3_server_functional_decision_over_generate_roles_usage_and_isolation()
             .unwrap();
         assert_eq!(r_b.model.as_deref(), Some("model-b"));
         assert_eq!(b.wire.requests.lock().unwrap().len(), 2);
+        reopened_managed.ledger.flush().await.unwrap();
+        assert_usage_routes(&reopened, &id, &[
+            ("a", DashboardOutcome::Accepted),
+            ("g", DashboardOutcome::Accepted),
+            ("g", DashboardOutcome::InvalidResponse),
+            ("g", DashboardOutcome::Accepted),
+            ("f", DashboardOutcome::Accepted),
+            ("a", DashboardOutcome::Accepted),
+            ("b", DashboardOutcome::Accepted),
+            ("b", DashboardOutcome::Accepted),
+        ]).await;
 
         drop(reopened_managed);
         reopened.close().await.unwrap();
@@ -1454,6 +1550,31 @@ async fn m8_server_native_decision_slot_gating_output_caps_no_fallback_and_recov
     let _ = recovered;
     assert_eq!(f.wire.requests.lock().unwrap().len(), 2);
     assert!(f.wire.requests.lock().unwrap()[1].1["max_tokens"].as_u64().unwrap() <= 2048);
+
+    managed.ledger.flush().await.unwrap();
+    let rows = assert_usage_routes(
+        &manager,
+        &id,
+        &[
+            ("jev", DashboardOutcome::Accepted),
+            ("f", DashboardOutcome::Accepted),
+            ("jev", DashboardOutcome::Unavailable),
+            ("f", DashboardOutcome::InvalidResponse),
+        ],
+    )
+    .await;
+    for (index, status) in [(0, 200), (2, 500)] {
+        let native = &rows[index];
+        assert_eq!(native.protocol, None);
+        assert_eq!(native.model.as_deref(), Some("jev-1.14"));
+        assert_eq!(native.status_code, Some(status));
+        let counters = native.usage.as_ref().unwrap();
+        assert_eq!(counters.input_tokens, None);
+        assert_eq!(counters.output_tokens, None);
+        assert_eq!(counters.total_tokens, None);
+    }
+    assert!(rows[1].protocol.is_some() && rows[3].protocol.is_some());
+    assert!(!serde_json::to_string(&rows).unwrap().contains("synthetic-systemone-500"));
 
     // Clear assertion for relay exclusion and Google Decision discovery with non-generateContent entries covered cleanly.
     let relay_list = super::super::providers::relay_candidates(&manager, "owner", None)

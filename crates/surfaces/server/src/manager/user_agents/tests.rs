@@ -5,7 +5,7 @@ use crate::auth::Principal;
 use crate::config::Config;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_protocol::{Response, Usage};
-use microcrab_storage::library::{CreateLibraryObject, LocalBlobOrigin};
+use crate::storage::domain::library::{CreateLibraryObject, LocalBlobOrigin};
 use microcrab_generate_transport::Content;
 use serde_json::json;
 use sha2::{Digest, Sha256};

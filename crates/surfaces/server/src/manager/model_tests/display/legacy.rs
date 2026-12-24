@@ -16,19 +16,19 @@ async fn mixed_legacy(storage: Storage) {
     let managed = create(&manager).await;
     let id = managed.record.lock().await.id.clone();
     let checkpoint = managed.journal.cursor().await.unwrap().checkpoint_id;
-    let source = super::super::super::display::source(
-        &manager.config,
-        "owner",
-        &id,
-        &id,
-        manager.config.data_dir.join("sessions").join(&id),
-    );
     manager.close().await.unwrap();
     drop(managed);
     drop(manager);
+    let reopened_storage = crate::manager::open_app_storage(&config).await.unwrap();
+    let source = super::super::super::display::source_with_storage(
+        &reopened_storage,
+        "owner",
+        &id,
+        &id,
+    );
     // These are append-only historical-format fixtures, never rewritten current bytes.
-    let mut writer = source.open().unwrap();
-    let start = writer.revision().unwrap();
+    let mut writer = source.open().await.unwrap();
+    let start = writer.revision().await.unwrap();
     for (sequence, (attempt, event)) in (start..).zip([
         (
             "legacy-selected",
@@ -64,9 +64,9 @@ async fn mixed_legacy(storage: Storage) {
             attempt_id: attempt.into(),
             event,
         };
-        writer.append(sequence, &record).unwrap();
+        writer.append(sequence, &record).await.unwrap();
     }
-    writer.flush().unwrap();
+    writer.flush().await.unwrap();
     drop(writer);
     let recorder = DisplayRecorder::open(
         source.clone(),
@@ -95,6 +95,8 @@ async fn mixed_legacy(storage: Storage) {
             .unwrap();
     }
     recorder.close().await.unwrap();
+    reopened_storage.drain().await.unwrap();
+    drop(reopened_storage);
     let manager = Manager::with_host(config, Arc::new(crate::noop::NoopHost))
         .await
         .unwrap();

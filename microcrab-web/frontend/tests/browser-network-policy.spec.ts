@@ -1,139 +1,84 @@
 import { test, expect } from "@playwright/test";
 import { nativeBackend } from "./native-fixture";
 
-test("browser network policy distinguishes default, deny-all, and exact origins with owner isolation", async ({
-  page,
-}) => {
-  await nativeBackend(page);
-  await page.goto("/");
-  const result = await page.evaluate(async () => {
-    const path = "/src/client/browser-host.ts";
-    const {
-      browserHostOrigins,
-      saveBrowserHostOrigins,
-      resetBrowserHostOrigins,
-    } = await import(path);
-    const base = `${location.origin}/`;
-    const otherBase = "https://another-backend.example/";
-    const owner = "policy-owner-a";
-    resetBrowserHostOrigins(base, owner);
-    const initial = browserHostOrigins(base, owner);
-    saveBrowserHostOrigins(base, owner, "");
-    const deny = browserHostOrigins(base, owner);
-    const foreignOwner = browserHostOrigins(base, "policy-owner-b");
-    const foreignBackend = browserHostOrigins(otherBase, owner);
-    saveBrowserHostOrigins(
-      base,
-      owner,
-      "https://api.example\nhttps://files.example\nhttps://api.example",
-    );
-    const exact = browserHostOrigins(base, owner);
-    resetBrowserHostOrigins(base, owner);
-    return {
-      initial,
-      deny,
-      foreignOwner,
-      foreignBackend,
-      exact,
-      reset: browserHostOrigins(base, owner),
-    };
-  });
-  expect(result).toEqual({
-    initial: null,
-    deny: [],
-    foreignOwner: null,
-    foreignBackend: null,
-    exact: ["https://api.example", "https://files.example"],
-    reset: null,
-  });
-});
-
-test("malformed saved network policy fails closed and invalid updates preserve the explicit ceiling", async ({
-  page,
-}) => {
-  await nativeBackend(page);
-  await page.goto("/");
-  const result = await page.evaluate(async () => {
-    const path = "/src/client/browser-host.ts";
-    const {
-      browserHostOrigins,
-      saveBrowserHostOrigins,
-      resetBrowserHostOrigins,
-    } = await import(path);
-    const base = `${location.origin}/`;
-    const owner = "policy-invalid-owner";
-    const key = `microcrab.browser-host-network.v1:${JSON.stringify([base, owner])}`;
-    const rejected: boolean[] = [];
-    for (const raw of ["{", "null", "{}", "[42]"]) {
-      localStorage.setItem(key, raw);
-      try {
-        browserHostOrigins(base, owner);
-        rejected.push(false);
-      } catch {
-        rejected.push(true);
-      }
-    }
-    saveBrowserHostOrigins(base, owner, "");
-    const invalid: boolean[] = [];
-    for (const text of [
-      "http://api.example",
-      "https://api.example/path",
-      "https://user:secret@api.example",
-      new URL(base).origin,
-    ]) {
-      try {
-        saveBrowserHostOrigins(base, owner, text);
-        invalid.push(false);
-      } catch {
-        invalid.push(true);
-      }
-    }
-    const retained = browserHostOrigins(base, owner);
-    resetBrowserHostOrigins(base, owner);
-    return { rejected, invalid, retained };
-  });
-  expect(result).toEqual({
-    rejected: [true, true, true, true],
-    invalid: [true, true, true, true],
-    retained: [],
-  });
-});
-
-test("settings distinguishes untouched default from an explicitly empty network ceiling and resets it", async ({
+test("retired browser origin editor is absent from settings and legacy preference bytes stay inert", async ({
   page,
 }) => {
   await nativeBackend(page, { owner: "network-settings-owner" });
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      `microcrab.browser-host-network.v1:${JSON.stringify([`${location.origin}/`, "network-settings-owner"])}`,
+      "[]",
+    );
+  });
   await page.goto("/");
   await page.getByRole("button", { name: "Test User", exact: true }).click();
   await page.getByRole("button", { name: "设置", exact: true }).click();
-  const origins = page.locator("#browser-host-origins");
-  await expect(origins).toBeVisible();
-  await expect(
-    page.getByText("当前使用默认范围：外部 HTTPS Fetch。", { exact: true }),
-  ).toBeVisible();
-  await origins.fill("");
-  await page.getByRole("button", { name: "保存目标上限", exact: true }).click();
-  await expect(
-    page.getByText("当前使用已保存的来源限制；空列表表示禁止联网。", {
-      exact: true,
-    }),
-  ).toBeVisible();
-  const stored = () =>
-    page.evaluate(() =>
-      localStorage.getItem(
-        `microcrab.browser-host-network.v1:${JSON.stringify([`${location.origin}/`, "network-settings-owner"])}`,
-      ),
-    );
-  await expect.poll(stored).toBe("[]");
-  await origins.fill("https://api.example");
-  await page.getByRole("button", { name: "保存目标上限", exact: true }).click();
-  await expect.poll(stored).toBe('["https://api.example"]');
-  await page
-    .getByRole("button", { name: "恢复默认 Fetch 范围", exact: true })
-    .click();
-  await expect(
-    page.getByText("当前使用默认范围：外部 HTTPS Fetch。", { exact: true }),
-  ).toBeVisible();
-  await expect(origins).toHaveValue("");
-  await expect.poll(stored).toBeNull();
+  await expect(page.locator("#browser-host-origins")).toHaveCount(0);
+  const stored = await page.evaluate(() =>
+    localStorage.getItem(
+      `microcrab.browser-host-network.v1:${JSON.stringify([`${location.origin}/`, "network-settings-owner"])}`,
+    ),
+  );
+  expect(stored).toBe("[]");
+  await page.getByTestId("settings-open-sandbox-storage").click();
+  const sandbox = page.getByTestId("browser-sandbox-settings");
+  await expect(sandbox).toBeVisible();
+  await expect(sandbox.getByRole("button", { name: "导出工作区 ZIP" })).toBeVisible();
+  await sandbox.getByRole("button", { name: "清空工作区" }).click();
+  await expect(sandbox.getByRole("alertdialog")).toBeVisible();
+  await sandbox.getByRole("button", { name: "取消" }).click();
+  await expect(sandbox.getByRole("alertdialog")).toHaveCount(0);
+});
+
+test("storage tab exposes overview, workspace file management (read-only preview), python env and cache tabs", async ({
+  page,
+}) => {
+  await nativeBackend(page, { owner: "storage-tabs-owner" });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Test User", exact: true }).click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "数据与存储", exact: true }).click();
+
+  await expect(page.getByTestId("storage-subtabs")).toBeVisible();
+  await expect(page.getByTestId("browser-sandbox-settings")).toBeVisible();
+
+  await page.getByTestId("storage-subtab-workspace").click();
+  const ws = page.getByTestId("browser-sandbox-workspace");
+  await expect(ws).toBeVisible();
+  await ws.getByTestId("sandbox-workspace-file-input").setInputFiles({
+    name: "hello.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("hello sandbox\n", "utf8"),
+  });
+  const list = ws.getByTestId("sandbox-workspace-list");
+  await expect(list).toContainText("hello.txt");
+
+  await list.getByRole("button", { name: "查看" }).click();
+  const preview = ws.getByTestId("sandbox-workspace-preview");
+  await expect(preview).toBeVisible();
+  await expect(preview).toContainText("hello sandbox");
+  await expect(preview.locator("textarea, input, [contenteditable]")).toHaveCount(0);
+
+  const [dl] = await Promise.all([
+    page.waitForEvent("download"),
+    preview.getByRole("button", { name: "下载" }).click(),
+  ]);
+  expect(dl.suggestedFilename()).toBe("hello.txt");
+
+  await list.getByRole("button", { name: "删除" }).click();
+  await ws.getByRole("alertdialog").getByRole("button", { name: "确认清理" }).click();
+  await expect(ws.getByTestId("sandbox-workspace-preview")).toHaveCount(0);
+  await expect(ws).toContainText("当前工作区为空");
+
+  await page.getByTestId("storage-subtab-python").click();
+  await expect(page.getByTestId("browser-sandbox-python")).toBeVisible();
+  await expect(page.getByTestId("browser-sandbox-python")).toContainText("尚未安装额外持久化 Python 依赖包");
+
+  await page.getByTestId("storage-subtab-cache").click();
+  await expect(page.getByTestId("settings-clear-ssh-cache")).toBeVisible();
+  await expect(page.getByTestId("settings-clear-localstorage")).toBeVisible();
+  const coreBtn = page.getByTestId("settings-goto-overview-microcrab.browser-host.shared.v1");
+  await expect(coreBtn).toBeVisible();
+  await expect(page.getByTestId("settings-clear-idb-microcrab.browser-host.shared.v1")).toHaveCount(0);
 });

@@ -114,12 +114,8 @@ async fn concurrent_secret_submissions_claim_once_and_never_persist_values() {
     let receipt = bridge.snapshot().await.calls[0].clone();
     assert_eq!(receipt.status, CallStatus::Completed);
     assert_eq!(receipt.result.as_ref().unwrap()["status"], "provided");
-    let persisted = std::fs::read_to_string(
-        directory
-            .path()
-            .join("sessions/private_session/client_tools.json"),
-    )
-    .unwrap();
+    let db_bytes = std::fs::read(directory.path().join("client_tools_test.sqlite")).unwrap();
+    let persisted = String::from_utf8_lossy(&db_bytes).into_owned();
     for secret in ["PRIVATE_LEFT_SENTINEL", "PRIVATE_RIGHT_SENTINEL"] {
         assert!(!persisted.contains(secret));
         assert!(!serde_json::to_string(&receipt).unwrap().contains(secret));

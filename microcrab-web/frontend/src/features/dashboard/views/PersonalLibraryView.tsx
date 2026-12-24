@@ -129,6 +129,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
         title: uploadTitle.trim() || file.name,
         mountSessionId:
           mountOnUpload && state.sessionId ? state.sessionId : undefined,
+        operationId: crypto.randomUUID(),
       });
       setUploadTitle("");
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -189,6 +190,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
     try {
       setUploading(true);
       const created = await api.libraryCreateJson(userId, {
+        operation_id: crypto.randomUUID(),
         title: shortcutTitle.trim() || undefined,
         target,
         mount_session_id:
@@ -218,7 +220,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
     setBusyId(item.id);
     setError("");
     try {
-      const res = await api.libraryDelete(userId, item.id);
+      const res = await api.libraryDelete(userId, item.id, crypto.randomUUID());
       setQuota(res.quota);
       setItems((prev) => prev.filter((row) => row.id !== item.id));
       if (previewItem?.id === item.id) setPreviewItem(null);
@@ -236,6 +238,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
     setError("");
     try {
       const updated = await api.libraryUpdate(userId, item.id, {
+        operation_id: crypto.randomUUID(),
         expected_revision: item.revision,
         title: editingTitle.trim(),
       });
@@ -265,6 +268,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
         item.id,
         sessionId,
         mount,
+        crypto.randomUUID(),
       );
       setItems((prev) =>
         prev.map((row) => (row.id === item.id ? updated : row)),
@@ -298,6 +302,7 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
         item.id,
         projectId,
         mount,
+        crypto.randomUUID(),
       );
       setItems((prev) =>
         prev.map((row) => (row.id === item.id ? updated : row)),

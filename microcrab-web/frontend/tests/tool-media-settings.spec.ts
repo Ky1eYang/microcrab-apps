@@ -87,6 +87,18 @@ function toolMessages(sessionId = "s1"): NativeMessage[] {
   ];
 }
 
+test("a superseded session settings replay preserves the newer applied revision", () => {
+  const replay = {
+    ...settings(),
+    revision: 3,
+    applied_revision: 3,
+    application: "superseded",
+  };
+  expect(normalizeSettingsSnapshot(replay)).toEqual(replay);
+  expect(() => validateSettingsSnapshot({ ...replay, application: "stale" }))
+    .toThrow("settings.application: unknown application status");
+});
+
 test("owner settings responses drop only known retired limits from a fresh copy", () => {
   const current = settings(false, 256 * 1024);
   const legacy = settings(true, 256 * 1024);

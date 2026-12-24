@@ -18,7 +18,7 @@ pub(super) fn retained(
 }
 
 pub(super) fn freeze_initial(
-    record: &mut microcrab_storage::SessionRecord,
+    record: &mut crate::storage::domain::SessionRecord,
     settings: &SettingsOverrides,
     prepared: Option<&super::assembly::PreparedAgent>,
 ) -> Result<microcrab_session::PromptProvenance, microcrab_session::Error> {

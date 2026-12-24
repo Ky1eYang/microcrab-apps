@@ -1,7 +1,7 @@
 //! Complete native creator assembly. Child sessions inherit live permission ceilings
 //! and the selected Journal backend; preview observation stays on the main client.
 use super::{Managed, Manager, hub::Hub, view};
-use crate::config::{Agent, Config, Storage};
+use crate::config::{Agent, Config};
 use async_trait::async_trait;
 use microcrab_agent_types::catalog::AgentIdentity;
 use microcrab_agent_types::{AgentInfo, AgentRole};
@@ -22,7 +22,8 @@ use microcrab_session::{
         wasm::{ResolveBootstrap, WasmAgent},
     },
 };
-use microcrab_storage::{CreatorJournal, SessionRecord, history::JournalOptions};
+use microcrab_storage::{CreatorJournal};
+use crate::storage::domain::{SessionRecord};
 #[cfg(feature = "storage-sqlite")]
 use std::path::PathBuf;
 use std::{
@@ -421,7 +422,7 @@ pub(super) async fn create(
 pub(super) async fn open_session_journal(
     manager: &Manager,
     record: &SessionRecord,
-    directory: &Path,
+    _directory: &Path,
     restore: bool,
 ) -> Result<
     (
@@ -430,38 +431,13 @@ pub(super) async fn open_session_journal(
     ),
     Error,
 > {
-    let options = JournalOptions {
-        max_frame_bytes: manager.config.max_frame_bytes,
-    };
-    match manager.config.storage {
-        #[cfg(feature = "storage-file")]
-        Storage::File => {
-            CreatorJournal::open_with_options(
-                directory
-                    .to_str()
-                    .ok_or_else(|| Error::config("storage path is not UTF8"))?,
-                record.id.clone(),
-                true,
-                restore,
-                options,
-            )
-            .await
-        }
-        #[cfg(not(feature = "storage-file"))]
-        Storage::File => Err(Error::config("File storage support is not compiled")),
-        #[cfg(feature = "storage-sqlite")]
-        Storage::Sqlite => {
-            CreatorJournal::open_sqlite_with_options(
-                manager.config.data_dir.join("storage.sqlite"),
-                record.id.clone(),
-                restore,
-                options,
-            )
-            .await
-        }
-        #[cfg(not(feature = "storage-sqlite"))]
-        Storage::Sqlite => Err(Error::config("SQLite support is not compiled")),
-    }
+    CreatorJournal::open(
+        manager.storage.runtime_port(),
+        record.owner.clone(),
+        record.id.clone(),
+        restore,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -501,6 +477,25 @@ pub(super) async fn create_admitted(
     prepared: Option<PreparedAgent>,
     cold_route: Option<(&str, &super::agent_init::ExecutionRoute)>,
 ) -> Result<Arc<Managed>, Error> {
+    Box::pin(create_admitted_inner(
+        manager,
+        record,
+        restore,
+        fork_source,
+        prepared,
+        cold_route,
+    ))
+    .await
+}
+
+async fn create_admitted_inner(
+    manager: &Manager,
+    record: SessionRecord,
+    restore: bool,
+    fork_source: Option<&super::fork::Source>,
+    prepared: Option<PreparedAgent>,
+    cold_route: Option<(&str, &super::agent_init::ExecutionRoute)>,
+) -> Result<Arc<Managed>, Error> {
     let directory = manager.config.data_dir.join("sessions").join(&record.id);
     let host = manager.session_host(&record).await?;
     let pin = manager.pins.session(&record.id).await?;
@@ -533,7 +528,7 @@ pub(super) async fn create_admitted(
     // Read the recovery head once, before Resolve. Fresh assembly must still
     // validate the component before creating a destination Journal.
     let retained = if restore {
-        Some(open_session_journal(manager, &record, &directory, true).await?)
+        Some(Box::pin(open_session_journal(manager, &record, &directory, true)).await?)
     } else {
         None
     };
@@ -706,56 +701,28 @@ pub(super) async fn create_admitted(
         prompt_config.render_system(selected_agent)?;
     }
     let component_digest = component.map(|component| component.digest.clone());
-    let storage = directory.clone();
-    let usage_config = manager.config.clone();
-    #[cfg(feature = "storage-sqlite")]
-    let usage_scope =
-        microcrab_storage::audit::AuditScope::new(&record.owner, &record.id, &record.id);
-    let (ledger, aggregate) = tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&storage)?;
-        let max_frame_bytes = usage_config.max_frame_bytes;
-        let (ledger, aggregate) = match usage_config.storage {
-            Storage::File => (
-                UsageLedger::open_named_with_frame_bytes(
-                    Some(&storage),
-                    "usage.jsonl",
-                    max_frame_bytes,
-                )?,
-                UsageLedger::open_named_with_frame_bytes(
-                    Some(&storage),
-                    "aggregate_usage.jsonl",
-                    max_frame_bytes,
-                )?,
-            ),
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    let database = usage_config.data_dir.join("storage.sqlite");
-                    (
-                        UsageLedger::open_sqlite_with_frame_bytes(
-                            &database,
-                            usage_scope.clone(),
-                            "usage.jsonl",
-                            max_frame_bytes,
-                        )?,
-                        UsageLedger::open_sqlite_with_frame_bytes(
-                            &database,
-                            usage_scope,
-                            "aggregate_usage.jsonl",
-                            max_frame_bytes,
-                        )?,
-                    )
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    return Err(Error::config("SQLite support is not compiled"));
-                }
-            }
-        };
-        Ok::<_, Error>((ledger, aggregate))
-    })
-    .await
-    .map_err(|_| Error::protocol("Session assembly worker failed"))??;
+    let _storage = directory.clone();
+    let usage_storage = manager.storage.clone();
+    let usage_owner = record.owner.clone();
+    let usage_sid = record.id.clone();
+    let usage_metrics_bridge = crate::storage::usage_bridge::UsageMetricsBridge::new();
+    let usage_bridge_for_children = usage_metrics_bridge.clone();
+    let dashboard_notify = manager.dashboard.clone();
+    let notify_owner = record.owner.clone();
+    let notify_sid = record.id.clone();
+    let usage_handle = crate::storage::usage_bridge::usage_handle_with_bridge(
+        &usage_storage,
+        usage_owner,
+        usage_sid,
+        "usage.jsonl",
+        &usage_metrics_bridge,
+        Arc::new(move || dashboard_notify.notify_usage_stream(&notify_owner, &notify_sid)),
+    );
+    let (ledger, aggregate) = Box::pin(UsageLedger::open_group(usage_handle)).await?;
+    // Catch up any persisted usage events left unprojected across a prior restart.
+    manager
+        .dashboard
+        .notify_usage_stream(&record.owner, &record.id);
     let catalog = component
         .map(|component| component.agents.clone())
         .unwrap_or_default();
@@ -785,7 +752,7 @@ pub(super) async fn create_admitted(
     let model_admission = super::external_speakers::admission::Admission::new(manager, &record);
     let (journal, mut recover) = match retained {
         Some(opened) => opened,
-        None => open_session_journal(manager, &record, &directory, false).await?,
+        None => Box::pin(open_session_journal(manager, &record, &directory, false)).await?,
     };
     // Runtime history witnesses a legacy Session's first resolved configuration.
     // Child factories must use the same snapshot as restore/fork, even when the
@@ -915,13 +882,12 @@ pub(super) async fn create_admitted(
         .or(known_legacy.clone())
         .unwrap_or_else(|| selection.clone());
     let legacy_witness = legacy_cursor.zip(known_legacy);
-    let auditor = NativeAuditor::open_source_with_observer(
-        super::audit::source(
-            &manager.config,
+    let auditor = Box::pin(NativeAuditor::open_with_observer(
+        super::audit::source_with_storage(
+            &manager.storage,
             &record.owner,
             &record.id,
             &record.id,
-            directory.clone(),
         ),
         journal.history_anchor(),
         RecorderOptions {
@@ -929,7 +895,7 @@ pub(super) async fn create_admitted(
             ..Default::default()
         },
         Some(super::audit::observer(hub.clone())),
-    )
+    ))
     .await
     .map_err(|error| {
         Error::audit_with_private(
@@ -938,18 +904,15 @@ pub(super) async fn create_admitted(
         )
     })?;
     // Creator persists display observations outside Context and ordinary audit retention.
-    let display_source = super::display::source(
-        &manager.config,
+    let display_source = super::display::source_with_storage(
+        &manager.storage,
         &record.owner,
         &record.id,
         &record.id,
-        directory.clone(),
     );
-    let inspect_display = display_source.clone();
-    let display_high = tokio::task::spawn_blocking(move || inspect_display.revision())
+    let display_high = display_source
+        .revision()
         .await
-        .map_err(|_| Error::audit("display inspection worker failed"))
-        .and_then(|result| result)
         .map(|head| head.unwrap_or(0));
     let display_anchor = journal.history_anchor();
     // The Hub owns the recorder; callbacks must never own the Hub or its
@@ -958,7 +921,7 @@ pub(super) async fn create_admitted(
     let display_hub = Arc::downgrade(&hub);
     let committed_hub = Arc::downgrade(&hub);
     let failed_hub = Arc::downgrade(&hub);
-    let recorder = microcrab_creator::display::DisplayRecorder::open_with_frame_bytes(
+    let recorder = Box::pin(microcrab_creator::display::DisplayRecorder::open_with_frame_bytes(
         display_source.clone(),
         Arc::new(move |observation| {
             let anchor = display_anchor.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -970,7 +933,7 @@ pub(super) async fn create_admitted(
         Arc::new(move |record| {if let Some(hub)=committed_hub.upgrade(){hub.recorded(record);}}),
         Arc::new(move |message| {if let Some(hub)=failed_hub.upgrade(){hub.display_failed(message);}}),
         manager.config.max_frame_bytes,
-    ).await;
+    )).await;
     let mut anchors = None;
     match (recorder, display_high) {
         (Ok(recorder), Ok(high)) => {
@@ -1003,9 +966,8 @@ pub(super) async fn create_admitted(
         super::model::target(manager, &record.owner, &applied_selection, hub.clone()).await?,
     )
     .with_dashboard(super::dashboard::SessionSink::new(
-        manager.dashboard.clone(),
-        &record.owner,
         &record.id,
+        usage_metrics_bridge,
     ));
     routing.pin_epoch(recover.as_ref().map_or(0, |recover| recover.context.epoch));
     let route_admission = super::model::admission::Admission::new(
@@ -1037,7 +999,7 @@ pub(super) async fn create_admitted(
         .map(crate::config::settings::SettingsOverrides::from_stored)
         .transpose()?;
     let roles = match &saved_settings {
-        Some(settings) => super::model::model_roles(manager, &record.owner, &record.id, settings, hub.clone()).await?,
+        Some(settings) => super::model::model_roles(manager, &record.owner, &routing, settings, hub.clone()).await?,
         None => Default::default(),
     };
     let limits = match saved_settings.as_ref() {
@@ -1105,29 +1067,25 @@ pub(super) async fn create_admitted(
             catalog: catalog.clone(),
             permissions,
             limits: limits.clone(),
-            directory: directory.clone(),
-            disk: true,
+            lineage: microcrab_creator::delegate::ParentLineageScope::new(
+                record.owner.clone(),
+                record.id.clone(),
+                record.id.clone(),
+            ),
             system: None,
             auditors: Some(Arc::new(AuditFactory {
                 hub: hub.clone(),
-                config: manager.config.clone(),
+                storage: manager.storage.clone(),
                 owner: record.owner.clone(),
                 root: record.id.clone(),
             })),
             journals: Some(Arc::new(JournalFactory {
                 restore: false,
                 parent_id: record.id.clone(),
-                child_indexes: Some(manager.child_indexes.clone()),
-                #[cfg(feature = "storage-sqlite")]
+                storage: manager.storage.clone(),
                 owner: record.owner.clone(),
-                #[cfg(feature = "storage-sqlite")]
-                root: record.id.clone(),
-                storage: manager.config.storage,
-                journal_options: JournalOptions {
-                    max_frame_bytes: manager.config.max_frame_bytes,
-                },
-                #[cfg(feature = "storage-sqlite")]
-                database: manager.config.data_dir.join("storage.sqlite"),
+                dashboard: Some(manager.dashboard.clone()),
+                metrics_bridge: Some(usage_bridge_for_children),
             })),
         })
         .prompt_config(prompt_config.clone())
@@ -1198,7 +1156,7 @@ pub(super) async fn create_admitted(
         .auditor(usage)
         .journal(journal.clone())
         .dialogue_reply_store_with(super::external_inbox::reply::store_factory(
-            &manager.config,
+            &manager.storage,
             &record,
         ));
     let builder = if let Some(agent) = agent {
@@ -1221,7 +1179,7 @@ pub(super) async fn create_admitted(
             .mount_project_to_session(&record.owner, project_id, &record.id)
             .await?;
     }
-    let assembled_refs = assemble_session_references(manager, &record, host.clone()).await?;
+    let assembled_refs = Box::pin(assemble_session_references(manager, &record, host.clone())).await?;
     let builder = builder
         .references(assembled_refs)
         .default_writable_reference("references");
@@ -1335,10 +1293,11 @@ pub(super) async fn create_admitted(
         aggregate,
         statistics: super::statistics::Statistics::with_metadata(
             &manager.config,
+            manager.storage.clone(),
+            &record.owner,
             &record.id,
             manager.model_metadata.clone(),
-        )
-        .scoped(&record.owner),
+        ),
         statistics_events: Mutex::new(None),
         record: Mutex::new(record.clone()),
         commands: Mutex::new(()),
@@ -1679,7 +1638,7 @@ struct InteractionChildConfiguration {
     tools: Arc<super::client_tools::ClientTools>,
     owner: String,
     project_id: Option<String>,
-    configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
+    configuration: Arc<dyn crate::storage::domain::configuration::Configuration>,
     live_controllers: Arc<
         std::sync::Mutex<
             std::collections::HashMap<
@@ -1728,31 +1687,29 @@ impl microcrab_creator::delegate::ChildConfiguration for InteractionChildConfigu
 pub(super) async fn restore_child(
     manager: &Manager,
     parent: &Managed,
-    directory: &Path,
     id: &str,
 ) -> Result<Session, Error> {
     let record = parent.record.lock().await.clone();
     let factory = JournalFactory {
         restore: true,
         parent_id: record.id.clone(),
-        child_indexes: Some(manager.child_indexes.clone()),
-        storage: manager.config.storage,
-        journal_options: JournalOptions {
-            max_frame_bytes: manager.config.max_frame_bytes,
-        },
-        #[cfg(feature = "storage-sqlite")]
+        storage: manager.storage.clone(),
+        owner: record.owner.clone(),
+        dashboard: Some(manager.dashboard.clone()),
+        metrics_bridge: None,
+    };
+    let scope = microcrab_creator::delegate::ChildLineageScope {
         owner: record.owner,
-        #[cfg(feature = "storage-sqlite")]
-        root: record.id,
-        #[cfg(feature = "storage-sqlite")]
-        database: manager.config.data_dir.join("storage.sqlite"),
+        root_session: record.id.clone(),
+        parent_session: record.id,
+        child_session: id.to_owned(),
     };
     // Register the exact existing owner/root/child audit scope through the same port.
     // Opening this Journal does not allocate a child directory or record.
-    let journal = factory.open(directory, id).await?;
+    let journal = factory.open(&scope).await?;
     let child = parent
         .child_factory
-        .restore_child(&parent.session, directory, journal)
+        .restore_child(&parent.session, &scope, journal)
         .await?;
     Ok(child.session)
 }
@@ -1760,141 +1717,128 @@ pub(super) async fn restore_child(
 struct JournalFactory {
     restore: bool,
     parent_id: String,
-    child_indexes: Option<
-        Arc<
-            std::sync::Mutex<
-                std::collections::HashMap<String, super::child_inspection::ChildIndex>,
-            >,
-        >,
-    >,
-    storage: Storage,
-    journal_options: JournalOptions,
-    #[cfg(feature = "storage-sqlite")]
+    storage: crate::storage::app::AppStorage,
     owner: String,
-    #[cfg(feature = "storage-sqlite")]
-    root: String,
-    #[cfg(feature = "storage-sqlite")]
-    database: PathBuf,
+    dashboard: Option<super::dashboard::Dashboard>,
+    metrics_bridge: Option<crate::storage::usage_bridge::UsageMetricsBridge>,
 }
+#[cfg(test)]
+pub(crate) fn test_child_journals(
+    storage: crate::storage::app::AppStorage,
+    owner: &str,
+    parent: &str,
+) -> Arc<dyn ChildJournalFactory> {
+    Arc::new(JournalFactory {
+        restore: false,
+        parent_id: parent.into(),
+        storage,
+        owner: owner.into(),
+        dashboard: None,
+        metrics_bridge: None,
+    })
+}
+
 #[async_trait]
 impl ChildJournalFactory for JournalFactory {
-    async fn usage(
+    async fn reserve(
         &self,
-        directory: &Path,
-        session_id: &str,
-    ) -> Result<Option<UsageLedger>, Error> {
-        #[cfg(not(feature = "storage-sqlite"))]
-        let _ = session_id;
-        let max_frame_bytes = self.journal_options.max_frame_bytes;
-        if self.storage == Storage::File {
-            let directory = directory.to_owned();
-            return tokio::task::spawn_blocking(move || {
-                UsageLedger::open_named_with_frame_bytes(
-                    Some(&directory),
-                    "usage.jsonl",
-                    max_frame_bytes,
-                )
-            })
+        parent: &microcrab_creator::delegate::ParentLineageScope,
+    ) -> Result<Option<microcrab_creator::delegate::ChildLineageScope>, Error> {
+        let id = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(uuid::Uuid::new_v4().as_bytes())
+        )[..16]
+            .to_owned();
+        let scope = self.child_scope(&id).await?;
+        self.storage
+            .backend()
+            .ensure_child_session(scope, super::now())
             .await
-            .map_err(|_| Error::audit("child usage open worker failed"))?
-            .map(Some);
-        }
-        #[cfg(feature = "storage-sqlite")]
-        {
-            let database = self.database.clone();
-            let scope =
-                microcrab_storage::audit::AuditScope::new(&self.owner, &self.root, session_id);
-            tokio::task::spawn_blocking(move || {
-                UsageLedger::open_sqlite_with_frame_bytes(
-                    &database,
-                    scope,
-                    "usage.jsonl",
-                    max_frame_bytes,
-                )
-            })
-            .await
-            .map_err(|_| Error::audit("child usage open worker failed"))?
-            .map(Some)
-        }
-        #[cfg(not(feature = "storage-sqlite"))]
-        {
-            Err(Error::config("SQLite support is not compiled"))
-        }
+            .map_err(crate::storage::orchestrator::map_store_error)?;
+        Ok(Some(parent.child(id)))
     }
 
-    async fn open(&self, directory: &Path, session_id: &str) -> Result<CreatorJournal, Error> {
-        let newly_created = !self.restore && !directory.join("creator.json").exists();
-        let journal = match self.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    CreatorJournal::open_with_options(
-                        directory
-                            .to_str()
-                            .ok_or_else(|| Error::config("child path is not UTF8"))?,
-                        session_id.into(),
-                        true,
-                        self.restore,
-                        self.journal_options,
-                    )
-                    .await?
-                    .0
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    return Err(Error::config("File storage support is not compiled"));
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    let source = microcrab_storage::audit::AuditSource::Sqlite {
-                        database: self.database.clone(),
-                        scope: microcrab_storage::audit::AuditScope::new(
-                            &self.owner,
-                            &self.root,
-                            session_id,
-                        ),
-                    };
-                    // Register scope before a child Journal can commit. A failed
-                    // partial assembly still belongs to its root's hard deletion.
-                    tokio::task::spawn_blocking(move || source.open().map(drop))
-                        .await
-                        .map_err(|_| Error::audit("child scope worker failed"))??;
-                    CreatorJournal::open_sqlite_with_options(
-                        &self.database,
-                        session_id.into(),
-                        self.restore,
-                        self.journal_options,
-                    )
-                    .await?
-                    .0
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    return Err(Error::config("SQLite support is not compiled"));
-                }
-            }
-        };
-        if newly_created && let Some(cache) = &self.child_indexes {
-            let cache = cache.clone();
-            let parent_id = self.parent_id.clone();
-            let directory = directory.to_owned();
-            let child_id = session_id.to_owned();
-            tokio::task::spawn_blocking(move || {
-                super::child_inspection::record_child_index(
-                    &cache, &parent_id, &directory, &child_id,
+    async fn usage(
+        &self,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
+    ) -> Result<Option<UsageLedger>, Error> {
+        let sid = scope.child_session.clone();
+        let handle = match (&self.dashboard, &self.metrics_bridge) {
+            (Some(dash), Some(br)) => {
+                let dash = dash.clone();
+                let notify_owner = self.owner.clone();
+                let notify_sid = sid.clone();
+                crate::storage::usage_bridge::usage_handle_with_bridge(
+                    &self.storage,
+                    self.owner.clone(),
+                    sid,
+                    "usage.jsonl",
+                    br,
+                    Arc::new(move || dash.notify_usage_stream(&notify_owner, &notify_sid)),
                 )
-            })
-            .await
-            .map_err(|_| Error::audit("child index worker failed"))??;
+            }
+            _ => crate::storage::usage_bridge::usage_handle(
+                &self.storage,
+                self.owner.clone(),
+                sid,
+                "usage.jsonl",
+            ),
+        };
+        UsageLedger::open(handle).await.map(Some)
+    }
+
+    async fn open(
+        &self,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
+    ) -> Result<CreatorJournal, Error> {
+        let session_id = scope.child_session.as_str();
+        if session_id != self.parent_id {
+            let scope = self.child_scope(session_id).await?;
+            self.storage
+                .backend()
+                .ensure_child_session(scope, super::now())
+                .await
+                .map_err(crate::storage::orchestrator::map_store_error)?;
         }
+        let (journal, _) = CreatorJournal::open(
+            self.storage.runtime_port(),
+            self.owner.clone(),
+            session_id.to_owned(),
+            self.restore,
+        )
+        .await?;
         Ok(journal)
+    }
+}
+impl JournalFactory {
+    async fn child_scope(
+        &self,
+        session_id: &str,
+    ) -> Result<microcrab_storage::ir::SessionScope, Error> {
+        let owner = microcrab_storage::ir::OwnerScope::new(&self.owner)
+            .map_err(crate::storage::orchestrator::map_store_error)?;
+        let parent = self
+            .storage
+            .backend()
+            .get_session(&owner, &self.parent_id)
+            .await
+            .map_err(crate::storage::orchestrator::map_store_error)?
+            .ok_or_else(|| Error::audit("child parent Session record unavailable"))?;
+        if parent.scope.owner != self.owner || parent.scope.session_id != self.parent_id {
+            return Err(Error::audit("child parent Session scope mismatch"));
+        }
+        Ok(microcrab_storage::ir::SessionScope {
+            owner: self.owner.clone(),
+            root_session: parent.scope.root_session,
+            session_id: session_id.to_owned(),
+            parent_session: Some(self.parent_id.clone()),
+            project_id: parent.scope.project_id,
+        })
     }
 }
 struct AuditFactory {
     hub: Arc<Hub>,
-    config: Config,
+    storage: crate::storage::app::AppStorage,
     owner: String,
     root: String,
 }
@@ -1902,30 +1846,28 @@ struct AuditFactory {
 impl ChildAuditorFactory for AuditFactory {
     async fn create(
         &self,
-        directory: &Path,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
         journal: &CreatorJournal,
     ) -> Result<Arc<dyn Auditor>, Error> {
-        self.create_native(directory, journal)
+        self.create_native(scope, journal)
             .await?
             .map(|auditor| auditor as Arc<dyn Auditor>)
             .ok_or_else(|| Error::audit("Native child auditor unavailable"))
     }
     async fn create_native(
         &self,
-        directory: &Path,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
         journal: &CreatorJournal,
     ) -> Result<Option<Arc<NativeAuditor>>, Error> {
-        let child_session_id = directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::config("child audit identity unavailable"))?
-            .to_owned();
-        let source = super::audit::source(
-            &self.config,
+        let child_session_id = scope.child_session.clone();
+        if child_session_id.is_empty() {
+            return Err(Error::config("child audit identity unavailable"));
+        }
+        let source = super::audit::source_with_storage(
+            &self.storage,
             &self.owner,
             &self.root,
             &child_session_id,
-            directory.to_owned(),
         );
         let hub = self.hub.clone();
         let observer: microcrab_creator::audit::CommitObserver = Arc::new(move |commit| {
@@ -1934,11 +1876,10 @@ impl ChildAuditorFactory for AuditFactory {
                 hub.publish(super::SessionRuntimeEvent::AuditAvailable(value));
             }
         });
-        NativeAuditor::open_source_with_observer(
+        NativeAuditor::open_with_observer(
             source,
             journal.history_anchor(),
             RecorderOptions {
-                max_frame_bytes: self.config.max_frame_bytes,
                 ..Default::default()
             },
             Some(observer),
@@ -1956,7 +1897,7 @@ impl ChildAuditorFactory for AuditFactory {
 
 async fn assemble_session_references(
     manager: &Manager,
-    record: &microcrab_storage::directory::SessionRecord,
+    record: &crate::storage::domain::directory::SessionRecord,
     host: Arc<dyn Host>,
 ) -> Result<Vec<microcrab_session::DynReference>, Error> {
     use super::library::{MediaReference, PersonalLibraryReference, SessionLibraryBacking};

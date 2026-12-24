@@ -224,6 +224,39 @@ impl Provider {
         )
     }
 
+    pub(super) fn exchange_http(
+        &self,
+        request: oauth2::HttpRequest,
+    ) -> Result<oauth2::HttpResponse, AuthError> {
+        let (parts, body) = request.into_parts();
+        let result = http::parse_token(&parts.headers, &body).and_then(|form| self.token(form));
+        let (status, payload) = match result {
+            Ok(value) => (
+                axum::http::StatusCode::OK,
+                serde_json::to_vec(&value).map_err(|_| AuthError::Unavailable)?,
+            ),
+            Err(_) => (
+                axum::http::StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid_grant"}"#.to_vec(),
+            ),
+        };
+        axum::http::Response::builder()
+            .status(status)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .map_err(|_| AuthError::Unavailable)
+    }
+
+    pub(super) fn jwks_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        let jwks = self
+            .0
+            .keys
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?
+            .jwks();
+        serde_json::to_vec(&jwks).map_err(|_| AuthError::Unavailable)
+    }
+
     fn logout(&self, query: http::Logout) -> Result<Option<String>, AuthError> {
         let config = &self.0.config;
         if query

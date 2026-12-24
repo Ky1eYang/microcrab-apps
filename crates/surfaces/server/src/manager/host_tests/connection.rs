@@ -713,7 +713,7 @@ async fn provisional_cleanup_preserves_grants_and_refuses_pins_routes_sessions_o
     let d = descriptor("host");
     manager
         .pins
-        .pin_project(microcrab_storage::execution::ProjectBinding {
+        .pin_project(crate::storage::domain::execution::ProjectBinding {
             project_id: "pinned".into(),
             owner: "owner".into(),
             host_id: d.host_id,

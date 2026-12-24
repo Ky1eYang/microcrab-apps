@@ -216,14 +216,12 @@ async fn client_checked_and_legacy_patches_cannot_override_persisted_agent_owner
         "visibility":"visible", "persistence":"persisted", "owner":"agent", "editors":["agent"]
     });
     let recover: microcrab_session::Recover = serde_json::from_value(wire).unwrap();
-    let path = configuration.data_dir.join("sessions").join(&id);
-    let (journal, _) = CreatorJournal::open(path.to_str().unwrap(), id.clone(), true, true)
-        .await
-        .unwrap();
+    let (storage, journal, _) =
+        storage_fixture::reopen_journal(&configuration, "owner", &id).await;
     microcrab_session::Journal::commit(&journal, recover)
         .await
         .unwrap();
-    microcrab_session::Journal::close(&journal).await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let manager = Manager::with_client(configuration, model()).await.unwrap();
     let owner = Principal::for_test("owner");
     let saved = manager

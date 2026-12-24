@@ -932,10 +932,7 @@ export async function handleSecondaryDispatch(
       return { handled: true };
     }
     case "SelectDraftWorkspace": {
-      const flavor: ConversationHostFlavor =
-        action.value?.kind === "browser_sandbox"
-          ? "browser_sandbox"
-          : "chat_only";
+      const flavor: ConversationHostFlavor = "browser_sandbox";
       // A mode choice always starts a new immutable conversation identity.
       const existing = !!state.sessionId;
       if (existing) ctx.newChat(false);
@@ -1011,7 +1008,10 @@ export async function handleSecondaryDispatch(
       return { handled: true, result: listed.items };
     }
     case "CreateTeamwork": {
-      const created = await ctx.getApi().createTeamwork(action.payload);
+      const payload = action.payload.operation_id
+        ? action.payload
+        : { ...action.payload, operation_id: crypto.randomUUID() };
+      const created = await ctx.getApi().createTeamwork(payload);
       const listed = await ctx.getApi().listTeamworks().catch(() => ({ items: [...state.teamworks, created] }));
       ctx.update({
         teamworks: listed.items,
@@ -1023,7 +1023,10 @@ export async function handleSecondaryDispatch(
       return { handled: true, result: created };
     }
     case "UpdateTeamwork": {
-      const updated = await ctx.getApi().updateTeamwork(action.teamworkId, action.payload);
+      const payload = action.payload.operation_id
+        ? action.payload
+        : { ...action.payload, operation_id: crypto.randomUUID() };
+      const updated = await ctx.getApi().updateTeamwork(action.teamworkId, payload);
       const listed = await ctx.getApi().listTeamworks().catch(() => ({
         items: state.teamworks.map((tw) => (tw.id === updated.id ? updated : tw)),
       }));
@@ -1031,7 +1034,10 @@ export async function handleSecondaryDispatch(
       return { handled: true, result: updated };
     }
     case "ReplaceTeamworkMembers": {
-      const updated = await ctx.getApi().replaceTeamworkMembers(action.teamworkId, action.payload);
+      const payload = action.payload.operation_id
+        ? action.payload
+        : { ...action.payload, operation_id: crypto.randomUUID() };
+      const updated = await ctx.getApi().replaceTeamworkMembers(action.teamworkId, payload);
       const listed = await ctx.getApi().listTeamworks().catch(() => ({
         items: state.teamworks.map((tw) => (tw.id === updated.id ? updated : tw)),
       }));
@@ -1039,7 +1045,12 @@ export async function handleSecondaryDispatch(
       return { handled: true, result: updated };
     }
     case "DeleteTeamwork": {
-      const res = await ctx.getApi().deleteTeamwork(action.teamworkId, action.deleteSession ?? false);
+      const res = await ctx.getApi().deleteTeamwork(
+        action.teamworkId,
+        action.deleteSession ?? false,
+        undefined,
+        crypto.randomUUID(),
+      );
       const listed = await ctx.getApi().listTeamworks().catch(() => ({
         items: state.teamworks.filter((tw) => tw.id !== action.teamworkId),
       }));

@@ -3,7 +3,7 @@
 mod round_stop;
 use super::*;
 use microcrab_session::InboxFailureKind;
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 pub(super) use round_stop::settle as settle_round_stop;
 use serde_json::json;
 

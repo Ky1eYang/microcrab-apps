@@ -1,12 +1,8 @@
 import { referenceLabels } from "../referenceLabels";
 import { ExternalSpeakersSettings } from "./ExternalSpeakersSettings";
 import { WispSettings } from "./wisp-settings";
+import { BrowserSandboxSettings } from "./BrowserSandboxSettings";
 import { OwnerSettings } from "./OwnerSettings";
-import {
-  browserHostOrigins,
-  resetBrowserHostOrigins,
-  saveBrowserHostOrigins,
-} from "../../client/browser-host";
 import { buildSha256, frontendSha256 } from "../../client/build-identity";
 import { useApp } from "../../state";
 import { Icon } from "../shared";
@@ -151,34 +147,7 @@ export function SettingsDialog() {
   const webSha = frontendSha256();
   const buildLabel = referenceLabels("digest", [serverSha, webSha]);
   const sessionLabel = referenceLabels("session", [...state.sessions.map((row) => row.id), state.sessionId]);
-  const [browserNetworkError, setBrowserNetworkError] = useState("");
-  const [browserNetworkStatus, setBrowserNetworkStatus] = useState("");
-  const browserOriginsInput = useRef<HTMLTextAreaElement>(null);
   const networkOwner = state.authSession?.principal?.owner ?? "";
-  const [browserOrigins, setBrowserOrigins] = useState(() => {
-    try {
-      return browserHostOrigins(state.apiBase, networkOwner)?.join("\n") ?? "";
-    } catch {
-      return "";
-    }
-  });
-  const [browserNetworkDefault, setBrowserNetworkDefault] = useState(() => {
-    try {
-      return browserHostOrigins(state.apiBase, networkOwner) === null;
-    } catch {
-      return false;
-    }
-  });
-  useEffect(() => {
-    try {
-      const origins = browserHostOrigins(state.apiBase, networkOwner);
-      setBrowserOrigins(origins?.join("\n") ?? "");
-      setBrowserNetworkDefault(origins === null);
-    } catch {
-      setBrowserOrigins("");
-      setBrowserNetworkDefault(false);
-    }
-  }, [state.apiBase, networkOwner]);
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   // Every section starts at the top instead of inheriting the previous one's
@@ -273,6 +242,9 @@ export function SettingsDialog() {
     ],
     ["about", t("settingsDlg.tab.about"), t("settingsDlg.tab.about")],
   ];
+  const [storageTab, setStorageTab] = useState<
+    "overview" | "workspace" | "python" | "cache"
+  >("overview");
   const [cacheSnapshot, setCacheSnapshot] =
     useState<BrowserCacheSnapshot | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
@@ -285,10 +257,10 @@ export function SettingsDialog() {
     }
   };
   useEffect(() => {
-    if (p.tab === "storage") {
+    if (p.tab === "storage" && storageTab === "cache") {
       void refreshBrowserCache();
     }
-  }, [p.tab]);
+  }, [p.tab, storageTab]);
   const navIcon = (tab: string) => (
     <svg
       className="settings-nav-icon"
@@ -484,114 +456,21 @@ export function SettingsDialog() {
                   <WispSettings />
                   <div className="settings-card">
                     <div className="settings-card-title">
-                      {t("browserHost.networkTitle")}
+                      {t("browserSandbox.title")}
                     </div>
-                    <div className="settings-form-group">
-                      <label
-                        className="settings-form-label"
-                        htmlFor="browser-host-origins"
+                    <Row
+                      label={t("browserSandbox.movedToStorage")}
+                      sub={t("browserSandbox.intro")}
+                    >
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        data-testid="settings-open-sandbox-storage"
+                        onClick={() => emit("SetSettingsTab", "storage")}
                       >
-                        {t("browserHost.networkOrigins")}
-                      </label>
-                      <div className="settings-input-hint" role="status">
-                        {t(
-                          browserNetworkDefault
-                            ? "browserHost.networkDefaultActive"
-                            : "browserHost.networkRestrictedActive",
-                        )}
-                      </div>
-                      <textarea
-                        id="browser-host-origins"
-                        ref={browserOriginsInput}
-                        aria-invalid={browserNetworkError ? true : undefined}
-                        aria-describedby={
-                          browserNetworkError
-                            ? "browser-host-origins-error"
-                            : undefined
-                        }
-                        className="settings-input"
-                        rows={3}
-                        value={browserOrigins}
-                        onChange={(event) => {
-                          setBrowserNetworkError("");
-                          setBrowserOrigins(event.target.value);
-                        }}
-                      />
-                      {browserNetworkError && (
-                        <p
-                          id="browser-host-origins-error"
-                          role="alert"
-                          className="settings-field-error"
-                        >
-                          {browserNetworkError}
-                        </p>
-                      )}
-                      <div className="settings-input-hint">
-                        {t("browserHost.networkHelp")}
-                      </div>
-                      {browserNetworkStatus && (
-                        <div className="settings-feedback-banner" data-tone="success" role="status">
-                          {browserNetworkStatus}
-                        </div>
-                      )}
-                      <div className="settings-actions-row">
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          onClick={() => {
-                            try {
-                              saveBrowserHostOrigins(
-                                state.apiBase,
-                                networkOwner,
-                                browserOrigins,
-                              );
-                              setBrowserNetworkDefault(false);
-                              setBrowserNetworkError("");
-                              setBrowserNetworkStatus(t("browserHost.networkSaved"));
-                            } catch (error) {
-                              const message =
-                                error instanceof Error
-                                  ? error.message
-                                  : String(error);
-                              setBrowserNetworkError(message);
-                              browserOriginsInput.current?.focus({
-                                preventScroll: true,
-                              });
-                              browserOriginsInput.current?.scrollIntoView({
-                                block: "center",
-                              });
-                            }
-                          }}
-                        >
-                          {t("browserHost.networkSave")}
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          onClick={() => {
-                            try {
-                              resetBrowserHostOrigins(
-                                state.apiBase,
-                                networkOwner,
-                              );
-                              setBrowserOrigins("");
-                              setBrowserNetworkDefault(true);
-                              setBrowserNetworkError("");
-                              setBrowserNetworkStatus(t("browserHost.networkSaved"));
-                            } catch (error) {
-                              setBrowserNetworkStatus("");
-                              setBrowserNetworkError(
-                                error instanceof Error
-                                  ? error.message
-                                  : String(error),
-                              );
-                            }
-                          }}
-                        >
-                          {t("browserHost.networkReset")}
-                        </button>
-                      </div>
-                    </div>
+                        {t("browserSandbox.openStorage")}
+                      </button>
+                    </Row>
                   </div>
                   <div className="settings-card">
                     <div className="settings-card-title">
@@ -697,58 +576,68 @@ export function SettingsDialog() {
               )}
               {p.tab === "storage" && (
                 <div data-testid="settings-storage-panel">
-                  <p className="settings-description">
-                    {t("settingsDlg.storageIntro")}
-                  </p>
-                  <div className="settings-card">
-                    <div className="settings-card-title">
-                      {t("settingsDlg.cache.indexedDbTitle")}
-                    </div>
-                    <Row
-                      label={t("settingsDlg.cache.sshSummaryLabel")}
-                      sub={t("settingsDlg.cache.sshSummarySub", {
-                        profiles: cacheSnapshot?.sshProfiles ?? 0,
-                        keys: cacheSnapshot?.sshKeys ?? 0,
-                      })}
-                    >
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        data-testid="settings-clear-ssh-cache"
-                        disabled={cacheBusy}
-                        onClick={() => {
-                          setCacheBusy(true);
-                          void clearAllSshLocalCache()
-                            .then(() => refreshBrowserCache())
-                            .then(() =>
-                              dispatch({
-                                type: "ShowToast",
-                                text: t("settingsDlg.cache.cleared"),
-                              }),
-                            )
-                            .catch(() => {})
-                            .finally(() => setCacheBusy(false));
-                        }}
-                      >
-                        {t("settingsDlg.cache.clearSsh")}
-                      </button>
-                    </Row>
-                    {cacheSnapshot && cacheSnapshot.databases.length > 0 ? (
-                      cacheSnapshot.databases.map((db) => (
+                  <SegmentedControl
+                    label={t("browserSandbox.subtabsLabel")}
+                    testId="storage-subtabs"
+                    className="storage-subtabs"
+                    value={storageTab}
+                    onChange={setStorageTab}
+                    options={[
+                      {
+                        value: "overview",
+                        label: t("browserSandbox.tab.overview"),
+                        testId: "storage-subtab-overview",
+                      },
+                      {
+                        value: "workspace",
+                        label: t("browserSandbox.tab.workspace"),
+                        testId: "storage-subtab-workspace",
+                      },
+                      {
+                        value: "python",
+                        label: t("browserSandbox.tab.python"),
+                        testId: "storage-subtab-python",
+                      },
+                      {
+                        value: "cache",
+                        label: t("browserSandbox.tab.cache"),
+                        testId: "storage-subtab-cache",
+                      },
+                    ]}
+                  />
+                  {storageTab === "overview" && (
+                    <BrowserSandboxSettings view="overview" />
+                  )}
+                  {storageTab === "workspace" && (
+                    <BrowserSandboxSettings view="workspace" />
+                  )}
+                  {storageTab === "python" && (
+                    <BrowserSandboxSettings view="python" />
+                  )}
+                  {storageTab === "cache" && (
+                    <>
+                      <p className="settings-description">
+                        {t("settingsDlg.storageIntro")}
+                      </p>
+                      <div className="settings-card">
+                        <div className="settings-card-title">
+                          {t("settingsDlg.cache.indexedDbTitle")}
+                        </div>
                         <Row
-                          key={db.name}
-                          label={db.name}
-                          sub={db.detail}
-                          mono
+                          label={t("settingsDlg.cache.sshSummaryLabel")}
+                          sub={t("settingsDlg.cache.sshSummarySub", {
+                            profiles: cacheSnapshot?.sshProfiles ?? 0,
+                            keys: cacheSnapshot?.sshKeys ?? 0,
+                          })}
                         >
                           <button
                             type="button"
                             className="ghost-btn"
-                            data-testid={`settings-clear-idb-${db.name}`}
+                            data-testid="settings-clear-ssh-cache"
                             disabled={cacheBusy}
                             onClick={() => {
                               setCacheBusy(true);
-                              void deleteIndexedDb(db.name)
+                              void clearAllSshLocalCache()
                                 .then(() => refreshBrowserCache())
                                 .then(() =>
                                   dispatch({
@@ -760,55 +649,107 @@ export function SettingsDialog() {
                                 .finally(() => setCacheBusy(false));
                             }}
                           >
-                            {t("settingsDlg.cache.deleteDb")}
+                            {t("settingsDlg.cache.clearSsh")}
                           </button>
                         </Row>
-                      ))
-                    ) : (
-                      <Row
-                        label={t("settingsDlg.cache.noIndexedDb")}
-                        sub={t("settingsDlg.cache.noIndexedDbSub")}
-                      />
-                    )}
-                    <div className="settings-actions">
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        disabled={cacheBusy}
-                        onClick={() => void refreshBrowserCache()}
-                      >
-                        {t("settingsDlg.cache.refresh")}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="settings-card">
-                    <div className="settings-card-title">
-                      {t("settingsDlg.localCache")}
-                    </div>
-                    <Row
-                      label={t("settingsDlg.storageItems")}
-                      sub={t("settingsDlg.cache.localStorageSub", {
-                        count: cacheSnapshot?.localStorageKeys.length ?? 0,
-                      })}
-                    >
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        data-testid="settings-clear-localstorage"
-                        disabled={cacheBusy}
-                        onClick={() => {
-                          clearLocalStorageMicrocrab();
-                          void refreshBrowserCache();
-                          void dispatch({
-                            type: "ShowToast",
-                            text: t("settingsDlg.cache.cleared"),
-                          });
-                        }}
-                      >
-                        {t("settingsDlg.cache.clearLocalStorage")}
-                      </button>
-                    </Row>
-                  </div>
+                        {cacheSnapshot && cacheSnapshot.databases.length > 0 ? (
+                          cacheSnapshot.databases.map((db) => {
+                            const isCoreSandboxDb =
+                              db.name === "microcrab.browser-host.shared.v1" ||
+                              db.name === "microcrab.browser-host.identity.v1";
+                            return (
+                              <Row
+                                key={db.name}
+                                label={db.name}
+                                sub={
+                                  isCoreSandboxDb
+                                    ? `${db.detail} — ${t("browserSandbox.coreDbWarning")}`
+                                    : db.detail
+                                }
+                                mono
+                              >
+                                {isCoreSandboxDb ? (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    data-testid={`settings-goto-overview-${db.name}`}
+                                    onClick={() => setStorageTab("overview")}
+                                  >
+                                    {t("browserSandbox.goToOverview")}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    data-testid={`settings-clear-idb-${db.name}`}
+                                    disabled={cacheBusy}
+                                    onClick={() => {
+                                      setCacheBusy(true);
+                                      void deleteIndexedDb(db.name)
+                                        .then(() => refreshBrowserCache())
+                                        .then(() =>
+                                          dispatch({
+                                            type: "ShowToast",
+                                            text: t("settingsDlg.cache.cleared"),
+                                          }),
+                                        )
+                                        .catch(() => {})
+                                        .finally(() => setCacheBusy(false));
+                                    }}
+                                  >
+                                    {t("settingsDlg.cache.deleteDb")}
+                                  </button>
+                                )}
+                              </Row>
+                            );
+                          })
+                        ) : (
+                          <Row
+                            label={t("settingsDlg.cache.noIndexedDb")}
+                            sub={t("settingsDlg.cache.noIndexedDbSub")}
+                          />
+                        )}
+                        <div className="settings-actions">
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            disabled={cacheBusy}
+                            onClick={() => void refreshBrowserCache()}
+                          >
+                            {t("settingsDlg.cache.refresh")}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="settings-card">
+                        <div className="settings-card-title">
+                          {t("settingsDlg.localCache")}
+                        </div>
+                        <Row
+                          label={t("settingsDlg.storageItems")}
+                          sub={t("settingsDlg.cache.localStorageSub", {
+                            count: cacheSnapshot?.localStorageKeys.length ?? 0,
+                          })}
+                        >
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            data-testid="settings-clear-localstorage"
+                            disabled={cacheBusy}
+                            onClick={() => {
+                              clearLocalStorageMicrocrab();
+                              void refreshBrowserCache();
+                              void dispatch({
+                                type: "ShowToast",
+                                text: t("settingsDlg.cache.cleared"),
+                              });
+                            }}
+                          >
+                            {t("settingsDlg.cache.clearLocalStorage")}
+                          </button>
+                        </Row>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
               {p.tab === "about" && (

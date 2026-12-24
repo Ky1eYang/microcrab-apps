@@ -1,8 +1,6 @@
 //! A durable inbox receipt is independent from blocked observational Directory I/O.
 use super::*;
-use microcrab_storage::{
-    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
-};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
 
 async fn create(manager: &Manager) -> String {
     manager.command(&Principal::for_test("owner"), &command("session.create", None,
@@ -44,6 +42,9 @@ struct SnapshotDirectory {
 }
 #[async_trait::async_trait]
 impl Directory for SnapshotDirectory {
+    async fn session_owner(&self, id: &str) -> Result<Option<String>, Error> {
+        self.inner.session_owner(id).await
+    }
     async fn get(&self, owner: &str, id: &str) -> Result<Option<SessionRecord>, Error> {
         self.inner.get(owner, id).await
     }
@@ -141,14 +142,10 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
     let config = bootstrap.config.clone();
     bootstrap.close().await.unwrap();
     drop(bootstrap);
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(SnapshotDirectory {
         inner: Arc::new(
-            microcrab_storage::FileDirectory::open_with_history(
-                config.data_dir.join("directory"),
-                config.data_dir.join("sessions"),
-            )
-            .await
-            .unwrap(),
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
         ),
         blocked: AtomicBool::new(false),
         entered: Semaphore::new(0),
@@ -161,12 +158,14 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
         fail_projection: AtomicBool::new(false),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
-    let manager = Manager::initialize_with_directory(
+    let manager = Manager::initialize_storage(
         config,
         host,
         Some(model.clone()),
         true,
+        storage,
         directory.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -315,14 +314,10 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
     let config = bootstrap.config.clone();
     bootstrap.close().await.unwrap();
     drop(bootstrap);
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(SnapshotDirectory {
         inner: Arc::new(
-            microcrab_storage::FileDirectory::open_with_history(
-                config.data_dir.join("directory"),
-                config.data_dir.join("sessions"),
-            )
-            .await
-            .unwrap(),
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
         ),
         blocked: AtomicBool::new(false),
         entered: Semaphore::new(0),
@@ -335,12 +330,14 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
         fail_projection: AtomicBool::new(false),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
-    let manager = Manager::initialize_with_directory(
+    let manager = Manager::initialize_storage(
         config,
         host,
         Some(model.clone()),
         true,
+        storage,
         directory.clone(),
+        None,
     )
     .await
     .unwrap();

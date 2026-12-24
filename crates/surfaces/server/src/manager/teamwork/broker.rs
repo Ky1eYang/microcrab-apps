@@ -2,7 +2,7 @@
 //! internal subscriber liveness bridge, initial yield waiting, and cross-turn +1 reply forwarding.
 use super::super::{Manager, external_inbox::ExternalInboxReceipt, safe};
 use microcrab_protocol::application::WireError;
-use microcrab_storage::TeamworkRecord;
+use crate::storage::domain::TeamworkRecord;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{

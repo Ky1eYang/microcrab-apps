@@ -38,7 +38,6 @@ AppStore.prototype.start = function() {
   const session = {...nativeSnapshot.session,id:'restored-browser',project_id:options.restoreNative ? project.id : null,host_flavor:options.restoreNative ? undefined : 'browser_sandbox'};
   const snapshot = {...nativeSnapshot,session,messages:[],operations:[]};
   const agents = [{name:'coding',component:'browser-component',modes:[{name:'plan',role:'main_agent'}]}];
-  // Agent selection inherits authoritative settings, independently of catalog order.
   const limits = Object.fromEntries(LIMIT_FIELDS.map(field => [field, 1048576]));
   const effective = {limits,agent:'coding',mode:'plan',model_selection:{provider_id:'provider',model:'model'}};
   const settings = {revision:0,overrides:{},effective,desired_effective:effective,
@@ -53,12 +52,12 @@ AppStore.prototype.start = function() {
   store.refreshPermissions = async () => {};
   store.roundLimits.refresh = () => {};
   store.api.disconnectHost = async () => {};
-   store.api.disconnectBrowserConversation = async id => { disconnects.push(id); };
+  store.api.disconnectBrowserConversation = async id => { disconnects.push(id); };
   store.api.connectBrowserConversation = async (id,owner,flavor) => {
     browserCalls.push({id,owner,flavor});
     await gate;
     if (fail) throw Error('fixture browser runtime unavailable');
-    return {host:null,scope:{scope_version:3,scope_kind:'conversation',binding_id:'fixture-binding',conversation_id:id},flavor,generation:flavor==='chat_only'?null:'fixture-generation',serverOwned:flavor==='chat_only',participant:false};
+    return {host:null,scope:{scope_version:3,scope_kind:'conversation',binding_id:'fixture-binding',conversation_id:id},flavor,generation:'fixture-generation',serverOwned:false,participant:false};
   };
   store.api.request = async (method,params={},sessionId) => {
     calls.push({method,params,sessionId});
@@ -79,12 +78,11 @@ AppStore.prototype.start = function() {
     ready:store.bootstrap(store.lifecycle), read,
     release:() => release?.(),
     newChat:() => store.dispatch({type:'NewChat'}),
-    selectBrowser:(kind = 'chat_only') => store.dispatch({type:'SelectDraftWorkspace',value:{kind}}),
+    selectBrowser:(kind = 'browser_sandbox') => store.dispatch({type:'SelectDraftWorkspace',value:{kind}}),
     selectProject:() => store.dispatch({type:'SelectKnownProject',value:project.id}),
     bootstrap:() => store.bootstrap(store.lifecycle),
     nextLifecycle:() => {store.lifecycle++; return store.bootstrap(store.lifecycle);},
     changeOwner:() => {store.update({authSession:{authenticated:true,principal:{owner:'replacement-owner'}}}); return store.bootstrap(store.lifecycle);},
-    chooseUniversal:() => store.update({draftAgent:'universal'}),
     retry:() => {fail = false; return store.dispatch({type:'ReconnectBrowserHost'});},
   };
 };
@@ -93,8 +91,6 @@ ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(
 </script></body></html>`,
     }),
   );
-  // Attach opens the selected Session's socket; its first frame is the
-  // subscription barrier. Closing the socket releases the subscription.
   await page.routeWebSocket(
     /\/api\/v1\/sessions\/[^/]+\/ws(?:\?.*)?$/,
     (socket) => {
@@ -150,22 +146,22 @@ const read = (page: Page) =>
 const ready = (page: Page) =>
   page.evaluate(() => (window as any).defaultBrowserFixture.ready);
 
-test("fresh startup defaults to Chat Only with nonempty Project catalog and prepares only once", async ({
+test("fresh startup defaults to Browser Sandbox with nonempty Project catalog and prepares only once", async ({
   page,
 }) => {
   await mount(page);
   await ready(page);
   await expect(page.getByTestId("header-host-connection")).toHaveCount(0);
-  await expect(page.getByTitle("选择项目工作区")).toContainText("仅聊天");
+  await expect(page.getByTitle("选择项目工作区")).toContainText("沙盒");
   await expect(
     page.getByRole("textbox", { name: "消息", exact: true }),
   ).toBeEnabled();
   const before = await read(page);
-  expect(before.kind).toBe("chat_only");
+  expect(before.kind).toBe("browser_sandbox");
   expect(before.project).toBeUndefined();
   expect(before.agent).toBe("coding");
   expect(before.browserCalls).toEqual([
-    { id: before.draftId, owner: "default-owner", flavor: "chat_only" },
+    { id: before.draftId, owner: "default-owner", flavor: "browser_sandbox" },
   ]);
   await page.evaluate(async () => {
     await (window as any).defaultBrowserFixture.selectBrowser();
@@ -189,7 +185,7 @@ test("pending browser startup shows preparation without Project connection contr
 }) => {
   await mount(page, { hold: true });
   await expect(page.locator(".composer-offline-banner")).toContainText(
-    "正在准备仅聊天",
+    "正在准备浏览器工作区",
   );
   await expect(page.getByTestId("header-host-connection")).toHaveCount(0);
   await expect(
@@ -213,7 +209,7 @@ test("failed default browser startup stays projectless and retries the same work
   await mount(page, { fail: true });
   await ready(page);
   await expect(page.locator(".composer-offline-banner")).toContainText(
-    "仅聊天暂不可用",
+    "浏览器工作区暂不可用",
   );
   await expect(page.locator(".composer-offline-banner")).toContainText(
     "fixture browser runtime unavailable",
@@ -268,7 +264,7 @@ test("NewChat allocates a fresh browser workspace while a restored projectless S
 });
 
 for (const locale of ["zh-CN", "en"] as const) {
-  test(`Sessions (+) leaves an active native Project for Chat Only, while Project (+) remains explicit (${locale})`, async ({
+  test(`Sessions (+) leaves an active native Project for Browser Sandbox, while Project (+) remains explicit (${locale})`, async ({
     page,
   }) => {
     await mount(page, {
@@ -288,28 +284,28 @@ for (const locale of ["zh-CN", "en"] as const) {
     await page.getByTestId("sessions-new-chat").click();
     const pending = await read(page);
     expect(pending.sessionId).toBeNull();
-    expect(pending.kind).toBe("chat_only");
+    expect(pending.kind).toBe("browser_sandbox");
     expect(pending.project).toBeUndefined();
     expect(pending.preference).toBe("");
     expect(pending.host.state).toBe("connecting");
     expect(pending.browserCalls).toEqual([
-      { id: pending.draftId, owner: "default-owner", flavor: "chat_only" },
+      { id: pending.draftId, owner: "default-owner", flavor: "browser_sandbox" },
     ]);
     await expect(page.getByTestId("header-host-connection")).toHaveCount(0);
     await expect(page.locator(".home-composer-textarea")).toBeDisabled();
     const picker = page.locator(".home-workspace-badge-btn");
-    const noProject = locale === "en" ? "Chat Only" : "仅聊天";
-    await expect(picker).toHaveText(noProject);
+    const sandboxLabel = locale === "en" ? "Sandbox" : "沙盒";
+    await expect(picker).toHaveText(sandboxLabel);
     await picker.click();
     const option = page.getByTestId("home-project-picker").getByRole("button", {
-      name: noProject,
+      name: sandboxLabel,
       exact: true,
     });
     await expect(option).toHaveAttribute("data-active", "true");
     await expect(option.locator(".ws-item-check")).toBeVisible();
-    await expect(page.getByTestId("home-project-picker")).not.toContainText(
-      locale === "en" ? "Browser workspace" : "浏览器工作区",
-    );
+    await expect(
+      page.locator('[data-host-flavor="chat_only"]'),
+    ).toHaveCount(0);
     await option.click();
     expect((await read(page)).browserCalls).toEqual(pending.browserCalls);
     await page.evaluate(() => (window as any).defaultBrowserFixture.release());
@@ -367,7 +363,7 @@ test("a late browser preparation cannot overwrite an explicit Project switch", a
 }) => {
   await mount(page, { hold: true });
   await expect(page.locator(".composer-offline-banner")).toContainText(
-    "正在准备仅聊天",
+    "正在准备浏览器工作区",
   );
   await page.evaluate(() =>
     (window as any).defaultBrowserFixture.selectProject(),
@@ -403,11 +399,11 @@ for (const action of ["nextLifecycle", "changeOwner"]) {
       expect(after.draftId).not.toBe(before.draftId);
     else expect(after.draftId).toBe(before.draftId);
     expect(after.browserCalls).toEqual([
-      { id: before.draftId, owner: "default-owner", flavor: "chat_only" },
+      { id: before.draftId, owner: "default-owner", flavor: "browser_sandbox" },
       {
         id: after.draftId,
         owner: action === "changeOwner" ? "replacement-owner" : "default-owner",
-        flavor: "chat_only",
+        flavor: "browser_sandbox",
       },
     ]);
     expect(
@@ -418,92 +414,13 @@ for (const action of ["nextLifecycle", "changeOwner"]) {
   });
 }
 
-test("switching a prepared draft mode disposes old identity and persists the selected flavor", async ({
-  page,
-}) => {
-  await mount(page);
-  await ready(page);
-  const first = await read(page);
-  await page.locator(".home-workspace-badge-btn").click();
-  await page.locator('[data-host-flavor="browser_sandbox"]').click();
-  await expect.poll(async () => (await read(page)).host.state).toBe("ready");
-  const sandbox = await read(page);
-  expect(sandbox.kind).toBe("browser_sandbox");
-  expect(sandbox.draftId).not.toBe(first.draftId);
-  expect(sandbox.disconnects).toEqual([first.draftId]);
-  expect(sandbox.browserCalls.at(-1)).toMatchObject({
-    id: sandbox.draftId,
-    flavor: "browser_sandbox",
-  });
-  await page.evaluate(() => (window as any).defaultBrowserFixture.bootstrap());
-  expect((await read(page)).kind).toBe("browser_sandbox");
-  expect((await read(page)).browserCalls).toHaveLength(2);
-  await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.selectBrowser("chat_only"),
-  );
-  const chat = await read(page);
-  expect(chat.draftId).not.toBe(sandbox.draftId);
-  expect(chat.disconnects).toEqual([first.draftId, sandbox.draftId]);
-  expect(chat.host.hostFlavor).toBe("chat_only");
-});
-
-test("switching flavor during preparation rejects stale catalog publication", async ({
-  page,
-}) => {
-  await mount(page, { hold: true });
-  await page.evaluate(() => {
-    void (window as any).defaultBrowserFixture.selectBrowser("browser_sandbox");
-  });
-  const pending = await read(page);
-  expect(pending.browserCalls.map((call: any) => call.flavor)).toEqual([
-    "chat_only",
-    "browser_sandbox",
-  ]);
-  expect(pending.browserCalls[0].id).not.toBe(pending.browserCalls[1].id);
-  await page.evaluate(() => (window as any).defaultBrowserFixture.release());
-  await ready(page);
-  await expect.poll(async () => (await read(page)).host.state).toBe("ready");
-  const final = await read(page);
-  expect(final.host.hostFlavor).toBe("browser_sandbox");
-  expect(
-    final.calls.filter((call: any) => call.method === "agent.catalog"),
-  ).toHaveLength(1);
-  expect(
-    final.calls.find((call: any) => call.method === "agent.catalog").params
-      .conversation_id,
-  ).toBe(final.draftId);
-});
-
-test("Chat Only refresh selects compatible Coding when previous Universal is absent", async ({
-  page,
-}) => {
-  await mount(page);
-  await ready(page);
-  await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.chooseUniversal(),
-  );
-  await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.selectBrowser("browser_sandbox"),
-  );
-  await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.chooseUniversal(),
-  );
-  await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.selectBrowser("chat_only"),
-  );
-  const state = await read(page);
-  expect(state.agent).toBe("coding");
-  expect(state.host.hostFlavor).toBe("chat_only");
-  expect(state.host.catalogReady).toBe(true);
-});
-
-test("an existing Sandbox session mode choice creates a new Chat Only conversation without detaching its pinned Host", async ({
+test("an existing Sandbox session mode choice creates a new Sandbox conversation without detaching its pinned Host", async ({
   page,
 }) => {
   await mount(page, { restore: true });
   await ready(page);
   await page.evaluate(() =>
-    (window as any).defaultBrowserFixture.selectBrowser("chat_only"),
+    (window as any).defaultBrowserFixture.selectBrowser("browser_sandbox"),
   );
   const state = await read(page);
   expect(state.sessionId).toBeNull();
@@ -514,7 +431,7 @@ test("an existing Sandbox session mode choice creates a new Chat Only conversati
       owner: "default-owner",
       flavor: "browser_sandbox",
     },
-    { id: state.draftId, owner: "default-owner", flavor: "chat_only" },
+    { id: state.draftId, owner: "default-owner", flavor: "browser_sandbox" },
   ]);
   expect(state.disconnects).toEqual([]);
 });

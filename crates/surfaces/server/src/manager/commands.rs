@@ -1,7 +1,7 @@
 //! Strict native business commands; retries consult durable receipts before effects.
 //! A turn's owned driver keeps draining after the requesting socket disappears.
 mod build;
-mod history;
+pub(crate) mod history;
 mod inbox;
 mod lifecycle;
 mod params;
@@ -96,7 +96,8 @@ use microcrab_protocol::{
 };
 use microcrab_session::{Error, runtime::execution::ExecutionId};
 #[allow(unused_imports)]
-use microcrab_storage::{ModelSelection, OperationRecord, RECORD_VERSION, Travel};
+use microcrab_storage::{ModelSelection, Travel};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 #[cfg(test)]
 use serde::de::DeserializeOwned;
@@ -361,6 +362,21 @@ pub(super) async fn execute_with_sender(
     command: &Command,
     sender_socket: Option<String>,
 ) -> Result<Value, WireError> {
+    Box::pin(execute_with_sender_inner(
+        manager,
+        principal,
+        command,
+        sender_socket,
+    ))
+    .await
+}
+
+async fn execute_with_sender_inner(
+    manager: &Manager,
+    principal: &Principal,
+    command: &Command,
+    sender_socket: Option<String>,
+) -> Result<Value, WireError> {
     if serde_json::to_vec(&command.params)
         .map_err(|_| serialization())?
         .len()
@@ -455,6 +471,18 @@ pub(super) async fn execute_with_sender(
     if !METHODS.contains(&command.method.as_str()) {
         return Err(WireError::new("unsupported", "Method is not supported"));
     }
+    Box::pin(dispatch_session(manager, owner, command, sender_socket)).await
+}
+
+// Keep system dispatch, cold-session admission and active commands in
+// separate futures. A deferred open can checkpoint a full Agent startup
+// while the caller still owns the request and its cancellation boundary.
+async fn dispatch_session(
+    manager: &Manager,
+    owner: &str,
+    command: &Command,
+    sender_socket: Option<String>,
+) -> Result<Value, WireError> {
     let id = command
         .session_id
         .as_deref()
@@ -840,6 +868,17 @@ pub(super) async fn execute_with_sender(
     } else {
         Box::pin(manager.active(record, true)).await?
     };
+    Box::pin(dispatch_active(manager, owner, id, managed, command, sender_socket)).await
+}
+
+async fn dispatch_active(
+    manager: &Manager,
+    owner: &str,
+    id: &str,
+    managed: Arc<Managed>,
+    command: &Command,
+    sender_socket: Option<String>,
+) -> Result<Value, WireError> {
     if command.method == "session.interrupt" {
         let _: Empty = parse(command)?;
         managed

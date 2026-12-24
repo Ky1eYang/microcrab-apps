@@ -110,17 +110,19 @@ async fn child_permissions_live_edit_grant_revocation_and_return_readonly() {
     let managed = mgr.active(record, false).await.unwrap();
 
     // Finished Return child exposes policy & grants, but edits fail with child_not_editable.
-    let parent_dir = mgr.config.data_dir.join("sessions").join(&parent_id);
-    let (child_id, child_dir) = microcrab_creator::paths::reserve_child(&parent_dir).unwrap();
-
-    let (journal, _) = microcrab_storage::CreatorJournal::open(
-        child_dir.to_str().unwrap(),
-        child_id.clone(),
-        true,
-        false,
-    )
-    .await
-    .unwrap();
+    let parent_scope = microcrab_creator::delegate::ParentLineageScope::new(
+        "owner",
+        &parent_id,
+        &parent_id,
+    );
+    let journals = crate::manager::assembly::test_child_journals(
+        mgr.storage.clone(),
+        "owner",
+        &parent_id,
+    );
+    let child_scope = journals.reserve(&parent_scope).await.unwrap().unwrap();
+    let child_id = child_scope.child_session.clone();
+    let journal = journals.open(&child_scope).await.unwrap();
     journal
         .commit(blank_recover(&parent_id, SessionInteraction::Return))
         .await
@@ -157,6 +159,27 @@ async fn child_permissions_live_edit_grant_revocation_and_return_readonly() {
         .await
         .unwrap();
 
+    // Knowing a child ID grants no access through a different parent or owner.
+    let other = commands::create(
+        &mgr,
+        "owner",
+        &cmd(
+            "session.create",
+            None,
+            json!({"project_id": "proj", "operation_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap();
+    let other_id = other["id"].as_str().unwrap();
+    assert_ne!(other_id, parent_id);
+    for (owner, parent) in [("owner", other_id), ("other-owner", parent_id.as_str())] {
+        let error = inspect_child_permission(&mgr, owner, parent, &child_id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "not_found");
+    }
+
     let perm_view = commands::execute(
         &mgr,
         &crate::auth::Principal::for_test("owner"),
@@ -190,6 +213,21 @@ async fn child_permissions_live_edit_grant_revocation_and_return_readonly() {
         .commit(blank_recover(&parent_id, SessionInteraction::Persistent))
         .await
         .unwrap();
+
+    let wrong_parent = update_child_permission(
+        &mgr,
+        "owner",
+        UpdateChildPermission {
+            session_id: other_id.to_owned(),
+            child_id: child_id.clone(),
+            expected_revision: 1,
+            overrides: Vec::new(),
+            revoke_grant_ids: vec!["grant-1".into()],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_parent.code, "not_found");
 
     let mut sub = managed.hub.subscribe();
     let updated = commands::execute(
@@ -239,6 +277,23 @@ async fn child_permissions_live_edit_grant_revocation_and_return_readonly() {
     assert_eq!(evt["child_id"], child_id);
     assert_eq!(evt["revision"], 2);
 
+    let config = mgr.config.clone();
     journal.close().await.unwrap();
+    drop(journal);
+    drop(journals);
     mgr.close().await.unwrap();
+    drop(managed);
+    drop(mgr);
+
+    let reopened = Manager::with_host(config, Arc::new(crate::noop::NoopHost))
+        .await
+        .unwrap();
+    let stored = inspect_child_permission(&reopened, "owner", &parent_id, &child_id)
+        .await
+        .unwrap();
+    assert_eq!(stored["revision"], 2);
+    assert_eq!(stored["editable"], true);
+    assert_eq!(stored["delegated_grants"][0]["revoked"], true);
+    assert_eq!(stored["user_overrides"][0]["tool"]["value"], "write");
+    reopened.close().await.unwrap();
 }

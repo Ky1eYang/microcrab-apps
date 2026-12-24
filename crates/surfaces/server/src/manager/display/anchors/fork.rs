@@ -12,24 +12,24 @@ pub(in crate::manager) async fn fork_remap_event(
     target_id: &str,
     context: &ContextSnapshot,
 ) -> Result<Value, WireError> {
-    let source = super::super::source(
-        &manager.config,
+    let source = super::super::source_with_storage(
+        &manager.storage,
         owner,
         source_id,
         source_id,
-        manager.config.data_dir.join("sessions").join(source_id),
     );
-    let (mut index, pointers) = tokio::task::spawn_blocking(move || {
+    let (mut index, pointers) = async {
         let mut index = Index::new(&source);
-        if source.revision().map_err(|e| e.to_string())?.is_none() {
+        if source.revision().await.map_err(|e| e.to_string())?.is_none() {
             return Ok::<_, String>((index, vec![]));
         }
-        index.refresh(&source)?;
+        index.refresh(&source).await?;
         let mut pointers = Vec::new();
         let mut after = 0;
         while after < index.graph.high_water {
             let page = source
                 .query(after, Some(index.graph.high_water), 128)
+                .await
                 .map_err(|e| e.to_string())?
                 .ok_or("fork canonical source disappeared")?;
             if page.records.is_empty() {
@@ -47,10 +47,9 @@ pub(in crate::manager) async fn fork_remap_event(
             );
         }
         Ok((index, pointers))
-    })
+    }
     .await
-    .map_err(|error| super::super::error(&format!("Fork canonical worker failed: {error}")))?
-    .map_err(|error| super::super::error(&error))?;
+    .map_err(|error| super::super::error(&format!("Fork canonical worker failed: {error}")))?;
     // The current source Session's direct remaps supersede inherited remaps of
     // the same source UUID. Resolve pointers through the existing authenticated,
     // scope-checked and hash-verified reader, including arbitrarily nested forks.
@@ -75,12 +74,12 @@ pub(super) fn remap(
     context: &ContextSnapshot,
 ) -> Result<Value, String> {
     let source = super::super::super::view::messages(
-        context.items.clone(),
+        context.items.to_vec(),
         context.epoch,
         source_id,
     );
     let target = super::super::super::view::messages(
-        context.items.clone(),
+        context.items.to_vec(),
         context.epoch,
         target_id,
     );

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use microcrab_creator::audit::NativeAuditor;
 use microcrab_session::{Error, Session};
 use microcrab_storage::CreatorJournal;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 struct ChildDisplayResources {
     journal: CreatorJournal,
     recorder: Arc<microcrab_creator::display::DisplayRecorder>,
@@ -128,11 +128,11 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
     }
     async fn create(
         &self,
-        directory: &Path,
-        id: &str,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
         journal: &CreatorJournal,
         auditor: Option<Arc<NativeAuditor>>,
     ) -> Result<Arc<dyn microcrab_session::Client>, Error> {
+        let id = scope.child_session.as_str();
         journal
             .prepare_model_route(self.routing.selection(), Some(self.routing.witness()))
             .await;
@@ -156,12 +156,17 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         let Some(auditor) = auditor else {
             return Ok(routing.client(false));
         };
-        let source = super::source(
-            &self.config,
+        let storage = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| Error::config("Manager dropped before child display open"))?
+            .storage
+            .clone();
+        let source = super::source_with_storage(
+            &storage,
             &self.owner,
             &self.root,
             id,
-            directory.to_owned(),
         );
         let anchor = journal.history_anchor();
         let identities = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));

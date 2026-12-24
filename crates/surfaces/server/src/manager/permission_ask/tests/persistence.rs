@@ -2,13 +2,13 @@ use super::*;
 
 #[tokio::test]
 async fn failed_outcome_ack_never_approves_and_close_releases_waiter() {
-    let (root, bridge, lease) = setup().await;
+    let (_root, bridge, lease) = setup().await;
     let mut subscription = bridge.hub.subscribe();
     let worker = bridge.clone();
     let pending = tokio::spawn(async move { worker.ask(&request("child", "storage-fault")).await });
     let row = event(&mut subscription, "permission.requested").await;
     let id = row["request"]["request_id"].as_str().unwrap();
-    std::fs::create_dir(root.path().join("sessions/parent/interaction_outcomes.json")).unwrap();
+    bridge.tools.set_decision_fail_writes(true);
     let error = bridge
         .reply("socket_a", answer(id, &lease, ReplyDecision::Allow))
         .await

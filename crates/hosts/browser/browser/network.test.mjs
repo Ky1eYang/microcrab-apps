@@ -42,3 +42,23 @@ test('pre-abort and owner cancellation retain their known cause', async t => {
   await assert.rejects(pending, e => e.code === 'cancelled' && e.name === 'AbortError');
   assert.equal(network.pending.size, 0);
 });
+
+test('the broker cancels rejected or interrupted response streams on injected transports', async () => {
+  let cancelled = 0;
+  const started = Promise.withResolvers();
+  const network = new Network(null, backend, async url => new Response(new ReadableStream({
+    pull(controller) {
+      if (url.pathname === '/large') controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
+      else started.resolve();
+    },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 }), url.pathname === '/redirect' ? { status: 307, headers: { location: '/next' } } : {}));
+  await assert.rejects(network.fetch({ url: external + '/redirect' }), e => e.code === 'denied');
+  await assert.rejects(network.fetch({ url: external + '/large' }), e => e.code === 'limit');
+  const pending = network.fetch({ url: external + '/slow' });
+  await started.promise;
+  network.cancel();
+  await assert.rejects(pending, e => e.code === 'cancelled');
+  assert.equal(cancelled, 3);
+  assert.equal(network.pending.size, 0);
+});

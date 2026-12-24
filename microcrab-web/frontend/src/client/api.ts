@@ -232,6 +232,9 @@ export class ApiClient {
   async disconnectBrowserConversation(conversationId: string) {
     return this.browserHosts.disconnect(conversationId);
   }
+  async invalidateBrowserPython() {
+    return this.browserHosts.invalidateAllPython();
+  }
   async connectBrowserConversation(
     conversationId: string,
     owner: string,
@@ -1353,8 +1356,9 @@ export class ApiClient {
     teamworkId: string,
     deleteSession = false,
     signal?: AbortSignal,
+    operationId?: string,
   ): Promise<{ deleted: boolean; teamwork_id: string }> {
-    return this.userResources.deleteTeamwork(teamworkId, deleteSession, signal);
+    return this.userResources.deleteTeamwork(teamworkId, deleteSession, signal, operationId);
   }
   closeTeamworkDialogue(
     teamworkId: string,
@@ -1405,6 +1409,7 @@ export class ApiClient {
       title?: string;
       mountSessionId?: string;
       mountProjectId?: string;
+      operationId?: string;
     },
   ) {
     return this.userResources.libraryUpload(userId, file, opts);
@@ -1419,6 +1424,7 @@ export class ApiClient {
       base64?: string;
       mount_session_id?: string;
       mount_project_id?: string;
+      operation_id?: string;
     },
   ) {
     return this.userResources.libraryCreateJson(userId, body);
@@ -1433,18 +1439,31 @@ export class ApiClient {
       text?: string;
       base64?: string;
       target?: import("./library").PersonalLibraryShortcutTarget;
+      operation_id?: string;
     },
   ) {
     return this.userResources.libraryUpdate(userId, refId, body);
   }
-  libraryDelete(userId: string, refId: string) {
-    return this.userResources.libraryDelete(userId, refId);
+  libraryDelete(userId: string, refId: string, operationId?: string) {
+    return this.userResources.libraryDelete(userId, refId, operationId);
   }
-  libraryMountSession(userId: string, refId: string, sessionId: string, mount: boolean) {
-    return this.userResources.libraryMountSession(userId, refId, sessionId, mount);
+  libraryMountSession(
+    userId: string,
+    refId: string,
+    sessionId: string,
+    mount: boolean,
+    operationId?: string,
+  ) {
+    return this.userResources.libraryMountSession(userId, refId, sessionId, mount, operationId);
   }
-  libraryMountProject(userId: string, refId: string, projectId: string, mount: boolean) {
-    return this.userResources.libraryMountProject(userId, refId, projectId, mount);
+  libraryMountProject(
+    userId: string,
+    refId: string,
+    projectId: string,
+    mount: boolean,
+    operationId?: string,
+  ) {
+    return this.userResources.libraryMountProject(userId, refId, projectId, mount, operationId);
   }
   libraryReadBlob(
     userId: string,

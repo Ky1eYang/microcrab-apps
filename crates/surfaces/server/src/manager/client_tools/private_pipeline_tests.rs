@@ -5,7 +5,7 @@ use microcrab_session::{
     context::Content,
     runtime::{Runtime, execution::ExecutionId, tool::AllowTools},
 };
-use microcrab_storage::history::{CreatorJournal, FileJournal};
+use microcrab_storage::history::CreatorJournal;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -171,11 +171,36 @@ async fn secret_to_plugin_echo_masks_public_calls_context_recovery_and_decoded_r
         .unwrap();
     assert!(participant.can_interact);
     assert!(participant.lease_id.is_none());
-    let directory = root.path().join("sessions").join(session_id);
-    let (journal, _) =
-        CreatorJournal::open(directory.to_str().unwrap(), session_id.into(), true, false)
-            .await
-            .unwrap();
+    let app_storage = crate::storage::app::AppStorage::open_sqlite(
+        root.path().join("pipeline_test.sqlite"),
+        "pipeline-test",
+        1024 * 1024,
+    )
+    .unwrap();
+    let _ = app_storage
+        .backend()
+        .upsert_directory_session(
+            microcrab_storage::ir::SessionScope {
+                owner: "owner".into(),
+                root_session: session_id.into(),
+                session_id: session_id.into(),
+                parent_session: None,
+                project_id: None,
+            },
+            None,
+            String::new(),
+            None,
+            false,
+            microcrab_storage::ir::SessionStateKind::Creating,
+            true,
+            0,
+            0,
+            b"{}".to_vec().into(),
+            0,
+            0,
+        )
+        .await;
+    let (journal, _) = CreatorJournal::open(app_storage.runtime_port(), "owner", session_id, false).await.unwrap();
     let model = Arc::new(PipelineModel::default());
     let runtime = Runtime::new(
         bridge.registrations().await,
@@ -371,21 +396,28 @@ async fn secret_to_plugin_echo_masks_public_calls_context_recovery_and_decoded_r
     );
     let public = bridge.snapshot().await;
     assert_no_private(&serde_json::to_value(&public).unwrap());
-    let persisted: Value =
-        serde_json::from_slice(&std::fs::read(directory.join("client_tools.json")).unwrap())
-            .unwrap();
-    assert_no_private(&persisted);
-    let point = FileJournal::inspect_head(&directory)
-        .await
-        .unwrap()
-        .unwrap();
+    let db_bytes = std::fs::read(root.path().join("client_tools_test.sqlite")).unwrap();
+    let db_text = String::from_utf8_lossy(&db_bytes);
+    for needle in ["PRIVATE_SECRET_SENTINEL", "PRIVATE_ECHO_SENTINEL"] {
+        assert!(!db_text.contains(needle));
+    }
+    let point = {
+        let b = microcrab_storage::history::RuntimeJournalBackend::new(
+            app_storage.runtime_port(),
+            "owner",
+            session_id,
+        );
+        b.restore(microcrab_storage::history::RestoreTarget::Head)
+            .await
+            .unwrap()
+    };
     assert_no_private(&serde_json::to_value(&point.checkpoint.recover).unwrap());
     bridge.settle_all("pipeline fixture cleanup").await.unwrap();
     session.close().await.unwrap();
     drop(session);
     drop(journal);
     let (restored_journal, recover) =
-        CreatorJournal::open(directory.to_str().unwrap(), session_id.into(), true, true)
+        CreatorJournal::open(app_storage.runtime_port(), "owner", session_id, true)
             .await
             .unwrap();
     let reopened = ClientTools::open(root.path(), session_id).await.unwrap();

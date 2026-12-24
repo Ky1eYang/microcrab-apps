@@ -1,7 +1,7 @@
 //! Model a file rename that publishes durably but leaves a quarantined stale reader after sync failure.
 use super::{model, store};
 use microcrab_session::Error;
-use microcrab_storage::configuration::{Configuration, ConfigurationRecord};
+use crate::storage::domain::configuration::{Configuration, ConfigurationRecord};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -135,9 +135,9 @@ async fn observe_reopened(storage: &dyn Configuration, operation: &str, expected
 #[tokio::test]
 async fn file_uncertain_migration_withholds_proof_until_durable_reload() {
     let root = tempfile::tempdir().unwrap();
-    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     let key = "z".repeat(43);
     storage
         .compare_exchange(
@@ -155,9 +155,9 @@ async fn file_uncertain_migration_withholds_proof_until_durable_reload() {
     assert!(matches!(failed, Err(error) if error.code == "storage_unavailable"));
     assert_eq!(wrapper.writes.load(Ordering::Acquire), 1);
     wrapper.close().await.unwrap();
-    let reopened = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     let observed =
         store::authenticate_witnessed(&reopened, "owner", Some("project"), "one", &key, false)
             .await
@@ -178,13 +178,13 @@ async fn file_uncertain_migration_withholds_proof_until_durable_reload() {
 async fn file_published_error_is_unknown_until_read_only_same_uuid_recovery() {
     let root = tempfile::tempdir().unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
-    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     let expected = fail_after_publish(Arc::new(storage), &operation).await;
-    let reopened = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     observe_reopened(&reopened, &operation, expected).await;
 }
 #[cfg(feature = "storage-sqlite")]
@@ -193,12 +193,12 @@ async fn sqlite_published_error_is_unknown_until_read_only_same_uuid_recovery() 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("config.sqlite");
     let operation = uuid::Uuid::new_v4().to_string();
-    let storage = microcrab_storage::configuration::SqliteConfiguration::open(&path)
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_sqlite(&path, "ext-spk-sqlite", 1024 * 1024).unwrap(),
+    );
     let expected = fail_after_publish(Arc::new(storage), &operation).await;
-    let reopened = microcrab_storage::configuration::SqliteConfiguration::open(&path)
-        .await
-        .unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_sqlite(&path, "ext-spk-sqlite", 1024 * 1024).unwrap(),
+    );
     observe_reopened(&reopened, &operation, expected).await;
 }

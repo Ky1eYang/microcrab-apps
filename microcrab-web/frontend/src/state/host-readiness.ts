@@ -108,9 +108,8 @@ export function hostReadiness(
   const hostFlavor = state.sessionId
     ? state.sessions.find((session) => session.id === state.sessionId)
         ?.hostFlavor
-    : state.draftWorkspace.kind === "chat_only" ||
-        state.draftWorkspace.kind === "browser_sandbox"
-      ? state.draftWorkspace.kind
+    : state.draftWorkspace.kind === "browser_sandbox"
+      ? "browser_sandbox"
       : undefined;
   const conversationId =
     !projectId &&

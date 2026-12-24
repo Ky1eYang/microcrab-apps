@@ -7,7 +7,7 @@ use super::params::{
 use super::{INBOX_RESUME, TURN_RETRY};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, SessionEvent};
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 #[cfg(test)]
@@ -398,7 +398,7 @@ pub(super) async fn settle_started_stream(
                     serde_json::to_value(&journal_cursor)?,
                 );
             }
-            let settlement = microcrab_storage::directory::OperationSettlement {
+            let settlement = crate::storage::domain::directory::OperationSettlement {
                 expected_session_revision,
                 session: next,
                 expected_operation_revision: 0,

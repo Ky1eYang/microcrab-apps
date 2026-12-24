@@ -1,4 +1,6 @@
 //! No hidden Project, owner/scope fences, and socket-generation reconnect safety.
+#[path = "browser_policy.rs"]
+mod browser_policy;
 #[path = "chat_flavors.rs"]
 mod chat_flavors;
 #[path = "governance.rs"]
@@ -151,7 +153,7 @@ async fn projectless_owner_pins_and_generation_survive_disconnect_and_restart() 
     let pin = manager.pins.conversation(&id).await.unwrap().unwrap();
     manager
         .pins
-        .pin_conversation_session(microcrab_storage::execution::ConversationSessionBinding {
+        .pin_conversation_session(crate::storage::domain::execution::ConversationSessionBinding {
             session_id: id.clone(),
             conversation: pin,
             component_digest: None,
@@ -159,7 +161,7 @@ async fn projectless_owner_pins_and_generation_survive_disconnect_and_restart() 
         })
         .await
         .unwrap();
-    let record: microcrab_storage::SessionRecord = serde_json::from_value(json!({
+    let record: crate::storage::domain::SessionRecord = serde_json::from_value(json!({
         "version":1,"id":id,"owner":owner.owner,"title":"Conversation","project_id":null,"project_root":"/workspace",
         "agent":null,"mode":null,"permissions":[],"review":false,"revision":0,"archived":false,"created_at_ms":1,"updated_at_ms":1
     })).unwrap();

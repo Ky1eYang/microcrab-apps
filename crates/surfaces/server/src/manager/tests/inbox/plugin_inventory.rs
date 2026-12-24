@@ -1,6 +1,7 @@
 //! Real Manager queue admission for the frontend's frozen plugin inventory input.
 //! Inventory is a bounded, non-secret model summary, never execution authority.
 use super::*;
+use crate::manager::storage_fixture::stored_node;
 
 fn inventory_input(persistence: &str, plugins: Value) -> microcrab_session::SessionInput {
     serde_json::from_value(json!({
@@ -45,7 +46,18 @@ fn assert_inventory(managed: &Managed, expected: &Value) {
     assert_eq!(managed.session.state_view().unwrap()["plugins"], *expected);
 }
 async fn finish(model: &InboxModel, managed: &Managed) {
+    // The hub may still show the idle snapshot from before this admission.
+    // Wait for this turn's outcome and quiescence before inspecting its checkpoint.
+    let mut activity = managed.session.subscribe_activity();
+    let previous = activity.borrow().outcome_sequence;
     model.release.add_permits(1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        activity.wait_for(|state| !state.active && state.outcome_sequence > previous),
+    )
+    .await
+    .expect("queued plugin inventory turn settles")
+    .unwrap();
     published(managed, |snapshot| {
         snapshot["session"]["status"] == "idle"
             && snapshot["inbox"]["active"] == false
@@ -161,14 +173,8 @@ async fn refreshed_plugin_inventory_preserves_admitted_model_input_and_frozen_jo
     let first_context = managed.session.context_snapshot().unwrap();
     let first_context_bytes = serde_json::to_vec(&first_context).unwrap();
     let cursor = managed.journal.cursor().await.unwrap();
-    let node = manager
-        .config
-        .data_dir
-        .join("sessions")
-        .join(&id)
-        .join("journal/nodes")
-        .join(format!("{}.json", cursor.checkpoint_id));
-    let frozen_journal = std::fs::read(&node).unwrap();
+    let node = || stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id);
+    let frozen_journal = node().await;
     let clear = queue(&id, inventory_input("persisted", json!([])));
     assert_eq!(
         manager.command(&owner, &clear).await.unwrap()["status"],
@@ -181,7 +187,7 @@ async fn refreshed_plugin_inventory_preserves_admitted_model_input_and_frozen_jo
         serde_json::to_vec(&first_context).unwrap(),
         first_context_bytes
     );
-    assert_eq!(std::fs::read(&node).unwrap(), frozen_journal);
+    assert_eq!(node().await, frozen_journal);
     finish(&model, &managed).await;
     assert_eq!(
         manager.command(&owner, &admitted_request).await.unwrap(),
@@ -189,6 +195,6 @@ async fn refreshed_plugin_inventory_preserves_admitted_model_input_and_frozen_jo
     );
     assert_inventory(&managed, &json!([]));
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(std::fs::read(&node).unwrap(), frozen_journal);
+    assert_eq!(node().await, frozen_journal);
     manager.close().await.unwrap();
 }

@@ -400,47 +400,36 @@ export function WorkspacePicker() {
               </span>
             </button>
             <div className="dropdown-divider" />
-            {(["chat_only", "browser_sandbox"] as const).map((flavor) => (
-              <button
-                className="workspace-menu-item text-only"
-                type="button"
-                data-testid="home-project-item"
-                key={flavor}
-                data-host-flavor={flavor}
-                title={t(
-                  flavor === "chat_only"
-                    ? "home.picker.chatOnlyDesc"
-                    : "home.picker.browserSandboxDesc",
-                )}
-                data-active={ws.kind === flavor}
-                onClick={() => {
-                  void dispatch({
-                    type: "SelectDraftWorkspace",
-                    value: { kind: flavor },
-                  });
-                  close();
-                }}
-              >
-                <Icon
-                  name={flavor === "browser_sandbox" ? "globe" : "chat"}
-                  size={14}
-                  className="ws-mode-icon"
-                  aria-hidden="true"
-                />
-                <span className="ws-item-name">
-                  {t(
-                    flavor === "chat_only"
-                      ? "home.picker.chatOnly"
-                      : "home.picker.browserSandbox",
-                  )}
+            <button
+              className="workspace-menu-item text-only"
+              type="button"
+              data-testid="home-project-item"
+              data-host-flavor="browser_sandbox"
+              title={t("home.picker.browserSandboxDesc")}
+              data-active={ws.kind === "browser_sandbox"}
+              onClick={() => {
+                void dispatch({
+                  type: "SelectDraftWorkspace",
+                  value: { kind: "browser_sandbox" },
+                });
+                close();
+              }}
+            >
+              <Icon
+                name="globe"
+                size={14}
+                className="ws-mode-icon"
+                aria-hidden="true"
+              />
+              <span className="ws-item-name">
+                {t("home.picker.browserSandbox")}
+              </span>
+              {ws.kind === "browser_sandbox" && (
+                <span className="ws-item-check">
+                  <GlyphIcon name="check" size={14} />
                 </span>
-                {ws.kind === flavor && (
-                  <span className="ws-item-check">
-                    <GlyphIcon name="check" size={14} />
-                  </span>
-                )}
-              </button>
-            ))}
+              )}
+            </button>
           </div>
           {activeGroup && (
             <div

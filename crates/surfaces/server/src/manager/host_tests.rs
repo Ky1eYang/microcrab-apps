@@ -294,7 +294,7 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
     let children = Children::default();
     let factory = Arc::new(NativeChildFactory::new(NativeDelegateConfig {
         children: children.clone(),
-        aggregate: UsageLedger::open(None).unwrap(),
+        aggregate: first.aggregate.clone(),
         client: Arc::new(DelegateModel(std::sync::atomic::AtomicBool::new(false))),
         host: first.host.clone(),
         agent_binding: None,
@@ -303,11 +303,10 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
         catalog: child_catalog.clone(),
         permissions: parent_runtime.permission_controller(),
         limits: microcrab_session::Limits::default(),
-        directory: config.data_dir.join("child-test"),
-        disk: true,
+        lineage: microcrab_creator::delegate::ParentLineageScope::ephemeral("parent"),
         system: None,
         auditors: None,
-        journals: None,
+        journals: Some(assembly::test_child_journals(manager.storage.clone(), "owner", &id)),
     }));
     let parent = microcrab_session::Session::builder(
         DelegateModel(std::sync::atomic::AtomicBool::new(true)),
@@ -315,14 +314,14 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
             microcrab_creator::delegate::OwnedDelegateExecutor::new(children.clone(), factory),
         )),
     )
-    .session_id("host-adoption-parent")
+    .session_id(id.clone())
     .host(first.host.clone())
     .catalog(child_catalog)
     .build()
     .unwrap();
     parent.submit("create the owned child").await.unwrap();
     let mut changes = parent.executions().subscribe();
-    let child = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (child_id, child) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let row = parent
                 .execution_snapshots()
@@ -332,7 +331,7 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
             if let Some(binding) = &row.delegate_child
                 && let Ok(child) = parent.inspect_child(&binding.session_id, "reviewer")
             {
-                break child;
+                break (binding.session_id.clone(), child);
             }
             assert!(
                 row.status.is_pending(),
@@ -358,17 +357,30 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
             .unwrap()
             .parent_session_id
             .as_deref(),
-        Some("host-adoption-parent")
+        Some(id.as_str())
     );
     child.checkpoint().await.unwrap();
     parent.close().await.unwrap();
     children.close().await.unwrap();
+    drop(child);
+    drop(parent);
+    drop(children);
     manager.close().await.unwrap();
     drop(first);
     drop(second);
     drop(manager);
 
     let reopened = Manager::with_host(config, host.clone()).await.unwrap();
+    let owner = microcrab_storage::ir::OwnerScope::new("owner").unwrap();
+    let child_head = microcrab_storage::ir::JournalPort::get_head(
+        reopened.storage.backend().as_ref(),
+        &owner,
+        &child_id,
+    )
+    .await
+    .unwrap()
+    .expect("delegated child journal survives Manager restart");
+    assert!(child_head.selected.is_some());
     let restored = reopened
         .active(reopened.record("owner", &id).await.unwrap(), true)
         .await
@@ -701,7 +713,7 @@ async fn restore_refuses_pinned_component_and_project_root_mismatch() {
     // is the missing exact WASM component rather than a backend path lookup.
     bridge.workspace_root = record.project_root.clone();
     bridge.descriptor_digest = microcrab_host_protocol::descriptor_fingerprint(&bridge).unwrap();
-    let project = microcrab_storage::execution::ProjectBinding {
+    let project = crate::storage::domain::execution::ProjectBinding {
         project_id: record.project_id.clone().unwrap(),
         owner: record.owner.clone(),
         host_id: bridge.host_id.clone(),
@@ -723,7 +735,7 @@ async fn restore_refuses_pinned_component_and_project_root_mismatch() {
     remote.pins.pin_project(project.clone()).await.unwrap();
     remote
         .pins
-        .pin_session(microcrab_storage::execution::SessionBinding {
+        .pin_session(crate::storage::domain::execution::SessionBinding {
             session_id: record.id.clone(),
             project,
             component_digest: Some("b".repeat(64)),

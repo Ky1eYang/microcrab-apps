@@ -381,7 +381,6 @@ function AccountPreferencesPanel({ owner }: { owner: string }) {
                 onChange={(e) => setDraft({ ...draft, flavor: e.currentTarget.value })}
               >
                 <option value="">{p("flavorInherit")}</option>
-                <option value="chat_only">{t("home.picker.chatOnly")}</option>
                 <option value="browser_sandbox">{t("home.picker.browserSandbox")}</option>
                 <option value="project">{p("flavorProject")}</option>
               </select>

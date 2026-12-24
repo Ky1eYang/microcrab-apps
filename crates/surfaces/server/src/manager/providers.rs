@@ -3,7 +3,8 @@
 use super::{Manager, safe};
 use crate::config::{Config, ModelChoice, Provider, ProviderProtocol, ResolvedProviderSelection};
 use microcrab_protocol::application::WireError;
-use microcrab_storage::{ModelSelection, configuration::ConfigurationRecord};
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{configuration::ConfigurationRecord};
 use microcrab_generate_transport::AuthMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

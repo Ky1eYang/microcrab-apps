@@ -5,7 +5,7 @@ use super::params::{
 };
 use super::super::{Managed, Manager, now, safe, unavailable, view};
 use microcrab_protocol::application::{Command, WireError};
-use microcrab_storage::{OperationRecord, RECORD_VERSION, SessionRecord};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION, SessionRecord};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -339,7 +339,7 @@ pub(in crate::manager) async fn create(
     let project_root = if manager.embedded {
         manager
             .pins
-            .pin_component(microcrab_storage::execution::SessionComponent {
+            .pin_component(crate::storage::domain::execution::SessionComponent {
                 session_id: id.clone(),
                 component_digest: component_digest.clone(),
                 discovery_digest: discovery_digest.clone(),
@@ -359,7 +359,7 @@ pub(in crate::manager) async fn create(
         let root = binding.workspace_root.clone();
         manager
             .pins
-            .pin_conversation_session(microcrab_storage::execution::ConversationSessionBinding {
+            .pin_conversation_session(crate::storage::domain::execution::ConversationSessionBinding {
                 session_id: id.clone(),
                 conversation: binding,
                 component_digest: component_digest.clone(),
@@ -387,7 +387,7 @@ pub(in crate::manager) async fn create(
         let root = binding.workspace_root.clone();
         manager
             .pins
-            .pin_session(microcrab_storage::execution::SessionBinding {
+            .pin_session(crate::storage::domain::execution::SessionBinding {
                 session_id: id.clone(),
                 project: binding,
                 component_digest: component_digest.clone(),

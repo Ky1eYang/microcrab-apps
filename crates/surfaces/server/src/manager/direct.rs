@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) enum Authority<'a> {
     User(&'a Principal),
     Delivery(
-        &'a microcrab_storage::execution::ProjectBinding,
+        &'a crate::storage::domain::execution::ProjectBinding,
         &'a BindingScope,
     ),
 }
@@ -316,7 +316,7 @@ struct AcceptedHello {
 }
 fn accept_hello(
     (hello, acknowledgment): (HostFrame, NativeControlFeatures),
-    pin: Option<&microcrab_storage::execution::ProjectBinding>,
+    pin: Option<&crate::storage::domain::execution::ProjectBinding>,
     inspected: &HostDescriptor,
     handshake: &HostFrame,
     offer: NativeControlFeatures,
@@ -595,7 +595,7 @@ impl Manager {
     }
     pub(super) async fn resume_delivery_host(
         &self,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
         project: &str,
     ) -> Result<(), WireError> {
         let pin = self
@@ -745,7 +745,7 @@ impl Manager {
         channel: tonic::transport::Channel,
         origin: &str,
         mut handshake: HostFrame,
-        pin: Option<&microcrab_storage::execution::ProjectBinding>,
+        pin: Option<&crate::storage::domain::execution::ProjectBinding>,
     ) -> Result<
         (
             Vec<tokio::sync::OwnedMutexGuard<()>>,
@@ -1359,7 +1359,7 @@ impl Manager {
     ) -> Result<
         (
             HostFrame,
-            Option<microcrab_storage::execution::ProjectBinding>,
+            Option<crate::storage::domain::execution::ProjectBinding>,
         ),
         WireError,
     > {

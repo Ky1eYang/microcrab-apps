@@ -1462,7 +1462,7 @@ export class AppStore {
       draftModel: null,
       userSessionDefaults: null,
       projectSessionDefaults: null,
-      draftWorkspace: { kind: "chat_only" },
+      draftWorkspace: { kind: "browser_sandbox" },
       draftText: "",
       attachments: [],
       inboxMutations: {},
@@ -2647,7 +2647,7 @@ export class AppStore {
       }
       return;
     }
-    if (subscription.snapshot.session.host_flavor) {
+    if (subscription.snapshot.session.host_flavor === "browser_sandbox") {
       try {
         await this.host.connectBrowserConversation(id);
         const current = () => ticket === this.attaching && this.state.sessionId === id;
@@ -4299,7 +4299,7 @@ export class AppStore {
             draftModel: null,
             userSessionDefaults: null,
             projectSessionDefaults: null,
-            draftWorkspace: { kind: "chat_only" },
+            draftWorkspace: { kind: "browser_sandbox" },
             draftText: "",
             attachments: [],
           });

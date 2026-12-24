@@ -1,12 +1,12 @@
 //! Read assembled evidence for an already selected canonical window or preview.
 //! Archive offsets are internal. The cache never guards archive IO or an await.
-use super::{anchors::Index, query, source};
+use super::{anchors::Index, query, source_with_storage};
 use crate::{
     auth::Principal,
     manager::{Manager, detached::detached_lineage, unavailable},
 };
 use microcrab_protocol::application::WireError;
-use microcrab_storage::display::{DisplayBlock, DisplayScope, DisplaySource};
+use microcrab_storage::display::{DisplayArchive, DisplayBlock, DisplayScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -47,7 +47,7 @@ impl Drop for Checkout<'_> {
 }
 
 impl Cache {
-    fn take(&self, scope: DisplayScope, source: &DisplaySource) -> Result<Checkout<'_>, WireError> {
+    fn take(&self, scope: DisplayScope, source: &DisplayArchive) -> Result<Checkout<'_>, WireError> {
         let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let mut evicted = None;
         let index = if let Some((_, entry)) = entries.iter_mut().find(|(key, _)| key == &scope) {
@@ -235,37 +235,35 @@ impl Manager {
             .clone()
             .or_else(|| request.active_preview.then_some(active_attempt).flatten());
         let scope = DisplayScope::new(owner, id, child.unwrap_or(id));
-        let archive = source(&self.config, owner, id, &scope.session, directory.clone());
+        let archive = source_with_storage(&self.storage, owner, id, &scope.session);
         let cache = self.display_windows.clone();
-        let read_archive = archive.clone();
-        let ((mut result, inherited), _permit) = tokio::task::spawn_blocking(move || {
-            let result = (|| {
-            let archive = &read_archive;
-            let high = archive.revision().map_err(super::super::safe)?.unwrap_or(0);
-            if high == 0 {
-                return Ok((json!({"history_lineage": request.history_lineage, "coverage":"available", "blocks": [], "next_cursor": null}), None));
-            }
-            let mut lease = cache.take(scope, archive)?;
-            let mut index = lease.index.take().ok_or_else(busy)?;
-            let indexed = index.graph().high_water;
-            if high < indexed {
-                return Err(stale());
-            }
-            let target = high.min(indexed.saturating_add(INDEX_STEP));
-            if let Err(reason) = index.refresh_at(archive, target) {
-                tracing::debug!(cause = %microcrab_protocol::diagnostic::sanitize(&reason, 256), "Display block index unavailable");
-                return Err(super::error("The selected display block index could not be read"));
-            }
-            let result = if target < high {
-                Ok((json!({"history_lineage": request.history_lineage, "coverage":"preparing", "blocks": [], "next_cursor": null}), None))
+        let ((mut result, inherited), _permit) = {
+            let archive = &archive;
+            let high = archive.revision().await.map_err(super::super::safe)?.unwrap_or(0);
+            let res = if high == 0 {
+                Ok((json!({"history_lineage": request.history_lineage, "coverage":"available", "blocks": [], "next_cursor": null}), None))
             } else {
-                project(archive, &index, &request, selected_attempt.as_deref(), failure.as_ref().map(|(id, high)| (id.as_str(), *high)))
+                let mut lease = cache.take(scope, archive)?;
+                let mut index = lease.index.take().ok_or_else(busy)?;
+                let indexed = index.graph().high_water;
+                if high < indexed {
+                    return Err(stale());
+                }
+                let target = high.min(indexed.saturating_add(INDEX_STEP));
+                if let Err(reason) = index.refresh_at(archive, target).await {
+                    tracing::debug!(cause = %microcrab_protocol::diagnostic::sanitize(&reason, 256), "Display block index unavailable");
+                    return Err(super::error("The selected display block index could not be read"));
+                }
+                let result = if target < high {
+                    Ok((json!({"history_lineage": request.history_lineage, "coverage":"preparing", "blocks": [], "next_cursor": null}), None))
+                } else {
+                    project(archive, &index, &request, selected_attempt.as_deref(), failure.as_ref().map(|(id, high)| (id.as_str(), *high))).await
+                };
+                lease.publish(index);
+                result
             };
-            lease.publish(index);
-            result
-            })();
-            result.map(|result| (result, permit))
-        }).await.map_err(|_| super::error("Display block reader ended"))??;
+            (res?, permit)
+        };
         if let Some(inherited) = inherited {
             self.read_inherited_display(owner, archive, inherited, &mut result)
                 .await?;
@@ -288,24 +286,20 @@ impl Manager {
     async fn read_inherited_display(
         &self,
         owner: &str,
-        source: DisplaySource,
+        source: DisplayArchive,
         read: Inherited,
         response: &mut Value,
     ) -> Result<(), WireError> {
-        let rows = tokio::task::spawn_blocking(move || {
-            read.records
-                .iter()
-                .map(|sequence| {
-                    source
-                        .query(sequence - 1, Some(*sequence), 1)
-                        .map_err(super::super::safe)?
-                        .and_then(|page| page.records.into_iter().next())
-                        .ok_or_else(stale)
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await
-        .map_err(|_| super::error("Inherited display reader ended"))??;
+        let mut rows = Vec::with_capacity(read.records.len());
+        for sequence in &read.records {
+            let row = source
+                .query(sequence - 1, Some(*sequence), 1)
+                .await
+                .map_err(super::super::safe)?
+                .and_then(|page| page.records.into_iter().next())
+                .ok_or_else(stale)?;
+            rows.push(row);
+        }
         let mut text = String::new();
         let mut stamp = Value::Null;
         let mut record = read.record;
@@ -414,8 +408,8 @@ fn display_directory(sessions: &Path, id: &str, child: Option<&str>) -> PathBuf 
     }
 }
 
-fn project(
-    archive: &DisplaySource,
+async fn project(
+    archive: &DisplayArchive,
     index: &Index,
     request: &Request,
     preview: Option<&str>,
@@ -517,6 +511,7 @@ fn project(
             let upper = offsets[record_end].0.min(first.saturating_add(127.min(BODY_READS - reads - 1)));
             let page = archive
                 .query(first - 1, Some(upper), 128)
+                .await
                 .map_err(super::super::safe)?
                 .ok_or_else(stale)?;
             for row in page.records {

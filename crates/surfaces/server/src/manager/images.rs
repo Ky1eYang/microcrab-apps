@@ -85,7 +85,7 @@ async fn select_display(
     }
     for recover in journal.compacted_history(marker).await.map_err(safe)? {
         if let Ok(image) = select(
-            recover.context.items,
+            recover.context.items.to_vec(),
             recover.state.epoch_id,
             session_id,
             id,
@@ -166,7 +166,7 @@ impl Manager {
             Some(recover) => {
                 select_display(
                     &journal,
-                    recover.context.items,
+                    recover.context.items.to_vec(),
                     recover.state.epoch_id,
                     recover.context.compaction.as_ref(),
                     &record.id,

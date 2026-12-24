@@ -60,6 +60,87 @@ async fn session_with_turns(storage: &str, turns: usize) -> (Arc<Manager>, Strin
     (manager, id)
 }
 
+// Inspect the actual Manager writes after sampling. The small two-turn
+// regression and the long probe exercise the same production data path.
+#[cfg(feature = "storage-file")]
+async fn verify_turn_storage(manager: &Manager, id: &str, turns: usize) {
+    use microcrab_storage::ir::{ContentDomain, Digest32, JournalPort, OwnerScope};
+    use std::collections::BTreeSet;
+
+    let owner = OwnerScope::new("owner").unwrap();
+    let domain = ContentDomain::Session { owner: "owner".into(), session_id: id.into() };
+    let backend = manager.storage.backend().as_ref();
+    let record = manager.record("owner", id).await.unwrap();
+    let prompt = serde_json::to_vec(record.prompt_config.as_ref().unwrap()).unwrap();
+    let prompt_key = Digest32::of_bytes(&prompt);
+    assert_eq!(backend.get_bytes(&domain, prompt_key).await.unwrap().unwrap(), prompt);
+    let settings = backend.get_session(&owner, id).await.unwrap().unwrap().settings.unwrap();
+    let manifest = backend.get_bytes(&domain, settings).await.unwrap().unwrap();
+    assert!(manifest.len() < prompt.len());
+    let env: crate::storage::orchestrator::envelopes::SettingsEnvelope<serde_json::Value> =
+        serde_json::from_slice(&manifest).expect("typed SettingsEnvelope");
+    let crate::storage::orchestrator::envelopes::SettingsEnvelope::Segmented {
+        prompt: prompt_ref,
+        shell,
+        ..
+    } = env
+    else {
+        panic!("expected segmented SettingsEnvelope");
+    };
+    assert_eq!(prompt_ref, Some(prompt_key));
+    assert!(shell.get("prompt_config").is_none());
+
+    let mut node = JournalPort::get_head(backend, &owner, id).await.unwrap().unwrap().selected;
+    let mut seen = BTreeSet::new();
+    let mut maximum = 0;
+    let mut unique = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
+    while let Some(key) = node {
+        assert!(seen.insert(key), "history cycle");
+        let (row, bytes) = storage_fixture::stored_node(&manager.storage, "owner", id, &key.to_hex()).await;
+        maximum = maximum.max(bytes.len());
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let refs = &frame["metadata"]["refs"];
+        assert_eq!(refs["prompt_config"], serde_json::to_value(prompt_key).unwrap());
+        assert!(bytes.len() < prompt.len(), "frozen prompt repeated in history");
+        for (field, keys) in ["system", "tools", "permission"].iter().zip(&mut unique) {
+            if let Some(value) = refs.get(*field) {
+                let digest: Digest32 = serde_json::from_value(value.clone()).unwrap();
+                if keys.insert(digest) {
+                    let raw = backend.get_bytes(&domain, digest).await.unwrap().unwrap();
+                    assert_eq!(Digest32::of_bytes(&raw), digest);
+                }
+            } else {
+                assert_eq!(*field, "permission", "missing frozen checkpoint body");
+            }
+        }
+        node = row.parent_node;
+    }
+    assert!(seen.len() >= turns);
+    assert_eq!(unique.map(|keys| keys.len()), [1, 1, usize::from(turns > 0)]);
+    let reply = format!("REPLY-{}", "r".repeat(2000));
+    if turns > 0 {
+        let digest = Digest32::of_bytes(reply.as_bytes());
+        assert_eq!(backend.get_bytes(&domain, digest).await.unwrap().unwrap(), reply.as_bytes());
+    }
+    let operations = manager.directory.list_operations("owner", id).await.unwrap();
+    let mut results = 0;
+    let mut max_result = 0;
+    for operation in operations.iter().filter(|op| op.method == "turn.submit") {
+        let value = operation.result.as_ref().expect("settled turn");
+        assert_eq!(value["content"], reply);
+        let receipt = backend.get_operation(&owner, &operation.id).await.unwrap().unwrap();
+        let raw = backend.get_bytes(&domain, receipt.result.unwrap()).await.unwrap().unwrap();
+        assert!(raw.len() < reply.len(), "reply repeated in operation manifest");
+        max_result = max_result.max(raw.len());
+        results += 1;
+    }
+    assert_eq!(results, turns);
+    println!(
+        "metric manager_storage turns={turns} frames={} frame_max={maximum} settings_bytes={} result_max={max_result} prompt_bytes={} replies={results}",
+        seen.len(), manifest.len(), prompt.len()
+    );
+}
+
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn dormant_attach_answers_before_history_probe_and_patches_it() {
@@ -118,6 +199,7 @@ async fn dormant_attach_answers_before_history_probe_and_patches_it() {
     // A non-attach inspection still computes it inline.
     let full = manager.inspect_owned("owner", &id).await.unwrap();
     assert_eq!(full["history_available"], patch["history_available"]);
+    verify_turn_storage(&manager, &id, 2).await;
     manager.close().await.unwrap();
 }
 
@@ -251,5 +333,6 @@ async fn attach_latency_probe() {
         percentile(&mut list, 0.5)
     );
     println!("metric attach_wire_bytes cold={wire} resume({mode})={resumed}");
+    verify_turn_storage(&manager, &id, turns).await;
     manager.close().await.unwrap();
 }

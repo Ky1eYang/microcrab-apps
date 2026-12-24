@@ -9,9 +9,10 @@ fn config() -> Config {
 fn record(config: &Config) -> SessionRecord {
     serde_json::from_value(json!({"version":1,"id":"s","owner":"owner","title":"Test","project_id":"project","project_root":".","agent":null,"mode":null,"model_selection":model::default_selection(config),"permissions":[],"review":false,"revision":1,"archived":false,"created_at_ms":10,"updated_at_ms":10})).unwrap()
 }
-fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAttempt {
+async fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAttempt {
     let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+    let source = crate::manager::audit::fixture::source(directory.path()).await;
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let hash = recorder
         .effective(EffectiveRequest {
             call_id: "c".into(),
@@ -23,11 +24,12 @@ fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAtt
             subagent: None,
             request_body: "sensitive-effective".into(),
         })
+        .await
         .unwrap();
-    recorder.publish(json!({"event":"request_prepared","call_id":"c","sent_request":"{\"messages\":[] }","started_at_unix_ms":100})).unwrap();
-    recorder.publish(json!({"event":"round_completed","call_id":"c","started_at_unix_ms":100,"elapsed_ms":500,"outcome":"accepted","usage":{"input_tokens":200,"output_tokens":50,"samples":1},"context_fingerprint":measurement.fingerprint,"context_target":serde_json::to_string(record.model_selection.as_ref().unwrap()).unwrap()})).unwrap();
+    recorder.publish(json!({"event":"request_prepared","call_id":"c","sent_request":"{\"messages\":[] }","started_at_unix_ms":100})).await.unwrap();
+    recorder.publish(json!({"event":"round_completed","call_id":"c","started_at_unix_ms":100,"elapsed_ms":500,"outcome":"accepted","usage":{"input_tokens":200,"output_tokens":50,"samples":1},"context_fingerprint":measurement.fingerprint,"context_target":serde_json::to_string(record.model_selection.as_ref().unwrap()).unwrap()})).await.unwrap();
     let result = query_attempt_metadata(
-        directory.path(),
+        source.clone(),
         &AuditQuery {
             epoch: measurement.epoch + 1,
             turn: None,
@@ -39,6 +41,7 @@ fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAtt
             tool_call_id: None,
         },
     )
+    .await
     .unwrap();
     let attempt = result.attempts.into_iter().next().unwrap();
     assert!(attempt.sent_request.is_none());
@@ -47,13 +50,13 @@ fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAtt
     assert_eq!(attempt.epoch, measurement.epoch);
     attempt
 }
-#[test]
-fn current_prompt_requires_exact_context_target_and_epoch_provenance() {
+#[tokio::test]
+async fn current_prompt_requires_exact_context_target_and_epoch_provenance() {
     let config = config();
     let record = record(&config);
     let context = Context::new("system".into(), vec![], 65536).unwrap();
     let mut measurement = context.measure().unwrap();
-    let mut attempt = attempt(&measurement, &record);
+    let mut attempt = attempt(&measurement, &record).await;
     let usage = Usage::default();
     let current = project(
         &config,
@@ -176,15 +179,15 @@ fn current_prompt_requires_exact_context_target_and_epoch_provenance() {
         "unknown"
     );
 }
-#[test]
-fn measured_generation_rate_requires_a_positive_stream_interval_and_real_output_tokens() {
+#[tokio::test]
+async fn measured_generation_rate_requires_a_positive_stream_interval_and_real_output_tokens() {
     let config = config();
     let record = record(&config);
     let measurement = Context::new("s".into(), vec![], 1024)
         .unwrap()
         .measure()
         .unwrap();
-    let mut attempt = attempt(&measurement, &record);
+    let mut attempt = attempt(&measurement, &record).await;
     attempt.first_token_ms = Some(100);
     attempt.generation_ms = Some(200);
     attempt.timing_source = Some("transport_stream".into());
@@ -235,7 +238,9 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
         .unwrap();
     for outcome in ["unavailable", "accepted"] {
         let directory = tempfile::tempdir().unwrap();
-        let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+        let storage = crate::manager::audit::fixture::store(directory.path(), "s").await;
+        let statistics = Statistics::new(&config, storage, "owner", "s");
+        let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default()).await.unwrap();
         let effective = |call: &str, parent| EffectiveRequest {
             call_id: call.into(),
             epoch: 0,
@@ -246,23 +251,23 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
             subagent: None,
             request_body: "{}".into(),
         };
-        let measured = recorder.effective(effective("measured", None)).unwrap();
-        recorder.publish(json!({"event":"round_completed","call_id":"measured","outcome":"accepted","usage":{"input_tokens":123},"started_at_unix_ms":100,"elapsed_ms":500})).unwrap();
+        let measured = recorder.effective(effective("measured", None)).await.unwrap();
+        recorder.publish(json!({"event":"round_completed","call_id":"measured","outcome":"accepted","usage":{"input_tokens":123},"started_at_unix_ms":100,"elapsed_ms":500})).await.unwrap();
         let selected = recorder
             .effective(effective("selected", Some(measured.clone())))
+            .await
             .unwrap();
         let usage = if outcome == "accepted" {
             json!({"output_tokens":9})
         } else {
             Value::Null
         };
-        recorder.publish(json!({"event":"round_completed","call_id":"selected","outcome":outcome,"usage":usage,"started_at_unix_ms":1000,"elapsed_ms":150,"first_token_ms":40,"generation_ms":80,"timing_source":"transport_stream"})).unwrap();
-        recorder.effective(effective("unrelated", None)).unwrap();
-        recorder.publish(json!({"event":"round_completed","call_id":"unrelated","outcome":"accepted","usage":{"input_tokens":999,"output_tokens":999},"started_at_unix_ms":2000,"elapsed_ms":10})).unwrap();
-        let statistics = Statistics::new(&config, "unused");
+        recorder.publish(json!({"event":"round_completed","call_id":"selected","outcome":outcome,"usage":usage,"started_at_unix_ms":1000,"elapsed_ms":150,"first_token_ms":40,"generation_ms":80,"timing_source":"transport_stream"})).await.unwrap();
+        recorder.effective(effective("unrelated", None)).await.unwrap();
+        recorder.publish(json!({"event":"round_completed","call_id":"unrelated","outcome":"accepted","usage":{"input_tokens":999,"output_tokens":999},"started_at_unix_ms":2000,"elapsed_ms":10})).await.unwrap();
         for _ in 0..2 {
             let cache = statistics
-                .read_attempt(directory.path().to_path_buf(), Some(selected.clone()), 0)
+                .read_attempt(Some(selected.clone()), 0)
                 .await
                 .unwrap();
             assert_eq!(cache.attempt.as_ref().unwrap().request_hash, measured);
@@ -294,7 +299,7 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
             }
         }
         let missing = statistics
-            .read_attempt(directory.path().to_path_buf(), None, 0)
+            .read_attempt(None, 0)
             .await
             .unwrap();
         assert!(missing.attempt.is_none());
@@ -305,9 +310,13 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
 #[tokio::test]
 async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_rewriting() {
     let root = tempfile::tempdir().unwrap();
-    let ledger = UsageLedger::open(Some(root.path())).unwrap();
-    let aggregate = UsageLedger::open_named(Some(root.path()), "aggregate_usage.jsonl").unwrap();
-    for sample in [
+    let storage = crate::manager::audit::fixture::store(root.path(), "s").await;
+    let open = |name: &str| microcrab_storage::usage::UsageStreamHandle::new(storage.runtime_port(), "owner", "s", name);
+    let (ledger, aggregate) = microcrab_creator::UsageLedger::open_group(open("usage.jsonl")).await.unwrap();
+    let auditor = microcrab_creator::UsageAuditor::new(
+        ledger.clone(), aggregate.clone(), std::sync::Arc::new(microcrab_auditor::NoopAuditor),
+    );
+    for (index, sample) in [
         Usage {
             input_tokens: Some(100),
             cache_read_tokens: Some(50),
@@ -319,9 +328,13 @@ async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_
             samples: 1,
             ..Default::default()
         },
-    ] {
-        ledger.publish(sample.clone());
-        aggregate.publish(sample);
+    ].into_iter().enumerate() {
+        auditor.publish(Moment::RoundCompleted, AuditBody {
+            call_id: Some(index.to_string()),
+            outcome: Some(microcrab_auditor::AuditOutcome::Accepted),
+            usage: Some(sample),
+            ..Default::default()
+        });
     }
     ledger.flush().await.unwrap();
     aggregate.flush().await.unwrap();
@@ -335,18 +348,25 @@ async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_
         json!({"scope":"reported_samples", "attempted_samples":2, "paired_samples":1,"input_tokens":100,"cache_read_tokens":50,"cache_hit_rate":0.5})
     );
     assert!(value["usage"]["aggregate_cache_hit_rate"].is_null());
-    let before = std::fs::read(root.path().join("usage.jsonl")).unwrap();
-    let restored = UsageLedger::read_snapshot_named(root.path(), "usage.jsonl").unwrap();
+    let events = async |name: &str| {
+        let key = microcrab_storage::ir::StreamKey {
+            owner: "owner".into(), session_id: "s".into(),
+            kind: microcrab_storage::ir::StreamKind::Usage,
+            ledger: name.into(),
+        };
+        storage.backend().read_events(&key, 0, 100).await.unwrap()
+    };
+    let before = events("usage.jsonl").await;
+    let aggregate_before = events("aggregate_usage.jsonl").await;
+    assert_eq!(before.len(), 2);
+    assert!(aggregate_before.is_empty());
+    let (restored, restored_all) = microcrab_creator::UsageLedger::read_group(&mut open("usage.jsonl")).await.unwrap();
     assert_eq!(restored, main);
     let mut detached = json!({"usage":{"aggregate_cache_hit_rate":null}});
-    let restored_all =
-        UsageLedger::read_snapshot_named(root.path(), "aggregate_usage.jsonl").unwrap();
     reported_cache(&mut detached, &restored, &restored_all).unwrap();
     assert_eq!(detached, value);
-    assert_eq!(
-        std::fs::read(root.path().join("usage.jsonl")).unwrap(),
-        before
-    );
+    assert_eq!(events("usage.jsonl").await, before);
+    assert_eq!(events("aggregate_usage.jsonl").await, aggregate_before);
 }
 
 #[test]

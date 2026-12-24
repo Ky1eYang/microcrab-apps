@@ -492,8 +492,26 @@ async fn cold_resolve_losing_its_executor_does_not_publish_or_replay() {
     manager.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn established_guest_resolves_once_on_bound_cold_open() {
+#[test]
+fn established_guest_resolves_once_on_bound_cold_open() {
+    std::thread::Builder::new()
+        .name("established-guest-cold-open-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(established_guest_resolves_once_on_bound_cold_open_impl())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn established_guest_resolves_once_on_bound_cold_open_impl() {
     let root = tempfile::tempdir().unwrap();
     let config = fixture::resolve_fixture(root.path());
     let host = fixture::host(root.path());
@@ -539,8 +557,26 @@ async fn established_guest_resolves_once_on_bound_cold_open() {
     manager.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn fork_with_host_resolve_waits_for_its_own_executor() {
+#[test]
+fn fork_with_host_resolve_waits_for_its_own_executor() {
+    std::thread::Builder::new()
+        .name("fork-host-resolve-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(fork_with_host_resolve_waits_for_its_own_executor_impl())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn fork_with_host_resolve_waits_for_its_own_executor_impl() {
     let root = tempfile::tempdir().unwrap();
     let config = fixture::resolve_fixture(root.path());
     let host = fixture::host(root.path());
@@ -981,23 +1017,26 @@ async fn retain_handles_storage_failures_by_generation() {
     use assembly::resolution::PendingCleanup;
     use microcrab_session::runtime::execution::process::ProcessRegistry;
 
+    // Leave the in-memory configuration readable, but make the next File transaction fail.
+    fn block_wal_append(manager: &Manager) {
+        let wal = manager.config.data_dir.join("storage/wal.log");
+        std::fs::rename(&wal, wal.with_extension("saved")).unwrap();
+        std::fs::create_dir(&wal).unwrap();
+    }
+
     // 1. generation == 0 rolls back resolution_cleanup when compare_exchange fails.
     let root0 = tempfile::tempdir().unwrap();
     let config0 = fixture::resolve_fixture(root0.path());
-    let wal0 = config0.data_dir.join("configuration/records.wal");
     let host0 = fixture::host(root0.path());
     let manager0 = Manager::with_host(config0, host0.clone()).await.unwrap();
     let record0 = fixture::admit(&manager0, "restricted").await;
-    if wal0.exists() {
-        std::fs::remove_file(&wal0).unwrap();
-    }
-    std::fs::create_dir_all(&wal0).unwrap();
+    block_wal_append(&manager0);
     let processes0 = ProcessRegistry::new(record0.id.clone(), Some(host0.clone()), Default::default());
-    assert!(
+    assert!(matches!(
         PendingCleanup::retain(&manager0, &record0, host0, processes0, "cas-fail-0", 0)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(microcrab_session::Error::ExecutionInterrupted)
+    ));
     assert!(
         manager0.resolution_cleanup.lock().unwrap().is_empty(),
         "generation == 0 must remove its transient cleanup entry on compare_exchange failure"
@@ -1006,20 +1045,16 @@ async fn retain_handles_storage_failures_by_generation() {
     // 2. generation != 0 keeps live owner in resolution_cleanup when compare_exchange fails.
     let root1 = tempfile::tempdir().unwrap();
     let config1 = fixture::resolve_fixture(root1.path());
-    let wal1 = config1.data_dir.join("configuration/records.wal");
     let host1 = fixture::host(root1.path());
     let manager1 = Manager::with_host(config1, host1.clone()).await.unwrap();
     let record1 = fixture::admit(&manager1, "restricted").await;
-    if wal1.exists() {
-        std::fs::remove_file(&wal1).unwrap();
-    }
-    std::fs::create_dir_all(&wal1).unwrap();
+    block_wal_append(&manager1);
     let processes1 = ProcessRegistry::new(record1.id.clone(), Some(host1.clone()), Default::default());
-    assert!(
+    assert!(matches!(
         PendingCleanup::retain(&manager1, &record1, host1, processes1, "cas-fail-1", 1)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(microcrab_session::Error::ExecutionInterrupted)
+    ));
     assert!(
         manager1
             .resolution_cleanup
@@ -1035,13 +1070,27 @@ async fn retain_handles_storage_failures_by_generation() {
     let host2 = fixture::host(root2.path());
     let manager2 = Manager::with_host(config2, host2.clone()).await.unwrap();
     let record2 = fixture::admit(&manager2, "restricted").await;
-    manager2.configuration.close().await.unwrap();
+    // Inject invalid serialized JSON beneath the configuration adapter. Closing the
+    // adapter itself leaves the shared store available to the rest of the Manager.
+    manager2
+        .storage
+        .backend()
+        .cas_configuration(
+            &microcrab_storage::ir::OwnerScope::new("owner").unwrap(),
+            "session_resolve_cleanup".into(),
+            record2.id.clone(),
+            0,
+            false,
+            Some(vec![b'{']),
+        )
+        .await
+        .unwrap();
     let processes2 = ProcessRegistry::new(record2.id.clone(), Some(host2.clone()), Default::default());
-    assert!(
+    assert!(matches!(
         PendingCleanup::retain(&manager2, &record2, host2, processes2, "get-fail-1", 1)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(microcrab_session::Error::Json(_))
+    ));
     assert!(
         manager2
             .resolution_cleanup

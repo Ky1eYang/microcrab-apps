@@ -50,23 +50,15 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
         drop(managed);
         drop(manager);
 
-        let directory = config.data_dir.join("sessions").join(&id);
-        let (journal, _) = microcrab_storage::CreatorJournal::open(
-            directory.to_str().unwrap(),
-            id.clone(),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+        let (storage, journal, _) =
+            storage_fixture::reopen_journal(&config, "owner", &id).await;
         journal
             .prepare_model_route(route.clone(), Some(route_witness))
             .await;
         microcrab_session::Journal::commit(&journal, checkpoint)
             .await
             .unwrap();
-        microcrab_session::Journal::close(&journal).await.unwrap();
-        drop(journal);
+        storage_fixture::close_journal(storage, journal).await;
 
         let manager = Manager::with_host(config, Arc::new(crate::noop::NoopHost))
             .await

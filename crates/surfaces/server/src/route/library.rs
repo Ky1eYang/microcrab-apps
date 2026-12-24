@@ -20,7 +20,7 @@ use axum::{
 use base64::Engine as _;
 use futures_util::StreamExt;
 use microcrab_session::state::reference::canonical_mime;
-use microcrab_storage::library::{
+use crate::storage::domain::library::{
     CreateLibraryObject, LocalBlobOrigin, ShortcutTarget, UpdateLibraryObject,
 };
 use serde::Deserialize;
@@ -97,6 +97,15 @@ struct UploadQuery {
     mount_session_id: Option<String>,
     #[serde(default)]
     mount_project_id: Option<String>,
+    #[serde(default)]
+    operation_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpQuery {
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -125,6 +134,8 @@ struct JsonCreateBody {
     mount_session_id: Option<String>,
     #[serde(default)]
     mount_project_id: Option<String>,
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +153,8 @@ struct JsonUpdateBody {
     base64: Option<String>,
     #[serde(default)]
     target: Option<ShortcutTarget>,
+    #[serde(default)]
+    operation_id: Option<String>,
 }
 
 async fn get_quota(
@@ -292,17 +305,32 @@ async fn create_object(
                 .into_response());
             }
         };
-        let created = state
-            .manager
-            .library_create(
-                &principal,
-                req,
-                body.mount_session_id,
-                body.mount_project_id,
-                permit,
-            )
-            .await
-            .map_err(|e| Error::from(e).into_response())?;
+        let created = if let Some(op_id) = body.operation_id.as_deref() {
+            state
+                .manager
+                .library_create_with_op(
+                    &principal,
+                    op_id,
+                    req,
+                    body.mount_session_id,
+                    body.mount_project_id,
+                    permit,
+                )
+                .await
+                .map_err(|e| Error::from(e).into_response())?
+        } else {
+            state
+                .manager
+                .library_create(
+                    &principal,
+                    req,
+                    body.mount_session_id,
+                    body.mount_project_id,
+                    permit,
+                )
+                .await
+                .map_err(|e| Error::from(e).into_response())?
+        };
         check_completion_auth(&state.auth, &principal, true)?;
         return Ok(Json(created).into_response());
     }
@@ -352,24 +380,40 @@ async fn create_object(
         .title
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "Uploaded file".into());
-    let created = state
-        .manager
-        .library_create(
-            &principal,
-            CreateLibraryObject::LocalBlob {
-                id: None,
-                title,
-                media_type,
-                data,
-                origin: LocalBlobOrigin::Upload,
-                origin_execution_id: None,
-            },
-            query.mount_session_id,
-            query.mount_project_id,
-            permit,
-        )
-        .await
-        .map_err(|e| Error::from(e).into_response())?;
+    let req = CreateLibraryObject::LocalBlob {
+        id: None,
+        title,
+        media_type,
+        data,
+        origin: LocalBlobOrigin::Upload,
+        origin_execution_id: None,
+    };
+    let created = if let Some(op_id) = query.operation_id.as_deref() {
+        state
+            .manager
+            .library_create_with_op(
+                &principal,
+                op_id,
+                req,
+                query.mount_session_id,
+                query.mount_project_id,
+                permit,
+            )
+            .await
+            .map_err(|e| Error::from(e).into_response())?
+    } else {
+        state
+            .manager
+            .library_create(
+                &principal,
+                req,
+                query.mount_session_id,
+                query.mount_project_id,
+                permit,
+            )
+            .await
+            .map_err(|e| Error::from(e).into_response())?
+    };
     check_completion_auth(&state.auth, &principal, true)?;
     Ok(Json(created).into_response())
 }
@@ -408,21 +452,40 @@ async fn update_object(
             return Err(Error::invalid("Specify at most one of text or base64").into_response());
         }
     };
-    let updated = state
-        .manager
-        .library_update(
-            &principal,
-            &ref_id,
-            UpdateLibraryObject {
-                expected_revision: body.expected_revision,
-                title: body.title,
-                media_type: body.media_type,
-                data,
-                target: body.target,
-            },
-        )
-        .await
-        .map_err(|e| Error::from(e).into_response())?;
+    let updated = if let Some(op_id) = body.operation_id.as_deref() {
+        state
+            .manager
+            .library_update_with_op(
+                &principal,
+                op_id,
+                &ref_id,
+                UpdateLibraryObject {
+                    expected_revision: body.expected_revision,
+                    title: body.title,
+                    media_type: body.media_type,
+                    data,
+                    target: body.target,
+                },
+            )
+            .await
+            .map_err(|e| Error::from(e).into_response())?
+    } else {
+        state
+            .manager
+            .library_update(
+                &principal,
+                &ref_id,
+                UpdateLibraryObject {
+                    expected_revision: body.expected_revision,
+                    title: body.title,
+                    media_type: body.media_type,
+                    data,
+                    target: body.target,
+                },
+            )
+            .await
+            .map_err(|e| Error::from(e).into_response())?
+    };
     check_completion_auth(&state.auth, &principal, true)?;
     Ok(Json(updated).into_response())
 }
@@ -436,10 +499,11 @@ async fn delete_object(
         Error::path("user_id and ref_id path parameters must be valid UTF-8").into_response()
     })?;
     let principal = authorize_user(&state, &request, &user_id, true)?;
-    parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
+    let Query(query) = Query::<OpQuery>::try_from_uri(request.uri())
+        .map_err(|e| Error::query(e).into_response())?;
     let deleted = state
         .manager
-        .library_delete(&principal, &ref_id)
+        .library_delete_with_op(&principal, &ref_id, query.operation_id.as_deref())
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -498,9 +562,11 @@ async fn mount_session(
     let Path((user_id, ref_id, session_id)) =
         path.map_err(|_| Error::path("Mount path parameters must be valid UTF-8").into_response())?;
     let principal = authorize_user(&state, &request, &user_id, true)?;
+    let Query(query) = Query::<OpQuery>::try_from_uri(request.uri())
+        .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_session(&principal, &ref_id, &session_id, true)
+        .library_mount_session_with_op(&principal, &ref_id, &session_id, true, query.operation_id.as_deref())
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -515,9 +581,11 @@ async fn unmount_session(
     let Path((user_id, ref_id, session_id)) =
         path.map_err(|_| Error::path("Mount path parameters must be valid UTF-8").into_response())?;
     let principal = authorize_user(&state, &request, &user_id, true)?;
+    let Query(query) = Query::<OpQuery>::try_from_uri(request.uri())
+        .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_session(&principal, &ref_id, &session_id, false)
+        .library_mount_session_with_op(&principal, &ref_id, &session_id, false, query.operation_id.as_deref())
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -532,9 +600,11 @@ async fn mount_project(
     let Path((user_id, ref_id, project_id)) =
         path.map_err(|_| Error::path("Mount path parameters must be valid UTF-8").into_response())?;
     let principal = authorize_user(&state, &request, &user_id, true)?;
+    let Query(query) = Query::<OpQuery>::try_from_uri(request.uri())
+        .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_project(&principal, &ref_id, &project_id, true)
+        .library_mount_project_with_op(&principal, &ref_id, &project_id, true, query.operation_id.as_deref())
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -549,9 +619,11 @@ async fn unmount_project(
     let Path((user_id, ref_id, project_id)) =
         path.map_err(|_| Error::path("Mount path parameters must be valid UTF-8").into_response())?;
     let principal = authorize_user(&state, &request, &user_id, true)?;
+    let Query(query) = Query::<OpQuery>::try_from_uri(request.uri())
+        .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_project(&principal, &ref_id, &project_id, false)
+        .library_mount_project_with_op(&principal, &ref_id, &project_id, false, query.operation_id.as_deref())
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;

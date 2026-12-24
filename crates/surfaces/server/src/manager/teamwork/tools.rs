@@ -9,7 +9,7 @@ use microcrab_session::{
     execution::FinalOutput,
     runtime::tool::{Tool, ToolContext, ToolOutput},
 };
-use microcrab_storage::TeamworkRecord;
+use crate::storage::domain::TeamworkRecord;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};

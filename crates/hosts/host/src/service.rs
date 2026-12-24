@@ -271,13 +271,14 @@ impl BridgeService {
                 .map_or((PairingMode::Tokenless, None), |cap| {
                     (cap.mode, cap.token.clone())
                 });
-            let workspace = Bridge::open_with_pairing(&root, mode, token, self.default.policy.clone())
-                .map_err(|error| {
-                    WireError::new(
-                        ErrorCode::WorkspaceDenied,
-                        format!("workspace initialization failed: {error}"),
-                    )
-                })?;
+            let workspace =
+                Bridge::open_with_pairing(&root, mode, token, self.default.policy.clone())
+                    .map_err(|error| {
+                        WireError::new(
+                            ErrorCode::WorkspaceDenied,
+                            format!("workspace initialization failed: {error}"),
+                        )
+                    })?;
             workspaces.insert(root, workspace.clone());
             workspace
         };

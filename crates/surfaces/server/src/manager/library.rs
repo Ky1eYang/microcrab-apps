@@ -19,7 +19,7 @@ use microcrab_session::{
     budget::{LimitKind, check as check_budget},
     state::reference::{content_from_bytes, valid_library_id},
 };
-use microcrab_storage::library::{
+use crate::storage::domain::library::{
     CreateLibraryObject, LibraryLimits, LibraryObjectRecord, LibraryObjectSummary, LibrarySource,
     LocalBlobOrigin, PersonalLibrary, ShortcutTarget, UpdateLibraryObject,
 };
@@ -62,6 +62,13 @@ fn session_err_to_ref(error: Error) -> ReferenceError {
         }
         other => ReferenceError::failed(other.to_string()),
     }
+}
+
+// The metadata read also established the mount and media type. A concurrent
+// overwrite must never return a different blob under that older authorization.
+fn matches_library_blob(summary: &LibraryObjectSummary, data: &[u8]) -> bool {
+    summary.byte_length == Some(data.len() as u64)
+        && summary.sha256.as_deref() == Some(microcrab_host_protocol::sha256(data).as_str())
 }
 
 fn is_image_summary(summary: &LibraryObjectSummary) -> bool {
@@ -563,12 +570,15 @@ impl SessionLibraryBacking {
         }
         match &record.summary.source {
             LibrarySource::LocalBlob { .. } => {
-                let data = self
+                let Some(data) = self
                     .store
                     .read_blob(&self.owner, id)
                     .await
                     .map_err(session_err_to_ref)?
-                    .unwrap_or_default();
+                    .filter(|data| matches_library_blob(&record.summary, data))
+                else {
+                    return Ok(None);
+                };
                 content_from_bytes(id, Some(&record.summary.media_type), data)
                     .map(Some)
                     .map_err(session_err_to_ref)
@@ -1258,10 +1268,318 @@ impl Manager {
         Ok(record_json(&updated))
     }
 
-    pub(crate) async fn library_delete(
+    pub(crate) async fn library_create_with_op(
+        &self,
+        principal: &Principal,
+        op_id: &str,
+        request: CreateLibraryObject,
+        mount_session_id: Option<String>,
+        mount_project_id: Option<String>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Value, WireError> {
+        let _permit = permit;
+        let owner = principal.owner.clone();
+        self.validate_optional_mounts(
+            &owner,
+            mount_session_id.as_deref(),
+            mount_project_id.as_deref(),
+        )
+        .await?;
+        let limits = self.effective_library_limits(&owner).await;
+        let (summary, blob) = crate::storage::orchestrator::library::build_summary(
+            request,
+            Some((&owner, op_id)),
+        )
+        .map_err(library_wire_error)?;
+        let blob_digest = blob.as_deref().map(microcrab_storage::ir::Digest32::of_bytes);
+        let entry = crate::storage::orchestrator::library::into_entry(&owner, &summary, blob_digest)
+            .map_err(library_wire_error)?;
+        let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryCreate {
+            entry: entry.clone(),
+            bytes: blob.clone(),
+            max_user_entries: limits.max_user_entries,
+            max_user_bytes: limits.max_user_bytes,
+            session_mount: mount_session_id.clone(),
+            project_mount: mount_project_id.clone(),
+        };
+        let canonical = mutation
+            .canonical_binding(op_id, &owner)
+            .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+        let scope = microcrab_storage::ir::OwnerScope::new(&owner)
+            .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+        if let Some(existing_op) = self
+            .storage
+            .backend()
+            .get_operation(&scope, op_id)
+            .await
+            .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?
+        {
+            if existing_op.binding != canonical {
+                return Err(WireError::new(
+                    "conflict",
+                    "operation_id is already bound to a different library create request",
+                ));
+            }
+            if let Some(rec) = self
+                .personal_library
+                .get(&owner, &summary.id)
+                .await
+                .map_err(library_wire_error)?
+            {
+                if rec.summary.revision == "1_op" {
+                    return Ok(record_json(&rec));
+                }
+                if let Some(receipt) = existing_op.owner_receipt {
+                    return Ok(json!({
+                        "id": receipt.object_id,
+                        "committed_rev": receipt.committed_rev,
+                        "outcome": receipt.outcome,
+                        "generated_id": receipt.generated_id(),
+                        "superseded": true,
+                        "replayed": true,
+                    }));
+                }
+                return Ok(record_json(&rec));
+            }
+            if let Some(receipt) = existing_op.owner_receipt {
+                return Ok(json!({
+                    "id": receipt.object_id,
+                    "committed_rev": receipt.committed_rev,
+                    "outcome": receipt.outcome,
+                    "generated_id": receipt.generated_id(),
+                    "deleted": true,
+                    "replayed": true,
+                }));
+            }
+            return Err(WireError::new(
+                "not_found",
+                "library object created by this operation_id was subsequently deleted",
+            ));
+        }
+        let lib = crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
+        let (receipt, _) = lib
+            .create_with_op(
+                op_id,
+                &owner,
+                limits,
+                entry,
+                blob,
+                mount_session_id.as_deref(),
+                mount_project_id.as_deref(),
+                super::now(),
+            )
+            .await
+            .map_err(library_wire_error)?;
+        let created = self
+            .personal_library
+            .get(&owner, &receipt.object_id)
+            .await
+            .map_err(library_wire_error)?
+            .ok_or_else(|| WireError::new("operation_failed", "Created library object missing"))?;
+        for sid in &created.mounted_sessions {
+            self.try_refresh_session(sid).await;
+        }
+        Ok(record_json(&created))
+    }
+
+    pub(crate) async fn library_update_with_op(
+        &self,
+        principal: &Principal,
+        op_id: &str,
+        id: &str,
+        update: UpdateLibraryObject,
+    ) -> Result<Value, WireError> {
+        if !valid_library_id(id) {
+            return Err(unavailable());
+        }
+        let Some(expected_rev) = update.expected_revision.clone() else {
+            return Err(WireError::new(
+                "invalid_params",
+                "expected_revision is required when operation_id is supplied",
+            ));
+        };
+        let owner = principal.owner.clone();
+        let norm_title = update
+            .title
+            .as_deref()
+            .map(|t| crate::storage::orchestrator::library::normalize_title(t, id))
+            .transpose()
+            .map_err(library_wire_error)?;
+        let norm_mime = update
+            .media_type
+            .as_deref()
+            .map(microcrab_session::state::reference::canonical_mime)
+            .transpose()
+            .map_err(|e| WireError::new("invalid_params", e.message))?;
+        let data_hash = update.data.as_deref().map(microcrab_storage::ir::Digest32::of_bytes);
+        let req_payload = serde_json::to_vec(&(
+            "library.update.req",
+            &owner,
+            id,
+            &expected_rev,
+            &norm_title,
+            data_hash,
+            &norm_mime,
+            &update.target,
+        ))
+        .map_err(|e| WireError::new("invalid_params", e.to_string()))?;
+        let req_hash = microcrab_storage::ir::Digest32::of_bytes(&req_payload);
+        let scope = microcrab_storage::ir::OwnerScope::new(&owner)
+            .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+        if let Some(existing_op) = self
+            .storage
+            .backend()
+            .get_operation(&scope, op_id)
+            .await
+            .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?
+        {
+            if existing_op.binding.target_kind != crate::storage::domain::ir::TargetKind::Library
+                || existing_op.binding.method != "library.update"
+                || existing_op.binding.subject.as_deref() != Some(id)
+                || existing_op.binding.input_hash != req_hash
+            {
+                return Err(WireError::new(
+                    "conflict",
+                    "operation_id is already bound to a different library update request",
+                ));
+            }
+            if let Some(rec) = self
+                .personal_library
+                .get(&owner, id)
+                .await
+                .map_err(library_wire_error)?
+            {
+                let live_rev_n = rec
+                    .summary
+                    .revision
+                    .split('_')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok());
+                let receipt_rev = existing_op.owner_receipt.as_ref().map(|r| r.committed_rev);
+                if matches!((live_rev_n, receipt_rev), (Some(l), Some(c)) if l == c) {
+                    return Ok(record_json(&rec));
+                }
+                if let Some(receipt) = existing_op.owner_receipt {
+                    return Ok(json!({
+                        "id": receipt.object_id,
+                        "committed_rev": receipt.committed_rev,
+                        "outcome": receipt.outcome,
+                        "superseded": true,
+                        "replayed": true,
+                    }));
+                }
+                return Ok(record_json(&rec));
+            }
+            if let Some(receipt) = existing_op.owner_receipt {
+                return Ok(json!({
+                    "id": receipt.object_id,
+                    "committed_rev": receipt.committed_rev,
+                    "outcome": receipt.outcome,
+                    "deleted": true,
+                    "replayed": true,
+                }));
+            }
+            return Err(WireError::new(
+                "not_found",
+                "library object updated by this operation_id was subsequently deleted",
+            ));
+        }
+        let limits = self.effective_library_limits(&owner).await;
+        let Some(mut rec) = self
+            .personal_library
+            .get(&owner, id)
+            .await
+            .map_err(library_wire_error)?
+        else {
+            return Err(WireError::new("not_found", "library reference not found"));
+        };
+        if rec.summary.read_only {
+            return Err(WireError::new("permission_denied", "reference is read-only"));
+        }
+        if rec.summary.revision != expected_rev {
+            return Err(WireError::new(
+                "conflict",
+                "reference revision conflict; refresh before updating",
+            ));
+        }
+        let mut new_digest = rec
+            .summary
+            .sha256
+            .as_deref()
+            .and_then(|hex| microcrab_storage::ir::Digest32::from_hex(hex).ok());
+        let new_blob = update.data;
+        if let Some(ref data) = new_blob {
+            if !rec.summary.source.is_local_blob() {
+                return Err(WireError::new(
+                    "invalid_params",
+                    "cannot replace blob bytes on a shortcut reference",
+                ));
+            }
+            let mime_hint = update.media_type.as_deref().unwrap_or(&rec.summary.media_type);
+            let (mime, width, height) =
+                microcrab_session::state::reference::inspect_binary_for_storage(mime_hint, data)
+                    .map_err(library_wire_error)?;
+            rec.summary.media_type = mime;
+            rec.summary.byte_length = Some(data.len() as u64);
+            rec.summary.sha256 = Some(microcrab_host_protocol::sha256(data));
+            rec.summary.width = width;
+            rec.summary.height = height;
+            new_digest = Some(microcrab_storage::ir::Digest32::of_bytes(data));
+        } else if let Some(mime) = update.media_type {
+            rec.summary.media_type =
+                microcrab_session::state::reference::canonical_mime(&mime)
+                    .map_err(|e| WireError::new("invalid_params", e.message))?;
+        }
+        if let Some(target) = update.target {
+            if rec.summary.source.is_local_blob() {
+                return Err(WireError::new(
+                    "invalid_params",
+                    "cannot replace local blob with a shortcut",
+                ));
+            }
+            crate::storage::domain::library::normalize_shortcut(&target).map_err(library_wire_error)?;
+            rec.summary.source_kind = target.kind_name().to_owned();
+            rec.summary.source = LibrarySource::Shortcut { target };
+        }
+        if let Some(title) = update.title {
+            rec.summary.title =
+                crate::storage::orchestrator::library::normalize_title(&title, &rec.summary.id)
+                    .map_err(library_wire_error)?;
+        }
+        let next_n = expected_rev
+            .split('_')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1)
+            .saturating_add(1);
+        let rev_tag = microcrab_host_protocol::sha256(format!("{owner}\0{op_id}\0{next_n}").as_bytes());
+        rec.summary.revision = format!("{next_n}_{}", &rev_tag[..12]);
+        let now_ms = super::now();
+        rec.summary.updated_at_unix_ms = now_ms;
+        let entry = crate::storage::orchestrator::library::into_entry(&owner, &rec.summary, new_digest)
+            .map_err(library_wire_error)?;
+        let lib = crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
+        let _ = lib
+            .update_with_op_hash(op_id, &owner, limits, &expected_rev, entry, new_blob, Some(req_hash), now_ms)
+            .await
+            .map_err(library_wire_error)?;
+        let updated = self
+            .personal_library
+            .get(&owner, id)
+            .await
+            .map_err(library_wire_error)?
+            .ok_or_else(|| WireError::new("operation_failed", "Updated library object missing"))?;
+        for sid in &updated.mounted_sessions {
+            self.try_refresh_session(sid).await;
+        }
+        Ok(record_json(&updated))
+    }
+
+    pub(crate) async fn library_delete_with_op(
         &self,
         principal: &Principal,
         id: &str,
+        op_id: Option<&str>,
     ) -> Result<Value, WireError> {
         if !valid_library_id(id) {
             return Err(unavailable());
@@ -1275,6 +1593,30 @@ impl Manager {
             .as_ref()
             .map(|r| r.mounted_sessions.clone())
             .unwrap_or_default();
+        if let Some(op_id) = op_id {
+            let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryDelete {
+                object_id: id.to_owned(),
+            };
+            let binding = mutation
+                .canonical_binding(op_id, &principal.owner)
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            let outcome = self
+                .storage
+                .backend()
+                .execute_owner_mutation_with_op(binding, mutation, super::now())
+                .await
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            for sid in affected_sessions {
+                self.try_refresh_session(&sid).await;
+            }
+            let quota = self.library_quota(principal).await?;
+            return Ok(json!({
+                "deleted": true,
+                "id": outcome.value.object_id,
+                "replayed": outcome.replayed,
+                "quota": quota,
+            }));
+        }
         let deleted = self
             .personal_library
             .delete(&principal.owner, id)
@@ -1290,12 +1632,13 @@ impl Manager {
         Ok(json!({ "deleted": true, "id": id, "quota": quota }))
     }
 
-    pub(crate) async fn library_mount_session(
+    pub(crate) async fn library_mount_session_with_op(
         &self,
         principal: &Principal,
         id: &str,
         session_id: &str,
         mount: bool,
+        op_id: Option<&str>,
     ) -> Result<Value, WireError> {
         if !valid_library_id(id) {
             return Err(unavailable());
@@ -1303,6 +1646,34 @@ impl Manager {
         let record = self.record(&principal.owner, session_id).await?;
         if mount && record.archived {
             return Err(WireError::new("archived", "Session is archived"));
+        }
+        if let Some(op_id) = op_id {
+            let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryMount {
+                object_id: id.to_owned(),
+                target_kind: "session".into(),
+                target_id: session_id.to_owned(),
+                mount,
+            };
+            let binding = mutation
+                .canonical_binding(op_id, &principal.owner)
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            let outcome = self
+                .storage
+                .backend()
+                .execute_owner_mutation_with_op(binding, mutation, super::now())
+                .await
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            if !outcome.replayed {
+                self.try_refresh_session(session_id).await;
+            }
+            if let Ok(updated) = self.library_get(principal, id).await {
+                return Ok(updated);
+            }
+            return Ok(json!({
+                "id": outcome.value.object_id,
+                "outcome": outcome.value.outcome,
+                "replayed": outcome.replayed,
+            }));
         }
         let changed = if mount {
             self.personal_library
@@ -1323,15 +1694,41 @@ impl Manager {
         Ok(updated)
     }
 
-    pub(crate) async fn library_mount_project(
+    pub(crate) async fn library_mount_project_with_op(
         &self,
         principal: &Principal,
         id: &str,
         project_id: &str,
         mount: bool,
+        op_id: Option<&str>,
     ) -> Result<Value, WireError> {
         if !valid_library_id(id) || !self.project_allowed(&principal.owner, project_id) {
             return Err(unavailable());
+        }
+        if let Some(op_id) = op_id {
+            let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryMount {
+                object_id: id.to_owned(),
+                target_kind: "project".into(),
+                target_id: project_id.to_owned(),
+                mount,
+            };
+            let binding = mutation
+                .canonical_binding(op_id, &principal.owner)
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            let outcome = self
+                .storage
+                .backend()
+                .execute_owner_mutation_with_op(binding, mutation, super::now())
+                .await
+                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+            if let Ok(updated) = self.library_get(principal, id).await {
+                return Ok(updated);
+            }
+            return Ok(json!({
+                "id": outcome.value.object_id,
+                "outcome": outcome.value.outcome,
+                "replayed": outcome.replayed,
+            }));
         }
         let changed = if mount {
             self.personal_library
@@ -1373,6 +1770,7 @@ impl Manager {
                     .read_blob(&principal.owner, id)
                     .await
                     .map_err(library_wire_error)?
+                    .filter(|data| matches_library_blob(&record.summary, data))
                     .ok_or_else(unavailable)?;
                 let inline_safe = image_type(&record.summary.media_type).is_some()
                     && validate_image(&record.summary.media_type, &data).is_ok();
@@ -1458,7 +1856,35 @@ mod tests {
         data
     }
 
-    async fn exercise_preferred_id(store: Arc<dyn PersonalLibrary>) {
+    async fn exercise_preferred_id(app: crate::storage::app::AppStorage) {
+        use microcrab_storage::ir::{SessionScope, SessionStateKind};
+
+        app.backend()
+            .upsert_directory_session(
+                SessionScope {
+                    owner: "alice".into(),
+                    root_session: "sess-1".into(),
+                    session_id: "sess-1".into(),
+                    parent_session: None,
+                    project_id: None,
+                },
+                Some("default".into()),
+                "test".into(),
+                None,
+                false,
+                SessionStateKind::Ready,
+                true,
+                0,
+                1,
+                b"{}".to_vec().into(),
+                1,
+                1,
+            )
+            .await
+            .unwrap();
+        let store: Arc<dyn PersonalLibrary> = Arc::new(
+            crate::storage::orchestrator::library::AppPersonalLibrary::new(app),
+        );
         let dir = tempfile::tempdir().unwrap();
         let host: Arc<dyn Host> = Arc::new(
             microcrab_host_native::NativeHost::new(dir.path(), Default::default()).unwrap(),
@@ -1521,29 +1947,28 @@ mod tests {
             .unwrap_err();
         assert!(matches!(dup.kind, microcrab_session::state::reference::ReferenceErrorKind::Config), "unexpected duplicate error: {dup:?}");
         let _ = ReferenceError::not_found("");
+        store.close().await.unwrap();
     }
 
     #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn media_reference_preserves_preferred_id_on_file_store() {
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn PersonalLibrary> = Arc::new(
-            microcrab_storage::library::FilePersonalLibrary::open(dir.path())
-                .await
-                .unwrap(),
-        );
-        exercise_preferred_id(store).await;
+        let app = crate::storage::app::AppStorage::open_file(dir.path(), "lib-file", 1024 * 1024)
+            .unwrap();
+        exercise_preferred_id(app).await;
     }
 
     #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     async fn media_reference_preserves_preferred_id_on_sqlite_store() {
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn PersonalLibrary> = Arc::new(
-            microcrab_storage::library::SqlitePersonalLibrary::open(&dir.path().join("lib.sqlite"))
-                .await
-                .unwrap(),
-        );
-        exercise_preferred_id(store).await;
+        let app = crate::storage::app::AppStorage::open_sqlite(
+            &dir.path().join("lib.sqlite"),
+            "lib-sqlite",
+            1024 * 1024,
+        )
+        .unwrap();
+        exercise_preferred_id(app).await;
     }
 }

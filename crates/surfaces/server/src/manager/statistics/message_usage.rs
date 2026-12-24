@@ -37,10 +37,7 @@ impl Statistics {
             return;
         }
         let directory = self.audit_source();
-        let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
-            query_selected_turn_metadata_with_heads(directory, &heads, &scopes)
-        })
-        .await
+        let Ok(result) = query_selected_turn_metadata_with_heads(directory, &heads, &scopes).await
         else {
             return;
         };
@@ -85,10 +82,7 @@ impl Statistics {
         let directory = self.audit_source();
         // Reuse the verified reader's scan/ancestry/response caps. A missing,
         // corrupt or over-budget audit must not make conversation unreadable.
-        let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
-            query_selected_attempt_metadata(directory, &head, &positions)
-        })
-        .await
+        let Ok(result) = query_selected_attempt_metadata(directory, &head, &positions).await
         else {
             return;
         };

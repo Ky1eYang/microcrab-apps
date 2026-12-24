@@ -45,9 +45,12 @@ pub struct DaemonRecord {
 }
 
 fn current_executable_id() -> Option<String> {
-    std::env::current_exe()
-        .ok()
-        .map(|path| fs::canonicalize(&path).unwrap_or(path).to_string_lossy().into_owned())
+    std::env::current_exe().ok().map(|path| {
+        fs::canonicalize(&path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 async fn terminate_stale_daemon(pid: u32, transport: &DaemonTransport, wait_budget: Duration) {
@@ -258,11 +261,7 @@ async fn connect_transport(transport: &DaemonTransport) -> std::io::Result<Conne
     }
 }
 
-pub async fn bridge_io<R, W, S>(
-    stdin: R,
-    stdout: W,
-    mut stream: S,
-) -> std::io::Result<(u64, u64)>
+pub async fn bridge_io<R, W, S>(stdin: R, stdout: W, mut stream: S) -> std::io::Result<(u64, u64)>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -345,13 +344,17 @@ fn parse_daemon_args(
                 std::process::exit(0);
             }
             "--state-dir" => {
-                state_dir = Some(PathBuf::from(iter.next().ok_or("--state-dir needs a value")?));
+                state_dir = Some(PathBuf::from(
+                    iter.next().ok_or("--state-dir needs a value")?,
+                ));
             }
             "--root" => {
                 root = Some(PathBuf::from(iter.next().ok_or("--root needs a value")?));
             }
             "--allow-root" => {
-                allowed_roots.push(PathBuf::from(iter.next().ok_or("--allow-root needs a value")?));
+                allowed_roots.push(PathBuf::from(
+                    iter.next().ok_or("--allow-root needs a value")?,
+                ));
             }
             "--allowed-origin" | "--origin" => {
                 origin = Some(iter.next().ok_or("--origin needs a value")?.clone());
@@ -463,7 +466,8 @@ fn spawn_detached_child(
         cmd.arg("--max-cores").arg(cores.to_string());
     }
     if let Some(bytes) = opts.policy.resource_limits.max_memory_bytes {
-        cmd.arg("--max-memory-mb").arg((bytes / (1024 * 1024)).to_string());
+        cmd.arg("--max-memory-mb")
+            .arg((bytes / (1024 * 1024)).to_string());
     }
     if opts.policy.resource_limits.max_cpu_percent.is_none()
         && opts.policy.resource_limits.max_logical_cores.is_none()
@@ -525,7 +529,10 @@ async fn ensure_detached_daemon(
         if let Some(status) = child.try_wait()? {
             let tail = read_stderr_tail(&stderr_path, stderr_offset, 2048);
             if tail.is_empty() {
-                return Err(format!("detached microcrab-host daemon exited prematurely ({status})").into());
+                return Err(format!(
+                    "detached microcrab-host daemon exited prematurely ({status})"
+                )
+                .into());
             }
             return Err(format!(
                 "detached microcrab-host daemon exited prematurely ({status}): {tail}"
@@ -535,7 +542,9 @@ async fn ensure_detached_daemon(
         if Instant::now() >= deadline {
             let tail = read_stderr_tail(&stderr_path, stderr_offset, 2048);
             if tail.is_empty() {
-                return Err("timed out waiting for detached microcrab-host daemon readiness".into());
+                return Err(
+                    "timed out waiting for detached microcrab-host daemon readiness".into(),
+                );
             }
             return Err(format!(
                 "timed out waiting for detached microcrab-host daemon readiness: {tail}"
@@ -593,11 +602,7 @@ async fn run_daemon_cli(
         let sock_path = opts.state_dir.join("host.sock");
         if sock_path.exists() {
             if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
-                return Err(format!(
-                    "daemon already listening at {}",
-                    sock_path.display()
-                )
-                .into());
+                return Err(format!("daemon already listening at {}", sock_path.display()).into());
             }
             fs::remove_file(&sock_path)?;
         }
@@ -652,9 +657,7 @@ async fn run_daemon_cli(
     Ok(())
 }
 
-async fn run_proxy_cli(
-    args: &[String],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_proxy_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (opts, _, ensure_daemon) = parse_daemon_args(args, false)?;
     let stream = match read_daemon_record(&opts.state_dir)? {
         Some(record) => match connect_transport(&record.transport).await {
@@ -694,10 +697,7 @@ mod tests {
 
     async fn connect_via_bridge(
         transport: DaemonTransport,
-    ) -> (
-        tonic::transport::Channel,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> (tonic::transport::Channel, tokio::task::JoinHandle<()>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (proxy_read, proxy_write) = tokio::io::split(server_io);
         let stream = connect_transport(&transport).await.unwrap();

@@ -145,7 +145,11 @@ impl Live {
                 let Ok(scope) = live.bridge.check_lease(&live.generation).await else {
                     break;
                 };
-                for (handle, revision) in live.bridge.process_revisions(&scope, &live.generation).await {
+                for (handle, revision) in live
+                    .bridge
+                    .process_revisions(&scope, &live.generation)
+                    .await
+                {
                     if live
                         .control
                         .send(HostFrame::ProcessChanged {
@@ -345,7 +349,10 @@ impl Live {
                     auth.private_file_stop.cancel();
                 }
                 drop(auth);
-                self.bridge.handles.release_generation(&self.bridge.host, &generation).await;
+                self.bridge
+                    .handles
+                    .release_generation(&self.bridge.host, &generation)
+                    .await;
                 ControlDecision::Stop("detach")
             }
             _ => ControlDecision::Stop("control_route_stopped"),
@@ -475,9 +482,15 @@ impl Live {
                 };
                 let mut error = WireError::new(code, "Host operation cancelled before execution");
                 if error.code == ErrorCode::Cancelled {
-                    error = live.bridge.reject_before_admission(
-                        operation_id.clone(), &lease_generation, &method, error,
-                    ).await;
+                    error = live
+                        .bridge
+                        .reject_before_admission(
+                            operation_id.clone(),
+                            &lease_generation,
+                            &method,
+                            error,
+                        )
+                        .await;
                 }
                 let _ = live
                     .send_control(
@@ -892,8 +905,13 @@ impl Live {
             auth.private_file_stop.cancel();
         }
         drop(auth);
-        self.bridge.release_controller_processes(&self.generation).await;
-        self.bridge.handles.release_generation(&self.bridge.host, &self.generation).await;
+        self.bridge
+            .release_controller_processes(&self.generation)
+            .await;
+        self.bridge
+            .handles
+            .release_generation(&self.bridge.host, &self.generation)
+            .await;
         if let Some(reads) = &self.file_reads {
             reads.shutdown().await;
         }

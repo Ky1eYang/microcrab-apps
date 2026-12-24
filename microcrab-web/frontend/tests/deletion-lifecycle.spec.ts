@@ -111,7 +111,7 @@ test("project delete closes confirmation and removes children before slow relay 
     selected: null,
     sessions: ["other"],
     projects: 0,
-    workspace: "chat_only",
+    workspace: "browser_sandbox",
     host: "detached",
   });
 });

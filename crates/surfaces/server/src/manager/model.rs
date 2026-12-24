@@ -11,7 +11,12 @@ use microcrab_auditor::{Auditor, VariableView};
 use microcrab_creator::{RetryPolicy, RetryingClient};
 use microcrab_protocol::{Response, application::WireError};
 use microcrab_session::{Client, Error};
-use microcrab_storage::{ModelSelection, SessionRecord};
+use microcrab_session::decision_transport::{
+    DecisionClient, DecisionError, DecisionRequest, DecisionResponse, client::DecisionObserver,
+};
+use microcrab_session::runtime::control_model::TerminalObservation;
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{SessionRecord};
 use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -324,7 +329,7 @@ impl Routing {
         &self,
         recording: Arc<microcrab_creator::display::DisplayRecorder>,
         id: String,
-        source: microcrab_storage::display::DisplaySource,
+        source: microcrab_storage::display::DisplayArchive,
         failure: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Arc<dyn Client> {
         let anchors = super::display::anchors::Anchors::new(id, source, recording.clone());
@@ -876,10 +881,41 @@ pub(super) async fn validate_roles(
     Ok(())
 }
 
+// Native Decision dispatch and terminal settlement happen on opposite sides
+// of evaluate_observed. Bind the issued route at dispatch, never on a later
+// settings lookup, and leave the transport and audit settlement unchanged.
+struct RoutedDecision {
+    client: Arc<dyn DecisionClient>,
+    observation: TerminalObservation,
+}
+
+#[async_trait]
+impl DecisionClient for RoutedDecision {
+    async fn evaluate(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.client.evaluate(request, cancellation).await
+    }
+
+    async fn evaluate_observed(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+        observer: Option<&mut dyn DecisionObserver>,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.observation
+            .clone()
+            .scope(self.client.evaluate_observed(request, cancellation, observer))
+            .await
+    }
+}
+
 async fn resolve_generate_role(
     manager: &Manager,
     owner: &str,
-    session_id: &str,
+    session_routing: &Routing,
     selection: &Option<Option<ModelSelection>>,
     hub: Arc<Hub>,
     default_cap: u32,
@@ -895,13 +931,9 @@ async fn resolve_generate_role(
         model: resolved_target.selection.model.clone(),
         variant: resolved_target.selection.variant.clone(),
     };
-    let client = Routing::new(resolved_target)
-        .with_dashboard(super::dashboard::SessionSink::new(
-            manager.dashboard.clone(),
-            owner,
-            session_id,
-        ))
-        .client(false);
+    let mut routing = Routing::new(resolved_target);
+    routing.dashboard = session_routing.dashboard_sink().map(super::dashboard::SessionSink::for_role);
+    let client = routing.client(false);
     Ok(Some(
         microcrab_session::Model::from_client_with_identity(client, identity)
             .with_max_output_tokens(Some(cap)),
@@ -911,7 +943,7 @@ async fn resolve_generate_role(
 pub(super) async fn model_roles(
     manager: &Manager,
     owner: &str,
-    session_id: &str,
+    session_routing: &Routing,
     settings: &crate::config::settings::SettingsOverrides,
     hub: Arc<Hub>,
 ) -> Result<microcrab_session::ModelRoles, Error> {
@@ -935,15 +967,36 @@ pub(super) async fn model_roles(
                     .resolved
                     .provider
                     .decision_transport_config(decision_protocol);
-                let model = microcrab_session::Model::decision(decision_cfg)
+                let mut model = microcrab_session::Model::decision(decision_cfg)
                     .map_err(|error| Error::Config(error.to_string().into()))?;
+                if let Some(sink) = session_routing.dashboard_sink() {
+                    let identity = model
+                        .identity()
+                        .expect("configured Decision transport always has a model identity")
+                        .clone();
+                    let route = super::dashboard::Model {
+                        provider_id: normalized.provider_id.clone(),
+                        model: identity.model.clone(),
+                        // The Dashboard protocol field covers Generate transports only.
+                        protocol: None,
+                    };
+                    let routed = RoutedDecision {
+                        client: model.client(),
+                        observation: sink.for_role().observation(route, false),
+                    };
+                    model = microcrab_session::Model::from_decision_client_with_identity(
+                        Arc::new(routed),
+                        identity,
+                    )
+                    .with_max_output_tokens(model.max_output_tokens());
+                }
                 Some(microcrab_session::DecisionModel::Native(model))
             }
             crate::config::ProviderProtocol::Generate(_) => {
                 resolve_generate_role(
                     manager,
                     owner,
-                    session_id,
+                    session_routing,
                     &settings.functional_decision,
                     hub.clone(),
                     4_096,
@@ -959,7 +1012,7 @@ pub(super) async fn model_roles(
         functional_generate: resolve_generate_role(
             manager,
             owner,
-            session_id,
+            session_routing,
             &settings.functional_generate,
             hub.clone(),
             32_768,
@@ -968,7 +1021,7 @@ pub(super) async fn model_roles(
         delegate_generate: resolve_generate_role(
             manager,
             owner,
-            session_id,
+            session_routing,
             &settings.delegate_generate,
             hub,
             32_768,

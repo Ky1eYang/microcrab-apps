@@ -1,0 +1,706 @@
+//! Single-instance SQLite 30-table adapter implementing `crate::storage::domain::ir::StorageInstance`.
+//!
+//! Architecture invariants:
+//! - One bounded writer thread per canonical database path (`mpsc::sync_channel`).
+//! - `PRAGMA foreign_keys = ON`, `journal_mode = WAL`, `synchronous = FULL`.
+//! - Fresh-store bootstrap only: old, mixed or unknown schemas are refused before any write.
+//! - Read-only inspection (`open_readonly`) never creates files, schemas or writers.
+
+pub mod comms;
+pub mod directory;
+pub mod ext;
+pub mod journal;
+pub mod owner;
+
+#[cfg(test)]
+mod tests;
+
+mod recovery;
+use super::content::{ContentAssembly, DEFAULT_CHUNK_BYTES, checked_chunk_count, prepare_content};
+use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
+use async_trait::async_trait;
+use crate::storage::domain::ir::*;
+use microcrab_storage::ir::*;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use tokio::sync::{RwLock, Semaphore};
+use std::thread;
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+const DEFAULT_WRITER_QUEUE_CAP: usize = 256;
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+type WriteTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+enum WriterCmd {
+    Exec(WriteTask),
+    Shutdown(oneshot::Sender<()>),
+}
+
+enum Shutdown {
+    Pending(oneshot::Receiver<()>),
+    Finished(StoreResult<()>),
+}
+
+/// Durable SQLite instance backing all 30 approved tables through one bounded writer.
+#[derive(Clone)]
+pub struct SqliteStorageInstance {
+    db_path: PathBuf,
+    namespace: String,
+    frame_cap: usize,
+    read_only: bool,
+    writer_epoch: u64,
+    writer: Option<mpsc::SyncSender<WriterCmd>>,
+    readers: Arc<Semaphore>,
+    // A queued task keeps its read guard until the writer has finished.
+    shutdown: Arc<RwLock<Option<Shutdown>>>,
+}
+
+impl SqliteStorageInstance {
+    /// Open or bootstrap a fresh writable 30-table SQLite database.
+    pub fn open(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+    ) -> StoreResult<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        let namespace = namespace.into();
+        if namespace.is_empty() || namespace.contains('\0') {
+            return Err(StoreError::InvalidInput("namespace must be non-empty".into()));
+        }
+        if frame_cap == 0 {
+            return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+        }
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StoreError::Unavailable(format!("create db parent failed: {e}")))?;
+        }
+        let mut conn = Connection::open(&db_path)
+            .map_err(|e| StoreError::Unavailable(format!("open sqlite failed: {e}")))?;
+        configure_connection(&conn, true)?;
+        // Verify schema BEFORE mutating journal_mode/PRAGMAs so refused legacy DBs stay byte-identical.
+        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, true)?;
+        configure_connection(&conn, false)?;
+
+        let (tx, rx) = mpsc::sync_channel::<WriterCmd>(DEFAULT_WRITER_QUEUE_CAP);
+        thread::Builder::new()
+            .name("microcrab-sqlite-writer".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WriterCmd::Exec(job) => job(&mut conn),
+                        WriterCmd::Shutdown(done) => {
+                            drop(conn);
+                            let _ = done.send(());
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| StoreError::Unavailable(format!("spawn sqlite writer failed: {e}")))?;
+
+        Ok(Self {
+            db_path,
+            namespace,
+            frame_cap,
+            read_only: false,
+            writer_epoch,
+            writer: Some(tx),
+            readers: Arc::new(Semaphore::new(8)),
+            shutdown: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub fn open_default(db_path: impl AsRef<Path>, namespace: impl Into<String>) -> StoreResult<Self> {
+        Self::open(db_path, namespace, DEFAULT_CHUNK_BYTES)
+    }
+
+    /// Open an existing 30-table database strictly read-only (never creates files or schema).
+    pub fn open_readonly(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+    ) -> StoreResult<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        let namespace = namespace.into();
+        if frame_cap == 0 {
+            return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+        }
+        if !db_path.exists() {
+            return Err(StoreError::NotFound("sqlite database does not exist".into()));
+        }
+        let mut conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| StoreError::Unavailable(format!("open readonly sqlite failed: {e}")))?;
+        configure_connection(&conn, true)?;
+        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, false)?;
+        Ok(Self {
+            db_path,
+            namespace,
+            frame_cap,
+            read_only: true,
+            writer_epoch,
+            writer: None,
+            readers: Arc::new(Semaphore::new(8)),
+            shutdown: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub(crate) fn frame_cap(&self) -> usize {
+        self.frame_cap
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) async fn run_write<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> StoreResult<T> + Send + 'static,
+    {
+        if self.read_only {
+            return Err(StoreError::DeniedScope(
+                "read-only inspection handle cannot perform writes".into(),
+            ));
+        }
+        let Some(tx_chan) = self.writer.clone() else {
+            return Err(StoreError::Unavailable("sqlite writer closed".into()));
+        };
+        let admission = self.shutdown.clone().read_owned().await;
+        if admission.is_some() {
+            return Err(StoreError::Unavailable("sqlite instance drained".into()));
+        }
+        let expected_epoch = self.writer_epoch;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        #[cfg(test)]
+        let (on_sent, on_writer_entry) = super::load_metrics::sqlite_dispatch();
+        #[cfg(test)]
+        let report_config = super::load_metrics::report_config();
+        let task: WriteTask = Box::new(move |conn| {
+            #[cfg(test)]
+            let begin = on_writer_entry();
+            #[cfg(test)]
+            if report_config {
+                super::load_metrics::sqlite_config(conn, DEFAULT_WRITER_QUEUE_CAP);
+            }
+            let _admission = admission;
+            if !resp_tx.is_closed() {
+                let result = (|| {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(map_sql_err)?;
+                    #[cfg(test)]
+                    drop(begin);
+                    let epoch: i64 = tx
+                        .query_row(
+                            "SELECT writer_epoch FROM store_meta WHERE singleton = 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_sql_err)?;
+                    if epoch as u64 != expected_epoch {
+                        return Err(StoreError::Conflict(format!(
+                            "sqlite writer_epoch superseded: expected {expected_epoch}, actual {epoch}"
+                        )));
+                    }
+                    let out = f(&tx)?;
+                    tx.commit().map_err(map_sql_err)?;
+                    Ok(out)
+                })();
+                let _ = resp_tx.send(result);
+            }
+        });
+        tx_chan.try_send(WriterCmd::Exec(task)).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => {
+                StoreError::Unavailable("sqlite writer queue saturated".into())
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                StoreError::Unavailable("sqlite writer terminated".into())
+            }
+        })?;
+        #[cfg(test)]
+        on_sent();
+        resp_rx
+            .await
+            .map_err(|_| StoreError::Unknown("sqlite writer dropped response".into()))?
+    }
+
+    pub(crate) async fn run_read<T, F>(&self, f: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+    {
+        let permit = tokio::time::timeout(DEFAULT_BUSY_TIMEOUT, self.readers.clone().acquire_owned())
+            .await.map_err(|_| StoreError::ExhaustedBudget("sqlite reader pool exhausted".into()))?
+            .map_err(|_| StoreError::Unavailable("sqlite readers closed".into()))?;
+        let admission = self.shutdown.clone().read_owned().await;
+        if admission.is_some() {
+            return Err(StoreError::Unavailable("sqlite instance drained".into()));
+        }
+        let path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            // Return the slot before releasing the admission guard observed by drain.
+            let _lifetime = (permit, admission);
+            let conn = Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| StoreError::Unavailable(format!("open snapshot reader failed: {e}")))?;
+            configure_connection(&conn, true)?;
+            f(&conn)
+        })
+        .await
+        .map_err(|e| StoreError::Unavailable(format!("reader task failed: {e}")))?
+    }
+}
+
+fn configure_connection(conn: &Connection, read_only: bool) -> StoreResult<()> {
+    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)
+        .map_err(map_sql_err)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(map_sql_err)?;
+    if !read_only {
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(map_sql_err)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn bootstrap_or_verify(
+    conn: &mut Connection,
+    expected_namespace: &str,
+    allow_bootstrap: bool,
+) -> StoreResult<u64> {
+    let existing: BTreeSet<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row.map_err(map_sql_err)?);
+        }
+        out
+    };
+
+    if existing.is_empty() {
+        if !allow_bootstrap {
+            return Err(StoreError::Unsupported(
+                "empty database cannot be opened read-only without schema".into(),
+            ));
+        }
+        let ddl = render_ddl(Engine::Sqlite);
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        tx.execute_batch(&ddl).map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since) VALUES (1, ?1, ?2, 1, NULL)",
+            params![expected_namespace, SCHEMA_FORMAT_VERSION],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(1);
+    }
+
+    let expected_tables: BTreeSet<String> = TABLES.iter().map(|t| t.name.to_owned()).collect();
+    if existing != expected_tables {
+        return Err(StoreError::Unsupported(
+            "incompatible or mixed sqlite schema; refusing before any write".into(),
+        ));
+    }
+
+    // Compare the engine-normalized definitions, including checks and partial
+    // predicates. Do not execute DDL on the database under inspection.
+    fn definitions(db: &Connection) -> StoreResult<Vec<String>> {
+        let mut stmt = db.prepare(
+            "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY type,name"
+        ).map_err(map_sql_err)?;
+        stmt.query_map([], |r| r.get(0)).map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+    }
+    let reference = Connection::open_in_memory().map_err(map_sql_err)?;
+    reference.execute_batch(&render_ddl(Engine::Sqlite)).map_err(map_sql_err)?;
+    if definitions(conn)? != definitions(&reference)? {
+        return Err(StoreError::Unsupported("SQLite schema differs from storage dictionary".into()));
+    }
+
+    let meta: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT namespace, format FROM store_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    let Some((ns, format)) = meta else {
+        return Err(StoreError::Corrupt(
+            "store_meta singleton row missing in initialized schema".into(),
+        ));
+    };
+    if format != SCHEMA_FORMAT_VERSION {
+        return Err(StoreError::Unsupported(format!(
+            "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION}"
+        )));
+    }
+    if ns != expected_namespace {
+        return Err(StoreError::DeniedScope(
+            "store namespace does not match configured namespace".into(),
+        ));
+    }
+    if allow_bootstrap {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE store_meta SET writer_epoch = writer_epoch + 1 WHERE singleton = 1",
+            [],
+        )
+        .map_err(map_sql_err)?;
+        let epoch: i64 = tx
+            .query_row(
+                "SELECT writer_epoch FROM store_meta WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(epoch as u64);
+    }
+    let epoch: i64 = conn
+        .query_row(
+            "SELECT writer_epoch FROM store_meta WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    Ok(epoch as u64)
+}
+
+pub(crate) fn map_sql_err(err: rusqlite::Error) -> StoreError {
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi, msg) => match ffi.code {
+            rusqlite::ErrorCode::ConstraintViolation => {
+                StoreError::Conflict(msg.clone().unwrap_or_else(|| err.to_string()))
+            }
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                StoreError::Unavailable(msg.clone().unwrap_or_else(|| err.to_string()))
+            }
+            _ => StoreError::Unavailable(err.to_string()),
+        },
+        _ => StoreError::Unavailable(err.to_string()),
+    }
+}
+
+pub(crate) use crate::storage::sql::codecs::decode_digest32 as blob_to_digest;
+
+pub(crate) fn ensure_owner_tx(
+    tx: &Transaction<'_>,
+    owner: &str,
+    writes: &mut WriteCounts,
+) -> StoreResult<()> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO owners(owner, rev, library_bytes) VALUES (?1, 0, 0)",
+            params![owner],
+        )
+        .map_err(map_sql_err)?;
+    writes.rows_inserted += inserted as u64;
+    Ok(())
+}
+
+pub(crate) fn require_live_session_tx(
+    tx: &Transaction<'_>,
+    owner: &str,
+    session_id: &str,
+    allow_creating: bool,
+) -> StoreResult<SessionStateKind> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT owner, state FROM sessions WHERE sid = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    crate::storage::sql::rows::require_live_session_row(row, owner, session_id, allow_creating)
+}
+
+pub(crate) use crate::storage::sql::codecs::{parse_session_state, session_state_str};
+
+pub(crate) fn put_content_tx(
+    tx: &Transaction<'_>,
+    domain: &ContentDomain,
+    bytes: &[u8],
+    frame_cap: usize,
+    writes: &mut WriteCounts,
+) -> StoreResult<ContentRef> {
+    domain.validate()?;
+    ensure_owner_tx(tx, domain.owner(), writes)?;
+    let prepared = prepare_content(bytes, frame_cap).map_err(StoreError::InvalidInput)?;
+    let owner = domain.owner();
+    let scope = domain.scope_key();
+
+    if let Some(existing) = read_content_conn(tx, domain, Digest32(prepared.digest), frame_cap)? {
+        if existing != bytes {
+            return Err(StoreError::Corrupt(
+                "content digest collision or corrupt manifest in scope".into(),
+            ));
+        }
+        writes.content_reused_hits += 1;
+        return Ok(ContentRef {
+            domain: domain.clone(),
+            digest: Digest32(prepared.digest),
+            length: prepared.length as u64,
+        });
+    }
+
+    let chunk_count = prepared.chunks.len() as i64;
+    tx.execute(
+        "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            owner,
+            scope,
+            prepared.digest.as_slice(),
+            prepared.length,
+            prepared.inline_bytes,
+            chunk_count
+        ],
+    )
+    .map_err(map_sql_err)?;
+    for (idx, chunk) in prepared.chunks.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO content_chunks(owner, scope, digest, ordinal, chunk) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![owner, scope, prepared.digest.as_slice(), idx as i64, *chunk],
+        )
+        .map_err(map_sql_err)?;
+    }
+    writes.rows_inserted += 1 + prepared.chunks.len() as u64;
+    writes.content_manifests_added += 1;
+    writes.content_chunks_added += prepared.chunks.len() as u64;
+    writes.content_bytes_added += bytes.len() as u64;
+    Ok(ContentRef {
+        domain: domain.clone(),
+        digest: Digest32(prepared.digest),
+        length: prepared.length as u64,
+    })
+}
+
+pub(crate) fn read_content_conn(
+    conn: &Connection,
+    domain: &ContentDomain,
+    digest: Digest32,
+    frame_cap: usize,
+) -> StoreResult<Option<Vec<u8>>> {
+    // One snapshot. Project only bounded blobs and surface stray chunks even
+    // when an inline manifest declares there are none.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT c.length, c.chunk_count, \
+                    CASE WHEN x.ordinal IS NULL AND typeof(c.inline_bytes) = 'blob' \
+                              AND length(c.inline_bytes) <= ?4 THEN c.inline_bytes END, \
+                    x.ordinal, CASE WHEN c.inline_bytes IS NULL AND typeof(x.chunk) = 'blob' \
+                              AND length(x.chunk) <= ?4 THEN x.chunk END \
+             FROM contents c LEFT JOIN content_chunks x USING (owner, scope, digest) \
+             WHERE c.owner = ?1 AND c.scope = ?2 AND c.digest = ?3 ORDER BY x.ordinal",
+        )
+        .map_err(map_sql_err)?;
+    let mut rows = stmt
+        .query(params![
+            domain.owner(), domain.scope_key(), digest.as_bytes().as_slice(),
+            i64::try_from(frame_cap).unwrap_or(i64::MAX)
+        ])
+        .map_err(map_sql_err)?;
+    let mut assembly = None;
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        if assembly.is_none() {
+            let inline = row.get_ref(2).map_err(map_sql_err)?.as_blob_or_null()
+                .map_err(|e| StoreError::Corrupt(format!("invalid inline content: {e}")))?;
+            assembly = Some(ContentAssembly::new(
+                row.get(0).map_err(map_sql_err)?,
+                row.get(1).map_err(map_sql_err)?,
+                inline,
+                frame_cap,
+            )?);
+        }
+        if let (Some(value), Some(ordinal)) = (&mut assembly, row.get(3).map_err(map_sql_err)?) {
+            let part = row.get_ref(4).map_err(map_sql_err)?.as_blob_or_null()
+                .map_err(|e| StoreError::Corrupt(format!("invalid content chunk: {e}")))?;
+            value.push(ordinal, part)?;
+        }
+    }
+    assembly.map(|value| value.finish(digest.as_bytes())).transpose()
+}
+
+#[async_trait]
+impl InstanceAuthority for SqliteStorageInstance {
+    async fn meta(&self) -> StoreResult<StoreMeta> {
+        let ns = self.namespace.clone();
+        self.run_read(move |conn| {
+            let (namespace, format, writer_epoch, dashboard_since): (String, i64, i64, Option<i64>) =
+                conn.query_row(
+                    "SELECT namespace, format, writer_epoch, dashboard_since FROM store_meta WHERE singleton = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_sql_err)?;
+            if namespace != ns {
+                return Err(StoreError::DeniedScope("namespace mismatch".into()));
+            }
+            Ok(StoreMeta {
+                namespace,
+                format: format as u64,
+                writer_epoch: writer_epoch as u64,
+                dashboard_since_ms: dashboard_since.map(|v| v as u64),
+                durable: true,
+            })
+        })
+        .await
+    }
+
+    async fn is_durable(&self) -> bool {
+        true
+    }
+
+    async fn drain(&self) -> StoreResult<()> {
+        let mut shutdown = self.shutdown.write().await;
+        // Keep the ACK in the instance if a caller cancels while the writer is closing.
+        let state = shutdown.get_or_insert_with(|| {
+            let Some(writer) = &self.writer else {
+                return Shutdown::Finished(Ok(()));
+            };
+            let (done_tx, done_rx) = oneshot::channel();
+            match writer.try_send(WriterCmd::Shutdown(done_tx)) {
+                Ok(()) => Shutdown::Pending(done_rx),
+                Err(_) => Shutdown::Finished(Err(StoreError::Unavailable(
+                    "sqlite writer stopped before drain".into(),
+                ))),
+            }
+        });
+        let result = match state {
+            Shutdown::Finished(result) => return result.clone(),
+            Shutdown::Pending(done) => done
+                .await
+                .map_err(|_| StoreError::Unknown("sqlite drain acknowledgement lost".into())),
+        };
+        *state = Shutdown::Finished(result.clone());
+        result
+    }
+
+    async fn get_session_scope(
+        &self,
+        owner: &OwnerScope,
+        session_id: &str,
+    ) -> StoreResult<Option<(SessionScope, SessionStateKind)>> {
+        let owner = owner.owner.clone();
+        let session_id = session_id.to_owned();
+        self.run_read(move |conn| {
+            let row = conn
+                .query_row(
+                    crate::storage::sql::queries::SELECT_RUNTIME_SCOPE,
+                    params![owner, session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            row.map(|(root_session, parent_session, project_id, state)| {
+                let scope = SessionScope {
+                    owner,
+                    session_id,
+                    root_session,
+                    parent_session,
+                    project_id,
+                };
+                Ok((scope, parse_session_state(&state)?))
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn list_session_descendants(
+        &self,
+        owner: &OwnerScope,
+        root_session: &str,
+    ) -> StoreResult<Vec<SessionScope>> {
+        Ok(DirectoryPort::list_descendants(self, owner, root_session)
+            .await?
+            .into_iter()
+            .map(|d| d.scope)
+            .collect())
+    }
+}
+
+#[async_trait]
+impl ContentPort for SqliteStorageInstance {
+    async fn put_bytes(
+        &self,
+        domain: &ContentDomain,
+        bytes: &[u8],
+    ) -> StoreResult<CommitOutcome<ContentRef>> {
+        let domain = domain.clone();
+        let bytes = bytes.to_vec();
+        let cap = self.frame_cap;
+        self.run_write(move |tx| {
+            if let ContentDomain::Session { owner, session_id } = &domain {
+                let _ = require_live_session_tx(tx, owner, session_id, true)?;
+            }
+            let mut writes = WriteCounts::zero();
+            let cref = put_content_tx(tx, &domain, &bytes, cap, &mut writes)?;
+            let replayed = writes.content_manifests_added == 0;
+            Ok(CommitOutcome {
+                value: cref,
+                replayed,
+                writes,
+            })
+        })
+        .await
+    }
+
+    async fn get_bytes(
+        &self,
+        domain: &ContentDomain,
+        digest: Digest32,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let domain = domain.clone();
+        domain.validate()?;
+        let cap = self.frame_cap;
+        self.run_read(move |conn| read_content_conn(conn, &domain, digest, cap))
+            .await
+    }
+
+    async fn chunk_count(
+        &self,
+        domain: &ContentDomain,
+        digest: Digest32,
+    ) -> StoreResult<Option<u64>> {
+        let domain = domain.clone();
+        domain.validate()?;
+        let cap = self.frame_cap;
+        self.run_read(move |conn| {
+            let metadata: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT length, chunk_count FROM contents WHERE owner = ?1 AND scope = ?2 AND digest = ?3",
+                    params![domain.owner(), domain.scope_key(), digest.as_bytes().as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            metadata.map(|(len, n)| checked_chunk_count(len, n, cap)).transpose()
+        })
+        .await
+    }
+}

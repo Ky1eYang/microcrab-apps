@@ -47,6 +47,7 @@ export interface TeamworkMemberInput {
 }
 
 export interface CreateTeamworkRequest {
+  operation_id?: string;
   name: string;
   description?: string;
   host_project_id: string;
@@ -61,6 +62,7 @@ export interface CreateTeamworkRequest {
 }
 
 export interface UpdateTeamworkRequest {
+  operation_id?: string;
   expected_revision: number;
   name?: string;
   description?: string;
@@ -68,6 +70,7 @@ export interface UpdateTeamworkRequest {
 }
 
 export interface ReplaceTeamworkMembersRequest {
+  operation_id?: string;
   expected_revision: number;
   members: TeamworkMemberInput[];
   enable_project_external_messaging?: string[];

@@ -641,3 +641,106 @@ async fn dev_oidc_accepts_any_cross_origin_and_advertises_dev_mode_on_session_pr
         .unwrap();
     assert_eq!(userinfo_logout.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn dev_oidc_https_proxy_origin_completes_callback_in_process() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let mut config = config();
+    config.redirect_uri = "https://microcrab.lan.internal/api/auth/callback".into();
+    config.allowed_origins = vec!["https://microcrab.lan.internal".into()];
+    config.cookie_secure = false;
+    let auth = Auth::for_listener(config, Some("127.0.0.1:4096".parse().unwrap()))
+        .await
+        .unwrap();
+    let app = super::super::router(auth.clone()).merge(router(auth));
+
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::TEMPORARY_REDIRECT);
+    let login_cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let authorize_url =
+        url::Url::parse(login.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let authorize_path = format!(
+        "{}?{}",
+        authorize_url.path(),
+        authorize_url.query().unwrap_or_default()
+    );
+
+    let authorize = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(authorize_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorize.status(), StatusCode::TEMPORARY_REDIRECT);
+    let callback_url =
+        url::Url::parse(authorize.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert_eq!(callback_url.origin().ascii_serialization(), "https://microcrab.lan.internal");
+    let callback_path = format!(
+        "{}?{}",
+        callback_url.path(),
+        callback_url.query().unwrap_or_default()
+    );
+
+    let callback = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(callback_path)
+                .header(header::COOKIE, &login_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+    let session_cookie = callback
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(super::super::SESSION_COOKIE))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let session = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/session")
+                .header(header::COOKIE, &session_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(session.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["authenticated"], true);
+    assert_eq!(payload["principal"]["display_name"], "alice");
+}

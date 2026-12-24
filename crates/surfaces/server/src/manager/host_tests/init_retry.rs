@@ -8,7 +8,7 @@ use microcrab_session::{
         journal::{AgentInitRecord, AgentInitStatus},
     },
 };
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde_json::{Value, json};
 #[path = "init_retry_fixture.rs"]
 mod fixture;
@@ -77,9 +77,23 @@ async fn save_unopened_fork(root: &std::path::Path, config: Config) -> (String, 
     (id.to_owned(), selected)
 }
 
-#[tokio::test]
-async fn cold_fork_waits_for_binding_then_starts_once_without_retry() {
-    Box::pin(cold_fork_waits_for_binding_then_starts_once_without_retry_impl()).await;
+#[test]
+fn cold_fork_waits_for_binding_then_starts_once_without_retry() {
+    std::thread::Builder::new()
+        .name("cold-fork-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(cold_fork_waits_for_binding_then_starts_once_without_retry_impl())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 async fn cold_fork_waits_for_binding_then_starts_once_without_retry_impl() {
@@ -107,8 +121,7 @@ async fn cold_fork_waits_for_binding_then_starts_once_without_retry_impl() {
     Box::pin(commands::execute(&reopened, &owner, &open)).await.unwrap();
     let managed = fixture::live(&reopened, id).await;
     assert!(!managed.flags.suspended.load(Ordering::Acquire));
-    let directory = config.data_dir.join("sessions").join(id);
-    let head = Box::pin(microcrab_storage::history::FileJournal::inspect_head(&directory))
+    let head = Box::pin(reopened.inspect_detached_head(id))
         .await.unwrap().unwrap();
     assert_eq!(head.checkpoint.navigation_boundary,
         Some(microcrab_session::NavigationBoundary::EpochInitial));
@@ -122,6 +135,8 @@ async fn cold_fork_waits_for_binding_then_starts_once_without_retry_impl() {
     Box::pin(assert_first_input_travel(&managed, selected)).await;
     assert_eq!(host.launches.load(Ordering::SeqCst), 1);
     reopened.close().await.unwrap();
+    drop(managed);
+    drop(reopened);
     let settled = Box::pin(Manager::with_host(config, host.clone())).await.unwrap();
     fixture::bind_id(&settled, id).await;
     Box::pin(commands::execute(&settled, &owner, &open)).await.unwrap();
@@ -265,17 +280,12 @@ async fn cold_failure(pending_empty: bool) {
             },
         }]
     };
-    let directory = configuration.data_dir.join("sessions").join(&record.id);
-    let (journal, _) = microcrab_storage::CreatorJournal::open(
-        directory.to_str().unwrap(),
-        record.id.clone(),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
+    drop(managed);
+    drop(manager);
+    let (storage, journal, _) =
+        storage_fixture::reopen_journal(&configuration, &record.owner, &record.id).await;
     Journal::commit(&journal, checkpoint).await.unwrap();
-    Journal::close(&journal).await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let reopened = Manager::with_host(configuration, fixture::host(root.path()))
         .await
         .unwrap();

@@ -12,7 +12,7 @@ use microcrab_session::{
         tool::{DenyAll, ToolContext},
     },
 };
-use microcrab_storage::SessionRecord;
+use crate::storage::domain::SessionRecord;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -640,7 +640,7 @@ impl PreparedAgent {
 
     pub(super) async fn resolve_fresh(
         manager: &Manager,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
         component: &MainComponent,
         host: Arc<dyn Host>,
         input: ResolveFreshInput<'_>,

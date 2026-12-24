@@ -305,9 +305,9 @@ async fn project_reference_mounts_bind_owner_library_items_without_creating_runt
     let created = manager
         .library_create(
             &owner,
-            microcrab_storage::library::CreateLibraryObject::Shortcut {
+            crate::storage::domain::library::CreateLibraryObject::Shortcut {
                 title: "Agents guide".into(),
-                target: microcrab_storage::library::ShortcutTarget::HostPath {
+                target: crate::storage::domain::library::ShortcutTarget::HostPath {
                     path: "AGENTS.md".into(),
                     project_id: Some("project".into()),
                     host_id: None,
@@ -346,6 +346,41 @@ async fn project_reference_mounts_bind_owner_library_items_without_creating_runt
     .await
     .unwrap();
     assert_eq!(read, saved);
+    let first_id = uuid::Uuid::new_v4().to_string();
+    let replace = |operation_id: &str, ids: serde_json::Value| {
+        command(
+            "project.references.set",
+            None,
+            json!({"project_id":"project","ref_ids":ids,"operation_id":operation_id}),
+        )
+    };
+    let remove = replace(&first_id, json!([]));
+    let first = super::super::settings::command(&manager, "owner", &remove)
+        .await
+        .unwrap();
+    assert_eq!(first["operation_id"], first_id);
+    assert_eq!(first["replayed"], false);
+    assert_eq!(first["application"], "applied");
+    assert_eq!(first["ref_ids"], json!([]));
+    let restore = replace(&uuid::Uuid::new_v4().to_string(), json!([ref_id]));
+    let newer = super::super::settings::command(&manager, "owner", &restore)
+        .await
+        .unwrap();
+    assert_eq!(newer["ref_ids"], saved["ref_ids"]);
+    let replay = super::super::settings::command(&manager, "owner", &remove)
+        .await
+        .unwrap();
+    assert_eq!(replay["operation_id"], first_id);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["application"], "superseded");
+    assert_eq!(replay["items"], newer["items"]);
+    assert_eq!(replay["ref_ids"], newer["ref_ids"]);
+    let changed = replace(&first_id, json!([ref_id]));
+    let conflict = super::super::settings::command(&manager, "owner", &changed)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "conflict");
+    assert!(manager.registry.lock().unwrap().is_empty());
     assert!(
         super::super::settings::command(
             &manager,

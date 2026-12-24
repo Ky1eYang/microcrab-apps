@@ -5,7 +5,7 @@ use crate::manager::{Managed, Manager, commands, now, safe};
 use futures_util::FutureExt;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{VariablesChange, state::VariableWitness};
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{panic::AssertUnwindSafe, sync::atomic::Ordering};

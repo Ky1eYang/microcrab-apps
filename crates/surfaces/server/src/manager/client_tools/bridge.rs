@@ -17,9 +17,10 @@ use microcrab_protocol::ToolDefinition;
 #[cfg(test)]
 use microcrab_session::runtime::ToolRegistration;
 use serde_json::Value;
+#[cfg(test)]
+use std::path::Path;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -162,17 +163,94 @@ pub(crate) struct ClientTools {
     pub(super) invocation_changes: tokio::sync::watch::Sender<Option<ClientToolEvent>>,
 }
 impl ClientTools {
+    pub async fn open_with_storage(
+        storage: crate::storage::app::AppStorage,
+        owner: impl Into<String>,
+        parent_session_id: &str,
+    ) -> Result<Arc<Self>, Error> {
+        let owner = owner.into();
+        let (store, mut durable) =
+            Store::open_with_storage(storage.clone(), owner.clone(), parent_session_id).await?;
+        let decisions = super::decisions::DecisionStore::open_with_storage(
+            storage,
+            owner,
+            parent_session_id,
+        )
+        .await?;
+        Self::finish_open(parent_session_id, &store, &mut durable).await?;
+        let calls_by_id: HashMap<String, usize> = durable
+            .calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.invocation_id.clone(), i))
+            .collect();
+        let calls_by_context: HashSet<_> = durable
+            .calls
+            .iter()
+            .map(|c| {
+                (
+                    c.session_id.clone(),
+                    c.call_id.clone(),
+                    c.epoch,
+                    c.turn_id,
+                    c.round_id,
+                    c.history_anchor.clone(),
+                )
+            })
+            .collect();
+        let secret_ops_by_id: HashMap<String, usize> = durable
+            .secret_operations
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.operation_id.clone(), i))
+            .collect();
+        Ok(Arc::new(Self {
+            parent_session_id: parent_session_id.into(),
+            decisions,
+            store,
+            io_gate: AsyncMutex::new(()),
+            state: Arc::new(AsyncMutex::new(State {
+                durable,
+                calls_by_id,
+                calls_by_context,
+                secret_ops_by_id,
+                lease: None,
+                committed_inventory: None,
+                participants: HashMap::new(),
+                waiters: HashMap::new(),
+                anchors: HashMap::new(),
+                contexts: HashMap::new(),
+                secret_states: HashMap::new(),
+                cancellations: HashMap::new(),
+                private_arguments: HashMap::new(),
+                interaction_workers: HashMap::new(),
+                redactions: HashMap::new(),
+                redaction_streams: HashMap::new(),
+                buffered: HashMap::new(),
+                writers: HashMap::new(),
+                failures: HashMap::new(),
+                implicit_buffers: HashSet::new(),
+                deferred_completions: HashMap::new(),
+            })),
+            observer: Mutex::new(None),
+            executor_changes: tokio::sync::watch::channel(None).0,
+            last_input_handoff_notice: Mutex::new(None),
+            membership_changes: tokio::sync::watch::channel(0).0,
+            invocation_changes: tokio::sync::watch::channel(None).0,
+        }))
+    }
+
+    #[cfg(test)]
     pub async fn open(data_dir: &Path, parent_session_id: &str) -> Result<Arc<Self>, Error> {
-        let dir = data_dir.to_owned();
-        let session_id = parent_session_id.to_owned();
-        let (store, mut durable, decisions) = tokio::task::spawn_blocking(move || {
-            let (store, durable) = Store::open(&dir, &session_id)?;
-            let decisions =
-                super::decisions::DecisionStore::open(&dir.join("sessions").join(&session_id))?;
-            Ok::<_, Error>((store, durable, decisions))
-        })
-        .await
-        .map_err(|_| invalid("client tool open worker failed"))??;
+        let storage = Store::open_test_sqlite(data_dir, parent_session_id)?;
+        Self::open_with_storage(storage, "owner", parent_session_id).await
+    }
+
+    async fn finish_open(
+        parent_session_id: &str,
+        store: &Store,
+        durable: &mut Durable,
+    ) -> Result<(), Error> {
         for (index, catalog) in durable.catalogs.iter().enumerate() {
             validate_catalog(&catalog.definitions).map_err(|error| {
                 Error::Config(
@@ -235,66 +313,11 @@ impl ClientTools {
                 })
                 .await?;
         }
-        let calls_by_id: HashMap<String, usize> = durable
-            .calls
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.invocation_id.clone(), i))
-            .collect();
-        let calls_by_context: HashSet<_> = durable
-            .calls
-            .iter()
-            .map(|c| {
-                (
-                    c.session_id.clone(),
-                    c.call_id.clone(),
-                    c.epoch,
-                    c.turn_id,
-                    c.round_id,
-                    c.history_anchor.clone(),
-                )
-            })
-            .collect();
-        let secret_ops_by_id: HashMap<String, usize> = durable
-            .secret_operations
-            .iter()
-            .enumerate()
-            .map(|(i, o)| (o.operation_id.clone(), i))
-            .collect();
-        Ok(Arc::new(Self {
-            parent_session_id: parent_session_id.into(),
-            decisions,
-            store,
-            io_gate: AsyncMutex::new(()),
-            state: Arc::new(AsyncMutex::new(State {
-                durable,
-                calls_by_id,
-                calls_by_context,
-                secret_ops_by_id,
-                lease: None,
-                committed_inventory: None,
-                participants: HashMap::new(),
-                waiters: HashMap::new(),
-                anchors: HashMap::new(),
-                contexts: HashMap::new(),
-                secret_states: HashMap::new(),
-                cancellations: HashMap::new(),
-                private_arguments: HashMap::new(),
-                interaction_workers: HashMap::new(),
-                redactions: HashMap::new(),
-                redaction_streams: HashMap::new(),
-                buffered: HashMap::new(),
-                writers: HashMap::new(),
-                failures: HashMap::new(),
-                implicit_buffers: HashSet::new(),
-                deferred_completions: HashMap::new(),
-            })),
-            observer: Mutex::new(None),
-            executor_changes: tokio::sync::watch::channel(None).0,
-            last_input_handoff_notice: Mutex::new(None),
-            membership_changes: tokio::sync::watch::channel(0).0,
-            invocation_changes: tokio::sync::watch::channel(None).0,
-        }))
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(in crate::manager) fn set_decision_fail_writes(&self, fail: bool) {
+        self.decisions.set_fail_writes(fail);
     }
     #[cfg(test)]
     pub(super) async fn use_unlinked_receipt_fixture(&self) {

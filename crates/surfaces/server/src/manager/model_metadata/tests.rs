@@ -101,7 +101,7 @@ async fn mixed_case_gateway_model_enriches_capacity_without_changing_route_ident
     assert_eq!(choices[0]["id"], "GeMiNi-TeSt");
     assert_eq!(choices[0]["context_window_tokens"], 900000);
     assert_eq!(choices[0]["metadata_match"], "model_id_fallback");
-    let record: microcrab_storage::SessionRecord = serde_json::from_value(json!({
+    let record: crate::storage::domain::SessionRecord = serde_json::from_value(json!({
         "version":1,"id":"s","owner":"owner","title":"Test","project_id":"project","project_root":".",
         "model_selection":{"provider_id":"configured","model":"GeMiNi-TeSt","variant":null},
         "permissions":[],"review":false,"revision":1,"archived":false,"created_at_ms":10,"updated_at_ms":10
@@ -173,7 +173,7 @@ async fn approximate_variant_capacity_enriches_choices_and_statistics_without_re
     assert_eq!(choices[0]["context_window_tokens"], 1048576);
     assert_eq!(choices[0]["metadata_match"], "model_id_approximate");
     assert_eq!(choices[0]["metadata"]["id"], "google/gemini-3.8-flash");
-    let record: microcrab_storage::SessionRecord = serde_json::from_value(json!({
+    let record: crate::storage::domain::SessionRecord = serde_json::from_value(json!({
         "version":1,"id":"s","owner":"owner","title":"Test","project_id":"project","project_root":".",
         "model_selection":{"provider_id":"configured","model":"gemini-3.8-flash-high","variant":null},
         "permissions":[],"review":false,"revision":1,"archived":false,"created_at_ms":10,"updated_at_ms":10

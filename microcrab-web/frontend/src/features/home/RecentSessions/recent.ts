@@ -28,11 +28,8 @@ export function inCurrentWorkspace(
   workspace: DraftWorkspace,
 ) {
   if (workspace.projectId) return session.projectID === workspace.projectId;
-  if (workspace.kind === "chat_only" || workspace.kind === "browser_sandbox")
-    return (
-      !session.projectID &&
-      (session.hostFlavor ?? "chat_only") === workspace.kind
-    );
+  if (workspace.kind === "browser_sandbox")
+    return !session.projectID && session.hostFlavor === "browser_sandbox";
   return false;
 }
 

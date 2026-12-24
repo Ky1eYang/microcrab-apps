@@ -106,14 +106,13 @@ async fn durable_replay(storage: Storage) {
         let id = managed.record.lock().await.id.clone();
         let mut live = managed.hub.subscribe().receiver;
         submit(&manager, &managed, "First input").await;
-        let native_source = super::super::display::source(
-            &manager.config,
+        let native_source = super::super::display::source_with_storage(
+            &manager.storage,
             "owner",
             &id,
             &id,
-            manager.config.data_dir.join("sessions").join(&id),
         );
-        let native_graph = native_source.graph().unwrap().unwrap();
+        let native_graph = native_source.graph().await.unwrap().unwrap();
         let mut cursor = native_graph.selected_head.as_ref();
         let mut chronology = Vec::new();
         while let Some(id) = cursor {
@@ -132,6 +131,7 @@ async fn durable_replay(storage: Storage) {
         );
         let root_page = native_source
             .query(chronology[0].sequence - 1, Some(native_graph.high_water), 1)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -189,6 +189,7 @@ async fn durable_replay(storage: Storage) {
         loop {
             let page = native_source
                 .query(after, Some(native_graph.high_water), 128)
+                .await
                 .unwrap()
                 .unwrap();
             for record in page.records {
@@ -339,7 +340,7 @@ async fn durable_replay(storage: Storage) {
             .find(|row| row["event"]["phase"] == "display_fork_remap")
             .unwrap();
         let context = managed.session.context_snapshot().unwrap();
-        let target_messages = super::super::view::messages(context.items, context.epoch, &fork_id);
+        let target_messages = super::super::view::messages(context.items.to_vec(), context.epoch, &fork_id);
         let mappings = remap["event"]["mappings"].as_array().unwrap();
         assert!(!mappings.is_empty());
         for mapping in mappings {

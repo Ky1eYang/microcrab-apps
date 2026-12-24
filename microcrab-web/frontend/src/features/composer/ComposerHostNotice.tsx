@@ -10,17 +10,8 @@ type Host = ReturnType<typeof hostReadiness>;
 export function composerHostMessage(host: Host, catalogError?: string) {
   if (!host.projectId) {
     if (host.matched && catalogError)
-      return t(
-        host.hostFlavor === "chat_only"
-          ? "chatOnly.unavailableNotice"
-          : "browserHost.unavailableNotice",
-        { error: catalogError },
-      );
-    return t(
-      host.hostFlavor === "chat_only"
-        ? "chatOnly.loadingNotice"
-        : "browserHost.loadingNotice",
-    );
+      return t("browserHost.unavailableNotice", { error: catalogError });
+    return t("browserHost.loadingNotice");
   }
   switch (host.status) {
     case "binding_mismatch":
@@ -96,11 +87,7 @@ export function ComposerHostNotice({ inDock = false }: { inDock?: boolean }) {
             }
           >
             {browserHost
-              ? t(
-                  host.hostFlavor === "chat_only"
-                    ? "chatOnly.retry"
-                    : "browserHost.retry",
-                )
+              ? t("browserHost.retry")
               : host.status === "catalog_error"
                 ? t("host.readiness.retryCatalog")
                 : host.status === "loading_catalog"

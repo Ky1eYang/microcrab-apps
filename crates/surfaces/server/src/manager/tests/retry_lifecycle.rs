@@ -1,8 +1,6 @@
 //! Completed retry replays never invert Journal-before-command lifecycle locks.
 use super::*;
-use microcrab_storage::{
-    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
-};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
 use serde_json::json;
 
 struct ReplayDirectory {
@@ -14,6 +12,9 @@ struct ReplayDirectory {
 }
 #[async_trait::async_trait]
 impl Directory for ReplayDirectory {
+    async fn session_owner(&self, id: &str) -> Result<Option<String>, Error> {
+        self.inner.session_owner(id).await
+    }
     async fn get(&self, owner: &str, id: &str) -> Result<Option<SessionRecord>, Error> {
         self.inner.get(owner, id).await
     }
@@ -84,14 +85,11 @@ async fn completed_retry_replay_releases_commands_before_journal(method: &str) {
     let (bootstrap, _root) = manager(model.clone(), "file").await;
     let config = bootstrap.config.clone();
     bootstrap.close().await.unwrap();
+    drop(bootstrap);
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(ReplayDirectory {
         inner: Arc::new(
-            microcrab_storage::FileDirectory::open_with_history(
-                config.data_dir.join("directory"),
-                config.data_dir.join("sessions"),
-            )
-            .await
-            .unwrap(),
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
         ),
         target: Mutex::new(None),
         lookups: AtomicUsize::new(0),
@@ -99,12 +97,14 @@ async fn completed_retry_replay_releases_commands_before_journal(method: &str) {
         release_lookup: Semaphore::new(0),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
-    let manager = Manager::initialize_with_directory(
+    let manager = Manager::initialize_storage(
         config,
         host,
         Some(model.clone()),
         true,
+        storage,
         directory.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -133,7 +133,7 @@ async fn completed_retry_replay_releases_commands_before_journal(method: &str) {
     );
     directory
         .create_operation(OperationRecord {
-            version: microcrab_storage::RECORD_VERSION,
+            version: crate::storage::domain::RECORD_VERSION,
             id: operation_id.clone(),
             session_id: id.clone(),
             owner: "owner".into(),
