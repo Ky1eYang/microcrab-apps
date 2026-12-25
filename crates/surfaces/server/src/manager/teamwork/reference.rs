@@ -18,7 +18,11 @@ pub(in crate::manager) struct TeamworkTopologyReference {
 }
 
 impl TeamworkTopologyReference {
-    pub(in crate::manager) fn new(manager: Weak<Manager>, owner: String, session_id: String) -> Self {
+    pub(in crate::manager) fn new(
+        manager: Weak<Manager>,
+        owner: String,
+        session_id: String,
+    ) -> Self {
         Self {
             manager,
             owner,
@@ -108,11 +112,7 @@ impl Reference for TeamworkTopologyReference {
     }
 
     fn projections(&self) -> Result<ReferenceProjection, ReferenceError> {
-        let exact = self
-            .exact
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let exact = self.exact.read().unwrap_or_else(|e| e.into_inner()).clone();
         let short_model = self
             .short_model
             .read()

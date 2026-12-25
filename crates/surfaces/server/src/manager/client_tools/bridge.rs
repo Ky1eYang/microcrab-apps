@@ -8,14 +8,17 @@ use super::{
 };
 #[cfg(test)]
 use async_trait::async_trait;
-use microcrab_session::{
-    Error,
-    runtime::{execution::{OutputWriter, ToolFailure, ToolOutput}, tool::ToolContext},
-};
 #[cfg(test)]
 use microcrab_protocol::ToolDefinition;
 #[cfg(test)]
 use microcrab_session::runtime::ToolRegistration;
+use microcrab_session::{
+    Error,
+    runtime::{
+        execution::{OutputWriter, ToolFailure, ToolOutput},
+        tool::ToolContext,
+    },
+};
 use serde_json::Value;
 #[cfg(test)]
 use std::path::Path;
@@ -77,7 +80,14 @@ pub(super) struct DeferredCompletion {
     pub(super) record: CallRecord,
     pub(super) finished: bool,
 }
-pub(super) type CallContextKey = (String, String, u64, Option<u64>, Option<u64>, Option<String>);
+pub(super) type CallContextKey = (
+    String,
+    String,
+    u64,
+    Option<u64>,
+    Option<u64>,
+    Option<String>,
+);
 
 pub(super) struct State {
     pub(super) durable: Durable,
@@ -94,7 +104,8 @@ pub(super) struct State {
     pub(super) cancellations: HashMap<String, tokio_util::sync::CancellationToken>,
     pub(super) private_arguments: HashMap<String, Value>,
     pub(super) interaction_workers: HashMap<String, tokio::task::JoinHandle<()>>,
-    pub(super) redactions: HashMap<String, microcrab_session::runtime::execution::InvocationRedaction>,
+    pub(super) redactions:
+        HashMap<String, microcrab_session::runtime::execution::InvocationRedaction>,
     pub(super) redaction_streams:
         HashMap<String, microcrab_session::runtime::execution::InvocationRedactionStream>,
     pub(super) buffered: HashMap<String, oneshot::Sender<ToolOutput>>,
@@ -171,12 +182,9 @@ impl ClientTools {
         let owner = owner.into();
         let (store, mut durable) =
             Store::open_with_storage(storage.clone(), owner.clone(), parent_session_id).await?;
-        let decisions = super::decisions::DecisionStore::open_with_storage(
-            storage,
-            owner,
-            parent_session_id,
-        )
-        .await?;
+        let decisions =
+            super::decisions::DecisionStore::open_with_storage(storage, owner, parent_session_id)
+                .await?;
         Self::finish_open(parent_session_id, &store, &mut durable).await?;
         let calls_by_id: HashMap<String, usize> = durable
             .calls

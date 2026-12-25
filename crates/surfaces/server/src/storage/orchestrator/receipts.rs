@@ -1,10 +1,36 @@
 //! Canonical owner-mutation binding, replay verification, and typed teamwork cleanup payloads.
 
-use crate::storage::domain::ir::{
-    LibraryObjectEntry, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
-    TeamworkEntry,
+use crate::storage::app::AppStorage;
+use crate::storage::domain::library::LibraryObjectEntry;
+use crate::storage::domain::operations::{
+    OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
 };
-use microcrab_storage::ir::{Digest32, StoreError, StoreResult};
+use crate::storage::domain::teamwork::TeamworkEntry;
+use microcrab_storage::ir::{Digest32, OwnerScope, StoreError, StoreResult};
+
+/// Read-only observation of a committed owner operation receipt after a lost ACK.
+/// Rejects observations whose persisted `RequestBinding` differs from `expected`.
+pub(crate) async fn observe_owner_operation(
+    storage: &AppStorage,
+    owner: &str,
+    op_id: &str,
+    expected_kind: TargetKind,
+    label: &str,
+    expected: &RequestBinding,
+) -> StoreResult<Option<OwnerReceipt>> {
+    expected.validate()?;
+    if expected.owner != owner || expected.op_id != op_id || expected.target_kind != expected_kind {
+        return Err(StoreError::InvalidInput(format!(
+            "{label} observe_operation binding mismatch"
+        )));
+    }
+    let scope = OwnerScope::new(owner)?;
+    let Some(entry) = storage.backend().get_operation(&scope, op_id).await? else {
+        return Ok(None);
+    };
+    verify_replayed_owner_binding(&entry.binding, expected)?;
+    Ok(entry.owner_receipt)
+}
 
 /// Prepared under the owner speaker gate. Never serialize credentials in a receipt.
 #[derive(Clone)]
@@ -66,10 +92,9 @@ pub(crate) fn decode_replayed_owner_receipt(
     raw_receipt: Option<&[u8]>,
 ) -> StoreResult<OwnerReceipt> {
     verify_replayed_owner_binding(existing, incoming)?;
-    let raw = raw_receipt
-        .ok_or_else(|| StoreError::Corrupt("owner operation missing receipt".into()))?;
-    serde_json::from_slice(raw)
-        .map_err(|e| StoreError::Corrupt(format!("bad owner_receipt: {e}")))
+    let raw =
+        raw_receipt.ok_or_else(|| StoreError::Corrupt("owner operation missing receipt".into()))?;
+    serde_json::from_slice(raw).map_err(|e| StoreError::Corrupt(format!("bad owner_receipt: {e}")))
 }
 
 /// Typed owner-scoped mutation committed atomically alongside its operations receipt.
@@ -190,12 +215,7 @@ impl OwnerMutation {
                     ))
                     .map_err(encode_err)?
                 };
-                (
-                    TargetKind::Teamwork,
-                    entry.team_id.clone(),
-                    method,
-                    payload,
-                )
+                (TargetKind::Teamwork, entry.team_id.clone(), method, payload)
             }
             Self::LibraryCreate {
                 entry,

@@ -2,12 +2,15 @@
 
 use super::map_store_error;
 use crate::storage::app::AppStorage;
+use crate::storage::domain::operations::{OwnerReceipt, RequestBinding, TargetKind};
+use crate::storage::domain::teamwork::{TEAMWORK_RECORD_VERSION, TeamworkEntry};
+use crate::storage::domain::{TeamworkMember, TeamworkRecord, TeamworkStore};
+use crate::storage::orchestrator::receipts::{
+    OwnerMutation, SpeakerUpdate, observe_owner_operation,
+};
 use async_trait::async_trait;
 use microcrab_session::Error;
-use crate::storage::domain::ir::TeamworkEntry;
 use microcrab_storage::ir::{OwnerScope, StoreError};
-use crate::storage::domain::teamwork::TEAMWORK_RECORD_VERSION;
-use crate::storage::domain::{TeamworkMember, TeamworkRecord, TeamworkStore};
 
 #[derive(Clone)]
 pub struct AppTeamworkStore {
@@ -27,7 +30,7 @@ impl AppTeamworkStore {
         expected_revision: u64,
         record: TeamworkRecord,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
+    ) -> Result<(OwnerReceipt, bool), Error> {
         self.put_with_op_hash(op_id, owner, expected_revision, record, None, None, now_ms)
             .await
     }
@@ -38,10 +41,10 @@ impl AppTeamworkStore {
         owner: &str,
         expected_revision: u64,
         record: TeamworkRecord,
-        speakers: Option<crate::storage::orchestrator::receipts::SpeakerUpdate>,
+        speakers: Option<SpeakerUpdate>,
         request_hash: Option<microcrab_storage::ir::Digest32>,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
+    ) -> Result<(OwnerReceipt, bool), Error> {
         record.validate()?;
         if record.owner != owner {
             return Err(Error::denied("teamwork owner mismatch"));
@@ -59,7 +62,7 @@ impl AppTeamworkStore {
             created_ms: record.created_at_ms,
             updated_ms: record.updated_at_ms,
         };
-        let mutation = crate::storage::orchestrator::receipts::OwnerMutation::TeamworkPut {
+        let mutation = OwnerMutation::TeamworkPut {
             speakers,
             entry,
             expected_rev: expected_revision,
@@ -83,61 +86,35 @@ impl AppTeamworkStore {
         &self,
         owner: &str,
         op_id: &str,
-        expected: &crate::storage::domain::ir::RequestBinding,
-    ) -> Result<Option<crate::storage::domain::ir::OwnerReceipt>, Error> {
-        expected.validate().map_err(map_store_error)?;
-        if expected.owner != owner
-            || expected.op_id != op_id
-            || expected.target_kind != crate::storage::domain::ir::TargetKind::Teamwork
-        {
-            return Err(map_store_error(StoreError::InvalidInput(
-                "teamwork observe_operation binding mismatch".into(),
-            )));
-        }
-        let scope = OwnerScope::new(owner).map_err(map_store_error)?;
-        let Some(entry) = self
-            .storage
-            .backend()
-            .get_operation(&scope, op_id)
-            .await
-            .map_err(map_store_error)?
-        else {
-            return Ok(None);
-        };
-        if entry.binding != *expected {
-            return Err(map_store_error(StoreError::Conflict(
-                "owner operation id bound to different request".into(),
-            )));
-        }
-        Ok(entry.owner_receipt)
+        expected: &RequestBinding,
+    ) -> Result<Option<OwnerReceipt>, Error> {
+        observe_owner_operation(
+            &self.storage,
+            owner,
+            op_id,
+            TargetKind::Teamwork,
+            "teamwork",
+            expected,
+        )
+        .await
+        .map_err(map_store_error)
     }
 }
 
-fn decode_row(
-    owner: String,
-    team_id: String,
-    team_session: String,
-    project_id: String,
-    rev: u64,
-    name: String,
-    description: String,
-    members_bytes: Vec<u8>,
-    created_ms: u64,
-    updated_ms: u64,
-) -> Result<TeamworkRecord, Error> {
-    let members: Vec<TeamworkMember> = serde_json::from_slice(&members_bytes)?;
+fn decode_row(entry: TeamworkEntry) -> Result<TeamworkRecord, Error> {
+    let members: Vec<TeamworkMember> = serde_json::from_slice(&entry.members_bytes)?;
     let rec = TeamworkRecord {
         version: TEAMWORK_RECORD_VERSION,
-        id: team_id,
-        owner,
-        name,
-        description,
-        host_project_id: project_id,
-        teamwork_session_id: team_session,
+        id: entry.team_id,
+        owner: entry.owner,
+        name: entry.name,
+        description: entry.description,
+        host_project_id: entry.project_id,
+        teamwork_session_id: entry.team_session_id,
         members,
-        revision: rev,
-        created_at_ms: created_ms,
-        updated_at_ms: updated_ms,
+        revision: entry.rev,
+        created_at_ms: entry.created_ms,
+        updated_at_ms: entry.updated_ms,
     };
     rec.validate()?;
     Ok(rec)
@@ -153,22 +130,7 @@ impl TeamworkStore for AppTeamworkStore {
             .list_teamworks(&scope)
             .await
             .map_err(map_store_error)?;
-        rows.into_iter()
-            .map(|r| {
-                decode_row(
-                    r.owner,
-                    r.team_id,
-                    r.team_session,
-                    r.project_id,
-                    r.rev,
-                    r.name,
-                    r.description,
-                    r.members_bytes,
-                    r.created_ms,
-                    r.updated_ms,
-                )
-            })
-            .collect()
+        rows.into_iter().map(decode_row).collect()
     }
 
     async fn get(&self, owner: &str, id: &str) -> Result<Option<TeamworkRecord>, Error> {
@@ -179,22 +141,7 @@ impl TeamworkStore for AppTeamworkStore {
             .get_teamwork(&scope, id)
             .await
             .map_err(map_store_error)?;
-        entry
-            .map(|t| {
-                decode_row(
-                    t.owner,
-                    t.team_id,
-                    t.team_session_id,
-                    t.project_id,
-                    t.rev,
-                    t.name,
-                    t.description,
-                    t.members_bytes,
-                    t.created_ms,
-                    t.updated_ms,
-                )
-            })
-            .transpose()
+        entry.map(decode_row).transpose()
     }
 
     async fn get_by_session(

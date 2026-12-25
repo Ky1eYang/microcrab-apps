@@ -25,7 +25,6 @@ use std::{
 };
 use tokio::{sync::oneshot, time::Instant};
 
-
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_SETTLED: usize = 128;
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);

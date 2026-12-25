@@ -27,12 +27,25 @@ async fn release_when_blocked(admin: &Client, schema: &str, scenario: &str) {
     overlap.expect(scenario).unwrap();
 }
 
-async fn simultaneous_replacements(s: &AppStorage, admin: &Client, schema: &str, scope: &OwnerScope) {
-    assert!(s.backend().list_library_mounts(scope).await.unwrap().is_empty());
+async fn simultaneous_replacements(
+    s: &AppStorage,
+    admin: &Client,
+    schema: &str,
+    scope: &OwnerScope,
+) {
+    assert!(
+        s.backend()
+            .list_library_mounts(scope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // SHARE permits both stale reads in the unfenced implementation, but
     // blocks INSERT. With the fix only one request can observe the empty set.
     admin
-        .batch_execute(&format!("BEGIN; LOCK TABLE {schema}.library_mounts IN SHARE MODE"))
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {schema}.library_mounts IN SHARE MODE"
+        ))
         .await
         .unwrap();
     let start = Arc::new(Barrier::new(2));
@@ -42,13 +55,17 @@ async fn simultaneous_replacements(s: &AppStorage, admin: &Client, schema: &str,
             project_id: PROJECT.into(),
             ref_ids: vec![id.into()],
         };
-        let binding = mutation.canonical_binding(&format!("replace-{id}"), LIBRARY).unwrap();
+        let binding = mutation
+            .canonical_binding(&format!("replace-{id}"), LIBRARY)
+            .unwrap();
         let (s, start) = (s.clone(), start.clone());
         tasks.spawn(async move {
             start.wait().await;
-            let outcome = s.backend().execute_owner_mutation_with_op(
-                binding.clone(), mutation.clone(), 11,
-            ).await.unwrap();
+            let outcome = s
+                .backend()
+                .execute_owner_mutation_with_op(binding.clone(), mutation.clone(), 11)
+                .await
+                .unwrap();
             (id, binding, mutation, outcome)
         });
     }
@@ -68,18 +85,32 @@ async fn simultaneous_replacements(s: &AppStorage, admin: &Client, schema: &str,
     assert_eq!(receipts[1].3.writes.rows_deleted, 1);
     let mounts = s.backend().list_library_mounts(scope).await.unwrap();
     assert_eq!(mounts.len(), 1);
-    assert_eq!(mounts[0].target_kind, "project");
+    assert_eq!(mounts[0].target_kind, MountTargetKind::Project);
     assert_eq!(mounts[0].target_id, PROJECT);
     assert_eq!(mounts[0].object_id, receipts[1].0);
     for (_, binding, mutation, original) in receipts {
-        let replay = s.backend().execute_owner_mutation_with_op(binding, mutation, 12).await.unwrap();
+        let replay = s
+            .backend()
+            .execute_owner_mutation_with_op(binding, mutation, 12)
+            .await
+            .unwrap();
         assert!(replay.replayed && replay.writes.is_zero_business_write());
         assert_eq!(replay.value, original.value);
-        assert_eq!(s.backend().list_library_mounts(scope).await.unwrap(), mounts);
+        assert_eq!(
+            s.backend().list_library_mounts(scope).await.unwrap(),
+            mounts
+        );
     }
-    let cleared = s.backend()
-        .unmount_library(scope, MountTargetKind::Project, PROJECT, &mounts[0].object_id)
-        .await.unwrap();
+    let cleared = s
+        .backend()
+        .unmount_library(
+            scope,
+            MountTargetKind::Project,
+            PROJECT,
+            &mounts[0].object_id,
+        )
+        .await
+        .unwrap();
     assert!(cleared.value && !cleared.replayed);
     eprintln!("[S5] backend=postgres project_replacements=2 final_mounts=1 write_free_replays=2");
 }

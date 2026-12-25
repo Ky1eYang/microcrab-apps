@@ -6,6 +6,9 @@ use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod port;
+pub use port::{DirectoryPayload, DirectoryPort, OperationEntry, SessionDescriptor};
+
 #[cfg(test)]
 mod tests;
 

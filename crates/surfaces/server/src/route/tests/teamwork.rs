@@ -91,7 +91,10 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
     #[derive(Clone, Copy)]
     enum StepKind {
         CoordDispatch,
-        MemberReply { message: &'static str, is_final: bool },
+        MemberReply {
+            message: &'static str,
+            is_final: bool,
+        },
         Text(&'static str),
     }
 
@@ -129,7 +132,8 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
                 self.observed_member_tools.lock().unwrap().push(tool_names);
                 for item in &content.items {
                     if let microcrab_generate_transport::ContentItem::Tool { content, .. } = item
-                        && (content.contains("dialogue_finalized") || content.contains("dialogue_stale"))
+                        && (content.contains("dialogue_finalized")
+                            || content.contains("dialogue_stale"))
                     {
                         *self.observed_stale_error.lock().unwrap() = Some(content.clone());
                     }
@@ -443,7 +447,11 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
     assert_eq!(perm_res.status(), StatusCode::OK);
 
     // Submit turn to coordinator; triggers ModeAClient -> teamwork_dispatch -> wakes dormant Member B
-    let owner_principal = fixture.state.auth.authenticate(&header_auth(&fixture.token)).unwrap();
+    let owner_principal = fixture
+        .state
+        .auth
+        .authenticate(&header_auth(&fixture.token))
+        .unwrap();
     submit_and_wait_turn(
         &fixture,
         &owner_principal,
@@ -467,12 +475,25 @@ async fn teamwork_http_routes_enforce_owner_isolation_and_mode_a_cross_project_d
     {
         let member_tools = client.observed_member_tools.lock().unwrap();
         assert!(!member_tools.is_empty());
-        assert!(!member_tools[0].iter().any(|name| name.starts_with("teamwork_")));
-        assert!(member_tools[0].iter().any(|name| name == "reply_external_dialogue"));
+        assert!(
+            !member_tools[0]
+                .iter()
+                .any(|name| name.starts_with("teamwork_"))
+        );
+        assert!(
+            member_tools[0]
+                .iter()
+                .any(|name| name == "reply_external_dialogue")
+        );
     }
 
     // Trigger cross-turn +1 reply on Member B while Teamwork internal subscriber holds liveness open
-    let dialogue_id = client.last_dialogue_id.lock().unwrap().clone().expect("dialogue_id");
+    let dialogue_id = client
+        .last_dialogue_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("dialogue_id");
     submit_and_wait_turn(
         &fixture,
         &owner_principal,

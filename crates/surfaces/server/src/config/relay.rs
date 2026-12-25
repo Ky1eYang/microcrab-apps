@@ -97,7 +97,9 @@ impl RelayConfig {
 
 fn is_loopback_host(host: &Host<&str>) -> bool {
     match host {
-        Host::Domain(domain) => domain.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Host::Domain(domain) => domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost"),
         Host::Ipv4(ip) => IpAddr::V4(*ip).is_loopback(),
         Host::Ipv6(ip) => IpAddr::V6(*ip).is_loopback(),
     }
@@ -112,7 +114,10 @@ fn destination(url: &Url, protocol: Protocol, allow_http_loopback: bool) -> bool
     } else {
         url.query().is_none()
     };
-    if !url.username().is_empty() || url.password().is_some() || !query_ok || url.fragment().is_some()
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || !query_ok
+        || url.fragment().is_some()
     {
         return false;
     }

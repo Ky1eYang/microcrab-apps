@@ -206,9 +206,21 @@ pub const TABLES: &[TableDef] = &[
         fks: &[
             fk(&["owner"], "owners", &["owner"]),
             fk(&["owner", "root"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "root", "parent"], "sessions", &["owner", "root", "sid"]),
-            fk(&["owner", "sid", "settings"], "contents", &["owner", "scope", "digest"]),
-            fk(&["owner", "sid", "creator"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "root", "parent"],
+                "sessions",
+                &["owner", "root", "sid"],
+            ),
+            fk(
+                &["owner", "sid", "settings"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
+            fk(
+                &["owner", "sid", "creator"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "length(sid) > 0",
@@ -248,7 +260,11 @@ pub const TABLES: &[TableDef] = &[
         fks: &[
             fk(&["owner"], "owners", &["owner"]),
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "result"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "result"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "phase IN ('admitted','running','uncertain','succeeded','failed')",
@@ -300,8 +316,16 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "parent_node"], "history_nodes", &["owner", "sid", "node"]),
-            fk(&["owner", "sid", "payload"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "parent_node"],
+                "history_nodes",
+                &["owner", "sid", "node"],
+            ),
+            fk(
+                &["owner", "sid", "payload"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &["kind IN ('epoch_baseline','session_patch','skip_baseline')"],
         pg_checks: &["kind IN ('epoch_baseline','session_patch','skip_baseline')"],
@@ -324,12 +348,27 @@ pub const TABLES: &[TableDef] = &[
             col("travel", ColType::Encoded, true),
         ],
         pk: &["owner", "sid", "commit_id"],
-        uniques: &[&["owner", "sid", "after_rev"], &["owner", "sid", "op", "step"]],
+        uniques: &[
+            &["owner", "sid", "after_rev"],
+            &["owner", "sid", "op", "step"],
+        ],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "op"], "operations", &["owner", "sid", "op"]),
-            fk(&["owner", "sid", "prior"], "history_nodes", &["owner", "sid", "node"]),
-            fk(&["owner", "sid", "target"], "history_nodes", &["owner", "sid", "node"]),
+            fk(
+                &["owner", "sid", "op"],
+                "operations",
+                &["owner", "sid", "op"],
+            ),
+            fk(
+                &["owner", "sid", "prior"],
+                "history_nodes",
+                &["owner", "sid", "node"],
+            ),
+            fk(
+                &["owner", "sid", "target"],
+                "history_nodes",
+                &["owner", "sid", "node"],
+            ),
         ],
         sqlite_checks: &[
             "after_rev = before_rev + 1",
@@ -355,9 +394,21 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "selected"], "history_nodes", &["owner", "sid", "node"]),
-            fk(&["owner", "sid", "witness"], "journal_commits", &["owner", "sid", "commit_id"]),
-            fk(&["owner", "sid", "redo"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "selected"],
+                "history_nodes",
+                &["owner", "sid", "node"],
+            ),
+            fk(
+                &["owner", "sid", "witness"],
+                "journal_commits",
+                &["owner", "sid", "commit_id"],
+            ),
+            fk(
+                &["owner", "sid", "redo"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -378,7 +429,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "digest"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "digest"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &["source_kind IN ('operation','checkpoint','ledger')"],
         pg_checks: &["source_kind IN ('operation','checkpoint','ledger')"],
@@ -400,7 +455,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "ledger"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "ledger"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -437,7 +496,11 @@ pub const TABLES: &[TableDef] = &[
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
             fk(&["owner", "sid"], "mutation_state", &["owner", "sid"]),
-            fk(&["owner", "sid", "entry"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "entry"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -474,11 +537,22 @@ pub const TABLES: &[TableDef] = &[
             col("dialogue", ColType::Encoded, true),
         ],
         pk: &["owner", "sid", "message_op"],
-        uniques: &[&["owner", "sid", "ordinal"], &["owner", "sid", "receipt_seq"]],
+        uniques: &[
+            &["owner", "sid", "ordinal"],
+            &["owner", "sid", "receipt_seq"],
+        ],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "agent"], "inbox_heads", &["owner", "sid", "agent"]),
-            fk(&["owner", "sid", "carrier"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "agent"],
+                "inbox_heads",
+                &["owner", "sid", "agent"],
+            ),
+            fk(
+                &["owner", "sid", "carrier"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "ordinal > 0",
@@ -505,8 +579,16 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "agent"], "inbox_heads", &["owner", "sid", "agent"]),
-            fk(&["owner", "sid", "body"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "agent"],
+                "inbox_heads",
+                &["owner", "sid", "agent"],
+            ),
+            fk(
+                &["owner", "sid", "body"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -529,7 +611,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "checkpoint"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "checkpoint"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "(kind IN ('audit','display') AND ledger = '') OR (kind = 'usage' AND length(ledger) > 0)",
@@ -577,7 +663,11 @@ pub const TABLES: &[TableDef] = &[
                 "streams",
                 &["owner", "sid", "kind", "ledger"],
             ),
-            fk(&["owner", "sid", "body"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "body"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "seq >= 1",
@@ -671,7 +761,9 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[fk(&["owner"], "owners", &["owner"])],
         sqlite_checks: &["(deleted = 1 AND value IS NULL) OR (deleted = 0 AND value IS NOT NULL)"],
-        pg_checks: &["(deleted = true AND value IS NULL) OR (deleted = false AND value IS NOT NULL)"],
+        pg_checks: &[
+            "(deleted = true AND value IS NULL) OR (deleted = false AND value IS NOT NULL)",
+        ],
     },
     // 3.24 teamworks
     TableDef {
@@ -717,7 +809,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner"], "owners", &["owner"]),
-            fk(&["owner", "scope", "digest"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "scope", "digest"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &["scope = ''"],
         pg_checks: &["scope = ''"],
@@ -735,7 +831,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner"], "owners", &["owner"]),
-            fk(&["owner", "object_id"], "library_objects", &["owner", "object_id"]),
+            fk(
+                &["owner", "object_id"],
+                "library_objects",
+                &["owner", "object_id"],
+            ),
         ],
         sqlite_checks: &["target_kind IN ('session','project')"],
         pg_checks: &["target_kind IN ('session','project')"],
@@ -772,7 +872,11 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[
             fk(&["owner", "sid"], "sessions", &["owner", "sid"]),
-            fk(&["owner", "sid", "definitions"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "definitions"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -806,8 +910,16 @@ pub const TABLES: &[TableDef] = &[
                 "client_catalogs",
                 &["owner", "sid", "epoch", "digest"],
             ),
-            fk(&["owner", "sid", "request"], "contents", &["owner", "scope", "digest"]),
-            fk(&["owner", "sid", "outcome"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "request"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
+            fk(
+                &["owner", "sid", "outcome"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[],
         pg_checks: &[],
@@ -834,7 +946,11 @@ pub const TABLES: &[TableDef] = &[
                 "client_calls",
                 &["owner", "sid", "invocation"],
             ),
-            fk(&["owner", "sid", "outcome"], "contents", &["owner", "scope", "digest"]),
+            fk(
+                &["owner", "sid", "outcome"],
+                "contents",
+                &["owner", "scope", "digest"],
+            ),
         ],
         sqlite_checks: &[
             "kind IN ('decision','secret_operation')",
@@ -867,25 +983,101 @@ pub const PARTIAL_UNIQUE_INDEXES: &[PartialUniqueDef] = &[
 
 /// Additional nonunique access indexes from annex §4.3.
 pub const ACCESS_INDEXES: &[IndexDef] = &[
-    IndexDef { name: "ix_sessions_owner_dir", table: "sessions", cols: &["owner", "archived", "updated", "sid"] },
-    IndexDef { name: "ix_sessions_owner_desc", table: "sessions", cols: &["owner", "root", "parent", "sid"] },
-    IndexDef { name: "ix_operations_pending", table: "operations", cols: &["owner", "sid", "phase", "updated"] },
-    IndexDef { name: "ix_execution_pins_scope", table: "execution_pins", cols: &["owner", "scope", "kind"] },
-    IndexDef { name: "ix_history_parent", table: "history_nodes", cols: &["owner", "sid", "parent_node"] },
-    IndexDef { name: "ix_history_epoch_req", table: "history_nodes", cols: &["owner", "sid", "epoch", "request_head"] },
-    IndexDef { name: "ix_history_payload", table: "history_nodes", cols: &["owner", "sid", "payload"] },
-    IndexDef { name: "ix_evidence_digest", table: "evidence_refs", cols: &["owner", "sid", "digest"] },
-    IndexDef { name: "ix_inbox_status_ord", table: "inbox_messages", cols: &["owner", "sid", "status", "ordinal"] },
-    IndexDef { name: "ix_replies_agent_state", table: "dialogue_replies", cols: &["owner", "sid", "agent", "state"] },
-    IndexDef { name: "ix_stream_req_hash", table: "stream_events", cols: &["owner", "sid", "kind", "request_hash"] },
-    IndexDef { name: "ix_stream_turn_pos", table: "stream_events", cols: &["owner", "sid", "kind", "epoch", "turn_no", "round_no"] },
-    IndexDef { name: "ix_stream_body", table: "stream_events", cols: &["owner", "sid", "body"] },
-    IndexDef { name: "ix_display_seq", table: "display_blocks", cols: &["owner", "sid", "seq", "block"] },
-    IndexDef { name: "ix_dashboard_owner_time", table: "dashboard_events", cols: &["owner", "occurred", "source", "origin"] },
-    IndexDef { name: "ix_dashboard_expires", table: "dashboard_events", cols: &["expires"] },
-    IndexDef { name: "ix_library_mounts_obj", table: "library_mounts", cols: &["owner", "object_id"] },
-    IndexDef { name: "ix_client_calls_active", table: "client_calls", cols: &["owner", "sid", "status", "deadline"] },
-    IndexDef { name: "ix_interaction_inv", table: "interaction_receipts", cols: &["owner", "sid", "invocation"] },
+    IndexDef {
+        name: "ix_sessions_owner_dir",
+        table: "sessions",
+        cols: &["owner", "archived", "updated", "sid"],
+    },
+    IndexDef {
+        name: "ix_sessions_owner_desc",
+        table: "sessions",
+        cols: &["owner", "root", "parent", "sid"],
+    },
+    IndexDef {
+        name: "ix_operations_pending",
+        table: "operations",
+        cols: &["owner", "sid", "phase", "updated"],
+    },
+    IndexDef {
+        name: "ix_execution_pins_scope",
+        table: "execution_pins",
+        cols: &["owner", "scope", "kind"],
+    },
+    IndexDef {
+        name: "ix_history_parent",
+        table: "history_nodes",
+        cols: &["owner", "sid", "parent_node"],
+    },
+    IndexDef {
+        name: "ix_history_epoch_req",
+        table: "history_nodes",
+        cols: &["owner", "sid", "epoch", "request_head"],
+    },
+    IndexDef {
+        name: "ix_history_payload",
+        table: "history_nodes",
+        cols: &["owner", "sid", "payload"],
+    },
+    IndexDef {
+        name: "ix_evidence_digest",
+        table: "evidence_refs",
+        cols: &["owner", "sid", "digest"],
+    },
+    IndexDef {
+        name: "ix_inbox_status_ord",
+        table: "inbox_messages",
+        cols: &["owner", "sid", "status", "ordinal"],
+    },
+    IndexDef {
+        name: "ix_replies_agent_state",
+        table: "dialogue_replies",
+        cols: &["owner", "sid", "agent", "state"],
+    },
+    IndexDef {
+        name: "ix_stream_req_hash",
+        table: "stream_events",
+        cols: &["owner", "sid", "kind", "request_hash"],
+    },
+    IndexDef {
+        name: "ix_stream_turn_pos",
+        table: "stream_events",
+        cols: &["owner", "sid", "kind", "epoch", "turn_no", "round_no"],
+    },
+    IndexDef {
+        name: "ix_stream_body",
+        table: "stream_events",
+        cols: &["owner", "sid", "body"],
+    },
+    IndexDef {
+        name: "ix_display_seq",
+        table: "display_blocks",
+        cols: &["owner", "sid", "seq", "block"],
+    },
+    IndexDef {
+        name: "ix_dashboard_owner_time",
+        table: "dashboard_events",
+        cols: &["owner", "occurred", "source", "origin"],
+    },
+    IndexDef {
+        name: "ix_dashboard_expires",
+        table: "dashboard_events",
+        cols: &["expires"],
+    },
+    IndexDef {
+        name: "ix_library_mounts_obj",
+        table: "library_mounts",
+        cols: &["owner", "object_id"],
+    },
+    IndexDef {
+        name: "ix_client_calls_active",
+        table: "client_calls",
+        cols: &["owner", "sid", "status", "deadline"],
+    },
+    IndexDef {
+        name: "ix_interaction_inv",
+        table: "interaction_receipts",
+        cols: &["owner", "sid", "invocation"],
+    },
 ];
 
 fn render_col(c: &ColumnDef, engine: Engine) -> String {
@@ -907,7 +1099,10 @@ fn render_col(c: &ColumnDef, engine: Engine) -> String {
             format!("\"{}\" bigint{null} CHECK (\"{}\" >= 0)", c.name, c.name)
         }
         (Engine::Sqlite, ColType::Bool) => {
-            format!("\"{}\" INTEGER{null} CHECK (\"{}\" IN (0, 1))", c.name, c.name)
+            format!(
+                "\"{}\" INTEGER{null} CHECK (\"{}\" IN (0, 1))",
+                c.name, c.name
+            )
         }
         (Engine::Postgres, ColType::Bool) => {
             format!("\"{}\" boolean{null}", c.name)
@@ -919,7 +1114,10 @@ fn render_col(c: &ColumnDef, engine: Engine) -> String {
             )
         }
         (Engine::Postgres, ColType::Hash32) => {
-            format!("\"{}\" bytea{null} CHECK (octet_length(\"{}\") = 32)", c.name, c.name)
+            format!(
+                "\"{}\" bytea{null} CHECK (octet_length(\"{}\") = 32)",
+                c.name, c.name
+            )
         }
         (Engine::Sqlite, ColType::Blob | ColType::Encoded) => {
             format!(
@@ -950,7 +1148,11 @@ pub fn render_ddl(engine: Engine) -> String {
             items.push(format!("UNIQUE ({})", quote_cols(uq)));
         }
         for f in t.fks {
-            let on_del = if f.cascade_delete { " ON DELETE CASCADE" } else { " ON DELETE RESTRICT" };
+            let on_del = if f.cascade_delete {
+                " ON DELETE CASCADE"
+            } else {
+                " ON DELETE RESTRICT"
+            };
             items.push(format!(
                 "FOREIGN KEY ({}) REFERENCES \"{}\" ({}){on_del}",
                 quote_cols(f.cols),
@@ -1040,7 +1242,8 @@ mod tests {
     #[test]
     fn sqlite_fresh_schema_introspects_and_enforces_fks_and_partial_indexes() {
         let conn = rusqlite::Connection::open_in_memory().expect("open");
-        conn.pragma_update(None, "foreign_keys", "ON").expect("fk on");
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .expect("fk on");
         let ddl = render_ddl(Engine::Sqlite);
         conn.execute_batch(&ddl).expect("execute 30-table DDL");
 
@@ -1057,7 +1260,10 @@ mod tests {
         for t in TABLES {
             let fk_rows: i64 = conn
                 .query_row(
-                    &format!("SELECT count(DISTINCT id) FROM pragma_foreign_key_list('{}')", t.name),
+                    &format!(
+                        "SELECT count(DISTINCT id) FROM pragma_foreign_key_list('{}')",
+                        t.name
+                    ),
                     [],
                     |r| r.get(0),
                 )
@@ -1068,8 +1274,11 @@ mod tests {
         assert_eq!(total_fks, 64);
 
         // Verify cross-owner FK rejection: owner alice session cannot reference bob's content.
-        conn.execute("INSERT INTO owners(owner, rev, library_bytes) VALUES ('alice',0,0),('bob',0,0)", [])
-            .expect("owners");
+        conn.execute(
+            "INSERT INTO owners(owner, rev, library_bytes) VALUES ('alice',0,0),('bob',0,0)",
+            [],
+        )
+        .expect("owners");
         let digest = [0xabu8; 32];
         conn.execute(
             "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ('bob','s1',?1,3,X'010203',0)",
@@ -1092,7 +1301,10 @@ mod tests {
             "INSERT INTO operations(owner, sid, op, subject, method, input, phase, rev, created, updated, target_kind) VALUES ('alice', NULL, 'op-2', NULL, 'config.set', ?1, 'succeeded', 1, 1, 1, 'configuration')",
             [digest.as_slice()],
         );
-        assert!(bad_owner_op.is_err(), "owner-only op without subject must fail CHECK");
+        assert!(
+            bad_owner_op.is_err(),
+            "owner-only op without subject must fail CHECK"
+        );
 
         // Partial unique index on client_catalogs.configured
         conn.execute(
@@ -1116,6 +1328,9 @@ mod tests {
             "INSERT INTO client_catalogs(owner,sid,epoch,digest,definitions,configured,staged) VALUES ('alice','s1',1,?1,?1,1,0)",
             [def2.as_slice()],
         );
-        assert!(dup_cfg.is_err(), "second configured catalog must violate partial unique index");
+        assert!(
+            dup_cfg.is_err(),
+            "second configured catalog must violate partial unique index"
+        );
     }
 }

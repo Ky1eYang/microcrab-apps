@@ -4,14 +4,15 @@ use super::{
     AppDirectory, AppStorage, CAP, ContentDomain, Digest32, Directory, OwnerMutation, OwnerScope,
     sample_session,
 };
+use crate::storage::domain::library::{
+    CreateLibraryObject, LibraryLimits, LocalBlobOrigin, MountTargetKind, PersonalLibrary,
+    UpdateLibraryObject,
+};
 use crate::storage::orchestrator::library::{
     AppPersonalLibrary, COPY_MOUNTS_AFTER_READ, build_summary, into_entry,
 };
 use microcrab_session::Error;
 use microcrab_storage::ir::StoreError;
-use crate::storage::domain::library::{
-    CreateLibraryObject, LibraryLimits, LocalBlobOrigin, PersonalLibrary, UpdateLibraryObject,
-};
 use std::sync::Arc;
 use tokio::{sync::Barrier, task::JoinHandle};
 
@@ -237,7 +238,10 @@ pub(super) async fn verify(store: &AppStorage, label: &str) {
         .iter()
         .map(|m| {
             (
-                m.target_kind.as_str(),
+                match m.target_kind {
+                    MountTargetKind::Session => "session",
+                    MountTargetKind::Project => "project",
+                },
                 m.target_id.as_str(),
                 m.object_id.as_str(),
             )

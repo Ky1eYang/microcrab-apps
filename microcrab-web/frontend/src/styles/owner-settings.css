@@ -71,6 +71,11 @@
   color: var(--text);
 }
 
+.speaker-address code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 .settings-section-meta {
   display: inline-flex;
   align-items: center;

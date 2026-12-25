@@ -60,9 +60,8 @@ impl BrowserSessions {
 
     fn update(&mut self, id: uuid::Uuid, active: bool) -> Result<(), AuthError> {
         if let Some(wal_path) = &self.wal_path {
-            crate::wal::append_frame(wal_path, &(id, active)).map_err(|_| {
-                AuthError::UnavailableReason("browser login storage write failed")
-            })?;
+            crate::wal::append_frame(wal_path, &(id, active))
+                .map_err(|_| AuthError::UnavailableReason("browser login storage write failed"))?;
         }
         if active {
             self.active.insert(id);

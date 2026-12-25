@@ -2,8 +2,8 @@
 use super::*;
 use crate::manager::SessionRuntimeEvent;
 use futures_util::StreamExt;
-use microcrab_protocol::{ImageSource, InputPart};
 use microcrab_generate_transport::ContentItem;
+use microcrab_protocol::{ImageSource, InputPart};
 use sha2::{Digest, Sha256};
 
 struct AttachmentClient(Vec<u8>);

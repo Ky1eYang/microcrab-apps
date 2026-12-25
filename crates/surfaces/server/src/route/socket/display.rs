@@ -2,7 +2,9 @@
 //! async backpressure. Retained history is read independently through correlated
 //! Session commands.
 use super::{ServerFrame, writer::Delivery};
-use crate::manager::{Reception, ResyncReason, SessionRuntimeEvent, Subscription, preview_delta_field};
+use crate::manager::{
+    Reception, ResyncReason, SessionRuntimeEvent, Subscription, preview_delta_field,
+};
 use microcrab_protocol::application::VERSION;
 use serde_json::json;
 use std::sync::{
@@ -105,7 +107,11 @@ impl PendingDelta {
                         incoming.get(field_name).and_then(|v| v.as_str()),
                     ),
                     (Some(a), Some(b)) if a != b
-                ) || (self.value.get(field_name).and_then(|v| v.as_str()).is_none()
+                ) || (self
+                    .value
+                    .get(field_name)
+                    .and_then(|v| v.as_str())
+                    .is_none()
                     && incoming.get(field_name).and_then(|v| v.as_str()).is_some())
             };
             if incompatible("id") || incompatible("name") {
@@ -113,18 +119,25 @@ impl PendingDelta {
             }
         }
 
-        match (self.value.get("display_block"), incoming.get("display_block")) {
+        match (
+            self.value.get("display_block"),
+            incoming.get("display_block"),
+        ) {
             (Some(prev_block), Some(next_block)) => {
-                let Some(prev_offset) = prev_block.get("content_offset").and_then(|v| v.as_u64()) else {
+                let Some(prev_offset) = prev_block.get("content_offset").and_then(|v| v.as_u64())
+                else {
                     return false;
                 };
-                let Some(prev_bytes) = prev_block.get("content_bytes").and_then(|v| v.as_u64()) else {
+                let Some(prev_bytes) = prev_block.get("content_bytes").and_then(|v| v.as_u64())
+                else {
                     return false;
                 };
-                let Some(next_offset) = next_block.get("content_offset").and_then(|v| v.as_u64()) else {
+                let Some(next_offset) = next_block.get("content_offset").and_then(|v| v.as_u64())
+                else {
                     return false;
                 };
-                let Some(next_bytes) = next_block.get("content_bytes").and_then(|v| v.as_u64()) else {
+                let Some(next_bytes) = next_block.get("content_bytes").and_then(|v| v.as_u64())
+                else {
                     return false;
                 };
                 if prev_offset.checked_add(prev_bytes) != Some(next_offset) {
@@ -277,7 +290,9 @@ pub(super) async fn forward(context: Forward) {
                 && let Some(progress) = credit.reserve()
             {
                 value["preview_progress"] = json!(progress);
-                permit.send(Delivery::Frame(frame(SessionRuntimeEvent::ModelObservation(value))));
+                permit.send(Delivery::Frame(frame(
+                    SessionRuntimeEvent::ModelObservation(value),
+                )));
             } else {
                 mark_dirty(&mut dirty, value["attempt_id"].as_str());
             }
@@ -372,12 +387,7 @@ mod tests {
     use super::*;
     use crate::manager::{Hub, SessionRuntimeEvent};
 
-    fn delta_event(
-        phase: &str,
-        text: &str,
-        offset: u64,
-        rev: u64,
-    ) -> SessionRuntimeEvent {
+    fn delta_event(phase: &str, text: &str, offset: u64, rev: u64) -> SessionRuntimeEvent {
         let mut v = json!({
             "phase": phase,
             "call_id": "call-1",
@@ -460,7 +470,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let (Delivery::Frame(ServerFrame::Event { event: e1, .. }), Delivery::Frame(ServerFrame::Event { event: e2, .. })) = (first, second) else {
+        let (
+            Delivery::Frame(ServerFrame::Event { event: e1, .. }),
+            Delivery::Frame(ServerFrame::Event { event: e2, .. }),
+        ) = (first, second)
+        else {
             panic!("expected ordered pair");
         };
         assert_eq!(e1.payload()["phase"], "text_delta");

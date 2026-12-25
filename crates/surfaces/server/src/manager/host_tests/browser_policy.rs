@@ -167,13 +167,27 @@ async fn exercise(engine: &'static str) {
     Box::pin(commands::create(&manager,&owner.owner,&command("session.create",json!({
         "conversation_id":id,"agent":"universal","mode":"execute","operation_id":uuid::Uuid::new_v4().to_string()
     })))).await.unwrap();
-    let digest = manager.client_tools(&id).await.unwrap().snapshot().await.catalog_digest;
-    let mut bind = command(commands::CLIENT_TOOLS_BIND, json!({"client_id":"policy-test","catalog_digest":digest}));
+    let digest = manager
+        .client_tools(&id)
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .catalog_digest;
+    let mut bind = command(
+        commands::CLIENT_TOOLS_BIND,
+        json!({"client_id":"policy-test","catalog_digest":digest}),
+    );
     bind.session_id = Some(id.clone());
-    manager.client_tool_command(&owner, "executor", &bind).await.unwrap();
+    manager
+        .client_tool_command(&owner, "executor", &bind)
+        .await
+        .unwrap();
     let mut open = command(commands::SESSION_OPEN, json!({}));
     open.session_id = Some(id.clone());
-    Box::pin(commands::execute(&manager, &owner, &open)).await.unwrap();
+    Box::pin(commands::execute(&manager, &owner, &open))
+        .await
+        .unwrap();
     let managed = manager
         .active(manager.record(&owner.owner, &id).await.unwrap(), true)
         .await

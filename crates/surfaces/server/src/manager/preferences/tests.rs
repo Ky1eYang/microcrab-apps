@@ -69,7 +69,9 @@ async fn storage_contract(storage: &dyn Configuration) {
     );
     input["expected_revision"] = json!(2);
     input["relay_default_selection"] = Value::Null;
-    let cleared = save(storage, None, "one", update(input), &[]).await.unwrap();
+    let cleared = save(storage, None, "one", update(input), &[])
+        .await
+        .unwrap();
     assert_eq!(cleared.revision, 3);
     assert!(cleared.values.relay_default_selection.is_none());
 }
@@ -104,11 +106,13 @@ fn wire_validates_synced_fields_and_rejects_unknown_keys() {
 #[tokio::test]
 async fn file_preferences_owner_cas_survives_restart() {
     let root = tempfile::tempdir().unwrap();
-    let app = crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
+    let app =
+        crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
     let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(app);
     storage_contract(&storage).await;
     storage.close().await.unwrap();
-    let app2 = crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
+    let app2 =
+        crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
     let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(app2);
     assert_eq!(load(&reopened, "one").await.unwrap().revision, 3);
     // Stored retired "chat_only" preference remains inert on read without schema failure.
@@ -143,11 +147,13 @@ async fn file_preferences_owner_cas_survives_restart() {
 async fn sqlite_preferences_owner_cas_survives_restart() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("preferences.sqlite");
-    let app = crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
+    let app =
+        crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
     let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(app);
     storage_contract(&storage).await;
     storage.close().await.unwrap();
-    let app2 = crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
+    let app2 =
+        crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
     let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(app2);
     assert_eq!(load(&reopened, "one").await.unwrap().revision, 3);
     reopened.close().await.unwrap();

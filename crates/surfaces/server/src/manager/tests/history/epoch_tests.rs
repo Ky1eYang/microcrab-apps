@@ -278,36 +278,41 @@ async fn route_manager(storage: &str, model: Arc<dyn microcrab_session::Client>)
     let (fixture, root) = manager(model.clone(), storage).await;
     fixture.close().await.unwrap();
     let path = root.join("history-server.json");
-    std::fs::write(&path, serde_json::to_vec(&json!({
-        "data_dir": fixture.config.data_dir,
-        "storage": storage,
-        "default_provider": "a",
-        "providers": {
-            "a": {
-                "protocol": "openai-compatible",
-                "endpoint": "http://127.0.0.1:1/v1/chat/completions",
-                "model": "model-a",
-                "models": {"model-a": {}}
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "data_dir": fixture.config.data_dir,
+            "storage": storage,
+            "default_provider": "a",
+            "providers": {
+                "a": {
+                    "protocol": "openai-compatible",
+                    "endpoint": "http://127.0.0.1:1/v1/chat/completions",
+                    "model": "model-a",
+                    "models": {"model-a": {}}
+                },
+                "b": {
+                    "protocol": "openai-compatible",
+                    "endpoint": "http://127.0.0.1:1/v1/chat/completions",
+                    "model": "model-b",
+                    "models": {"model-b": {}}
+                }
             },
-            "b": {
-                "protocol": "openai-compatible",
-                "endpoint": "http://127.0.0.1:1/v1/chat/completions",
-                "model": "model-b",
-                "models": {"model-b": {}}
+            "auto_rename": false,
+            "auth": {
+                "issuer": "http://127.0.0.1:9900",
+                "authorization_endpoint": "http://127.0.0.1:9900/authorize",
+                "token_endpoint": "http://127.0.0.1:9900/token",
+                "jwks_uri": "http://127.0.0.1:9900/jwks",
+                "client_id": "test",
+                "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
+                "allowed_origins": ["http://127.0.0.1:4096"],
+                "jwt_secret": "test-key-at-least-thirty-two-characters"
             }
-        },
-        "auto_rename": false,
-        "auth": {
-            "issuer": "http://127.0.0.1:9900",
-            "authorization_endpoint": "http://127.0.0.1:9900/authorize",
-            "token_endpoint": "http://127.0.0.1:9900/token",
-            "jwks_uri": "http://127.0.0.1:9900/jwks",
-            "client_id": "test",
-            "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
-            "allowed_origins": ["http://127.0.0.1:4096"],
-            "jwt_secret": "test-key-at-least-thirty-two-characters"
-        }
-    })).unwrap()).unwrap();
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     Manager::with_client(Config::read(path).unwrap(), model)
         .await
         .unwrap()
@@ -685,7 +690,15 @@ async fn initialized_guest_contract(storage: &str) {
     .unwrap();
     let slot = manager.registry.lock().unwrap().get(&id).cloned().unwrap();
     let managed = slot.active.lock().await.clone().unwrap();
-    assert!(!managed.session.permission_controller().snapshot().unwrap().config.review);
+    assert!(
+        !managed
+            .session
+            .permission_controller()
+            .snapshot()
+            .unwrap()
+            .config
+            .review
+    );
     assert!(managed.session.agent_initialization_complete());
     let ready = managed.session.state().agent_init;
     assert_eq!(ready.len(), 1);

@@ -12,7 +12,9 @@ fn record(config: &Config) -> SessionRecord {
 async fn attempt(measurement: &ContextMeasurement, record: &SessionRecord) -> AuditAttempt {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let hash = recorder
         .effective(EffectiveRequest {
             call_id: "c".into(),
@@ -240,7 +242,9 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
         let directory = tempfile::tempdir().unwrap();
         let storage = crate::manager::audit::fixture::store(directory.path(), "s").await;
         let statistics = Statistics::new(&config, storage, "owner", "s");
-        let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default()).await.unwrap();
+        let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default())
+            .await
+            .unwrap();
         let effective = |call: &str, parent| EffectiveRequest {
             call_id: call.into(),
             epoch: 0,
@@ -251,7 +255,10 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
             subagent: None,
             request_body: "{}".into(),
         };
-        let measured = recorder.effective(effective("measured", None)).await.unwrap();
+        let measured = recorder
+            .effective(effective("measured", None))
+            .await
+            .unwrap();
         recorder.publish(json!({"event":"round_completed","call_id":"measured","outcome":"accepted","usage":{"input_tokens":123},"started_at_unix_ms":100,"elapsed_ms":500})).await.unwrap();
         let selected = recorder
             .effective(effective("selected", Some(measured.clone())))
@@ -263,7 +270,10 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
             Value::Null
         };
         recorder.publish(json!({"event":"round_completed","call_id":"selected","outcome":outcome,"usage":usage,"started_at_unix_ms":1000,"elapsed_ms":150,"first_token_ms":40,"generation_ms":80,"timing_source":"transport_stream"})).await.unwrap();
-        recorder.effective(effective("unrelated", None)).await.unwrap();
+        recorder
+            .effective(effective("unrelated", None))
+            .await
+            .unwrap();
         recorder.publish(json!({"event":"round_completed","call_id":"unrelated","outcome":"accepted","usage":{"input_tokens":999,"output_tokens":999},"started_at_unix_ms":2000,"elapsed_ms":10})).await.unwrap();
         for _ in 0..2 {
             let cache = statistics
@@ -298,10 +308,7 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
                 assert!(value["provider"]["timing"]["tokens_per_second"].is_null());
             }
         }
-        let missing = statistics
-            .read_attempt(None, 0)
-            .await
-            .unwrap();
+        let missing = statistics.read_attempt(None, 0).await.unwrap();
         assert!(missing.attempt.is_none());
         assert!(missing.timing_attempt.is_none());
     }
@@ -311,10 +318,16 @@ async fn selected_request_timing_is_not_replaced_by_its_measured_prompt_or_anoth
 async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_rewriting() {
     let root = tempfile::tempdir().unwrap();
     let storage = crate::manager::audit::fixture::store(root.path(), "s").await;
-    let open = |name: &str| microcrab_storage::usage::UsageStreamHandle::new(storage.runtime_port(), "owner", "s", name);
-    let (ledger, aggregate) = microcrab_creator::UsageLedger::open_group(open("usage.jsonl")).await.unwrap();
+    let open = |name: &str| {
+        microcrab_storage::usage::UsageStreamHandle::new(storage.runtime_port(), "owner", "s", name)
+    };
+    let (ledger, aggregate) = microcrab_creator::UsageLedger::open_group(open("usage.jsonl"))
+        .await
+        .unwrap();
     let auditor = microcrab_creator::UsageAuditor::new(
-        ledger.clone(), aggregate.clone(), std::sync::Arc::new(microcrab_auditor::NoopAuditor),
+        ledger.clone(),
+        aggregate.clone(),
+        std::sync::Arc::new(microcrab_auditor::NoopAuditor),
     );
     for (index, sample) in [
         Usage {
@@ -328,13 +341,19 @@ async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_
             samples: 1,
             ..Default::default()
         },
-    ].into_iter().enumerate() {
-        auditor.publish(Moment::RoundCompleted, AuditBody {
-            call_id: Some(index.to_string()),
-            outcome: Some(microcrab_auditor::AuditOutcome::Accepted),
-            usage: Some(sample),
-            ..Default::default()
-        });
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        auditor.publish(
+            Moment::RoundCompleted,
+            AuditBody {
+                call_id: Some(index.to_string()),
+                outcome: Some(microcrab_auditor::AuditOutcome::Accepted),
+                usage: Some(sample),
+                ..Default::default()
+            },
+        );
     }
     ledger.flush().await.unwrap();
     aggregate.flush().await.unwrap();
@@ -350,7 +369,8 @@ async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_
     assert!(value["usage"]["aggregate_cache_hit_rate"].is_null());
     let events = async |name: &str| {
         let key = microcrab_storage::ir::StreamKey {
-            owner: "owner".into(), session_id: "s".into(),
+            owner: "owner".into(),
+            session_id: "s".into(),
             kind: microcrab_storage::ir::StreamKind::Usage,
             ledger: name.into(),
         };
@@ -360,7 +380,10 @@ async fn reported_cache_projection_is_paired_coverage_aware_and_reopens_without_
     let aggregate_before = events("aggregate_usage.jsonl").await;
     assert_eq!(before.len(), 2);
     assert!(aggregate_before.is_empty());
-    let (restored, restored_all) = microcrab_creator::UsageLedger::read_group(&mut open("usage.jsonl")).await.unwrap();
+    let (restored, restored_all) =
+        microcrab_creator::UsageLedger::read_group(&mut open("usage.jsonl"))
+            .await
+            .unwrap();
     assert_eq!(restored, main);
     let mut detached = json!({"usage":{"aggregate_cache_hit_rate":null}});
     reported_cache(&mut detached, &restored, &restored_all).unwrap();

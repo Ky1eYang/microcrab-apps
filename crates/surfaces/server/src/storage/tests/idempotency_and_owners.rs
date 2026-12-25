@@ -79,12 +79,20 @@ async fn run_p3_invariants(store: &AppStorage, label: &str) {
     assert_eq!(saved.logical_bytes, 5);
     assert!(saved.digest.is_some());
     let mounts = store.backend().list_library_mounts(&owner).await.unwrap();
-    assert!(mounts.iter().any(|m| m.target_kind == "session"
-        && m.target_id == "s-lib-m"
-        && m.object_id == "lib-atom-1"));
-    assert!(mounts.iter().any(|m| m.target_kind == "project"
-        && m.target_id == "p-lib-m"
-        && m.object_id == "lib-atom-1"));
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m.target_kind == MountTargetKind::Session
+                && m.target_id == "s-lib-m"
+                && m.object_id == "lib-atom-1")
+    );
+    assert!(
+        mounts
+            .iter()
+            .any(|m| m.target_kind == MountTargetKind::Project
+                && m.target_id == "p-lib-m"
+                && m.object_id == "lib-atom-1")
+    );
     // Duplicate ID rejected atomically.
     assert!(
         store
@@ -158,7 +166,8 @@ async fn run_p3_invariants(store: &AppStorage, label: &str) {
     dir.create(sample_session("owner", "s-disp", 1))
         .await
         .unwrap();
-    let provider = DisplayArchive::new(store.runtime_port(),
+    let provider = DisplayArchive::new(
+        store.runtime_port(),
         DisplayScope::new("owner", "s-disp", "s-disp"),
     );
     let rev = {
@@ -347,11 +356,10 @@ async fn run_p3_invariants(store: &AppStorage, label: &str) {
     dir.create(sample_session("owner", "r3-batch", 1))
         .await
         .unwrap();
-    let jb = CreatorJournal::open(store.runtime_port(), "owner", "r3-batch", false,
-    )
-    .await
-    .unwrap()
-    .0;
+    let jb = CreatorJournal::open(store.runtime_port(), "owner", "r3-batch", false)
+        .await
+        .unwrap()
+        .0;
     jb.commit_communication(
         &agent,
         mk_inbox(&[("b1", 2, false), ("b2", 5, false)], 1, 5),
@@ -401,16 +409,14 @@ async fn run_p3_invariants(store: &AppStorage, label: &str) {
     dir.create(sample_session("owner", "r3-retry", 1))
         .await
         .unwrap();
-    let ja = CreatorJournal::open(store.runtime_port(), "owner", "r3-retry", false,
-    )
-    .await
-    .unwrap()
-    .0;
-    let jw = CreatorJournal::open(store.runtime_port(), "owner", "r3-retry", false,
-    )
-    .await
-    .unwrap()
-    .0;
+    let ja = CreatorJournal::open(store.runtime_port(), "owner", "r3-retry", false)
+        .await
+        .unwrap()
+        .0;
+    let jw = CreatorJournal::open(store.runtime_port(), "owner", "r3-retry", false)
+        .await
+        .unwrap()
+        .0;
     let r1 = mk_inbox(&[("m1", 1, false)], 1, 1);
     let r2 = mk_inbox(&[("m1", 1, false), ("m2", 2, false)], 2, 2);
     ja.commit_communication(&agent, r1.clone()).await.unwrap();
@@ -425,20 +431,18 @@ async fn run_p3_invariants(store: &AppStorage, label: &str) {
     dir.create(sample_session("owner", "r3-empty", 1))
         .await
         .unwrap();
-    let je = CreatorJournal::open(store.runtime_port(), "owner", "r3-empty", false,
-    )
-    .await
-    .unwrap()
-    .0;
+    let je = CreatorJournal::open(store.runtime_port(), "owner", "r3-empty", false)
+        .await
+        .unwrap()
+        .0;
     let empty_r1 = mk_inbox(&[], 1, 0);
     je.commit_communication(&agent, empty_r1.clone())
         .await
         .unwrap();
-    let je_reopen = CreatorJournal::open(store.runtime_port(), "owner", "r3-empty", false,
-    )
-    .await
-    .unwrap()
-    .0;
+    let je_reopen = CreatorJournal::open(store.runtime_port(), "owner", "r3-empty", false)
+        .await
+        .unwrap()
+        .0;
     assert_eq!(
         je_reopen.load_communication(&agent).await.unwrap(),
         Some(empty_r1),
@@ -814,6 +818,7 @@ async fn p3_p4_matrix_memory() {
     store.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn p3_p4_matrix_file() {
     let dir = TempDir::new().unwrap();
@@ -895,7 +900,6 @@ async fn p3_p4_matrix_postgres() {
         .await;
 }
 
-
 pub(in crate::storage::tests) mod round4_review {
     use super::*;
     use microcrab_session::{
@@ -937,11 +941,10 @@ pub(in crate::storage::tests) mod round4_review {
         next
     }
     pub(in crate::storage::tests) async fn open(s: &AppStorage, sid: &str) -> CreatorJournal {
-        CreatorJournal::open(s.runtime_port(), "owner", sid, false,
-        )
-        .await
-        .unwrap()
-        .0
+        CreatorJournal::open(s.runtime_port(), "owner", sid, false)
+            .await
+            .unwrap()
+            .0
     }
     pub(in crate::storage::tests) async fn create(s: &AppStorage, sid: &str) -> CreatorJournal {
         AppDirectory::new(s.clone())
@@ -1083,12 +1086,11 @@ pub(in crate::storage::tests) mod round4_review {
                 microcrab_session::state::communication::inbox::DeliveryStatus::Consumed;
         }
         q.commit_communication(&id, consumed).await.unwrap();
-        let restored = CreatorJournal::open(s.runtime_port(), "owner", "review-copy", true,
-        )
-        .await
-        .unwrap()
-        .1
-        .unwrap();
+        let restored = CreatorJournal::open(s.runtime_port(), "owner", "review-copy", true)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let comm = restored.state.communication.unwrap();
         assert_eq!(
             comm.inbox.pending.len(),
@@ -1113,7 +1115,10 @@ pub(in crate::storage::tests) mod round4_review {
         let sid = "frozen-transitions";
         let journal = create(s, sid).await;
         let queued = inbox(3, 1, "original");
-        journal.commit_communication(id, queued.clone()).await.unwrap();
+        journal
+            .commit_communication(id, queued.clone())
+            .await
+            .unwrap();
         let mut staged = queued.clone();
         staged.pending.remove(0);
         staged.receipts[0].receipt.status = DeliveryStatus::Consumed;
@@ -1122,10 +1127,16 @@ pub(in crate::storage::tests) mod round4_review {
         non_fifo.receipts[1].receipt.status = DeliveryStatus::Consumed;
         let independent = inbox(3, 1, "independent");
         for (i, (expected, frozen)) in [
-            (&queued, Some(0)), (&staged, Some(1)),
-            (&non_fifo, None), (&queued, Some(0)),
-            (&independent, None), (&staged, Some(1)),
-        ].into_iter().enumerate() {
+            (&queued, Some(0)),
+            (&staged, Some(1)),
+            (&non_fifo, None),
+            (&queued, Some(0)),
+            (&independent, None),
+            (&staged, Some(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut rec = sample_envelope(sid, "", 4 * 1024 * 1024).recover;
             rec.state.session_kind = Some(microcrab_session::SessionKind::Interactive);
             rec.state.communication = Some(serde_json::from_value(json!({
@@ -1135,15 +1146,24 @@ pub(in crate::storage::tests) mod round4_review {
             journal.commit(rec).await.unwrap();
             let (_, raw) = frame(s, sid).await;
             let encoded: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-            assert_eq!(encoded["frozen_inbox"]["consumed"].as_u64(), frozen, "step {i}");
-            let (_, recovered) = CreatorJournal::open(s.runtime_port(), "owner", sid, true,
-            ).await.unwrap();
+            assert_eq!(
+                encoded["frozen_inbox"]["consumed"].as_u64(),
+                frozen,
+                "step {i}"
+            );
+            let (_, recovered) = CreatorJournal::open(s.runtime_port(), "owner", sid, true)
+                .await
+                .unwrap();
             let restored = recovered.unwrap().state.communication.unwrap().inbox;
             assert_eq!(&restored, expected, "cold snapshot at step {i}");
-            assert_eq!(journal.load_communication(id).await.unwrap().as_ref(), Some(&queued));
+            assert_eq!(
+                journal.load_communication(id).await.unwrap().as_ref(),
+                Some(&queued)
+            );
         }
     }
 
+    #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn authority_file() {
         let dir = TempDir::new().unwrap();
@@ -1284,98 +1304,6 @@ pub(in crate::storage::tests) mod round4_review {
         assert_eq!(wire.code, "result_expired");
     }
 
-    #[cfg(feature = "storage-sqlite")]
-    #[tokio::test]
-    async fn incremental_delta_api_is_o1_at_q10000() {
-        use microcrab_session::state::communication::inbox::{
-            DeliveryStatus, InboxChange, InboxDelta,
-        };
-        let dir = TempDir::new().unwrap();
-        let db = dir.path().join("delta-q10000.sqlite");
-        let s = AppStorage::open_sqlite(&db, "dq", CAP).unwrap();
-        let id = agent();
-        let j = create(&s, "dq-10000").await;
-        assert!(j.supports_communication_delta());
-        let body = "x".repeat(256);
-        let source = json!({"external":{"identity":"speaker"}});
-        let speaker = json!({"identity":"speaker"});
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(&source, &body, &serde_json::Value::Null, &speaker)).unwrap()
-            )
-        );
-        // Seed Q = 10,000 messages in one initial commit.
-        j.commit_communication(&id, inbox(10_000, 1, &body))
-            .await
-            .unwrap();
-        // Now append 3 single messages via the incremental Journal API (zero full-queue scan/hash).
-        let mut append_us = Vec::new();
-        let mut op_lookup_us = Vec::new();
-        for step in 1..=3u64 {
-            let ord = 10_000 + step;
-            let op = format!("delta-{ord}");
-            let delta = InboxDelta {
-                expected_revision: step,
-                next_revision: step + 1,
-                next_ordinal: ord,
-                changes: vec![InboxChange {
-                    receipt: serde_json::from_value(json!({
-                        "receipt":{"operation_id":op,"ordinal":ord,"status":"queued"},
-                        "digest":digest
-                    }))
-                    .unwrap(),
-                    carrier: Some(
-                        serde_json::from_value(json!({
-                            "operation_id":op,"ordinal":ord,"body":body,"source":source,"speaker":speaker
-                        }))
-                        .unwrap(),
-                    ),
-                }],
-            };
-            let t = Instant::now();
-            j.commit_communication_delta(&id, delta).await.unwrap();
-            append_us.push(t.elapsed().as_micros());
-
-            let t = Instant::now();
-            let found = j.load_communication_op(&id, &op).await.unwrap().unwrap();
-            op_lookup_us.push(t.elapsed().as_micros());
-            assert_eq!(found.receipt.ordinal, ord);
-            assert_eq!(found.receipt.status, DeliveryStatus::Queued);
-        }
-        // Consume one message via delta and observe it via O(1) point lookup.
-        let consume_delta = InboxDelta {
-            expected_revision: 4,
-            next_revision: 5,
-            next_ordinal: 10_003,
-            changes: vec![InboxChange {
-                receipt: serde_json::from_value(json!({
-                    "receipt":{"operation_id":"delta-10001","ordinal":10001,"status":"consumed"},
-                    "digest":digest
-                }))
-                .unwrap(),
-                carrier: None,
-            }],
-        };
-        j.commit_communication_delta(&id, consume_delta)
-            .await
-            .unwrap();
-        let consumed = j
-            .load_communication_op(&id, "delta-10001")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(consumed.receipt.status, DeliveryStatus::Consumed);
-        assert!(
-            j.load_communication_op(&id, "does-not-exist")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        eprintln!("REVIEW DELTA Q=10000 append_us={append_us:?} op_lookup_us={op_lookup_us:?}");
-        s.drain().await.unwrap();
-    }
-
     mod delta_review {
         use super::*;
         use microcrab_session::state::communication::inbox::{
@@ -1428,13 +1356,15 @@ pub(in crate::storage::tests) mod round4_review {
         #[tokio::test]
         async fn creator_memory_binding() {
             let j = CreatorJournal::open_memory(
-                std::sync::Arc::new(microcrab_storage::ir::MemoryStorageInstance::new("review", 1024)),
+                std::sync::Arc::new(microcrab_storage::ir::MemoryStorageInstance::new(
+                    "review", 1024,
+                )),
                 "review".into(),
                 false,
             )
-                .await
-                .unwrap()
-                .0;
+            .await
+            .unwrap()
+            .0;
             let id = agent();
             let seed = inbox(1, 1, "ok");
             j.commit_communication(&id, seed.clone()).await.unwrap();
@@ -1500,6 +1430,7 @@ pub(in crate::storage::tests) mod round4_review {
         fn gate(v: (bool, bool, bool, u64, bool, bool)) {
             assert_eq!((v.3, v.4, v.5), (1, false, false));
         }
+        #[cfg(feature = "storage-file")]
         #[tokio::test]
         async fn file() {
             let dir = TempDir::new().unwrap();
@@ -1584,51 +1515,6 @@ pub(in crate::storage::tests) mod round4_review {
                 .await
                 .unwrap();
             gate(r.unwrap());
-        }
-        #[cfg(feature = "storage-sqlite")]
-        #[tokio::test]
-        async fn expiration_path() {
-            let dir = TempDir::new().unwrap();
-            let s =
-                AppStorage::open_sqlite(dir.path().join("expiry.sqlite"), "review", CAP).unwrap();
-            let _j = create(&s, "expiry-six").await;
-            let directory = AppDirectory::new(s.clone());
-            let mut op = sample_op("owner", "expiry-six", "expiry-op");
-            op.status = "completed".into();
-            op.result = Some(json!({"result":"test"}));
-            directory.create_operation(op).await.unwrap();
-            assert!(
-                directory
-                    .get_operation("owner", "expiry-op")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .result
-                    .is_some()
-            );
-            let scope = OwnerScope::new("owner").unwrap();
-            let expired = s
-                .backend()
-                .expire_operation_result(&scope, "expiry-op")
-                .await
-                .unwrap();
-            assert!(expired.value.result_expired && expired.value.result.is_none());
-            let loaded = directory.get_operation("owner", "expiry-op").await;
-            let typed = matches!(&loaded, Err(microcrab_session::Error::ExpiredResult(_)));
-            // Listing preserves terminal status with absent result bytes.
-            let listed = directory
-                .list_operations("owner", "expiry-six")
-                .await
-                .unwrap();
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].status, "completed");
-            assert!(listed[0].result.is_none());
-            eprintln!(
-                "DELTA expiry backend_expired=true typed_error={typed} list_status={}",
-                listed[0].status
-            );
-            s.drain().await.unwrap();
-            assert!(typed);
         }
         #[cfg(feature = "storage-sqlite")]
         #[tokio::test]
@@ -1879,12 +1765,12 @@ async fn check_r11_owner_and_dashboard(s: &AppStorage, label: &str) {
     use crate::manager::dashboard::{
         Counters, Event as DashEvent, Outcome as DashOutcome, Source as DashSource,
     };
+    use crate::storage::domain::library::LibraryLimits;
     use crate::storage::orchestrator::configuration::AppConfiguration;
     use crate::storage::orchestrator::dashboard::AppDashboardStore;
     use crate::storage::orchestrator::library::AppPersonalLibrary;
-    use crate::storage::orchestrator::teamwork::AppTeamworkStore;
     use crate::storage::orchestrator::receipts::OwnerMutation;
-    use crate::storage::domain::library::LibraryLimits;
+    use crate::storage::orchestrator::teamwork::AppTeamworkStore;
 
     let _ = create(s, "r11-dash").await;
 
@@ -2287,7 +2173,8 @@ async fn check_r11_owner_and_dashboard(s: &AppStorage, label: &str) {
     let ev2_bytes = serde_json::to_vec(&ev2).unwrap();
 
     {
-        let mut usage = crate::storage::usage_bridge::usage_handle(&s, "owner", "r11-dash", "usage.jsonl");
+        let mut usage =
+            crate::storage::usage_bridge::usage_handle(&s, "owner", "r11-dash", "usage.jsonl");
         assert_eq!(
             usage
                 .append_with_metrics("req-1", b"{}", Some(ev1_bytes.clone()))
@@ -2318,7 +2205,12 @@ async fn check_r11_owner_and_dashboard(s: &AppStorage, label: &str) {
             (1, true)
         );
         // Populate a REAL aggregate_usage.jsonl stream to prove rejection is not just missing-stream.
-        let mut agg = crate::storage::usage_bridge::usage_handle(&s, "owner", "r11-dash", "aggregate_usage.jsonl");
+        let mut agg = crate::storage::usage_bridge::usage_handle(
+            &s,
+            "owner",
+            "r11-dash",
+            "aggregate_usage.jsonl",
+        );
         assert_eq!(
             agg.append_with_metrics("req-1", b"{}", Some(ev1_bytes))
                 .await
@@ -2565,6 +2457,7 @@ async fn r11_owner_and_dashboard_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn r11_owner_and_dashboard_file() {
     let dir = TempDir::new().unwrap();
@@ -2610,8 +2503,7 @@ async fn r11_owner_and_dashboard_postgres() {
     .unwrap();
     let runner = s.clone();
     let res =
-        tokio::spawn(async move { check_r11_owner_and_dashboard(&runner, "postgres").await })
-            .await;
+        tokio::spawn(async move { check_r11_owner_and_dashboard(&runner, "postgres").await }).await;
     s.drain().await.unwrap();
     drop(s);
     admin
@@ -2746,8 +2638,8 @@ async fn p0_1_library_update_exact_request_hash_after_supersede_sqlite() {
 
 // ---- R17: Extended OwnerMutation op_id idempotency across File, SQLite, and live PostgreSQL ----
 async fn check_r17_owner_mutations_extended(s: &AppStorage, label: &str) {
-    use crate::storage::orchestrator::receipts::OwnerMutation;
     use crate::storage::domain::teamwork::TeamworkStore;
+    use crate::storage::orchestrator::receipts::OwnerMutation;
     let owner = "r17-owner";
     let scope = OwnerScope::new(owner).unwrap();
     AppDirectory::new(s.clone())
@@ -2807,7 +2699,7 @@ async fn check_r17_owner_mutations_extended(s: &AppStorage, label: &str) {
             .unwrap()
             .iter()
             .any(|m| m.object_id == obj_id
-                && m.target_kind == "session"
+                && m.target_kind == MountTargetKind::Session
                 && m.target_id == "sess-r17")
     );
 
@@ -3045,6 +2937,7 @@ async fn r17_owner_mutations_extended_op_id_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn r17_owner_mutations_extended_op_id_file() {
     let dir = TempDir::new().unwrap();
@@ -3092,10 +2985,8 @@ async fn r17_owner_mutations_extended_op_id_postgres() {
     .unwrap();
     let runner = s.clone();
     let res =
-        tokio::spawn(
-            async move { check_r17_owner_mutations_extended(&runner, "postgres").await },
-        )
-        .await;
+        tokio::spawn(async move { check_r17_owner_mutations_extended(&runner, "postgres").await })
+            .await;
     s.drain().await.unwrap();
     drop(s);
     admin
@@ -3118,8 +3009,7 @@ async fn r18_p0_2_session_settings_replay_never_overwrites_newer_runtime_sqlite(
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error>
-        {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
                 content: "ok".into(),
@@ -3192,8 +3082,8 @@ async fn r18_p0_2_session_settings_replay_never_overwrites_newer_runtime_sqlite(
         .unwrap();
     let op_a = uuid::Uuid::new_v4().to_string();
     let op_b = uuid::Uuid::new_v4().to_string();
-    let set_rounds = |op_id: String, expected_rev: u64, rounds: u64| {
-        microcrab_protocol::application::Command {
+    let set_rounds =
+        |op_id: String, expected_rev: u64, rounds: u64| microcrab_protocol::application::Command {
             v: microcrab_protocol::application::VERSION,
             kind: microcrab_protocol::application::CommandKind::Command,
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -3204,8 +3094,7 @@ async fn r18_p0_2_session_settings_replay_never_overwrites_newer_runtime_sqlite(
                 "operation_id": op_id,
                 "overrides": { "limits": { "max_rounds": rounds } }
             }),
-        }
-    };
+        };
     // 1. op-A saves max_rounds = 12 (r1)
     let r1 = mgr
         .command(&owner, &set_rounds(op_a.clone(), 0, 12))

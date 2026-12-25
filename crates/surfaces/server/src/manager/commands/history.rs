@@ -322,13 +322,14 @@ pub(super) async fn travel(
     let applied = publish_outcome(manager, operation.clone(), "applied", None).await;
     super::super::display::finish_selection(manager, managed, intent, true).await;
     if let Some(registrations) = managed.client_tools.pending_registrations().await {
-        let mut tools: Vec<std::sync::Arc<dyn microcrab_session::runtime::tool::Tool>> = registrations
-            .into_iter()
-            .filter_map(|entry| match entry {
-                microcrab_session::runtime::ToolRegistration::External(tool) => Some(tool),
-                _ => None,
-            })
-            .collect();
+        let mut tools: Vec<std::sync::Arc<dyn microcrab_session::runtime::tool::Tool>> =
+            registrations
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    microcrab_session::runtime::ToolRegistration::External(tool) => Some(tool),
+                    _ => None,
+                })
+                .collect();
         let (owner, session_id) = {
             let rec = managed.record.lock().await;
             (rec.owner.clone(), rec.id.clone())

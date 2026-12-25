@@ -685,7 +685,10 @@ impl Manager {
     ) -> Result<Value, WireError> {
         let carrier = classify_connect(&params)?;
         if matches!(authority, Authority::Delivery(..)) && matches!(carrier, Carrier::Relay(_)) {
-            return Err(WireError::new("host_detached", "The original browser relay must reconnect"));
+            return Err(WireError::new(
+                "host_detached",
+                "The original browser relay must reconnect",
+            ));
         }
         self.require_unattached_route(authority, &params).await?;
         connection.pending_outbound = None;
@@ -1551,7 +1554,8 @@ impl Manager {
         }
         let disarmed = if params.relay_release.is_none() {
             connection.pending_outbound = None;
-            self.disarm_restart(&params.project_id, Authority::User(principal), None).await
+            self.disarm_restart(&params.project_id, Authority::User(principal), None)
+                .await
         } else {
             Ok(None)
         };

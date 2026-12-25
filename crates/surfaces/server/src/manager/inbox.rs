@@ -2,8 +2,8 @@
 //! the insertion queue. Naming is scheduled by durable input admission.
 mod round_stop;
 use super::*;
-use microcrab_session::InboxFailureKind;
 use crate::storage::domain::{OperationRecord, RECORD_VERSION};
+use microcrab_session::InboxFailureKind;
 pub(super) use round_stop::settle as settle_round_stop;
 use serde_json::json;
 
@@ -116,13 +116,17 @@ pub(super) async fn settle_failure(manager: &Manager, managed: &Managed) -> Resu
             output_limit,
         } => Error::Provider(
             match (output_limit, empty_completion, protocol_reason, failure) {
-                (Some(facts), _, _, _) => microcrab_generate_transport::ProviderError::output_limit(facts),
+                (Some(facts), _, _, _) => {
+                    microcrab_generate_transport::ProviderError::output_limit(facts)
+                }
                 (None, Some(facts), _, _) => {
                     microcrab_generate_transport::ProviderError::empty_completion(facts)
                 }
-                (None, None, Some(reason), _) => microcrab_generate_transport::ProviderError::protocol(
-                    microcrab_generate_transport::ProtocolError::from(reason),
-                ),
+                (None, None, Some(reason), _) => {
+                    microcrab_generate_transport::ProviderError::protocol(
+                        microcrab_generate_transport::ProtocolError::from(reason),
+                    )
+                }
                 (None, None, None, Some(failure)) => {
                     microcrab_generate_transport::ProviderError::failure(failure)
                 }

@@ -1,6 +1,7 @@
 //! Server-injected Mode-A Teamwork coordinator tools. Injected strictly into root
 //! `teamwork_session_id` sessions; never inherited by delegated child sessions.
 use super::{super::Manager, broker, crud};
+use crate::storage::domain::TeamworkRecord;
 use async_trait::async_trait;
 use microcrab_permission::{Action, Matcher, Permission};
 use microcrab_protocol::ToolDefinition;
@@ -9,7 +10,6 @@ use microcrab_session::{
     execution::FinalOutput,
     runtime::tool::{Tool, ToolContext, ToolOutput},
 };
-use crate::storage::domain::TeamworkRecord;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};

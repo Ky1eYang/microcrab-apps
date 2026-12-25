@@ -216,8 +216,7 @@ async fn client_checked_and_legacy_patches_cannot_override_persisted_agent_owner
         "visibility":"visible", "persistence":"persisted", "owner":"agent", "editors":["agent"]
     });
     let recover: microcrab_session::Recover = serde_json::from_value(wire).unwrap();
-    let (storage, journal, _) =
-        storage_fixture::reopen_journal(&configuration, "owner", &id).await;
+    let (storage, journal, _) = storage_fixture::reopen_journal(&configuration, "owner", &id).await;
     microcrab_session::Journal::commit(&journal, recover)
         .await
         .unwrap();
@@ -230,7 +229,10 @@ async fn client_checked_and_legacy_patches_cannot_override_persisted_agent_owner
         .unwrap();
     assert_eq!(saved["values"]["agent_owned"], 1);
     assert!(saved["witness"]["checkpoint_id"].is_string());
-    manager.command(&owner, &command("session.open", Some(&id), json!({}))).await.unwrap();
+    manager
+        .command(&owner, &command("session.open", Some(&id), json!({})))
+        .await
+        .unwrap();
     let inspection = manager
         .command(&owner, &command("state.inspection", Some(&id), json!({})))
         .await

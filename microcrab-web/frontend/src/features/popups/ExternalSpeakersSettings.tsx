@@ -281,6 +281,12 @@ export function SpeakerSettingsDocument({
               : "speakers.saved",
           ),
         );
+        // The receipt proves this save. Only a current read advertises URLs.
+        if (scope.kind === "session" && next.enabled) {
+          const latest = await api.getExternalSpeakers(scope, signal);
+          if (current(ticket) && latest.revision >= next.revision)
+            install(latest);
+        }
       }
     });
   };
@@ -321,6 +327,14 @@ export function SpeakerSettingsDocument({
       setStatus(t("speakers.receiptApplied"));
     });
   };
+  const copyText = async (text: string, ticket: number, success: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (current(ticket)) setStatus(success);
+    } catch {
+      if (current(ticket)) setError(t("speakers.copyFailed"));
+    }
+  };
   const reveal = (name: string, copy: boolean) =>
     void run(async (signal, ticket) => {
       setRevealed({});
@@ -330,8 +344,7 @@ export function SpeakerSettingsDocument({
       if (next.fingerprint !== row?.fingerprint)
         throw new CommandError("revision_conflict", t("speakers.keyChanged"));
       if (copy) {
-        await navigator.clipboard.writeText(next.key);
-        if (current(ticket)) setStatus(t("speakers.copied"));
+        await copyText(next.key, ticket, t("speakers.copied"));
       } else setRevealed((value) => ({ ...value, [name]: next.key }));
     });
   const rows = [
@@ -341,6 +354,7 @@ export function SpeakerSettingsDocument({
     ]),
   ].sort();
   const locked = busy || uncertain || needsRefresh || !snapshot;
+  const addresses = !uncertain && !needsRefresh && (observed ?? snapshot)?.a2a;
   const canReveal =
     snapshot?.enabled &&
     !observed &&
@@ -404,6 +418,33 @@ export function SpeakerSettingsDocument({
         </p>
       )}
       <p className="settings-row-sub">{t("speakers.secretsHint")}</p>
+      {addresses &&
+        (["card", "rpc"] as const).map((kind) => {
+          const url = addresses[`${kind}_url`];
+          return (
+            <div key={kind} className="settings-row-info speaker-address">
+              <div className="settings-section-head">
+                <span className="settings-row-label">
+                  {t(`speakers.a2a.${kind}`)}
+                </span>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={locked}
+                  onClick={() =>
+                    void run(async (_, ticket) => {
+                      setRevealed({});
+                      await copyText(url, ticket, t("speakers.a2a.copied"));
+                    })
+                  }
+                >
+                  {t(`speakers.a2a.${kind}Copy`)}
+                </button>
+              </div>
+              <code className="settings-row-sub">{url}</code>
+            </div>
+          );
+        })}
       {error && (
         <p role="alert" className="settings-field-error">
           {error}

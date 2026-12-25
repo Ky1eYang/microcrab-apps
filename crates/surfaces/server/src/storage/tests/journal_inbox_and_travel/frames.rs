@@ -3,7 +3,9 @@
 use super::{AppStorage, CAP, ContentDomain, Digest32, StoreError};
 
 fn domain(case: &str) -> ContentDomain {
-    ContentDomain::OwnerLibrary { owner: format!("frames-{case}") }
+    ContentDomain::OwnerLibrary {
+        owner: format!("frames-{case}"),
+    }
 }
 
 pub(in crate::storage::tests) async fn boundaries(store: &AppStorage, label: &str) {
@@ -35,7 +37,9 @@ pub(in crate::storage::tests) async fn boundaries(store: &AppStorage, label: &st
         assert!(replay.replayed && replay.writes.is_zero_business_write());
         assert_eq!(replay.value, first.value);
     }
-    eprintln!("[S5] backend={label} F={CAP} lengths=0,F-1,F,F+1,2F,3F+19 chunks=0,0,0,2,2,4 replay_writes=0");
+    eprintln!(
+        "[S5] backend={label} F={CAP} lengths=0,F-1,F,F+1,2F,3F+19 chunks=0,0,0,2,2,4 replay_writes=0"
+    );
 }
 
 async fn reject_corruption(store: &AppStorage, case: &str, body: &[u8]) {
@@ -43,11 +47,17 @@ async fn reject_corruption(store: &AppStorage, case: &str, body: &[u8]) {
     let digest = Digest32::of_bytes(body);
     let db = store.backend();
     assert!(
-        matches!(db.get_bytes(&scope, digest).await, Err(StoreError::Corrupt(_))),
+        matches!(
+            db.get_bytes(&scope, digest).await,
+            Err(StoreError::Corrupt(_))
+        ),
         "{case} must be detected on read"
     );
     assert!(
-        matches!(db.put_bytes(&scope, body).await, Err(StoreError::Corrupt(_))),
+        matches!(
+            db.put_bytes(&scope, body).await,
+            Err(StoreError::Corrupt(_))
+        ),
         "{case} must be detected before content reuse"
     );
 }
@@ -55,10 +65,19 @@ async fn reject_corruption(store: &AppStorage, case: &str, body: &[u8]) {
 #[cfg(feature = "storage-file")]
 pub(in crate::storage::tests) async fn corrupt_file(store: &AppStorage, root: &std::path::Path) {
     let body = vec![0; CAP + 17];
-    for (case, bad) in [("changed", vec![1; CAP + 17]), ("extended", vec![0; 4 * CAP])] {
+    for (case, bad) in [
+        ("changed", vec![1; CAP + 17]),
+        ("extended", vec![0; 4 * CAP]),
+    ] {
         let scope = domain(case);
-        let value = store.backend().put_bytes(&scope, &body).await.unwrap().value;
-        let path = root.join("contents")
+        let value = store
+            .backend()
+            .put_bytes(&scope, &body)
+            .await
+            .unwrap()
+            .value;
+        let path = root
+            .join("contents")
             .join(Digest32::of_bytes(scope.owner().as_bytes()).to_hex())
             .join(Digest32::of_bytes(scope.scope_key().as_bytes()).to_hex())
             .join(value.digest.to_hex());
@@ -70,8 +89,15 @@ pub(in crate::storage::tests) async fn corrupt_file(store: &AppStorage, root: &s
 
 #[cfg(any(feature = "storage-sqlite", feature = "storage-postgres"))]
 const CASES: &[&str] = &[
-    "extra-inline-chunk", "oversized-inline", "short-first", "oversized-first",
-    "missing-tail", "skipped-ordinal", "wrong-digest", "huge-length", "huge-count",
+    "extra-inline-chunk",
+    "oversized-inline",
+    "short-first",
+    "oversized-first",
+    "missing-tail",
+    "skipped-ordinal",
+    "wrong-digest",
+    "huge-length",
+    "huge-count",
 ];
 
 #[cfg(any(feature = "storage-sqlite", feature = "storage-postgres"))]
@@ -88,7 +114,11 @@ fn original(case: &str) -> Vec<u8> {
 #[cfg(any(feature = "storage-sqlite", feature = "storage-postgres"))]
 async fn inject_sql(store: &AppStorage, prefix: &str, zeros: fn(usize) -> String) -> String {
     for &case in CASES {
-        store.backend().put_bytes(&domain(case), &original(case)).await.unwrap();
+        store
+            .backend()
+            .put_bytes(&domain(case), &original(case))
+            .await
+            .unwrap();
     }
     let contents = format!("{prefix}contents");
     let chunks = format!("{prefix}content_chunks");
@@ -122,17 +152,25 @@ async fn inject_sql(store: &AppStorage, prefix: &str, zeros: fn(usize) -> String
 #[cfg(feature = "storage-sqlite")]
 pub(in crate::storage::tests) async fn corrupt_sqlite(store: &AppStorage, path: &std::path::Path) {
     let sql = inject_sql(store, "", |n| format!("zeroblob({n})")).await;
-    rusqlite::Connection::open(path).unwrap().execute_batch(&sql).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&sql)
+        .unwrap();
     for &case in CASES {
         reject_corruption(store, case, &original(case)).await;
     }
 }
 
 #[cfg(feature = "storage-postgres")]
-pub(in crate::storage::tests) async fn corrupt_postgres(store: &AppStorage, admin: &tokio_postgres::Client, schema: &str) {
+pub(in crate::storage::tests) async fn corrupt_postgres(
+    store: &AppStorage,
+    admin: &tokio_postgres::Client,
+    schema: &str,
+) {
     let sql = inject_sql(store, &format!("\"{schema}\"."), |n| {
         format!("decode(repeat('00', {n}), 'hex')")
-    }).await;
+    })
+    .await;
     admin.batch_execute(&sql).await.unwrap();
     for &case in CASES {
         reject_corruption(store, case, &original(case)).await;

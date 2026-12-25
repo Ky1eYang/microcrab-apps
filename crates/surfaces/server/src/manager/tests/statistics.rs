@@ -126,7 +126,9 @@ async fn aba_head_and_context_calculation_stays_bound_to_captured_a_source() {
     config.data_dir = root.join("aba-statistics");
     let storage = crate::manager::audit::fixture::store(&config.data_dir, id).await;
     let source = crate::manager::audit::source_with_storage(&storage, "owner", id, id);
-    let mut recorder = Recorder::open(source, RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source, RecorderOptions::default())
+        .await
+        .unwrap();
     let make = |call: &str| EffectiveRequest {
         call_id: call.into(),
         epoch: measurement_a.epoch,

@@ -315,7 +315,10 @@ async fn live_admitted_user_image_is_immediately_readable_before_model_returns()
         format!("/api/v1/sessions/{session_id}/images/{message_id}/1")
     );
     let owner = Principal::for_test("owner");
-    let read = manager.image(&owner, &session_id, &message_id, 1).await.unwrap();
+    let read = manager
+        .image(&owner, &session_id, &message_id, 1)
+        .await
+        .unwrap();
     assert_eq!(read.media_type, "image/png");
     assert_eq!(read.data, bytes);
 

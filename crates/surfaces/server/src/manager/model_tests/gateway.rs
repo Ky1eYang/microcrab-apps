@@ -604,8 +604,7 @@ async fn unwitnessed_history_rebinds_current_config_with_new_live_epoch_only() {
     drop(managed);
     drop(manager);
     // Publish a synthetic old envelope after releasing the Session's writer.
-    let (storage, journal, original) =
-        storage_fixture::reopen_journal(&config, "owner", &id).await;
+    let (storage, journal, original) = storage_fixture::reopen_journal(&config, "owner", &id).await;
     let old_epoch = original.context.epoch;
     journal
         .prepare_model_route(selection("mixed", "wire", None), None)

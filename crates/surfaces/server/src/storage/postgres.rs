@@ -1,4 +1,4 @@
-//! PostgreSQL 30-table parity adapter implementing `crate::storage::domain::ir::StorageInstance`.
+//! PostgreSQL 30-table parity adapter implementing `crate::storage::domain::ports::StorageInstance`.
 //!
 //! Architecture invariants (`storage_ir_relational_design.md` §6):
 //! - Explicit validated schema qualification (`SET search_path TO "<schema>"`).
@@ -19,8 +19,9 @@ mod tests;
 mod recovery;
 use super::content::{ContentAssembly, DEFAULT_CHUNK_BYTES, checked_chunk_count, prepare_content};
 use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
+use crate::storage::domain::directory::DirectoryPort;
+use crate::storage::sql::codecs::parse_session_state;
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
 use microcrab_storage::ir::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -49,13 +50,17 @@ pub(crate) struct PooledClient {
 impl std::ops::Deref for PooledClient {
     type Target = Client;
     fn deref(&self) -> &Self::Target {
-        self.client.as_ref().expect("pooled client present until drop")
+        self.client
+            .as_ref()
+            .expect("pooled client present until drop")
     }
 }
 
 impl std::ops::DerefMut for PooledClient {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.client.as_mut().expect("pooled client present until drop")
+        self.client
+            .as_mut()
+            .expect("pooled client present until drop")
     }
 }
 
@@ -82,7 +87,9 @@ pub struct PostgresStorageInstance {
 
 pub(crate) fn validate_pg_schema(schema: &str) -> StoreResult<()> {
     if schema.is_empty() || schema.len() > 63 {
-        return Err(StoreError::InvalidInput("schema name must be 1..=63 bytes".into()));
+        return Err(StoreError::InvalidInput(
+            "schema name must be 1..=63 bytes".into(),
+        ));
     }
     let mut chars = schema.chars();
     let Some(first) = chars.next() else {
@@ -133,10 +140,14 @@ impl PostgresStorageInstance {
         let namespace = namespace.into();
         validate_pg_schema(&schema)?;
         if namespace.is_empty() || namespace.contains('\0') {
-            return Err(StoreError::InvalidInput("namespace must be non-empty".into()));
+            return Err(StoreError::InvalidInput(
+                "namespace must be non-empty".into(),
+            ));
         }
         if frame_cap == 0 || max_conns == 0 {
-            return Err(StoreError::InvalidInput("frame_cap and max_conns must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame_cap and max_conns must be positive".into(),
+            ));
         }
         let mut client = connect_one(&url, &schema).await?;
         let writer_epoch = bootstrap_or_verify_pg(&mut client, &schema, &namespace, true).await?;
@@ -161,7 +172,14 @@ impl PostgresStorageInstance {
         schema: impl Into<String>,
         namespace: impl Into<String>,
     ) -> StoreResult<Self> {
-        Self::open(url, schema, namespace, DEFAULT_CHUNK_BYTES, DEFAULT_POOL_SIZE).await
+        Self::open(
+            url,
+            schema,
+            namespace,
+            DEFAULT_CHUNK_BYTES,
+            DEFAULT_POOL_SIZE,
+        )
+        .await
     }
 
     /// Open an existing PostgreSQL schema strictly read-only.
@@ -176,7 +194,9 @@ impl PostgresStorageInstance {
         let namespace = namespace.into();
         validate_pg_schema(&schema)?;
         if frame_cap == 0 {
-            return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame_cap must be positive".into(),
+            ));
         }
         let mut client = connect_one(&url, &schema).await?;
         let writer_epoch = bootstrap_or_verify_pg(&mut client, &schema, &namespace, false).await?;
@@ -271,33 +291,55 @@ impl PostgresStorageInstance {
 }
 
 async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
-    use super::schema::{ACCESS_INDEXES, PARTIAL_UNIQUE_INDEXES, ColType};
-    let invalid = || StoreError::Unsupported("PostgreSQL catalog differs from storage dictionary".into());
-    let columns = client.query(
-        "SELECT table_name::text, column_name::text, data_type::text,
+    use super::schema::{ACCESS_INDEXES, ColType, PARTIAL_UNIQUE_INDEXES};
+    let invalid =
+        || StoreError::Unsupported("PostgreSQL catalog differs from storage dictionary".into());
+    let columns = client
+        .query(
+            "SELECT table_name::text, column_name::text, data_type::text,
                 is_nullable = 'YES', coalesce(collation_name::text,'')
-         FROM information_schema.columns WHERE table_schema = $1", &[&schema]
-    ).await.map_err(map_pg_err)?;
-    let mut actual = columns.into_iter().map(|r| (
-        r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,String>(2),
-        r.get::<_,bool>(3),r.get::<_,String>(4)
-    )).collect::<BTreeSet<_>>();
+         FROM information_schema.columns WHERE table_schema = $1",
+            &[&schema],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut actual = columns
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<_, String>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+                r.get::<_, bool>(3),
+                r.get::<_, String>(4),
+            )
+        })
+        .collect::<BTreeSet<_>>();
     for table in TABLES {
         for col in table.columns {
             let (kind, collation) = match col.ty {
-                ColType::Text => ("text","C"),
-                ColType::Num | ColType::Millis => ("bigint",""),
-                ColType::Bool => ("boolean",""),
-                _ => ("bytea",""),
+                ColType::Text => ("text", "C"),
+                ColType::Num | ColType::Millis => ("bigint", ""),
+                ColType::Bool => ("boolean", ""),
+                _ => ("bytea", ""),
             };
-            if !actual.remove(&(table.name.into(),col.name.into(),kind.into(),col.nullable,collation.into())) {
+            if !actual.remove(&(
+                table.name.into(),
+                col.name.into(),
+                kind.into(),
+                col.nullable,
+                collation.into(),
+            )) {
                 return Err(invalid());
             }
         }
     }
-    if !actual.is_empty() { return Err(invalid()); }
-    let rows = client.query(
-        "SELECT t.relname::text, c.contype::text, c.convalidated,
+    if !actual.is_empty() {
+        return Err(invalid());
+    }
+    let rows = client
+        .query(
+            "SELECT t.relname::text, c.contype::text, c.convalidated,
           ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n,i)
                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.n ORDER BY k.i),
           coalesce(ref.relname::text,''), c.confdeltype::text,
@@ -307,8 +349,11 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
          FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
          LEFT JOIN pg_class ref ON ref.oid=c.confrelid AND ref.relnamespace=t.relnamespace
          JOIN pg_namespace n ON n.oid=t.relnamespace
-         WHERE n.nspname=$1 AND c.contype IN ('p','u','f','c')", &[&schema]
-    ).await.map_err(map_pg_err)?;
+         WHERE n.nspname=$1 AND c.contype IN ('p','u','f','c')",
+            &[&schema],
+        )
+        .await
+        .map_err(map_pg_err)?;
     let norm_check = |raw: &str| -> String {
         fn tokenize_sql(input: &str) -> Vec<String> {
             let mut out = Vec::new();
@@ -337,7 +382,10 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
                         chars.next();
                     }
                     let mut ty = String::new();
-                    while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                    while chars
+                        .peek()
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    {
                         ty.push(chars.next().unwrap().to_ascii_lowercase());
                     }
                     if ty == "character" {
@@ -346,7 +394,10 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
                             chars.next();
                         }
                         let mut next = String::new();
-                        while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                        while chars
+                            .peek()
+                            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                        {
                             next.push(chars.next().unwrap().to_ascii_lowercase());
                         }
                         if next != "varying" {
@@ -369,7 +420,10 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
                     out.push(ident);
                 } else if c.is_ascii_alphanumeric() || c == '_' {
                     let mut word = String::from(c.to_ascii_lowercase());
-                    while chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                    while chars
+                        .peek()
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    {
                         word.push(chars.next().unwrap().to_ascii_lowercase());
                     }
                     out.push(word);
@@ -439,7 +493,11 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
                 while i < tokens.len() {
                     if tokens[i] == "("
                         && let Some(close) = match_close(&tokens, i)
-                        && !is_fn_or_in(i.checked_sub(1).and_then(|k| tokens.get(k)).map(String::as_str))
+                        && !is_fn_or_in(
+                            i.checked_sub(1)
+                                .and_then(|k| tokens.get(k))
+                                .map(String::as_str),
+                        )
                     {
                         let inner = &tokens[i + 1..close];
                         let dup = inner.first().map(String::as_str) == Some("(")
@@ -508,20 +566,27 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
     for table in TABLES {
         let mut actual_checks = std::collections::BTreeMap::<String, usize>::new();
         let mut keys = 0;
-        for row in rows.iter().filter(|r| r.get::<_,&str>(0) == table.name) {
-            if !row.get::<_,bool>(2) { return Err(invalid()); }
-            let cols = row.get::<_,Vec<String>>(3);
-            match row.get::<_,&str>(1) {
+        for row in rows.iter().filter(|r| r.get::<_, &str>(0) == table.name) {
+            if !row.get::<_, bool>(2) {
+                return Err(invalid());
+            }
+            let cols = row.get::<_, Vec<String>>(3);
+            match row.get::<_, &str>(1) {
                 "c" => {
                     let def: String = row.get(7);
                     *actual_checks.entry(norm_check(&def)).or_insert(0) += 1;
                 }
                 "p" if cols == table.pk => keys += 1,
                 "u" if table.uniques.iter().any(|u| cols == *u) => keys += 1,
-                "f" if table.fks.iter().any(|fk| cols == fk.cols &&
-                    row.get::<_,&str>(4) == fk.ref_table &&
-                    row.get::<_,&str>(5) == (if fk.cascade_delete { "c" } else { "r" }) &&
-                    row.get::<_,Vec<String>>(6) == fk.ref_cols) => keys += 1,
+                "f" if table.fks.iter().any(|fk| {
+                    cols == fk.cols
+                        && row.get::<_, &str>(4) == fk.ref_table
+                        && row.get::<_, &str>(5) == (if fk.cascade_delete { "c" } else { "r" })
+                        && row.get::<_, Vec<String>>(6) == fk.ref_cols
+                }) =>
+                {
+                    keys += 1
+                }
                 _ => return Err(invalid()),
             }
         }
@@ -532,10 +597,14 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
         for col in table.columns {
             match col.ty {
                 ColType::Hash32 => {
-                    *expected_checks.entry(norm_check(&format!("octet_length({}) = 32", col.name))).or_insert(0) += 1;
+                    *expected_checks
+                        .entry(norm_check(&format!("octet_length({}) = 32", col.name)))
+                        .or_insert(0) += 1;
                 }
                 ColType::Num | ColType::Millis => {
-                    *expected_checks.entry(norm_check(&format!("{} >= 0", col.name))).or_insert(0) += 1;
+                    *expected_checks
+                        .entry(norm_check(&format!("{} >= 0", col.name)))
+                        .or_insert(0) += 1;
                 }
                 _ => {}
             }
@@ -550,14 +619,18 @@ async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
             return Err(invalid());
         }
     }
-    let indexes = client.query(
-        "SELECT ix.relname::text, t.relname::text, i.indisunique, i.indpred IS NOT NULL,
+    let indexes = client
+        .query(
+            "SELECT ix.relname::text, t.relname::text, i.indisunique, i.indpred IS NOT NULL,
            ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n,j)
                  JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.n ORDER BY k.j),
            coalesce(pg_get_expr(i.indpred, i.indrelid), '')
          FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid JOIN pg_class ix ON ix.oid=i.indexrelid
-         JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND i.indisvalid", &[&schema]
-    ).await.map_err(map_pg_err)?;
+         JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND i.indisvalid",
+            &[&schema],
+        )
+        .await
+        .map_err(map_pg_err)?;
     let norm = |s: &str| {
         s.chars()
             .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
@@ -677,9 +750,10 @@ async fn bootstrap_or_verify_pg(
 async fn commit_write_pg(tx: Transaction<'_>) -> StoreResult<()> {
     tx.commit().await.map_err(|err| match err.code() {
         None => StoreError::Unknown(format!("postgres commit acknowledgement lost: {err}")),
-        Some(code) if *code == SqlState::TRANSACTION_RESOLUTION_UNKNOWN
-            || *code == SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
-            || *code == SqlState::CONNECTION_FAILURE =>
+        Some(code)
+            if *code == SqlState::TRANSACTION_RESOLUTION_UNKNOWN
+                || *code == SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+                || *code == SqlState::CONNECTION_FAILURE =>
         {
             StoreError::Unknown(format!("postgres commit outcome unknown ({})", code.code()))
         }
@@ -701,8 +775,6 @@ pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> StoreError {
     StoreError::Unavailable(err.to_string())
 }
 
-pub(crate) use crate::storage::sql::codecs::decode_digest32 as bytes_to_digest;
-
 pub(crate) async fn ensure_owner_pg(
     tx: &Transaction<'_>,
     owner: &str,
@@ -718,8 +790,6 @@ pub(crate) async fn ensure_owner_pg(
     writes.rows_inserted += n;
     Ok(())
 }
-
-pub(crate) use crate::storage::sql::codecs::{parse_session_state, session_state_str};
 
 pub(crate) async fn require_live_session_pg(
     tx: &Transaction<'_>,
@@ -773,13 +843,20 @@ pub(crate) async fn read_content_pg(
     let mut assembly = None;
     while let Some(row) = rows.try_next().await.map_err(map_pg_err)? {
         if assembly.is_none() {
-            assembly = Some(ContentAssembly::new(row.get(0), row.get(1), row.get(2), frame_cap)?);
+            assembly = Some(ContentAssembly::new(
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                frame_cap,
+            )?);
         }
         if let (Some(value), Some(ordinal)) = (&mut assembly, row.get(3)) {
             value.push(ordinal, row.get(4))?;
         }
     }
-    assembly.map(|value| value.finish(digest.as_bytes())).transpose()
+    assembly
+        .map(|value| value.finish(digest.as_bytes()))
+        .transpose()
 }
 
 pub(crate) async fn put_content_pg(
@@ -823,7 +900,9 @@ pub(crate) async fn put_content_pg(
             .await?
             .ok_or_else(|| StoreError::Corrupt("concurrent manifest vanished".into()))?;
         if existing != bytes {
-            return Err(StoreError::Corrupt("digest collision on concurrent insert".into()));
+            return Err(StoreError::Corrupt(
+                "digest collision on concurrent insert".into(),
+            ));
         }
         writes.content_reused_hits += 1;
         return Ok(ContentRef {
@@ -979,6 +1058,7 @@ impl ContentPort for PostgresStorageInstance {
             )
             .await
             .map_err(map_pg_err)?;
-        row.map(|r| checked_chunk_count(r.get(0), r.get(1), self.frame_cap)).transpose()
+        row.map(|r| checked_chunk_count(r.get(0), r.get(1), self.frame_cap))
+            .transpose()
     }
 }

@@ -82,8 +82,7 @@ impl Statistics {
         let directory = self.audit_source();
         // Reuse the verified reader's scan/ancestry/response caps. A missing,
         // corrupt or over-budget audit must not make conversation unreadable.
-        let Ok(result) = query_selected_attempt_metadata(directory, &head, &positions).await
-        else {
+        let Ok(result) = query_selected_attempt_metadata(directory, &head, &positions).await else {
             return;
         };
         project(messages, &result.attempts, canonical);

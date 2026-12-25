@@ -2,6 +2,10 @@
 //! and Session mount synchronization.
 use super::{Manager, safe, settings::active, unavailable};
 use crate::auth::Principal;
+use crate::storage::domain::library::{
+    CreateLibraryObject, LibraryLimits, LibraryObjectRecord, LibraryObjectSummary, LibrarySource,
+    LocalBlobOrigin, PersonalLibrary, ShortcutTarget, UpdateLibraryObject,
+};
 use async_trait::async_trait;
 use microcrab_host_api::{
     Host, HostSkillsReference,
@@ -18,10 +22,6 @@ use microcrab_session::{
     admission::image::{MAX_IMAGE_BYTES, image_type, validate_image},
     budget::{LimitKind, check as check_budget},
     state::reference::{content_from_bytes, valid_library_id},
-};
-use crate::storage::domain::library::{
-    CreateLibraryObject, LibraryLimits, LibraryObjectRecord, LibraryObjectSummary, LibrarySource,
-    LocalBlobOrigin, PersonalLibrary, ShortcutTarget, UpdateLibraryObject,
 };
 use serde_json::{Value, json};
 use std::{
@@ -169,7 +169,9 @@ async fn fetch_https_text(
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(ref_failed)? {
         if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(Error::reference("directory URL document exceeds size budget"));
+            return Err(Error::reference(
+                "directory URL document exceeds size budget",
+            ));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -214,9 +216,8 @@ pub(crate) async fn resolve_shortcut_content(
 ) -> Result<ReferenceContent, Error> {
     match target {
         ShortcutTarget::HostPath { path, .. } => {
-            let host = host.ok_or_else(|| {
-                Error::tool("shortcut host_path requires a connected bound Host")
-            })?;
+            let host = host
+                .ok_or_else(|| Error::tool("shortcut host_path requires a connected bound Host"))?;
             let path_buf = PathBuf::from(path);
             if host.supports_private_file_read() {
                 let op = microcrab_host_api::OpContext {
@@ -286,9 +287,11 @@ pub(crate) async fn resolve_shortcut_content(
             })?;
             content_from_bytes(id, Some(&fetched.mime_type), fetched.bytes)
         }
-        ShortcutTarget::HostGlob { .. } | ShortcutTarget::DirectoryUrl { .. } => Err(
-            Error::reference("collection shortcuts expose Markdown section IDs; expand those section IDs directly"),
-        ),
+        ShortcutTarget::HostGlob { .. } | ShortcutTarget::DirectoryUrl { .. } => {
+            Err(Error::reference(
+                "collection shortcuts expose Markdown section IDs; expand those section IDs directly",
+            ))
+        }
     }
 }
 
@@ -377,10 +380,7 @@ impl SessionLibraryBacking {
                     self.host.clone(),
                     vec![PathBuf::from(root)],
                 ));
-                skills
-                    .load(cancel.clone())
-                    .await
-                    .map_err(ref_failed)?;
+                skills.load(cancel.clone()).await.map_err(ref_failed)?;
                 let subjects = skills
                     .projections()
                     .ok()
@@ -437,10 +437,8 @@ impl SessionLibraryBacking {
             .store
             .list_session_mounts(&self.owner, &self.session_id)
             .await?;
-        *self
-            .collections
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = ShortcutCollectionCache::default();
+        *self.collections.write().unwrap_or_else(|e| e.into_inner()) =
+            ShortcutCollectionCache::default();
         for summary in &mounted {
             if let LibrarySource::Shortcut { target } = &summary.source
                 && self.verify_shortcut_scope(target).is_ok()
@@ -539,7 +537,9 @@ impl SessionLibraryBacking {
                 let cache = self.collections.read().unwrap_or_else(|e| e.into_inner());
                 let owner = cache.section_owner.get(id).cloned();
                 (
-                    owner.as_ref().and_then(|o| cache.host_skills.get(o).cloned()),
+                    owner
+                        .as_ref()
+                        .and_then(|o| cache.host_skills.get(o).cloned()),
                     owner.as_ref().and_then(|o| cache.dir_urls.get(o).cloned()),
                 )
             };
@@ -591,8 +591,7 @@ impl SessionLibraryBacking {
                         ShortcutTarget::HostPath { project_id, .. }
                         | ShortcutTarget::HostGlob { project_id, .. } => project_id.as_deref(),
                         _ => None,
-                    }
-                {
+                    } {
                     manager
                         .project_host(&self.owner, project)
                         .await
@@ -700,23 +699,20 @@ impl SessionLibraryBacking {
         if cancel.is_cancelled() {
             return Err(ReferenceError::cancelled());
         }
-        let req = self.write_to_create_request(input).map_err(session_err_to_ref)?;
+        let req = self
+            .write_to_create_request(input)
+            .map_err(session_err_to_ref)?;
         let limits = self.effective_limits().await;
         let created = self
             .store
-            .create(
-                &self.owner,
-                limits,
-                req,
-                Some(&self.session_id),
-                None,
-            )
+            .create(&self.owner, limits, req, Some(&self.session_id), None)
             .await
             .map_err(session_err_to_ref)?;
         let mut summary = created.summary;
         if let LibrarySource::Shortcut { target } = &summary.source
-            && let Ok(Some((subjects, rev, _))) =
-                self.load_shortcut_collection(&summary, target, cancel).await
+            && let Ok(Some((subjects, rev, _))) = self
+                .load_shortcut_collection(&summary, target, cancel)
+                .await
         {
             let _ = self
                 .store
@@ -751,7 +747,9 @@ impl SessionLibraryBacking {
             .await
             .map_err(session_err_to_ref)?
         else {
-            return Err(ReferenceError::not_found("requested reference was not found"));
+            return Err(ReferenceError::not_found(
+                "requested reference was not found",
+            ));
         };
         if !existing.mounted_sessions.contains(&self.session_id)
             || is_image_summary(&existing.summary) != want_images
@@ -842,7 +840,10 @@ impl SessionLibraryBacking {
         Ok(removed)
     }
 
-    async fn quota(&self, cancel: &CancellationToken) -> Result<Option<ReferenceQuota>, ReferenceError> {
+    async fn quota(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ReferenceQuota>, ReferenceError> {
         if cancel.is_cancelled() {
             return Err(ReferenceError::cancelled());
         }
@@ -1076,7 +1077,11 @@ pub(crate) fn library_wire_error(error: Error) -> WireError {
             })));
             wire
         }
-        Error::Protocol(ref reason) if reason.public_reason().is_some_and(|r| r.contains("conflict")) => {
+        Error::Protocol(ref reason)
+            if reason
+                .public_reason()
+                .is_some_and(|r| r.contains("conflict")) =>
+        {
             WireError::new("revision_conflict", error.diagnostic_reason())
         }
         Error::Config(_) | Error::Reference(_) => {
@@ -1166,10 +1171,15 @@ impl Manager {
     }
 
     pub(crate) fn library_permit(&self) -> Result<OwnedSemaphorePermit, WireError> {
-        if self.shutdown.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if self
+            .shutdown
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(WireError::new("closed", "Manager unavailable"));
         }
-        self.permits.library
+        self.permits
+            .library
             .clone()
             .try_acquire_owned()
             .map_err(|_| WireError::new("capacity", "Personal library request capacity reached"))
@@ -1254,12 +1264,7 @@ impl Manager {
         let limits = self.effective_library_limits(&principal.owner).await;
         let updated = self
             .personal_library
-            .update(
-                &principal.owner,
-                limits,
-                id,
-                update,
-            )
+            .update(&principal.owner, limits, id, update)
             .await
             .map_err(library_wire_error)?;
         for sid in &updated.mounted_sessions {
@@ -1286,14 +1291,15 @@ impl Manager {
         )
         .await?;
         let limits = self.effective_library_limits(&owner).await;
-        let (summary, blob) = crate::storage::orchestrator::library::build_summary(
-            request,
-            Some((&owner, op_id)),
-        )
-        .map_err(library_wire_error)?;
-        let blob_digest = blob.as_deref().map(microcrab_storage::ir::Digest32::of_bytes);
-        let entry = crate::storage::orchestrator::library::into_entry(&owner, &summary, blob_digest)
-            .map_err(library_wire_error)?;
+        let (summary, blob) =
+            crate::storage::orchestrator::library::build_summary(request, Some((&owner, op_id)))
+                .map_err(library_wire_error)?;
+        let blob_digest = blob
+            .as_deref()
+            .map(microcrab_storage::ir::Digest32::of_bytes);
+        let entry =
+            crate::storage::orchestrator::library::into_entry(&owner, &summary, blob_digest)
+                .map_err(library_wire_error)?;
         let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryCreate {
             entry: entry.clone(),
             bytes: blob.clone(),
@@ -1356,7 +1362,8 @@ impl Manager {
                 "library object created by this operation_id was subsequently deleted",
             ));
         }
-        let lib = crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
+        let lib =
+            crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
         let (receipt, _) = lib
             .create_with_op(
                 op_id,
@@ -1411,7 +1418,10 @@ impl Manager {
             .map(microcrab_session::state::reference::canonical_mime)
             .transpose()
             .map_err(|e| WireError::new("invalid_params", e.message))?;
-        let data_hash = update.data.as_deref().map(microcrab_storage::ir::Digest32::of_bytes);
+        let data_hash = update
+            .data
+            .as_deref()
+            .map(microcrab_storage::ir::Digest32::of_bytes);
         let req_payload = serde_json::to_vec(&(
             "library.update.req",
             &owner,
@@ -1433,7 +1443,8 @@ impl Manager {
             .await
             .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?
         {
-            if existing_op.binding.target_kind != crate::storage::domain::ir::TargetKind::Library
+            if existing_op.binding.target_kind
+                != crate::storage::domain::operations::TargetKind::Library
                 || existing_op.binding.method != "library.update"
                 || existing_op.binding.subject.as_deref() != Some(id)
                 || existing_op.binding.input_hash != req_hash
@@ -1494,7 +1505,10 @@ impl Manager {
             return Err(WireError::new("not_found", "library reference not found"));
         };
         if rec.summary.read_only {
-            return Err(WireError::new("permission_denied", "reference is read-only"));
+            return Err(WireError::new(
+                "permission_denied",
+                "reference is read-only",
+            ));
         }
         if rec.summary.revision != expected_rev {
             return Err(WireError::new(
@@ -1515,7 +1529,10 @@ impl Manager {
                     "cannot replace blob bytes on a shortcut reference",
                 ));
             }
-            let mime_hint = update.media_type.as_deref().unwrap_or(&rec.summary.media_type);
+            let mime_hint = update
+                .media_type
+                .as_deref()
+                .unwrap_or(&rec.summary.media_type);
             let (mime, width, height) =
                 microcrab_session::state::reference::inspect_binary_for_storage(mime_hint, data)
                     .map_err(library_wire_error)?;
@@ -1526,9 +1543,8 @@ impl Manager {
             rec.summary.height = height;
             new_digest = Some(microcrab_storage::ir::Digest32::of_bytes(data));
         } else if let Some(mime) = update.media_type {
-            rec.summary.media_type =
-                microcrab_session::state::reference::canonical_mime(&mime)
-                    .map_err(|e| WireError::new("invalid_params", e.message))?;
+            rec.summary.media_type = microcrab_session::state::reference::canonical_mime(&mime)
+                .map_err(|e| WireError::new("invalid_params", e.message))?;
         }
         if let Some(target) = update.target {
             if rec.summary.source.is_local_blob() {
@@ -1537,7 +1553,8 @@ impl Manager {
                     "cannot replace local blob with a shortcut",
                 ));
             }
-            crate::storage::domain::library::normalize_shortcut(&target).map_err(library_wire_error)?;
+            crate::storage::domain::library::normalize_shortcut(&target)
+                .map_err(library_wire_error)?;
             rec.summary.source_kind = target.kind_name().to_owned();
             rec.summary.source = LibrarySource::Shortcut { target };
         }
@@ -1552,15 +1569,27 @@ impl Manager {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1)
             .saturating_add(1);
-        let rev_tag = microcrab_host_protocol::sha256(format!("{owner}\0{op_id}\0{next_n}").as_bytes());
+        let rev_tag =
+            microcrab_host_protocol::sha256(format!("{owner}\0{op_id}\0{next_n}").as_bytes());
         rec.summary.revision = format!("{next_n}_{}", &rev_tag[..12]);
         let now_ms = super::now();
         rec.summary.updated_at_unix_ms = now_ms;
-        let entry = crate::storage::orchestrator::library::into_entry(&owner, &rec.summary, new_digest)
-            .map_err(library_wire_error)?;
-        let lib = crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
+        let entry =
+            crate::storage::orchestrator::library::into_entry(&owner, &rec.summary, new_digest)
+                .map_err(library_wire_error)?;
+        let lib =
+            crate::storage::orchestrator::library::AppPersonalLibrary::new(self.storage.clone());
         let _ = lib
-            .update_with_op_hash(op_id, &owner, limits, &expected_rev, entry, new_blob, Some(req_hash), now_ms)
+            .update_with_op_hash(
+                op_id,
+                &owner,
+                limits,
+                &expected_rev,
+                entry,
+                new_blob,
+                Some(req_hash),
+                now_ms,
+            )
             .await
             .map_err(library_wire_error)?;
         let updated = self
@@ -1599,13 +1628,17 @@ impl Manager {
             };
             let binding = mutation
                 .canonical_binding(op_id, &principal.owner)
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             let outcome = self
                 .storage
                 .backend()
                 .execute_owner_mutation_with_op(binding, mutation, super::now())
                 .await
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             for sid in affected_sessions {
                 self.try_refresh_session(&sid).await;
             }
@@ -1656,13 +1689,17 @@ impl Manager {
             };
             let binding = mutation
                 .canonical_binding(op_id, &principal.owner)
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             let outcome = self
                 .storage
                 .backend()
                 .execute_owner_mutation_with_op(binding, mutation, super::now())
                 .await
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             if !outcome.replayed {
                 self.try_refresh_session(session_id).await;
             }
@@ -1714,13 +1751,17 @@ impl Manager {
             };
             let binding = mutation
                 .canonical_binding(op_id, &principal.owner)
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             let outcome = self
                 .storage
                 .backend()
                 .execute_owner_mutation_with_op(binding, mutation, super::now())
                 .await
-                .map_err(|e| library_wire_error(crate::storage::orchestrator::map_store_error(e)))?;
+                .map_err(|e| {
+                    library_wire_error(crate::storage::orchestrator::map_store_error(e))
+                })?;
             if let Ok(updated) = self.library_get(principal, id).await {
                 return Ok(updated);
             }
@@ -1798,11 +1839,7 @@ impl Manager {
                             .or_else(|| record.mounted_sessions.first().map(String::as_str))
                         {
                             let rec = self.record(&principal.owner, sid).await?;
-                            Some(
-                                self.session_host(&rec)
-                                    .await
-                                    .map_err(library_wire_error)?,
-                            )
+                            Some(self.session_host(&rec).await.map_err(library_wire_error)?)
                         } else if let Some(pid) = record.mounted_projects.first() {
                             Some(self.project_host(&principal.owner, pid).await?)
                         } else {
@@ -1843,10 +1880,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microcrab_session::{
-        Reference,
-        state::reference::ReferenceError,
-    };
+    use microcrab_session::{Reference, state::reference::ReferenceError};
 
     fn test_png_bytes() -> Vec<u8> {
         let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
@@ -1882,9 +1916,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let store: Arc<dyn PersonalLibrary> = Arc::new(
-            crate::storage::orchestrator::library::AppPersonalLibrary::new(app),
-        );
+        let store: Arc<dyn PersonalLibrary> =
+            Arc::new(crate::storage::orchestrator::library::AppPersonalLibrary::new(app));
         let dir = tempfile::tempdir().unwrap();
         let host: Arc<dyn Host> = Arc::new(
             microcrab_host_native::NativeHost::new(dir.path(), Default::default()).unwrap(),
@@ -1945,7 +1978,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(dup.kind, microcrab_session::state::reference::ReferenceErrorKind::Config), "unexpected duplicate error: {dup:?}");
+        assert!(
+            matches!(
+                dup.kind,
+                microcrab_session::state::reference::ReferenceErrorKind::Config
+            ),
+            "unexpected duplicate error: {dup:?}"
+        );
         let _ = ReferenceError::not_found("");
         store.close().await.unwrap();
     }

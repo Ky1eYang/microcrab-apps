@@ -153,12 +153,14 @@ async fn projectless_owner_pins_and_generation_survive_disconnect_and_restart() 
     let pin = manager.pins.conversation(&id).await.unwrap().unwrap();
     manager
         .pins
-        .pin_conversation_session(crate::storage::domain::execution::ConversationSessionBinding {
-            session_id: id.clone(),
-            conversation: pin,
-            component_digest: None,
-            discovery_digest: microcrab_storage::history::content_hash(&json!([])).unwrap(),
-        })
+        .pin_conversation_session(
+            crate::storage::domain::execution::ConversationSessionBinding {
+                session_id: id.clone(),
+                conversation: pin,
+                component_digest: None,
+                discovery_digest: microcrab_storage::history::content_hash(&json!([])).unwrap(),
+            },
+        )
         .await
         .unwrap();
     let record: crate::storage::domain::SessionRecord = serde_json::from_value(json!({

@@ -1,11 +1,11 @@
 //! Session creation, closing, archiving, deletion settlement, and dormant rename.
+use super::super::{Managed, Manager, now, safe, unavailable, view};
 use super::params::{
     Create, Operation, Rename, hash, invalid, operation_id, parse, project_restart_interruption,
     reconcile, replay, serialization, validate_text,
 };
-use super::super::{Managed, Manager, now, safe, unavailable, view};
-use microcrab_protocol::application::{Command, WireError};
 use crate::storage::domain::{OperationRecord, RECORD_VERSION, SessionRecord};
+use microcrab_protocol::application::{Command, WireError};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -18,16 +18,7 @@ pub(in crate::manager) async fn close_session(
     id: &str,
     expected_revision: Option<u64>,
 ) -> Result<Value, WireError> {
-    finish_session(
-        manager,
-        managed,
-        owner,
-        id,
-        expected_revision,
-        false,
-        false,
-    )
-    .await
+    finish_session(manager, managed, owner, id, expected_revision, false, false).await
 }
 pub(in crate::manager) async fn archive_managed(
     manager: &Manager,
@@ -160,7 +151,12 @@ pub(super) async fn observe_create_operation(
         .await
         .map_err(safe)?
         .filter(|operation| operation.method == super::SESSION_CREATE)
-        .ok_or_else(|| WireError::new("operation_not_found", "Session creation receipt unavailable"))?;
+        .ok_or_else(|| {
+            WireError::new(
+                "operation_not_found",
+                "Session creation receipt unavailable",
+            )
+        })?;
     project_restart_interruption(&manager.instance, &mut operation);
     serde_json::to_value(operation).map_err(|_| serialization())
 }
@@ -226,12 +222,13 @@ pub(in crate::manager) async fn create(
             .to_owned()
     };
     let prior_record = manager.directory.get(owner, &id).await.map_err(safe)?;
-    if prior_record.is_none() && let Some(snapshot) = manager
-        .configuration
-        .get(owner, "session_effective", &id)
-        .await
-        .map_err(safe)?
-        .and_then(|record| record.value)
+    if prior_record.is_none()
+        && let Some(snapshot) = manager
+            .configuration
+            .get(owner, "session_effective", &id)
+            .await
+            .map_err(safe)?
+            .and_then(|record| record.value)
     {
         creation_settings = crate::config::settings::SettingsOverrides::from_stored(snapshot)
             .map_err(|error| {
@@ -243,9 +240,12 @@ pub(in crate::manager) async fn create(
     }
     // Validate syntax before Host/provider calls, without materializing missing
     // helper templates as explicit overrides before Guest resolution.
-    prior_record.as_ref().map(|record| record.prompt_config.clone().unwrap_or_default())
+    prior_record
+        .as_ref()
+        .map(|record| record.prompt_config.clone().unwrap_or_default())
         .unwrap_or_else(|| super::super::prompt_defaults::resolve(&creation_settings))
-        .validate().map_err(safe)?;
+        .validate()
+        .map_err(safe)?;
     let model_selection = super::super::model::normalize(
         params
             .model_selection
@@ -294,9 +294,10 @@ pub(in crate::manager) async fn create(
     let discovery_started = Instant::now();
     let sources = manager.resolve_owner_agent_sources(owner, false).await;
     let allow_agentless = manager.embedded && sources.is_empty();
-    let (components, unavailable_count) = tokio::task::spawn_blocking(move || {
-        super::super::assembly::main_components(sources)
-    }).await.map_err(|_| WireError::new("operation_failed", "Agent catalog worker failed"))?;
+    let (components, unavailable_count) =
+        tokio::task::spawn_blocking(move || super::super::assembly::main_components(sources))
+            .await
+            .map_err(|_| WireError::new("operation_failed", "Agent catalog worker failed"))?;
     tracing::info!(
         event = "session.create.discovery",
         elapsed_ms = discovery_started.elapsed().as_millis() as u64,
@@ -311,7 +312,8 @@ pub(in crate::manager) async fn create(
     let discovery_digest = match selected {
         Some(component) => component.discovery_digest(),
         None => super::super::assembly::identity_digest(&[]),
-    }.map_err(safe)?;
+    }
+    .map_err(safe)?;
     let catalog = selected
         .map(|component| component.catalog.clone().into_main_agents())
         .unwrap_or_default();
@@ -325,7 +327,9 @@ pub(in crate::manager) async fn create(
         params.mode,
     )?;
     if prior_record.is_none() && selected.is_none() {
-        super::super::prompt_defaults::resolve(&creation_settings).render_system(None).map_err(safe)?;
+        super::super::prompt_defaults::resolve(&creation_settings)
+            .render_system(None)
+            .map_err(safe)?;
     }
     let component_digest = selected.map(|component| component.digest.clone());
     let title = params.title.unwrap_or_else(|| "New session".into());
@@ -359,12 +363,14 @@ pub(in crate::manager) async fn create(
         let root = binding.workspace_root.clone();
         manager
             .pins
-            .pin_conversation_session(crate::storage::domain::execution::ConversationSessionBinding {
-                session_id: id.clone(),
-                conversation: binding,
-                component_digest: component_digest.clone(),
-                discovery_digest,
-            })
+            .pin_conversation_session(
+                crate::storage::domain::execution::ConversationSessionBinding {
+                    session_id: id.clone(),
+                    conversation: binding,
+                    component_digest: component_digest.clone(),
+                    discovery_digest,
+                },
+            )
             .await
             .map_err(|_| {
                 WireError::new(
@@ -402,7 +408,10 @@ pub(in crate::manager) async fn create(
     let existing = manager.directory.get(owner, &id).await.map_err(safe)?;
     let restore = existing.is_some();
     let record = if let Some(record) = existing {
-        if record.pending_resolution.as_ref().is_some_and(|original| original != &params.operation_id)
+        if record
+            .pending_resolution
+            .as_ref()
+            .is_some_and(|original| original != &params.operation_id)
             || record.project_id != project_id
             || record.project_root != project_root
             || record.agent != agent
@@ -422,26 +431,48 @@ pub(in crate::manager) async fn create(
         let timestamp = now();
         let mut record = SessionRecord {
             version: RECORD_VERSION,
-            id: id.clone(), owner: owner.into(), project_id: project_id.clone(), project_root,
-            title, agent: agent.clone(), mode: mode.clone(), model_selection: Some(model_selection.clone()),
-            auto_compaction: Some(defaults.auto_compaction.clone()
-                .unwrap_or_else(|| manager.config.auto_compaction.clone())),
+            id: id.clone(),
+            owner: owner.into(),
+            project_id: project_id.clone(),
+            project_root,
+            title,
+            agent: agent.clone(),
+            mode: mode.clone(),
+            model_selection: Some(model_selection.clone()),
+            auto_compaction: Some(
+                defaults
+                    .auto_compaction
+                    .clone()
+                    .unwrap_or_else(|| manager.config.auto_compaction.clone()),
+            ),
             prompt_config: None,
             pending_resolution: None,
             permissions: defaults.permissions.clone().unwrap_or_default(),
             review: defaults.review.unwrap_or(true),
-            revision: 0, archived: false, created_at_ms: timestamp, updated_at_ms: timestamp,
+            revision: 0,
+            archived: false,
+            created_at_ms: timestamp,
+            updated_at_ms: timestamp,
         };
         if selected.is_some() {
-            if super::super::assembly::resolution::has_initial_evidence(manager, owner, &id).await? {
-                return Err(WireError::new("operation_conflict", "Initial Agent resolution outcome is unknown; reconcile the original creation operation"));
+            if super::super::assembly::resolution::has_initial_evidence(manager, owner, &id).await?
+            {
+                return Err(WireError::new(
+                    "operation_conflict",
+                    "Initial Agent resolution outcome is unknown; reconcile the original creation operation",
+                ));
             }
             record.pending_resolution = Some(params.operation_id.clone());
         }
         let provenance = if record.pending_resolution.is_none() {
-            Some(super::super::prompt_defaults::freeze_initial(
-                &mut record, &creation_settings, None,
-            ).map_err(safe)?)
+            Some(
+                super::super::prompt_defaults::freeze_initial(
+                    &mut record,
+                    &creation_settings,
+                    None,
+                )
+                .map_err(safe)?,
+            )
         } else {
             None
         };
@@ -470,7 +501,8 @@ pub(in crate::manager) async fn create(
                 .await
                 .map_err(safe)?;
         }
-        if let Some(provenance) = provenance && manager
+        if let Some(provenance) = provenance
+            && manager
                 .configuration
                 .get(owner, "session_prompt_provenance", &id)
                 .await
@@ -539,7 +571,10 @@ pub(in crate::manager) async fn create(
         result["component"] = json!(component_digest);
         ("completed", result)
     } else {
-        ("accepted", json!({"server_instance":manager.instance, "component":component_digest}))
+        (
+            "accepted",
+            json!({"server_instance":manager.instance, "component":component_digest}),
+        )
     };
     let timestamp = now();
     let operation = manager
@@ -570,7 +605,17 @@ pub(in crate::manager) async fn create(
     if deferred {
         return operation.result.ok_or_else(serialization);
     }
-    match manager.activate_with_agent(record, restore, None, false, None, super::super::agent_init::Activation::Open).await {
+    match manager
+        .activate_with_agent(
+            record,
+            restore,
+            None,
+            false,
+            None,
+            super::super::agent_init::Activation::Open,
+        )
+        .await
+    {
         Ok(managed) => {
             let record = managed.record.lock().await;
             let mut result =
@@ -596,7 +641,9 @@ fn creation_storage_failure(
     activation: Option<&WireError>,
 ) -> WireError {
     let mut error = activation.cloned().unwrap_or_else(|| cause.clone());
-    let prefix = activation.map(|e| format!("{}; ", e.message)).unwrap_or_default();
+    let prefix = activation
+        .map(|e| format!("{}; ", e.message))
+        .unwrap_or_default();
     error.message = format!("{prefix}Session creation {stage} failed: {}", cause.message);
     let details = error.details.get_or_insert_with(|| Box::new(json!({})));
     if let Some(fields) = details.as_object_mut() {
@@ -628,13 +675,20 @@ async fn finish_creation(
                 fields.insert("creation_session_id".into(), json!(id));
             }
             operation.status = "failed".into();
-            let component = operation.result.as_ref().and_then(|value| value.get("component"));
+            let component = operation
+                .result
+                .as_ref()
+                .and_then(|value| value.get("component"));
             operation.result = Some(json!({"error":error,"component":component}));
         }
     }
-    manager.directory.replace_operation(&owner, revision, operation).await.map_err(|error| {
-        creation_storage_failure(&id, "terminal receipt", safe(error), outcome.as_ref().err())
-    })?;
+    manager
+        .directory
+        .replace_operation(&owner, revision, operation)
+        .await
+        .map_err(|error| {
+            creation_storage_failure(&id, "terminal receipt", safe(error), outcome.as_ref().err())
+        })?;
     outcome
 }
 /// A title is directory metadata. Renaming a dormant session is one CAS under
@@ -690,12 +744,7 @@ pub(super) async fn rename_dormant(
     super::super::naming::suppress_record(&saved, manager.directory.as_ref())
         .await
         .map_err(safe)?;
-    let mut result = view::session(
-        manager,
-        &saved,
-        &manager.config.provider.model,
-        "idle",
-    );
+    let mut result = view::session(manager, &saved, &manager.config.provider.model, "idle");
     view::project_pending_resolution(manager, &saved, &mut result).await?;
     Ok(Some(result))
 }
@@ -781,7 +830,9 @@ fn resolve_agent_and_mode<'a>(
 #[test]
 fn create_operation_lookup_preserves_activation_and_receipt_failures() {
     let mut activation = WireError::new("agent_init_failed", "Guest refused activation");
-    activation.details = Some(Box::new(json!({"creation_session_id":"s", "reason":"guest_trap"})));
+    activation.details = Some(Box::new(
+        json!({"creation_session_id":"s", "reason":"guest_trap"}),
+    ));
     let error = creation_storage_failure(
         "s",
         "terminal receipt",
@@ -800,7 +851,10 @@ fn create_operation_lookup_preserves_activation_and_receipt_failures() {
 #[cfg(test)]
 mod mode_resolution_tests {
     use super::resolve_agent_and_mode;
-    use microcrab_agent_types::{AgentRole, catalog::{AgentIdentity, ModeIdentity}};
+    use microcrab_agent_types::{
+        AgentRole,
+        catalog::{AgentIdentity, ModeIdentity},
+    };
 
     fn mode(name: &str, role: AgentRole) -> ModeIdentity {
         ModeIdentity {
@@ -820,7 +874,10 @@ mod mode_resolution_tests {
 
     #[test]
     fn ignores_cross_agent_default_mode_for_explicit_orchestrator() {
-        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let cat = vec![agent(
+            "orchestrator",
+            vec![mode("orchestrate", AgentRole::MainAgent)],
+        )];
         let (ag, sel, md) = resolve_agent_and_mode(
             &cat,
             None,
@@ -838,7 +895,10 @@ mod mode_resolution_tests {
 
     #[test]
     fn filters_incompatible_agentless_default_mode() {
-        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let cat = vec![agent(
+            "orchestrator",
+            vec![mode("orchestrate", AgentRole::MainAgent)],
+        )];
         let (_ag, _sel, md) = resolve_agent_and_mode(
             &cat,
             None,
@@ -861,23 +921,19 @@ mod mode_resolution_tests {
                 mode("plan", AgentRole::MainAgent),
             ],
         )];
-        let (ag, _sel, md) = resolve_agent_and_mode(
-            &cat,
-            None,
-            None,
-            Some("coding"),
-            Some("plan"),
-            None,
-            None,
-        )
-        .unwrap();
+        let (ag, _sel, md) =
+            resolve_agent_and_mode(&cat, None, None, Some("coding"), Some("plan"), None, None)
+                .unwrap();
         assert_eq!(ag.as_deref(), Some("coding"));
         assert_eq!(md.as_deref(), Some("plan"));
     }
 
     #[test]
     fn rejects_explicit_invalid_requested_mode() {
-        let cat = vec![agent("orchestrator", vec![mode("orchestrate", AgentRole::MainAgent)])];
+        let cat = vec![agent(
+            "orchestrator",
+            vec![mode("orchestrate", AgentRole::MainAgent)],
+        )];
         let err = resolve_agent_and_mode(
             &cat,
             None,
@@ -894,32 +950,20 @@ mod mode_resolution_tests {
     #[test]
     fn rejects_subagent_only_agent() {
         let cat = vec![agent("helper", vec![mode("assist", AgentRole::SubAgent)])];
-        let err = resolve_agent_and_mode(
-            &cat,
-            None,
-            None,
-            None,
-            None,
-            Some("helper".into()),
-            None,
-        )
-        .unwrap_err();
+        let err = resolve_agent_and_mode(&cat, None, None, None, None, Some("helper".into()), None)
+            .unwrap_err();
         assert_eq!(err.code, "agent_unavailable");
     }
 
     #[test]
     fn ignores_default_agent_absent_from_selected_component() {
-        let cat = vec![agent("browser-use", vec![mode("browse", AgentRole::MainAgent)])];
-        let (ag, _sel, md) = resolve_agent_and_mode(
-            &cat,
-            None,
-            None,
-            Some("coding"),
-            Some("build"),
-            None,
-            None,
-        )
-        .unwrap();
+        let cat = vec![agent(
+            "browser-use",
+            vec![mode("browse", AgentRole::MainAgent)],
+        )];
+        let (ag, _sel, md) =
+            resolve_agent_and_mode(&cat, None, None, Some("coding"), Some("build"), None, None)
+                .unwrap();
         assert_eq!(ag.as_deref(), Some("browser-use"));
         assert_eq!(md.as_deref(), Some("browse"));
     }

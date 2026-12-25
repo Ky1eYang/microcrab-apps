@@ -46,7 +46,10 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
     // leave the selected row and its bytes intact without opening the runtime.
     let scope = OwnerScope::new("owner").unwrap();
     let backend = manager.storage.backend().as_ref();
-    let head = JournalPort::get_head(backend, &scope, id).await.unwrap().unwrap();
+    let head = JournalPort::get_head(backend, &scope, id)
+        .await
+        .unwrap()
+        .unwrap();
     let selected = head.selected.unwrap();
     let (mut row, _) = stored_node(&manager.storage, "owner", id, &selected.to_hex()).await;
     let legacy = json!({"version":5,"kind":"checkpoint","parent":null,"checkpoint":{
@@ -57,13 +60,29 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
     row.payload = Digest32::of_bytes(&node_bytes);
     row.node = Digest32::of_bytes(&serde_json::to_vec(&(row.parent_node, row.payload)).unwrap());
     let legacy_id = row.node;
-    backend.commit_history(HistoryCommit {
-        owner: "owner".into(), session_id: id.into(), commit_id: "legacy-v5".into(),
-        op_id: None, step: head.rev, input_hash: legacy_id, expected_rev: head.rev,
-        expected_selected: Some(selected), node: row.clone(), payload_bytes: node_bytes.clone(),
-        segments: Vec::new(), action: "commit".into(), travel: None, redo_update: RedoUpdate::Clear,
-    }).await.unwrap();
-    let before = JournalPort::get_head(backend, &scope, id).await.unwrap().unwrap();
+    backend
+        .commit_history(HistoryCommit {
+            owner: "owner".into(),
+            session_id: id.into(),
+            commit_id: "legacy-v5".into(),
+            op_id: None,
+            step: head.rev,
+            input_hash: legacy_id,
+            expected_rev: head.rev,
+            expected_selected: Some(selected),
+            node: row.clone(),
+            payload_bytes: node_bytes.clone(),
+            segments: Vec::new(),
+            action: "commit".into(),
+            travel: None,
+            redo_update: RedoUpdate::Clear,
+        })
+        .await
+        .unwrap();
+    let before = JournalPort::get_head(backend, &scope, id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(before.selected, Some(legacy_id));
     drop(_gate);
 
@@ -98,8 +117,14 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
         );
     }
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(JournalPort::get_head(backend, &scope, id).await.unwrap(), Some(before));
-    assert_eq!(stored_node(&manager.storage, "owner", id, &legacy_id.to_hex()).await, (row, node_bytes));
+    assert_eq!(
+        JournalPort::get_head(backend, &scope, id).await.unwrap(),
+        Some(before)
+    );
+    assert_eq!(
+        stored_node(&manager.storage, "owner", id, &legacy_id.to_hex()).await,
+        (row, node_bytes)
+    );
     manager.close().await.unwrap();
 }
 
@@ -667,8 +692,10 @@ async fn dormant_subscription_keeps_oversized_metadata_without_activating_runtim
     .await
     .expect("dormant subscription must settle")
     .unwrap();
-    assert!(serde_json::to_vec(&result.snapshot).unwrap().len()
-        > microcrab_protocol::application::MAX_FRAME_BYTES);
+    assert!(
+        serde_json::to_vec(&result.snapshot).unwrap().len()
+            > microcrab_protocol::application::MAX_FRAME_BYTES
+    );
     assert!(manager.read_hubs.lock().unwrap().contains_key(id));
     assert!(manager.registry.lock().unwrap().is_empty());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
@@ -794,7 +821,8 @@ async fn travel_rejects_pre_effect_mutation_without_changing_head() {
         .unwrap();
     managed.session.submit("turn 1").await.unwrap();
     let base_recover = managed.session.checkpoint_navigation().await.unwrap();
-    let mut ctx = microcrab_session::context::Context::from_snapshot(base_recover.context.clone()).unwrap();
+    let mut ctx =
+        microcrab_session::context::Context::from_snapshot(base_recover.context.clone()).unwrap();
     ctx.admit_user("turn 2", &serde_json::json!({})).unwrap();
     let mut mutated_recover = base_recover;
     mutated_recover.context = ctx.snapshot().unwrap();

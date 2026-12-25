@@ -7,7 +7,8 @@ pub mod host;
 pub mod manager;
 mod noop;
 pub(crate) mod project;
-#[allow(clippy::result_large_err)] // Axum Response (128 B) is the standard handler rejection boundary.
+#[allow(clippy::result_large_err)]
+// Axum Response (128 B) is the standard handler rejection boundary.
 pub(crate) mod route;
 pub mod storage;
 pub(crate) mod wal;

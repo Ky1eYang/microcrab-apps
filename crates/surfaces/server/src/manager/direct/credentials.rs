@@ -30,7 +30,8 @@ impl Manager {
         if let Some(record) = saved.as_mut()
             && let Some(restart) = record.restart.take()
         {
-            self.save_direct_credential(project, Some(record.clone())).await?;
+            self.save_direct_credential(project, Some(record.clone()))
+                .await?;
             record.restart = Some(restart);
             return Ok(saved);
         }

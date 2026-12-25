@@ -317,11 +317,13 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
     .host(host)
     .catalog(catalog)
     .permissions(PermissionConfig {
-        overrides: vec![serde_json::from_value(json!({
-            "tool": {"kind": "exact", "value": "delegate"},
-            "action": "allow"
-        }))
-        .unwrap()],
+        overrides: vec![
+            serde_json::from_value(json!({
+                "tool": {"kind": "exact", "value": "delegate"},
+                "action": "allow"
+            }))
+            .unwrap(),
+        ],
         review: false,
         ..Default::default()
     })
@@ -330,9 +332,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
     .unwrap();
     let mut subscription = bridge.hub.subscribe();
     let submitting = parent.clone();
-    let mut turn = tokio::spawn(async move {
-        submitting.submit(SessionInput::text("go")).await
-    });
+    let mut turn = tokio::spawn(async move { submitting.submit(SessionInput::text("go")).await });
     let row = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             tokio::select! {

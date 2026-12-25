@@ -3,8 +3,8 @@
 //! The Session serializes admission; this leaf awaits durable writes, and reports
 //! display failure without revoking an already admitted response or retrying it.
 use microcrab_creator::display::DisplayRecorder;
-use microcrab_storage::display::DisplayArchive;
 use microcrab_generate_transport::ContentItem;
+use microcrab_storage::display::DisplayArchive;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -318,8 +318,7 @@ impl Anchors {
         {
             return Ok(());
         }
-        let messages =
-            super::super::view::messages(items.to_vec(), epoch, &self.session_id);
+        let messages = super::super::view::messages(items.to_vec(), epoch, &self.session_id);
         for mut message in messages {
             let id = message["id"]
                 .as_str()
@@ -616,7 +615,10 @@ impl Index {
         self.refresh_through(source, high, false).await
     }
     pub(super) fn window_index(source: &DisplayArchive) -> Self {
-        Self { window_content: Some(HashMap::new()), ..Self::new(source) }
+        Self {
+            window_content: Some(HashMap::new()),
+            ..Self::new(source)
+        }
     }
 
     pub(super) fn window_blocks(
@@ -660,22 +662,34 @@ impl Index {
             }
         }
         if let Some(preview) = preview
-            && !self.bindings.get(preview).is_some_and(|(native, _)| selected.canonical.contains_key(native))
+            && !self
+                .bindings
+                .get(preview)
+                .is_some_and(|(native, _)| selected.canonical.contains_key(native))
         {
             for (id, _) in selected.producer_blocks.get(preview).into_iter().flatten() {
                 let block = &self.graph.blocks[id];
-                if matches!(block.block_type.as_str(), "text" | "reasoning" | "tool_call")
-                    && !result.iter().any(|(included, _)| included.block_id == *id)
+                if matches!(
+                    block.block_type.as_str(),
+                    "text" | "reasoning" | "tool_call"
+                ) && !result.iter().any(|(included, _)| included.block_id == *id)
                 {
                     result.push((block.clone(), None));
                 }
             }
         }
         if let Some((attempt, high)) = failed {
-            result.extend(self.graph.blocks.values().filter(|block| {
-                block.attempt_id == attempt && block.sequence <= high
-                    && matches!(block.block_type.as_str(), "text" | "reasoning")
-            }).map(|block| (block.clone(), None)));
+            result.extend(
+                self.graph
+                    .blocks
+                    .values()
+                    .filter(|block| {
+                        block.attempt_id == attempt
+                            && block.sequence <= high
+                            && matches!(block.block_type.as_str(), "text" | "reasoning")
+                    })
+                    .map(|block| (block.clone(), None)),
+            );
         }
         result.sort_unstable_by_key(|(block, _)| block.sequence);
         result.dedup_by(|a, b| a.0.block_id == b.0.block_id);
@@ -683,11 +697,17 @@ impl Index {
     }
 
     pub(super) fn window_content(&self, id: &str) -> &[(u64, u64)] {
-        self.window_content.as_ref().and_then(|index| index.get(id)).map_or(&[], Vec::as_slice)
+        self.window_content
+            .as_ref()
+            .and_then(|index| index.get(id))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn window_inherited(&self, id: &str) -> (u64, &[u64]) {
-        (self.graph.content_bytes(id).unwrap_or(0), self.window_inherited.get(id).map_or(&[], Vec::as_slice))
+        (
+            self.graph.content_bytes(id).unwrap_or(0),
+            self.window_inherited.get(id).map_or(&[], Vec::as_slice),
+        )
     }
     async fn refresh_through(
         &mut self,
@@ -709,17 +729,27 @@ impl Index {
             }
             for record in page.records {
                 self.graph.apply(&record).map_err(|e| e.to_string())?;
-                if self.window_content.is_some() && record.event["phase"] == "fork_record"
+                if self.window_content.is_some()
+                    && record.event["phase"] == "fork_record"
                     && let Some(id) = record.event["display_source_block_id"].as_str()
                 {
-                    self.window_inherited.entry(id.to_owned()).or_default().push(record.sequence);
+                    self.window_inherited
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(record.sequence);
                 }
                 if let Some(index) = &mut self.window_content
-                    && matches!(record.event["phase"].as_str(), Some("reasoning_delta" | "text_delta" | "tool_call_delta"))
+                    && matches!(
+                        record.event["phase"].as_str(),
+                        Some("reasoning_delta" | "text_delta" | "tool_call_delta")
+                    )
                     && let Some(id) = record.event["display_block"]["block_id"].as_str()
                     && let Some(end) = self.graph.content_bytes(id)
                 {
-                    index.entry(id.to_owned()).or_default().push((record.sequence, end));
+                    index
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push((record.sequence, end));
                 }
                 if record.event["phase"] == "display_fork_remap"
                     && record.event["target_session_id"].as_str() != Some(self.session.as_str())

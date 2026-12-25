@@ -1,5 +1,5 @@
 import { executeHttpFetch } from "./http-transport";
-import type { ConversationHostFlavor } from "./types";
+import type { BrowserHostFlavor } from "./types";
 import { diagnosticMessage, reportDiagnostic } from "./diagnostics";
 import { t } from "../i18n";
 import type { ApiClient } from "./api";
@@ -165,7 +165,7 @@ interface BrowserConnection {
   participant?: boolean;
   scope: ConversationScope;
   generation: string | null;
-  flavor: ConversationHostFlavor;
+  flavor: BrowserHostFlavor;
 }
 
 export class BrowserConversations {
@@ -177,7 +177,7 @@ export class BrowserConversations {
   private epoch = 0;
   private flavors = new Map<
     string,
-    { owner: string; flavor: ConversationHostFlavor }
+    { owner: string; flavor: BrowserHostFlavor }
   >();
   private revisions = new Map<string, number>();
   constructor(
@@ -188,7 +188,7 @@ export class BrowserConversations {
   async connect(
     conversationId: string,
     owner: string,
-    flavor: ConversationHostFlavor,
+    flavor: BrowserHostFlavor,
     forceTakeover = false,
   ) {
     const pinned = this.flavors.get(conversationId);
@@ -227,7 +227,7 @@ export class BrowserConversations {
   private async open(
     conversationId: string,
     owner: string,
-    flavor: ConversationHostFlavor,
+    flavor: BrowserHostFlavor,
     epoch: number,
     revision: number,
     forceTakeover: boolean,
@@ -259,7 +259,7 @@ export class BrowserConversations {
     if (!current()) throw Error(t("browserHost.bindingChanged"));
     const binding = await this.api.command<
       ConversationScope & {
-        host_flavor: ConversationHostFlavor;
+        host_flavor: BrowserHostFlavor;
         server_owned?: boolean;
       }
     >("conversation.binding", {
@@ -336,7 +336,7 @@ export class BrowserConversations {
         attached?: boolean;
         server_owned?: boolean;
         ready: boolean;
-        host_flavor: ConversationHostFlavor;
+        host_flavor: BrowserHostFlavor;
       }>("conversation.attach", {
         conversation_id: conversationId,
         descriptor,

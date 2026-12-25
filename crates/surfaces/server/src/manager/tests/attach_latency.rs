@@ -68,13 +68,29 @@ async fn verify_turn_storage(manager: &Manager, id: &str, turns: usize) {
     use std::collections::BTreeSet;
 
     let owner = OwnerScope::new("owner").unwrap();
-    let domain = ContentDomain::Session { owner: "owner".into(), session_id: id.into() };
+    let domain = ContentDomain::Session {
+        owner: "owner".into(),
+        session_id: id.into(),
+    };
     let backend = manager.storage.backend().as_ref();
     let record = manager.record("owner", id).await.unwrap();
     let prompt = serde_json::to_vec(record.prompt_config.as_ref().unwrap()).unwrap();
     let prompt_key = Digest32::of_bytes(&prompt);
-    assert_eq!(backend.get_bytes(&domain, prompt_key).await.unwrap().unwrap(), prompt);
-    let settings = backend.get_session(&owner, id).await.unwrap().unwrap().settings.unwrap();
+    assert_eq!(
+        backend
+            .get_bytes(&domain, prompt_key)
+            .await
+            .unwrap()
+            .unwrap(),
+        prompt
+    );
+    let settings = backend
+        .get_session(&owner, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .settings
+        .unwrap();
     let manifest = backend.get_bytes(&domain, settings).await.unwrap().unwrap();
     assert!(manifest.len() < prompt.len());
     let env: crate::storage::orchestrator::envelopes::SettingsEnvelope<serde_json::Value> =
@@ -90,18 +106,29 @@ async fn verify_turn_storage(manager: &Manager, id: &str, turns: usize) {
     assert_eq!(prompt_ref, Some(prompt_key));
     assert!(shell.get("prompt_config").is_none());
 
-    let mut node = JournalPort::get_head(backend, &owner, id).await.unwrap().unwrap().selected;
+    let mut node = JournalPort::get_head(backend, &owner, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .selected;
     let mut seen = BTreeSet::new();
     let mut maximum = 0;
     let mut unique = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
     while let Some(key) = node {
         assert!(seen.insert(key), "history cycle");
-        let (row, bytes) = storage_fixture::stored_node(&manager.storage, "owner", id, &key.to_hex()).await;
+        let (row, bytes) =
+            storage_fixture::stored_node(&manager.storage, "owner", id, &key.to_hex()).await;
         maximum = maximum.max(bytes.len());
         let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let refs = &frame["metadata"]["refs"];
-        assert_eq!(refs["prompt_config"], serde_json::to_value(prompt_key).unwrap());
-        assert!(bytes.len() < prompt.len(), "frozen prompt repeated in history");
+        assert_eq!(
+            refs["prompt_config"],
+            serde_json::to_value(prompt_key).unwrap()
+        );
+        assert!(
+            bytes.len() < prompt.len(),
+            "frozen prompt repeated in history"
+        );
         for (field, keys) in ["system", "tools", "permission"].iter().zip(&mut unique) {
             if let Some(value) = refs.get(*field) {
                 let digest: Digest32 = serde_json::from_value(value.clone()).unwrap();
@@ -116,28 +143,51 @@ async fn verify_turn_storage(manager: &Manager, id: &str, turns: usize) {
         node = row.parent_node;
     }
     assert!(seen.len() >= turns);
-    assert_eq!(unique.map(|keys| keys.len()), [1, 1, usize::from(turns > 0)]);
+    assert_eq!(
+        unique.map(|keys| keys.len()),
+        [1, 1, usize::from(turns > 0)]
+    );
     let reply = format!("REPLY-{}", "r".repeat(2000));
     if turns > 0 {
         let digest = Digest32::of_bytes(reply.as_bytes());
-        assert_eq!(backend.get_bytes(&domain, digest).await.unwrap().unwrap(), reply.as_bytes());
+        assert_eq!(
+            backend.get_bytes(&domain, digest).await.unwrap().unwrap(),
+            reply.as_bytes()
+        );
     }
-    let operations = manager.directory.list_operations("owner", id).await.unwrap();
+    let operations = manager
+        .directory
+        .list_operations("owner", id)
+        .await
+        .unwrap();
     let mut results = 0;
     let mut max_result = 0;
     for operation in operations.iter().filter(|op| op.method == "turn.submit") {
         let value = operation.result.as_ref().expect("settled turn");
         assert_eq!(value["content"], reply);
-        let receipt = backend.get_operation(&owner, &operation.id).await.unwrap().unwrap();
-        let raw = backend.get_bytes(&domain, receipt.result.unwrap()).await.unwrap().unwrap();
-        assert!(raw.len() < reply.len(), "reply repeated in operation manifest");
+        let receipt = backend
+            .get_operation(&owner, &operation.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = backend
+            .get_bytes(&domain, receipt.result.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw.len() < reply.len(),
+            "reply repeated in operation manifest"
+        );
         max_result = max_result.max(raw.len());
         results += 1;
     }
     assert_eq!(results, turns);
     println!(
         "metric manager_storage turns={turns} frames={} frame_max={maximum} settings_bytes={} result_max={max_result} prompt_bytes={} replies={results}",
-        seen.len(), manifest.len(), prompt.len()
+        seen.len(),
+        manifest.len(),
+        prompt.len()
     );
 }
 

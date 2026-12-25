@@ -1,6 +1,6 @@
 //! Single-point FK-safe session retirement and root purge eligibility rules.
 
-use crate::storage::domain::ir::OperationPhase;
+use crate::storage::domain::operations::OperationPhase;
 use microcrab_storage::ir::{SessionStateKind, StoreError, StoreResult};
 
 /// Only non-active operations unreferenced by `journal_commits` may be pruned on retire.
@@ -20,7 +20,9 @@ pub(crate) fn validate_session_retire(
     expected_rev: u64,
     cur_state: SessionStateKind,
 ) -> StoreResult<()> {
-    if row_owner != expected_owner || cur_rev != expected_rev || cur_state == SessionStateKind::Retired
+    if row_owner != expected_owner
+        || cur_rev != expected_rev
+        || cur_state == SessionStateKind::Retired
     {
         return Err(StoreError::Conflict(
             "session revision or ownership conflict".into(),

@@ -1,7 +1,7 @@
 //! One owner-scoped CAS record makes project edits and all sparse layers atomic on both backends.
 use super::model::Configuration;
-use microcrab_protocol::application::WireError;
 use crate::storage::domain::configuration::Configuration as Storage;
+use microcrab_protocol::application::WireError;
 
 const KIND: &str = "external_speakers";
 const OP_KIND: &str = "external_speakers_op";
@@ -63,7 +63,10 @@ pub(super) async fn load_operation(
     owner: &str,
     operation_id: &str,
 ) -> Result<Option<super::model::Operation>, WireError> {
-    let record = storage.get(owner, OP_KIND, operation_id).await.map_err(error)?;
+    let record = storage
+        .get(owner, OP_KIND, operation_id)
+        .await
+        .map_err(error)?;
     record
         .and_then(|record| record.value)
         .map(serde_json::from_value)

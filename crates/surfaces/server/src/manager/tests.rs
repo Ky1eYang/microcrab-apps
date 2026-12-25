@@ -4,8 +4,8 @@ mod attach_latency;
 mod auto_naming_queue;
 mod child_input;
 mod child_restart;
-mod citations;
 mod chronology;
+mod citations;
 mod compacted_display;
 mod compaction;
 mod configuration;
@@ -42,8 +42,8 @@ mod variables;
 
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
-use microcrab_protocol::{Response, Usage, application::Command};
 use microcrab_generate_transport::Content;
+use microcrab_protocol::{Response, Usage, application::Command};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -169,7 +169,10 @@ async fn create_operation_lookup_observes_accepted_during_owned_activation() {
         None,
         json!({"operation_id":rejected}),
     );
-    assert_eq!(manager.command(&owner, &absent).await.unwrap_err().code, "operation_not_found");
+    assert_eq!(
+        manager.command(&owner, &absent).await.unwrap_err().code,
+        "operation_not_found"
+    );
     let creating = {
         let manager = manager.clone();
         let owner = owner.clone();
@@ -202,7 +205,9 @@ async fn create_operation_lookup_observes_accepted_during_owned_activation() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-    }).await.expect("detached creation must publish its terminal receipt");
+    })
+    .await
+    .expect("detached creation must publish its terminal receipt");
     assert_eq!(completed["status"], "completed");
     let mut record: OperationRecord = serde_json::from_value(completed).unwrap();
     record.revision = 0;

@@ -266,17 +266,29 @@ async fn framed_message(socket: &mut Socket, cap: usize) -> (Value, usize) {
 #[tokio::test]
 async fn global_and_selected_sockets_round_trip_fragments_at_the_advertised_cap() {
     let cap = crate::config::MIN_FRAME_BYTES;
-    let fixture = Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
+    let fixture =
+        Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
     let capabilities: Value = reqwest::Client::new()
         .get(format!("{}/api/v1/capabilities", fixture.base))
         .header("cookie", format!("microcrab_session={}", fixture.token))
         .header("origin", "http://127.0.0.1:4096")
-        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(capabilities["limits"]["max_frame_bytes"], cap);
     let session = fixture.create_session().await;
     for (path, method, selected) in [
         ("/api/v1/ws".to_owned(), "sessions.watch", false),
-        (format!("/api/v1/sessions/{session}/ws"), "session.blocks", true),
+        (
+            format!("/api/v1/sessions/{session}/ws"),
+            "session.blocks",
+            true,
+        ),
     ] {
         let mut socket = fixture.socket(&path, &fixture.token).await;
         if selected {
@@ -307,7 +319,10 @@ async fn global_and_selected_sockets_round_trip_fragments_at_the_advertised_cap(
             assert_eq!(reply["type"], "event");
         }
 
-        socket.send(Message::Text(command("next", method).to_string().into())).await.unwrap();
+        socket
+            .send(Message::Text(command("next", method).to_string().into()))
+            .await
+            .unwrap();
         loop {
             let (reply, _) = framed_message(&mut socket, cap).await;
             if reply["type"] == "result" {
@@ -325,7 +340,8 @@ async fn global_and_selected_sockets_round_trip_fragments_at_the_advertised_cap(
 #[tokio::test]
 async fn negotiated_bootstrap_finishes_the_authorized_window_before_command_delivery() {
     let cap = crate::config::MIN_FRAME_BYTES;
-    let fixture = Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
+    let fixture =
+        Fixture::with_frame_cap("http://127.0.0.1:1/v1/chat/completions", true, Some(cap)).await;
     let session = fixture.create_session().await;
     let path = format!("/api/v1/sessions/{session}/ws?bootstrap_batches=true");
     let mut socket = fixture.socket(&path, &fixture.token).await;
@@ -360,7 +376,12 @@ async fn negotiated_bootstrap_finishes_the_authorized_window_before_command_deli
     }
     assert!(saw_history);
     let request_id = "read-after-bootstrap";
-    socket.send(Message::Text(command(request_id, "session.blocks").to_string().into())).await.unwrap();
+    socket
+        .send(Message::Text(
+            command(request_id, "session.blocks").to_string().into(),
+        ))
+        .await
+        .unwrap();
     loop {
         let (frame, _) = framed_message(&mut socket, cap).await;
         if frame["type"] == "result" {
@@ -372,7 +393,12 @@ async fn negotiated_bootstrap_finishes_the_authorized_window_before_command_deli
         assert_eq!(frame["type"], "event");
     }
     let intruder = fixture.state.auth.login_for_test("unrelated-owner");
-    let mut foreign = fixture.socket(&format!("{path}&bootstrap_cursor={}", witness.unwrap()), &intruder).await;
+    let mut foreign = fixture
+        .socket(
+            &format!("{path}&bootstrap_cursor={}", witness.unwrap()),
+            &intruder,
+        )
+        .await;
     let (refusal, _) = framed_message(&mut foreign, cap).await;
     assert_eq!(refusal["type"], "error");
     assert!(refusal.get("barrier").is_none());
@@ -389,8 +415,8 @@ async fn preview_pressure_during_bootstrap_preserves_ready_and_reliable_delivery
         writer::Delivery,
     };
     use crate::manager::{Hub, SessionRuntimeEvent};
-    use microcrab_storage::display::ArchiveRecord;
     use microcrab_generate_transport::{ModelObservation, ObservationState};
+    use microcrab_storage::display::ArchiveRecord;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 

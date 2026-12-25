@@ -271,7 +271,9 @@ pub(super) fn identifier(value: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(in crate::manager) fn validate_catalog(definitions: &[ClientToolDefinition]) -> Result<(), Error> {
+pub(in crate::manager) fn validate_catalog(
+    definitions: &[ClientToolDefinition],
+) -> Result<(), Error> {
     bounded(&definitions, MAX_JSON_BYTES)?;
     if definitions.len() > 128 {
         return Err(invalid("too many client tools"));

@@ -1,10 +1,13 @@
 //! Shared command parameter schemas, validation helpers, and receipt reconciliation.
 use super::super::{Managed, Manager, now, safe, view};
 use super::inbox;
-use microcrab_protocol::{ImageSource, InputPart, application::{Command, WireError}};
-use microcrab_session::SessionInput;
-use microcrab_storage::{ModelSelection};
 use crate::storage::domain::{OperationRecord, SessionRecord};
+use microcrab_protocol::{
+    ImageSource, InputPart,
+    application::{Command, WireError},
+};
+use microcrab_session::SessionInput;
+use microcrab_storage::ModelSelection;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -129,11 +132,20 @@ pub(crate) struct Create {
     pub(crate) title: Option<String>,
     #[serde(default)]
     pub(crate) model_selection: Option<ModelSelection>,
-    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config::settings::nullable_override"
+    )]
     pub(crate) functional_generate: Option<Option<ModelSelection>>,
-    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config::settings::nullable_override"
+    )]
     pub(crate) delegate_generate: Option<Option<ModelSelection>>,
-    #[serde(default, deserialize_with = "crate::config::settings::nullable_override")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config::settings::nullable_override"
+    )]
     pub(crate) functional_decision: Option<Option<ModelSelection>>,
     #[serde(default)]
     pub(crate) client_tools: Vec<super::super::client_tools::ClientToolDefinition>,
@@ -304,7 +316,10 @@ pub(in crate::manager) async fn reconcile(
 }
 
 /// Project the same restart outcome for durable reconciliation and read-only observation.
-pub(in crate::manager) fn project_restart_interruption(instance: &str, operation: &mut OperationRecord) -> bool {
+pub(in crate::manager) fn project_restart_interruption(
+    instance: &str,
+    operation: &mut OperationRecord,
+) -> bool {
     if !matches!(operation.status.as_str(), "accepted" | "running")
         || operation
             .result
@@ -319,7 +334,9 @@ pub(in crate::manager) fn project_restart_interruption(instance: &str, operation
     let mut result = json!({"error":{"code":"process_restarted","message":"Operation interrupted by server restart"}});
     if let Some(previous) = &operation.result {
         copy_retry_link(previous, &mut result);
-        if operation.method == super::SESSION_CREATE && let Some(component) = previous["component"].as_str() {
+        if operation.method == super::SESSION_CREATE
+            && let Some(component) = previous["component"].as_str()
+        {
             result["component"] = json!(component);
         }
     }
@@ -337,7 +354,11 @@ pub(in crate::manager) fn hash(command: &Command) -> Result<String, WireError> {
     )
     .map_err(safe)
 }
-pub(in crate::manager) fn replay(record: OperationRecord, command: &Command, digest: &str) -> Result<Value, WireError> {
+pub(in crate::manager) fn replay(
+    record: OperationRecord,
+    command: &Command,
+    digest: &str,
+) -> Result<Value, WireError> {
     if record.method != command.method
         || record.payload_hash != digest
         || command
@@ -418,17 +439,23 @@ pub(in crate::manager) fn browser_input_resolver(
     input: &mut SessionInput,
 ) -> Result<Arc<dyn microcrab_session::InputAdmissionResolver>, WireError> {
     let hub = Arc::downgrade(&managed.hub);
-    managed.client_tools.browser_input_resolver(
-        Some(socket), input, managed.session.state_handle(), move || {
-            // Publish before the admitted provider request can create a client
-            // invocation; the frontend can start its existing bind buffer first.
-            if let Some(hub) = hub.upgrade() {
-                hub.publish(super::super::SessionRuntimeEvent::ClientToolsLeaseChanged(
-                    json!({"executor_connected": true}),
-                ));
-            }
-        },
-    ).map_err(safe)
+    managed
+        .client_tools
+        .browser_input_resolver(
+            Some(socket),
+            input,
+            managed.session.state_handle(),
+            move || {
+                // Publish before the admitted provider request can create a client
+                // invocation; the frontend can start its existing bind buffer first.
+                if let Some(hub) = hub.upgrade() {
+                    hub.publish(super::super::SessionRuntimeEvent::ClientToolsLeaseChanged(
+                        json!({"executor_connected": true}),
+                    ));
+                }
+            },
+        )
+        .map_err(safe)
 }
 
 pub(in crate::manager) fn validate_input(input: &SessionInput) -> Result<(), WireError> {

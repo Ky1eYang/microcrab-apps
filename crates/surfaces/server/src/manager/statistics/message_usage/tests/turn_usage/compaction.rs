@@ -45,7 +45,9 @@ async fn actual_compaction_reopen_uses_selected_old_epoch_anchor_and_excludes_si
     let sid = "compacted-turn";
     let storage = crate::manager::audit::fixture::store(directory.path(), sid).await;
     let statistics = Statistics::new(&config, storage.clone(), "owner", sid);
-    let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = record(
         &mut recorder,
         "old-first",
@@ -55,7 +57,8 @@ async fn actual_compaction_reopen_uses_selected_old_epoch_anchor_and_excludes_si
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":3}),
-    ).await;
+    )
+    .await;
     let old_selected = record(
         &mut recorder,
         "old-second",
@@ -65,7 +68,8 @@ async fn actual_compaction_reopen_uses_selected_old_epoch_anchor_and_excludes_si
         None,
         "accepted",
         json!({"input_tokens":20,"output_tokens":4}),
-    ).await;
+    )
+    .await;
     // This newer sibling has the same State position as the selected old round.
     record(
         &mut recorder,
@@ -76,10 +80,11 @@ async fn actual_compaction_reopen_uses_selected_old_epoch_anchor_and_excludes_si
         None,
         "accepted",
         json!({"input_tokens":999,"output_tokens":999}),
-    ).await;
+    )
+    .await;
     let (journal, _) = CreatorJournal::open(storage.runtime_port(), "owner", sid, false)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     let mut context =
         Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
     context
@@ -115,13 +120,14 @@ async fn actual_compaction_reopen_uses_selected_old_epoch_anchor_and_excludes_si
         None,
         "accepted",
         json!({"input_tokens":30,"output_tokens":5}),
-    ).await;
+    )
+    .await;
     journal.history_anchor().lock().unwrap().request_head = Some(current.clone());
     journal.commit(checkpoint(&context)).await.unwrap();
     journal.close().await.unwrap();
     let (journal, recover) = CreatorJournal::open(storage.runtime_port(), "owner", sid, true)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     let recover = recover.unwrap();
     let display = crate::manager::view::display_messages(
         &journal,
@@ -292,11 +298,13 @@ async fn real_catalog_epoch_change_without_compaction_retains_old_turn_usage_aft
     let storage = crate::manager::audit::fixture::store(directory.path(), sid).await;
     let statistics = Statistics::new(&config, storage.clone(), "owner", sid);
     let (journal, _) = CreatorJournal::open(storage.runtime_port(), "owner", sid, false)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     let model = Arc::new(EnvironmentModel {
         recorder: tokio::sync::Mutex::new(
-            Recorder::open(statistics.audit_source(), RecorderOptions::default()).await.unwrap(),
+            Recorder::open(statistics.audit_source(), RecorderOptions::default())
+                .await
+                .unwrap(),
         ),
         anchor: journal.history_anchor(),
     });
@@ -331,7 +339,8 @@ async fn real_catalog_epoch_change_without_compaction_retains_old_turn_usage_aft
             None,
             "accepted",
             json!({"input_tokens":999,"output_tokens":999}),
-        ).await;
+        )
+        .await;
     }
     session.replace_external_tools(vec![]).await.unwrap();
     session.submit("new epoch user request").await.unwrap();
@@ -387,8 +396,8 @@ async fn real_catalog_epoch_change_without_compaction_retains_old_turn_usage_aft
     );
     session.close().await.unwrap();
     let (journal, recover) = CreatorJournal::open(storage.runtime_port(), "owner", sid, true)
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     let recover = recover.unwrap();
     assert!(recover.context.compaction.is_none());
     let display = crate::manager::view::display_messages(

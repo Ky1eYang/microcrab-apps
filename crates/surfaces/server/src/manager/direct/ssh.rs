@@ -242,7 +242,9 @@ fn validate_token_chars(label: &str, value: &str) -> Result<(), WireError> {
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#'))
     {
-        return Err(bad_ssh_target(format!("SSH {label} contains invalid characters")));
+        return Err(bad_ssh_target(format!(
+            "SSH {label} contains invalid characters"
+        )));
     }
     Ok(())
 }
@@ -268,11 +270,7 @@ pub(super) fn canonical_ssh_url(params: &SshConnectParams) -> Result<String, Wir
     validate_remote_path_input("workspace_root", params.workspace_root.as_deref())?;
     validate_remote_path_input("remote_state_dir", params.remote_state_dir.as_deref())?;
     let host = if params.host.trim().is_empty() {
-        params
-            .preset_alias
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
+        params.preset_alias.as_deref().map(str::trim).unwrap_or("")
     } else {
         params.host.trim()
     };
@@ -286,7 +284,12 @@ pub(super) fn canonical_ssh_url(params: &SshConnectParams) -> Result<String, Wir
     } else {
         clean_host.to_owned()
     };
-    let user_prefix = if let Some(user) = params.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+    let user_prefix = if let Some(user) = params
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
         validate_token_chars("username", user)?;
         format!("{user}@")
     } else {
@@ -425,20 +428,22 @@ pub(super) fn to_target_config(
         .identity_file
         .as_deref()
         .is_some_and(|raw| !raw.trim().is_empty())
-        || params
-            .proxy_jump
-            .iter()
-            .any(|hop| hop.identity_file.as_deref().is_some_and(|raw| !raw.trim().is_empty()))
+        || params.proxy_jump.iter().any(|hop| {
+            hop.identity_file
+                .as_deref()
+                .is_some_and(|raw| !raw.trim().is_empty())
+        })
     {
         return Err(bad_ssh_target(
             "Direct server filesystem private key paths are disabled; select a server preset, an uploaded vault key, or provide a key file",
         ));
     }
 
-    let workspace_root = params
-        .workspace_root
-        .clone()
-        .or_else(|| directory.filter(|d| !d.trim().is_empty()).map(str::to_owned));
+    let workspace_root = params.workspace_root.clone().or_else(|| {
+        directory
+            .filter(|d| !d.trim().is_empty())
+            .map(str::to_owned)
+    });
     let approved_host_keys = params
         .approved_host_keys
         .iter()
@@ -456,7 +461,9 @@ pub(super) fn to_target_config(
         .filter(|s| !s.is_empty())
     {
         if !microcrab_host_ssh::is_server_preset(dirs.ssh_config_path.as_deref(), alias) {
-            return Err(bad_ssh_target(format!("Unknown server SSH preset '{alias}'")));
+            return Err(bad_ssh_target(format!(
+                "Unknown server SSH preset '{alias}'"
+            )));
         }
         return Ok(microcrab_host_ssh::SshTargetConfig {
             host: alias.to_owned(),
@@ -494,9 +501,8 @@ pub(super) fn to_target_config(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let resolved =
-                microcrab_host_ssh::vault::resolve_key_path(data_dir, owner, key_id)
-                    .map_err(map_ssh_error)?;
+            let resolved = microcrab_host_ssh::vault::resolve_key_path(data_dir, owner, key_id)
+                .map_err(map_ssh_error)?;
             Some(resolved.display().to_string())
         } else {
             None
@@ -549,9 +555,7 @@ pub(super) fn merge_saved_ssh_params(params: &mut SshConnectParams, saved: &SshS
         (Some(a), Some(b)) => a == b,
         (None, Some(b)) => incoming_host.is_empty() || incoming_host.eq_ignore_ascii_case(b),
         (Some(_), None) => false,
-        (None, None) => {
-            incoming_host.is_empty() || incoming_host.eq_ignore_ascii_case(saved_host)
-        }
+        (None, None) => incoming_host.is_empty() || incoming_host.eq_ignore_ascii_case(saved_host),
     };
     if !compatible {
         return;
@@ -743,16 +747,23 @@ impl Manager {
             let dirs = runtime_dirs_for_owner(&self.config, owner);
             let data_dir = self.config.data_dir.clone();
             let owner = owner.to_owned();
-            let (server_presets, owner_profiles, owner_keys) = tokio::task::spawn_blocking(move || {
-                let server_presets =
-                    microcrab_host_ssh::list_masked_server_presets(dirs.ssh_config_path.as_deref())?;
-                let owner_profiles = microcrab_host_ssh::vault::list_profiles(&data_dir, &owner)?;
-                let owner_keys = microcrab_host_ssh::vault::list_keys(&data_dir, &owner)?;
-                Ok::<_, microcrab_host_ssh::SshError>((server_presets, owner_profiles, owner_keys))
-            })
-            .await
-            .map_err(|_| WireError::new("internal_error", "SSH config task failed"))?
-            .map_err(map_ssh_error)?;
+            let (server_presets, owner_profiles, owner_keys) =
+                tokio::task::spawn_blocking(move || {
+                    let server_presets = microcrab_host_ssh::list_masked_server_presets(
+                        dirs.ssh_config_path.as_deref(),
+                    )?;
+                    let owner_profiles =
+                        microcrab_host_ssh::vault::list_profiles(&data_dir, &owner)?;
+                    let owner_keys = microcrab_host_ssh::vault::list_keys(&data_dir, &owner)?;
+                    Ok::<_, microcrab_host_ssh::SshError>((
+                        server_presets,
+                        owner_profiles,
+                        owner_keys,
+                    ))
+                })
+                .await
+                .map_err(|_| WireError::new("internal_error", "SSH config task failed"))?
+                .map_err(map_ssh_error)?;
             Ok(json!({
                 "server_presets": server_presets,
                 "owner_profiles": owner_profiles,
@@ -1082,9 +1093,7 @@ mod tests {
     #[cfg(feature = "ssh")]
     #[test]
     fn map_ssh_error_preserves_codes_and_structured_details() {
-        use microcrab_host_ssh::{
-            AuthFailureDetails, HostKeyChallenge, HostKeyMismatch, SshError,
-        };
+        use microcrab_host_ssh::{AuthFailureDetails, HostKeyChallenge, HostKeyMismatch, SshError};
 
         let ch = map_ssh_error(SshError::HostKeyConfirmationRequired(HostKeyChallenge {
             host: "10.0.0.5".into(),
@@ -1186,8 +1195,14 @@ mod tests {
         };
         merge_saved_ssh_params(&mut incoming, &saved);
         assert_eq!(incoming.vault_key_id.as_deref(), Some("vk_123"));
-        assert_eq!(incoming.proxy_jump[0].vault_key_id.as_deref(), Some("vk_jump"));
-        assert_eq!(incoming.remote_state_dir.as_deref(), Some("~/.microcrab/state"));
+        assert_eq!(
+            incoming.proxy_jump[0].vault_key_id.as_deref(),
+            Some("vk_jump")
+        );
+        assert_eq!(
+            incoming.remote_state_dir.as_deref(),
+            Some("~/.microcrab/state")
+        );
 
         // Different host must NOT inherit previous vault_key_id or preset_alias
         let mut mismatched = SshConnectParams {

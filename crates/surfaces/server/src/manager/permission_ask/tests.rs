@@ -494,11 +494,13 @@ async fn user_denial_reason_validation_propagation_and_duplicate_idempotency() {
 
     // 1) Direct Deny without reason succeeds cleanly with user_reason = None.
     let pending_bridge = bridge.clone();
-    let waiting = tokio::spawn(async move {
-        pending_bridge.ask(&request("parent", "direct-deny")).await
-    });
+    let waiting =
+        tokio::spawn(async move { pending_bridge.ask(&request("parent", "direct-deny")).await });
     let req_evt = event(&mut subscription, "permission.requested").await;
-    let id1 = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    let id1 = req_evt["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let denied = bridge
         .reply("socket_a", answer(&id1, &lease, ReplyDecision::Deny))
         .await
@@ -514,11 +516,13 @@ async fn user_denial_reason_validation_propagation_and_duplicate_idempotency() {
 
     // 2) Allow with user_reason is rejected; Deny with invalid control char / oversized is rejected.
     let pending_bridge = bridge.clone();
-    let waiting = tokio::spawn(async move {
-        pending_bridge.ask(&request("parent", "reason-deny")).await
-    });
+    let waiting =
+        tokio::spawn(async move { pending_bridge.ask(&request("parent", "reason-deny")).await });
     let req_evt = event(&mut subscription, "permission.requested").await;
-    let id2 = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    let id2 = req_evt["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let bad_allow = bridge
         .reply(
@@ -619,7 +623,10 @@ async fn permission_ask_tracks_pending_state_and_notifies_waiters() {
     assert!(bridge.has_pending());
 
     let req_evt = event(&mut subscription, "permission.requested").await;
-    let req_id = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    let req_id = req_evt["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let notified_close = notify.notified();
     bridge
@@ -667,8 +674,14 @@ async fn permission_requested_and_snapshot_preserve_conditional_confirmation_met
         })
     );
     let snap = bridge.snapshot().await;
-    assert_eq!(snap["requests"][0]["confirmation"], req_evt["request"]["confirmation"]);
-    let req_id = req_evt["request"]["request_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        snap["requests"][0]["confirmation"],
+        req_evt["request"]["confirmation"]
+    );
+    let req_id = req_evt["request"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     bridge
         .reply(
             "socket_a",

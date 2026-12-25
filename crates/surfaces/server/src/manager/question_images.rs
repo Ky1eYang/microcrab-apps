@@ -69,14 +69,16 @@ impl Manager {
             ));
         }
         let permit = self
-            .permits.control
+            .permits
+            .control
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| WireError::new("closed", "Manager unavailable"))?;
         // Share the existing four-read budget with assistant citations.
         let file_permit = self
-            .permits.citation
+            .permits
+            .citation
             .clone()
             .acquire_owned()
             .await

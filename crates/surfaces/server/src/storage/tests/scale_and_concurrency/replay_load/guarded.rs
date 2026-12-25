@@ -241,28 +241,42 @@ pub(super) async fn verify(s: &AppStorage, label: &str, expected: Receipts) {
         .pop()
         .unwrap();
     let digest = Digest32::of_bytes(&serde_json::to_vec(last).unwrap());
-    let envelope = db.get_bytes(&domain(SID), event.body).await.unwrap().unwrap();
-    let meta = db.get_bytes(&domain(SID), expected.head.checkpoint.unwrap()).await.unwrap().unwrap();
-    let out = db.append_display_event(
-        expected.head.key.clone(),
-        last.sequence - 1,
-        format!("display:{}:{}", last.attempt_id, digest.to_hex()),
-        digest,
-        &envelope,
-        vec![last.event["text"].as_str().unwrap().as_bytes().to_vec()],
-        Some(last.attempt_id.clone()),
-        event.occurred_ms,
-        expected.blocks.clone(),
-        Vec::new(),
-        Some(meta),
-    ).await.unwrap();
+    let envelope = db
+        .get_bytes(&domain(SID), event.body)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = db
+        .get_bytes(&domain(SID), expected.head.checkpoint.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let out = db
+        .append_segmented_event(SegmentedEvent {
+            key: expected.head.key.clone(),
+            expected_seq: last.sequence - 1,
+            origin: format!("display:{}:{}", last.attempt_id, digest.to_hex()),
+            input_hash: digest,
+            envelope_bytes: &envelope,
+            extra_blobs: vec![last.event["text"].as_str().unwrap().as_bytes().to_vec()],
+            occurred_ms: event.occurred_ms,
+            details: EventDetails::Display {
+                attempt: Some(last.attempt_id.clone()),
+                blocks: expected.blocks.clone(),
+                links: Vec::new(),
+                checkpoint: Some(meta),
+            },
+        })
+        .await
+        .unwrap();
     assert!(out.replayed && out.writes.is_zero_business_write());
     assert_eq!(out.value, (expected.head.clone(), event));
 
     let runner = s.clone();
     let records = expected.records;
     {
-        let provider = DisplayArchive::new(runner.runtime_port(), DisplayScope::new(OWNER, SID, SID));
+        let provider =
+            DisplayArchive::new(runner.runtime_port(), DisplayScope::new(OWNER, SID, SID));
         let mut store = provider.open().await.unwrap();
         for record in records.iter().rev() {
             store.append(record.sequence - 1, record).await.unwrap();

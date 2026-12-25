@@ -15,7 +15,13 @@ fn ensure_session_row(storage: &crate::storage::app::AppStorage, owner: &str, se
         s.spawn(move || {
             rt.block_on(async move {
                 let scope = microcrab_storage::ir::OwnerScope::new(&owner).unwrap();
-                if storage.backend().get_session(&scope, &sid).await.unwrap().is_none() {
+                if storage
+                    .backend()
+                    .get_session(&scope, &sid)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
                     storage
                         .backend()
                         .upsert_directory_session(
@@ -56,13 +62,12 @@ fn scoped_source(directory: &std::path::Path, session_id: &str) -> DisplayArchiv
         4 * 1024 * 1024,
     )
     .unwrap();
-    #[cfg(not(feature = "storage-sqlite"))]
-    let storage = crate::storage::app::AppStorage::open_file(
-        directory,
-        "test-display",
-        4 * 1024 * 1024,
-    )
-    .unwrap();
+    #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-file"))]
+    let storage =
+        crate::storage::app::AppStorage::open_file(directory, "test-display", 4 * 1024 * 1024)
+            .unwrap();
+    #[cfg(all(not(feature = "storage-sqlite"), not(feature = "storage-file")))]
+    let storage = crate::storage::app::AppStorage::open_memory("test-display", 4 * 1024 * 1024);
     ensure_session_row(&storage, &scope.owner, &scope.session);
     DisplayArchive::new(storage.runtime_port(), scope)
 }
@@ -327,7 +332,13 @@ async fn completion_stays_on_exact_admitted_occurrence_across_tool_result_retry_
             .snapshot()
             .unwrap();
     context.items = items.clone().into();
-    let fork = fork::remap(&selected(&source).await.unwrap(), "session", "fork", &context).unwrap();
+    let fork = fork::remap(
+        &selected(&source).await.unwrap(),
+        "session",
+        "fork",
+        &context,
+    )
+    .unwrap();
     assert_eq!(
         fork["mappings"][1]["message"]["response_completed_at_ms"],
         123
@@ -530,7 +541,13 @@ async fn sibling_results_are_selected_by_graph_and_fork_remap_drops_actionable_i
             .snapshot()
             .unwrap();
     context.items = items.clone().into();
-    let remap = fork::remap(&selected(&source).await.unwrap(), "session", "fork", &context).unwrap();
+    let remap = fork::remap(
+        &selected(&source).await.unwrap(),
+        "session",
+        "fork",
+        &context,
+    )
+    .unwrap();
     assert!(
         remap["mappings"][1]["message"]["tool_calls"][0]
             .get("execution_id")
@@ -547,7 +564,13 @@ async fn sibling_results_are_selected_by_graph_and_fork_remap_drops_actionable_i
     child_recorder
         .append(
             "import".into(),
-            source.graph().await.unwrap().unwrap().import_event().unwrap(),
+            source
+                .graph()
+                .await
+                .unwrap()
+                .unwrap()
+                .import_event()
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -604,7 +627,13 @@ async fn copied_context_ordinals_remap_nested_forks_without_duplicate_nodes() {
     fork_recording
         .append(
             "import".into(),
-            original.graph().await.unwrap().unwrap().import_event().unwrap(),
+            original
+                .graph()
+                .await
+                .unwrap()
+                .unwrap()
+                .import_event()
+                .unwrap(),
         )
         .await
         .unwrap();

@@ -4,18 +4,17 @@
 //! permission overrides and reusable results share their directory transaction.
 //! Retired session IDs remain fenced.
 
-use microcrab_storage::bodies::{self, Segments};
 use super::envelopes::{SegmentedBodyEnvelope, SettingsEnvelope};
-use super::map_store_error;
+use super::{map_store_error, unix_ms};
 use crate::storage::app::AppStorage;
+use crate::storage::domain::directory::{
+    Directory, DirectoryPayload, OperationEntry, OperationRecord, OperationSettlement,
+    RECORD_VERSION, SessionDescriptor, SessionEntry, SessionRecord,
+};
+use crate::storage::domain::operations::{OperationPhase, RequestBinding, TargetKind};
 use async_trait::async_trait;
 use microcrab_session::Error;
-use crate::storage::domain::directory::{
-    Directory, OperationRecord, OperationSettlement, RECORD_VERSION, SessionEntry, SessionRecord,
-};
-use crate::storage::domain::ir::{
-    DirectoryPayload, OperationEntry, OperationPhase, RequestBinding, SessionDescriptor, TargetKind,
-};
+use microcrab_storage::bodies::{self, Segments};
 use microcrab_storage::ir::{
     ContentDomain, Digest32, OwnerScope, SessionScope, SessionStateKind, StoreError,
 };
@@ -31,7 +30,10 @@ fn settings_payload(mut record: SessionRecord) -> Result<(SessionRecord, Directo
     let mut segments = Segments::default();
     // Match Journal's exact PromptConfig encoding in the same Session domain.
     let env = SettingsEnvelope::Segmented {
-        prompt: prompt.as_ref().map(|p| segments.insert(serde_json::to_vec(p)?)).transpose()?,
+        prompt: prompt
+            .as_ref()
+            .map(|p| segments.insert(serde_json::to_vec(p)?))
+            .transpose()?,
         overrides: if overrides.is_empty() {
             None
         } else {
@@ -85,7 +87,11 @@ impl AppDirectory {
         missing: &'static str,
         mismatch: &'static str,
     ) -> Result<Vec<u8>, Error> {
-        let body = self.storage.backend().get_bytes(domain, digest).await
+        let body = self
+            .storage
+            .backend()
+            .get_bytes(domain, digest)
+            .await
             .map_err(map_store_error)?
             .ok_or_else(|| Error::audit(missing))?;
         if Digest32::of_bytes(&body) != digest {
@@ -107,7 +113,9 @@ impl AppDirectory {
             return Ok(None);
         }
         let Some(digest) = desc.settings else {
-            return Err(Error::audit("session row missing canonical settings manifest"));
+            return Err(Error::audit(
+                "session row missing canonical settings manifest",
+            ));
         };
         let domain = ContentDomain::Session {
             owner: desc.scope.owner,
@@ -142,27 +150,35 @@ impl AppDirectory {
                     return Err(Error::audit("invalid or duplicate session settings body"));
                 }
                 if let Some(digest) = overrides {
-                    let body = self.settings_body(
-                        &domain,
-                        digest,
-                        "session permission overrides missing from contents",
-                        "session permission overrides digest mismatch",
-                    ).await?;
+                    let body = self
+                        .settings_body(
+                            &domain,
+                            digest,
+                            "session permission overrides missing from contents",
+                            "session permission overrides digest mismatch",
+                        )
+                        .await?;
                     let rules: Value = serde_json::from_slice(&body)?;
                     if rules.as_array().is_none_or(Vec::is_empty) {
-                        return Err(Error::audit("invalid session permission override reference"));
+                        return Err(Error::audit(
+                            "invalid session permission override reference",
+                        ));
                     }
                     shell["permissions"] = rules;
                 }
                 // Keep Core's indexed permission diagnostics and legacy-field checks.
-                let mut record = crate::storage::domain::directory::decode_session(&serde_json::to_vec(&shell)?)?;
+                let mut record = crate::storage::domain::directory::decode_session(
+                    &serde_json::to_vec(&shell)?,
+                )?;
                 if let Some(digest) = prompt {
-                    let body = self.settings_body(
-                        &domain,
-                        digest,
-                        "session prompt missing from contents",
-                        "session prompt digest mismatch",
-                    ).await?;
+                    let body = self
+                        .settings_body(
+                            &domain,
+                            digest,
+                            "session prompt missing from contents",
+                            "session prompt digest mismatch",
+                        )
+                        .await?;
                     record.prompt_config = Some(serde_json::from_slice(&body)?);
                 }
                 record
@@ -221,15 +237,21 @@ impl AppDirectory {
             }
             None => None,
         };
-        let status = op.error_code.as_deref().and_then(|s| s.strip_prefix("status:")).unwrap_or(match op.phase {
-            OperationPhase::Admitted => "accepted",
-            OperationPhase::Running => "running",
-            OperationPhase::Uncertain if op.binding.method == "history.travel" => "recovery_pending",
-            OperationPhase::Uncertain => "unknown",
-            OperationPhase::Succeeded => "completed",
-            OperationPhase::Failed => "failed",
-        })
-        .to_owned();
+        let status = op
+            .error_code
+            .as_deref()
+            .and_then(|s| s.strip_prefix("status:"))
+            .unwrap_or(match op.phase {
+                OperationPhase::Admitted => "accepted",
+                OperationPhase::Running => "running",
+                OperationPhase::Uncertain if op.binding.method == "history.travel" => {
+                    "recovery_pending"
+                }
+                OperationPhase::Uncertain => "unknown",
+                OperationPhase::Succeeded => "completed",
+                OperationPhase::Failed => "failed",
+            })
+            .to_owned();
         Ok(OperationRecord {
             version: RECORD_VERSION,
             id: op.binding.op_id,
@@ -276,12 +298,6 @@ fn session_state_for(record: &SessionRecord) -> SessionStateKind {
     } else {
         SessionStateKind::Ready
     }
-}
-
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[async_trait]
@@ -540,7 +556,9 @@ impl Directory for AppDirectory {
             .transpose()?;
         let phase = phase_from_status(&settlement.operation.status);
         if !phase.is_terminal() {
-            return Err(Error::protocol("settlement requires a terminal operation status"));
+            return Err(Error::protocol(
+                "settlement requires a terminal operation status",
+            ));
         }
         let sid = &session.id;
         if settlement.operation.session_id != *sid {
@@ -575,7 +593,10 @@ impl Directory for AppDirectory {
                 return Err(Error::protocol("settlement revision mismatch"));
             }
         }
-        let (settled_commit, expected_journal_rev) = match existing.as_ref().filter(|op| op.phase.is_terminal()) {
+        let (settled_commit, expected_journal_rev) = match existing
+            .as_ref()
+            .filter(|op| op.phase.is_terminal())
+        {
             Some(op) => {
                 // Replaying a terminal settlement preserves the original commit binding
                 // and resolves any witness by operation identity independently of current head.
@@ -588,8 +609,11 @@ impl Directory for AppDirectory {
                             .get_commit_witness(&scope, sid, cid)
                             .await
                             .map_err(map_store_error)?
-                            .ok_or_else(|| Error::protocol("missing original settlement witness"))?;
-                        let target_digest = Digest32::from_hex(&cursor.checkpoint_id).map_err(map_store_error)?;
+                            .ok_or_else(|| {
+                                Error::protocol("missing original settlement witness")
+                            })?;
+                        let target_digest =
+                            Digest32::from_hex(&cursor.checkpoint_id).map_err(map_store_error)?;
                         if witness.op_id.as_deref() != Some(op.binding.op_id.as_str())
                             || witness.target != target_digest
                         {
@@ -597,7 +621,9 @@ impl Directory for AppDirectory {
                         }
                     }
                     (Some(_), None) => {
-                        return Err(Error::protocol("settlement replay missing bound journal cursor"));
+                        return Err(Error::protocol(
+                            "settlement replay missing bound journal cursor",
+                        ));
                     }
                     (None, _) => {}
                 }
@@ -609,11 +635,17 @@ impl Directory for AppDirectory {
                     if cursor.session_id != *sid {
                         return Err(Error::protocol("settlement cursor session mismatch"));
                     }
-                    let digest = Digest32::from_hex(&cursor.checkpoint_id).map_err(map_store_error)?;
-                    let head = microcrab_storage::ir::JournalPort::get_head(&**backend, &scope, sid)
-                        .await.map_err(map_store_error)?
-                        .ok_or_else(|| Error::protocol("missing settlement journal head"))?;
-                    let node = backend.get_node(&scope, sid, digest).await.map_err(map_store_error)?
+                    let digest =
+                        Digest32::from_hex(&cursor.checkpoint_id).map_err(map_store_error)?;
+                    let head =
+                        microcrab_storage::ir::JournalPort::get_head(&**backend, &scope, sid)
+                            .await
+                            .map_err(map_store_error)?
+                            .ok_or_else(|| Error::protocol("missing settlement journal head"))?;
+                    let node = backend
+                        .get_node(&scope, sid, digest)
+                        .await
+                        .map_err(map_store_error)?
                         .ok_or_else(|| Error::protocol("missing settlement checkpoint"))?;
                     if head.selected != Some(digest) || node.epoch != cursor.epoch {
                         return Err(Error::protocol("settlement cursor no longer selected"));
@@ -621,12 +653,16 @@ impl Directory for AppDirectory {
                     // Ordinary turns acknowledge a cursor. Only operation-bound
                     // travel publishes a separate witness for the directory to release.
                     let bound = if let Some(id) = head.witness {
-                        let witness = backend.get_commit_witness(&scope, sid, &id).await
+                        let witness = backend
+                            .get_commit_witness(&scope, sid, &id)
+                            .await
                             .map_err(map_store_error)?
                             .ok_or_else(|| Error::protocol("missing travel witness"))?;
                         (witness.op_id.as_deref() == Some(settlement.operation.id.as_str()))
                             .then_some(id)
-                    } else { None };
+                    } else {
+                        None
+                    };
                     (bound, Some(head.rev))
                 }
             },
@@ -650,7 +686,9 @@ impl Directory for AppDirectory {
             .map_err(map_store_error)?;
         if outcome.replayed {
             let (session, operation) = outcome.value;
-            let record = self.load_session_record(session).await?
+            let record = self
+                .load_session_record(session)
+                .await?
                 .ok_or_else(|| Error::protocol("settled session retired"))?;
             return Ok((record, self.load_op_record(operation, true).await?));
         }

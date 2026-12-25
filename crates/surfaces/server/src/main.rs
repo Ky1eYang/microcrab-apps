@@ -226,7 +226,8 @@ mod tests {
         );
         let auth = microcrab_server::auth::AuthError::Configuration;
         assert!(startup_diagnostic(&auth).contains("invalid authentication configuration"));
-        let auth_reason = microcrab_server::auth::AuthError::ConfigurationReason("redirect_uri_invalid");
+        let auth_reason =
+            microcrab_server::auth::AuthError::ConfigurationReason("redirect_uri_invalid");
         assert!(startup_diagnostic(&auth_reason).contains("redirect_uri_invalid"));
     }
 
@@ -252,7 +253,10 @@ mod tests {
         assert!(text.contains("fixture-id"));
         assert!(text.contains("wasm failure fixture"));
         assert_eq!(text.contains("wasm debug fixture"), cfg!(debug_assertions));
-        assert_eq!(text.contains("operation correlation fixture"), cfg!(debug_assertions));
+        assert_eq!(
+            text.contains("operation correlation fixture"),
+            cfg!(debug_assertions)
+        );
         assert!(!text.contains("suppressed"));
     }
 

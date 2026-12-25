@@ -152,51 +152,62 @@ Sessions with a live `reply_external_speaker` catalog cannot reopen; start a new
 Session. A retained continuation whose catalog no longer matches the Project needs
 explicit settlement or recovery, not replay under a different catalog.
 
-Submit once to `POST /api/v1/sessions/{session_id}/inbox` with a speaker Bearer,
-canonical UUID `Idempotency-Key`, and JSON `{ "body": "…" }`. Use the
-acknowledged eight-hex `dialogue_id` to observe replies at either:
+Server 0.7.0 removes the external speaker Inbox endpoints. Copy the Card and
+RPC addresses from the Session's External Messaging settings. Behind a proxy,
+set `public_origin` to a canonical HTTP(S) origin such as `https://crab.example.com`.
+When omitted, discovery uses the authentication redirect origin. Browser calls
+must originate there or from an explicitly allowed origin. Renew exact-URL
+grants for the RPC endpoint and revoke obsolete Inbox grants separately.
 
-- `GET /api/v1/sessions/{session_id}/inbox` with `X-MicroCrab-Dialogue-Id`;
-- `GET /api/v1/sessions/{session_id}/inbox/dialogues/{dialogue_id}/reply`.
+Use `GET /api/v1/a2a/sessions/{session_id}/.well-known/agent-card.json` for
+discovery and `POST /api/v1/a2a/sessions/{session_id}` for A2A 0.3.0 JSON-RPC.
+Both require the effective speaker Bearer token. Send `application/json` and
+keep credentials out of URLs. A minimal send looks like this.
 
-Both require the exact, still-effective initiating speaker credential. An owner
-cookie is insufficient. A replacement credential, even with identical bearer
-bytes, cannot read earlier replies. A currently valid speaker whose credential
-does not match the dialogue receives the same 404 as a missing dialogue. The GET
-never starts a Session or resends input. For browser requests, only exact
-`auth.allowed_origins` are accepted and granted route-local CORS; no wildcard
-origin or ambient browser credentials are allowed. Native clients may omit Origin.
+~~~json
+{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","role":"user","messageId":"intent-1","parts":[{"kind":"text","text":"Hello"}]}}}
+~~~
 
-`Accept: text/event-stream` selects SSE. Each event includes `dialogue_id`.
+Persist `messageId` and any canonical UUID `Idempotency-Key` before sending.
+Without that header the server derives the operation UUID from the Session,
+credential incarnation and `messageId`. Keep the mode and ordered text parts
+stable. Requests are limited to 64 KiB and 128 text parts with at most 8192
+UTF-8 bytes after joining with LF. Set `params.configuration.blocking` to
+`true` to wait up to 60 seconds for completion. A returned Task can still be
+working. Sending to an existing Task, push notifications and `tasks/cancel`
+are unsupported.
 
-| Event | SSE ID | Other payload fields |
-| --- | --- | --- |
-| `queued` | `0` | `status: "queued"` |
-| `consumed` | `1` | `status: "consumed"` |
-| `chunk` | `index + 2` | zero-based `index`, `message`, `is_final`, `at_ms` (Unix milliseconds) |
-| `chunk_fragment` | `<index + 2>:<next UTF-8 byte offset>` | `index`, `message`, `is_final`, `at_ms`, `event_index`, `offset`, `end` |
-| `done` | `total_chunks + 2` | `status`, `reason`, `total_chunks`, `settled_turn` |
+For an immediate snapshot use the returned Task ID in the following request.
 
-When a chunk exceeds `max_frame_bytes` after SSE encoding, the Server emits
-`chunk_fragment` events for that chunk. Concatenate each fragment's `message` in
-UTF-8 byte order starting at `offset`. The fragment with `end: true` completes
-the chunk. `done` reflects the durable Turn terminal independently of the
-`is_final` chunk flag. The feed carries only explicit reply-tool messages.
+~~~json
+{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"id":"1234abcd"}}
+~~~
 
-To resume, pass the exact last received SSE ID in `Last-Event-ID`. The Server
-returns the remaining fragments or events. A GET without a cursor starts at ID
-0 and reads retained events without replaying mutations. The stream ends on
-terminal settlement, authorization loss, deletion or shutdown. EOF without
-`done` leaves the Turn outcome unknown. Disconnecting cancels only the read.
+Use `message/stream` to send and stream, or `tasks/resubscribe` with the same
+parameters as `tasks/get` to observe via POST SSE. Resume with `Last-Event-ID`.
+Apply `artifact-update` text by `artifactId` and `append`. The `lastChunk` flag
+ends an artifact. Wait for a final `status-update` to confirm settlement.
+Read `status.metadata.microcrab_reason` for `turn_settled`, `no_reply_invoked`,
+`cancelled` or `interrupted`. Ordinary assistant content stays private.
 
-Without `Accept: text/event-stream`, GET returns an immediate JSON snapshot with
-`dialogue_id`, `speaker_identity`, `status`, `settled_turn`, `chunks`,
-`aggregated_reply`, and `reason`; it does not wait for settlement. `settled_turn`
-and `reason` are null before settlement and `aggregated_reply` is null with no
-chunks. Terminal status/reason pairs are `completed`/`turn_settled`,
-`completed`/`no_reply_invoked`, `cancelled`/`cancelled`, and
-`interrupted`/`interrupted`. Legacy inbox receipts without an alias remain
-observable as operation receipts but gain no reply association.
+To recover a lost acknowledgement, send this header on the RPC request.
+
+~~~http
+X-A2A-Extensions: urn:microcrab:a2a:external-dialogue:v1
+~~~
+
+~~~json
+{"jsonrpc":"2.0","id":3,"method":"microcrab/operations/get","params":{"messageId":"intent-1"}}
+~~~
+
+An explicit-key client must use `operationId` instead of `messageId`. An
+authorized historical receipt may have null Task fields. Use
+`microcrab/dialogues/close` with `{"id":"1234abcd"}` to end a bound reply
+channel without cancelling the Turn. Unanswered dialogues complete automatically
+when their consuming Turn completes. The extension distinguishes missing
+operations (`-32041`), conflicts (`-32042`), unbound dialogues (`-32043`) and
+uncertain outcomes (`-32044`). A miss can race a write. Observe the original
+operation or Task without resending the mutation.
 
 Optional acceptance tooling uses `npm install` and
 `python -m pip install -r dev/requirements.txt`. Its browser fixtures require

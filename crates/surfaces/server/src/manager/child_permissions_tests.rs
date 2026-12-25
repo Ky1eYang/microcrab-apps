@@ -9,8 +9,7 @@ use crate::{
 };
 use microcrab_protocol::application::Command;
 use microcrab_session::{
-    Journal, Limits, Recover, SessionState,
-    context::Context,
+    Journal, Limits, Recover, SessionState, context::Context,
     state::communication::CommunicationState,
 };
 use std::{path::Path, sync::Arc};
@@ -110,16 +109,10 @@ async fn child_permissions_live_edit_grant_revocation_and_return_readonly() {
     let managed = mgr.active(record, false).await.unwrap();
 
     // Finished Return child exposes policy & grants, but edits fail with child_not_editable.
-    let parent_scope = microcrab_creator::delegate::ParentLineageScope::new(
-        "owner",
-        &parent_id,
-        &parent_id,
-    );
-    let journals = crate::manager::assembly::test_child_journals(
-        mgr.storage.clone(),
-        "owner",
-        &parent_id,
-    );
+    let parent_scope =
+        microcrab_creator::delegate::ParentLineageScope::new("owner", &parent_id, &parent_id);
+    let journals =
+        crate::manager::assembly::test_child_journals(mgr.storage.clone(), "owner", &parent_id);
     let child_scope = journals.reserve(&parent_scope).await.unwrap().unwrap();
     let child_id = child_scope.child_session.clone();
     let journal = journals.open(&child_scope).await.unwrap();

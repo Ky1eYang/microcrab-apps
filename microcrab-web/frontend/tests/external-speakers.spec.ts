@@ -109,6 +109,114 @@ async function routeResource(page: Page, onPut?: (body: any) => unknown) {
   return { puts, reveals };
 }
 
+const rpc = "https://relay.example/api/v1/a2a/sessions/session%2Fa";
+const a2a = { rpc_url: rpc, card_url: `${rpc}/.well-known/agent-card.json` };
+
+test("A2A discovery is a current enabled session read without credentials", () => {
+  const scope = { kind: "session", id: "session/a" } as const;
+  const value = { ...initial, a2a };
+  expect(() => validateSpeakerSnapshot(value, scope)).not.toThrow();
+  for (const bad of [
+    { ...a2a, card_url: `${a2a.card_url}?token=hidden` },
+    ...[
+      `${rpc}#hidden`,
+      `${rpc}?token=hidden`,
+      rpc.replace("relay", "secret@relay"),
+      rpc.replace("session%2Fa", "another"),
+      rpc.replace("https:", "ftp:"),
+    ].map((rpc_url) => ({
+      rpc_url,
+      card_url: `${rpc_url}/.well-known/agent-card.json`,
+    })),
+  ])
+    expect(() =>
+      validateSpeakerSnapshot({ ...value, a2a: bad }, scope),
+    ).toThrow(/credential-free/);
+  expect(() =>
+    validateSpeakerSnapshot(value, { ...scope, kind: "project" }),
+  ).toThrow();
+  expect(() =>
+    validateSpeakerSnapshot(
+      { ...value, enabled: false, disabled_reason: "no_project" },
+      scope,
+    ),
+  ).toThrow();
+  expect(() =>
+    validateSpeakerOperation({ ...value, operation_id: "op" }, scope, "op", {
+      historical: true,
+    }),
+  ).toThrow();
+});
+
+for (const [locale, labels] of [
+  ["en", en],
+  ["zh-CN", zh],
+] as const) {
+  test(`${locale} session URLs use the advertised origin and await clipboard success`, async ({
+    page,
+  }) => {
+    let reads = 0;
+    await page.setViewportSize({ width: 390, height: 820 });
+    await page.route("**/api/v1/**/external-speakers", (route) => {
+      if (route.request().method() === "PUT")
+        return route.fulfill({
+          json: {
+            ...initial,
+            revision: 8,
+            operation_id: route.request().postDataJSON().operation_id,
+          },
+        });
+      return route.fulfill({
+        json: { ...initial, revision: 7 + reads++, a2a },
+      });
+    });
+    await mount(page, "session", false, locale);
+    const button = (kind: "rpc" | "card") =>
+      page.getByRole("button", {
+        name: labels[`speakers.a2a.${kind}Copy`],
+        exact: true,
+      });
+    for (const kind of ["rpc", "card"] as const) {
+      await expect(
+        page.getByText(a2a[`${kind}_url`], { exact: true }),
+      ).toBeVisible();
+      await button(kind).click();
+      await expect(page.getByText(labels["speakers.a2a.copied"])).toBeVisible();
+      expect(await page.evaluate(() => (window as any).__copied)).toBe(
+        a2a[`${kind}_url`],
+      );
+    }
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () =>
+        new Promise((_, reject) => {
+          (window as any).__deny = () =>
+            reject(new Error("sensitive clipboard details"));
+        });
+    });
+    await button("rpc").click();
+    await expect(button("rpc")).toBeDisabled();
+    await expect(page.getByText(labels["speakers.a2a.copied"])).toHaveCount(0);
+    await page.evaluate(() => (window as any).__deny());
+    await expect(page.getByRole("alert")).toHaveText(
+      labels["speakers.copyFailed"],
+    );
+    await page.evaluate(() =>
+      Object.defineProperty(navigator, "clipboard", { value: undefined }),
+    );
+    await button("card").click();
+    await expect(page.getByRole("alert")).toHaveText(
+      labels["speakers.copyFailed"],
+    );
+    await page.getByTestId("speaker-identity").fill("new_speaker");
+    await page
+      .getByRole("button", { name: labels["speakers.stage"], exact: true })
+      .click();
+    await page.getByTestId("speakers-save").click();
+    await expect(button("rpc")).toBeEnabled();
+    expect(reads).toBe(2);
+  });
+}
+
 test("validates sparse metadata and bounded identities/keys without leaking secrets", () => {
   const scope = { kind: "session", id: "s" } as const;
   expect(() => validateSpeakerSnapshot(initial, scope)).not.toThrow();
@@ -650,6 +758,15 @@ for (const reason of ["no_project", "project_disabled"] as const) {
       zh[`speakers.disabledStatus.${reason}`],
     );
     await expect(page.getByRole("switch")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: zh["speakers.a2a.cardCopy"] }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: zh["speakers.a2a.rpcCopy"] }),
+    ).toHaveCount(0);
+    await expect(page.getByTestId("external-speakers")).not.toContainText(
+      "/api/v1/a2a/",
+    );
     const identity = page.getByTestId("speaker-identity");
     await expect(identity).toBeEnabled();
     await identity.fill("new_sender");

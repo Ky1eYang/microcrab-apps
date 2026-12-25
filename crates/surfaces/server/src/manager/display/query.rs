@@ -302,12 +302,7 @@ pub(in crate::manager) async fn query_cached(
             };
             completions
                 .project_legacy(
-                    super::super::audit::source_with_storage(
-                        &manager.storage,
-                        owner,
-                        id,
-                        &actual,
-                    ),
+                    super::super::audit::source_with_storage(&manager.storage, owner, id, &actual),
                     head,
                     &mut resolved,
                 )
@@ -535,9 +530,12 @@ pub(in crate::manager) async fn query_cached(
                 .collect();
             let mut next = first.next_cursor;
             while let Some(cursor) = next {
-                let page = source.query(cursor, Some(high), 256).await?.ok_or_else(|| {
-                    microcrab_session::Error::audit("Display archive disappeared")
-                })?;
+                let page = source
+                    .query(cursor, Some(high), 256)
+                    .await?
+                    .ok_or_else(|| {
+                        microcrab_session::Error::audit("Display archive disappeared")
+                    })?;
                 next = page.next_cursor;
                 all.extend(page.records.into_iter().filter(|row| {
                     matches!(

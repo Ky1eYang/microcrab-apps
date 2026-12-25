@@ -21,7 +21,9 @@ fn usage(canonical: &[Value], result: &AuditQueryResult) -> Value {
 async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_input() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = record(
         &mut recorder,
         "failed-first",
@@ -31,7 +33,8 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         None,
         "rejected",
         json!({"input_tokens":11,"output_tokens":900}),
-    ).await;
+    )
+    .await;
     let first = record(
         &mut recorder,
         "accepted-first",
@@ -41,7 +44,8 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         None,
         "accepted",
         json!({"input_tokens":22,"output_tokens":3,"total_tokens":25}),
-    ).await;
+    )
+    .await;
     let second = record(
         &mut recorder,
         "accepted-second",
@@ -51,7 +55,8 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         None,
         "accepted",
         json!({"input_tokens":500,"output_tokens":7,"total_tokens":507}),
-    ).await;
+    )
+    .await;
     record(
         &mut recorder,
         "off-branch",
@@ -61,7 +66,8 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         None,
         "accepted",
         json!({"input_tokens":999,"output_tokens":999}),
-    ).await;
+    )
+    .await;
     record(
         &mut recorder,
         "helper",
@@ -71,7 +77,8 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         Some("action_review"),
         "accepted",
         json!({"input_tokens":999,"output_tokens":999}),
-    ).await;
+    )
+    .await;
     let pending = recorder
         .effective(EffectiveRequest {
             call_id: "pending".into(),
@@ -85,7 +92,9 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
         })
         .await
         .unwrap();
-    let result = query_selected_turn_metadata(source.clone(), &pending, &[(1, 1)]).await.unwrap();
+    let result = query_selected_turn_metadata(source.clone(), &pending, &[(1, 1)])
+        .await
+        .unwrap();
     let mut first = message(1, 1);
     first["id"] = json!("canonical-first");
     let canonical = vec![first.clone(), first.clone(), first, message(1, 2)];
@@ -106,7 +115,9 @@ async fn whole_turn_counts_accepted_invocations_once_and_keeps_literal_first_inp
 async fn unknown_first_input_cannot_borrow_retry_usage_and_unknown_output_clears_sum() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = record(
         &mut recorder,
         "unknown-first",
@@ -116,7 +127,8 @@ async fn unknown_first_input_cannot_borrow_retry_usage_and_unknown_output_clears
         None,
         "rejected",
         Value::Null,
-    ).await;
+    )
+    .await;
     let first = record(
         &mut recorder,
         "retry",
@@ -126,7 +138,8 @@ async fn unknown_first_input_cannot_borrow_retry_usage_and_unknown_output_clears
         None,
         "accepted",
         json!({"input_tokens":100,"output_tokens":3}),
-    ).await;
+    )
+    .await;
     let head = record(
         &mut recorder,
         "next-round",
@@ -136,8 +149,11 @@ async fn unknown_first_input_cannot_borrow_retry_usage_and_unknown_output_clears
         None,
         "accepted",
         json!({"input_tokens":200,"output_tokens":4}),
-    ).await;
-    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)]).await.unwrap();
+    )
+    .await;
+    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)])
+        .await
+        .unwrap();
     let canonical = vec![message(1, 1), message(1, 2)];
     let projected = usage(&canonical, &result);
     assert!(projected["input_tokens"].is_null());
@@ -157,10 +173,13 @@ async fn unknown_first_input_cannot_borrow_retry_usage_and_unknown_output_clears
 }
 
 #[tokio::test]
-async fn missing_ancestry_duplicate_accepted_positions_and_conflicting_canonical_identity_stay_unknown() {
+async fn missing_ancestry_duplicate_accepted_positions_and_conflicting_canonical_identity_stay_unknown()
+ {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let head = record(
         &mut recorder,
         "suffix",
@@ -170,8 +189,11 @@ async fn missing_ancestry_duplicate_accepted_positions_and_conflicting_canonical
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":3}),
-    ).await;
-    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)]).await.unwrap();
+    )
+    .await;
+    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)])
+        .await
+        .unwrap();
     let projected = usage(&[message(1, 1)], &result);
     assert!(projected["input_tokens"].is_null());
     assert!(projected["output_tokens"].is_null());
@@ -199,7 +221,9 @@ async fn unsafe_json_integer_input_and_sum_are_unknown_without_u64_overflow() {
     const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = record(
         &mut recorder,
         "first",
@@ -209,7 +233,8 @@ async fn unsafe_json_integer_input_and_sum_are_unknown_without_u64_overflow() {
         None,
         "accepted",
         json!({"input_tokens":MAX_SAFE_INTEGER,"output_tokens":MAX_SAFE_INTEGER-1}),
-    ).await;
+    )
+    .await;
     let head = record(
         &mut recorder,
         "second",
@@ -219,8 +244,11 @@ async fn unsafe_json_integer_input_and_sum_are_unknown_without_u64_overflow() {
         None,
         "accepted",
         json!({"input_tokens":20,"output_tokens":1}),
-    ).await;
-    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)]).await.unwrap();
+    )
+    .await;
+    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)])
+        .await
+        .unwrap();
     let canonical = vec![message(1, 1), message(1, 2)];
     let projected = usage(&canonical, &result);
     assert_eq!(projected["input_tokens"], MAX_SAFE_INTEGER);
@@ -237,7 +265,9 @@ async fn unsafe_json_integer_input_and_sum_are_unknown_without_u64_overflow() {
 async fn identifiable_canonical_conflicts_only_invalidate_the_involved_turns() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let head = record(
         &mut recorder,
         "first",
@@ -247,8 +277,11 @@ async fn identifiable_canonical_conflicts_only_invalidate_the_involved_turns() {
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":3}),
-    ).await;
-    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)]).await.unwrap();
+    )
+    .await;
+    let mut result = query_selected_turn_metadata(source.clone(), &head, &[(1, 1)])
+        .await
+        .unwrap();
     for turn in 2..=3 {
         let mut attempt = result.attempts[0].clone();
         attempt.turn = Some(turn);
@@ -311,20 +344,25 @@ async fn bounded_history_page_enriches_full_compacted_turn_and_active_scope() {
     })).unwrap();
     let storage = crate::manager::audit::fixture::store(directory.path(), "test-turn").await;
     let statistics = Statistics::new(&config, storage, "owner", "test-turn");
-    let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(statistics.audit_source(), RecorderOptions::default())
+        .await
+        .unwrap();
     let mut head = None;
     let mut canonical = vec![];
     for round in 1..=300 {
-        head = Some(record(
-            &mut recorder,
-            &format!("round-{round}"),
-            head,
-            1,
-            round,
-            None,
-            "accepted",
-            json!({"input_tokens":round+100,"output_tokens":1}),
-        ).await);
+        head = Some(
+            record(
+                &mut recorder,
+                &format!("round-{round}"),
+                head,
+                1,
+                round,
+                None,
+                "accepted",
+                json!({"input_tokens":round+100,"output_tokens":1}),
+            )
+            .await,
+        );
         let mut message = message(1, round);
         message["id"] = json!(format!("assistant-{round}"));
         message["historical"] = json!(round < 250);

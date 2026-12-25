@@ -1,8 +1,8 @@
 //! Mode-A Teamwork Broker: dormant member waking, read-only PersonalLibrary mounts,
 //! internal subscriber liveness bridge, initial yield waiting, and cross-turn +1 reply forwarding.
-use super::super::{Manager, external_inbox::ExternalInboxReceipt, safe};
-use microcrab_protocol::application::WireError;
+use super::super::{Manager, safe};
 use crate::storage::domain::TeamworkRecord;
+use microcrab_protocol::application::WireError;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -262,7 +262,7 @@ pub(crate) async fn dispatch(
         )
         .await?;
     let operation_id = uuid::Uuid::new_v4().to_string();
-    let receipt = manager
+    let dialogue = manager
         .external_inbox(
             member.session_id.clone(),
             bearer.clone(),
@@ -270,12 +270,6 @@ pub(crate) async fn dispatch(
             Some(outbound_body),
         )
         .await?;
-    let ExternalInboxReceipt::Dialogue(dialogue) = receipt else {
-        return Err(WireError::new(
-            "unsupported",
-            "Member session produced a legacy receipt instead of external dialogue",
-        ));
-    };
     let dialogue_id = dialogue.dialogue_id.clone();
 
     // Reserve the reader before registering a subscriber that must be released.

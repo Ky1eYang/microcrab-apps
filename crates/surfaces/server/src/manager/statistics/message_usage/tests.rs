@@ -47,10 +47,13 @@ fn message(epoch: u64, round: u64) -> Value {
 }
 
 #[tokio::test]
-async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_and_failures() {
+async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_helpers_and_failures()
+{
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let root = record(
         &mut recorder,
         "root",
@@ -60,7 +63,8 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":0,"samples":1}),
-    ).await;
+    )
+    .await;
     let selected = record(
         &mut recorder,
         "selected",
@@ -70,7 +74,8 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
         None,
         "accepted",
         json!({"input_tokens":20,"output_tokens":3,"total_tokens":null,"samples":1}),
-    ).await;
+    )
+    .await;
     record(
         &mut recorder,
         "sibling",
@@ -80,7 +85,8 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
         None,
         "accepted",
         json!({"input_tokens":999}),
-    ).await;
+    )
+    .await;
     record(
         &mut recorder,
         "helper",
@@ -90,7 +96,8 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
         Some("action_review"),
         "accepted",
         json!({"input_tokens":888}),
-    ).await;
+    )
+    .await;
     let failed = record(
         &mut recorder,
         "failed",
@@ -100,7 +107,8 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
         None,
         "rejected",
         json!({"output_tokens":777}),
-    ).await;
+    )
+    .await;
     let result = query_selected_attempt_metadata(
         source.clone(),
         &failed,
@@ -137,7 +145,9 @@ async fn selected_lineage_usage_preserves_unknown_zero_and_excludes_siblings_hel
 async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_cache_addition() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = record(
         &mut recorder,
         "tool-round",
@@ -147,7 +157,8 @@ async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_
         None,
         "accepted",
         json!({"input_tokens":10,"output_tokens":3,"total_tokens":13}),
-    ).await;
+    )
+    .await;
     let rejected = record(
         &mut recorder,
         "rejected-attempt",
@@ -157,7 +168,8 @@ async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_
         None,
         "rejected",
         json!({"input_tokens":700,"output_tokens":77,"total_tokens":777}),
-    ).await;
+    )
+    .await;
     let accepted = record(
         &mut recorder,
         "accepted-output",
@@ -168,7 +180,8 @@ async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_
         "accepted",
         json!({"input_tokens":20,"output_tokens":4,"total_tokens":24,
             "cache_read_tokens":18,"cache_write_tokens":1,"reasoning_tokens":2}),
-    ).await;
+    )
+    .await;
     let helper = record(
         &mut recorder,
         "helper",
@@ -178,7 +191,8 @@ async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_
         Some("action_review"),
         "accepted",
         json!({"input_tokens":900,"output_tokens":99,"total_tokens":999}),
-    ).await;
+    )
+    .await;
     let attempts =
         query_selected_attempt_metadata(source.clone(), &helper, &[(1, 1, 1), (1, 1, 2)])
             .await
@@ -197,7 +211,9 @@ async fn associated_output_keeps_its_reported_total_without_earlier_attempts_or_
 async fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unknown() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let root = record(
         &mut recorder,
         "root",
@@ -207,7 +223,8 @@ async fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unkn
         None,
         "accepted",
         json!({"input_tokens":10}),
-    ).await;
+    )
+    .await;
     let selected = record(
         &mut recorder,
         "selected",
@@ -217,7 +234,8 @@ async fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unkn
         None,
         "accepted",
         json!({"input_tokens":20}),
-    ).await;
+    )
+    .await;
     let mut attempts =
         query_selected_attempt_metadata(source.clone(), &selected, &[(1, 1, 1), (1, 1, 2)])
             .await
@@ -247,29 +265,38 @@ async fn duplicate_positions_or_attempt_identities_and_malformed_usage_stay_unkn
 async fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let source = crate::manager::audit::fixture::source(directory.path()).await;
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let mut head = None;
     for round in 1..=300 {
-        head = Some(record(
-            &mut recorder,
-            &format!("call-{round}"),
-            head,
-            1,
-            round,
-            None,
-            "accepted",
-            json!({"input_tokens":round,"output_tokens":0}),
-        ).await);
+        head = Some(
+            record(
+                &mut recorder,
+                &format!("call-{round}"),
+                head,
+                1,
+                round,
+                None,
+                "accepted",
+                json!({"input_tokens":round,"output_tokens":0}),
+            )
+            .await,
+        );
     }
     let head = head.unwrap();
-    let latest = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 300)]).await.unwrap();
+    let latest = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 300)])
+        .await
+        .unwrap();
     assert_eq!(latest.attempts.len(), 1);
     let canonical: Vec<_> = (1..=300).map(|round| message(1, round)).collect();
     let mut page = vec![message(1, 300)];
     super::project(&mut page, &latest.attempts, &canonical);
     assert_eq!(page[0]["usage"]["input_tokens"], 300);
     assert_eq!(page[0]["usage"]["output_tokens"], 0);
-    let older = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 10)]).await.unwrap();
+    let older = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 10)])
+        .await
+        .unwrap();
     assert_eq!(older.attempts.len(), 1);
     let mut page = vec![message(1, 10)];
     super::project(&mut page, &older.attempts, &canonical);
@@ -289,7 +316,8 @@ async fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
         None,
         "accepted",
         json!({"input_tokens":999}),
-    ).await;
+    )
+    .await;
     let filtered =
         query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 10), (1, 1, 300)])
             .await
@@ -300,24 +328,24 @@ async fn long_lineage_keeps_latest_and_old_page_usage_independently_bounded() {
     // another unambiguous requested position or exhaust the response cap.
     let mut head = Some(head);
     for index in 0..260 {
-        head = Some(record(
-            &mut recorder,
-            &format!("duplicate-{index}"),
-            head,
-            1,
-            20,
-            None,
-            "accepted",
-            json!({"input_tokens":999}),
-        ).await);
+        head = Some(
+            record(
+                &mut recorder,
+                &format!("duplicate-{index}"),
+                head,
+                1,
+                20,
+                None,
+                "accepted",
+                json!({"input_tokens":999}),
+            )
+            .await,
+        );
     }
-    let filtered = query_selected_attempt_metadata(
-        source.clone(),
-        &head.unwrap(),
-        &[(1, 1, 20), (1, 1, 300)],
-    )
-    .await
-    .unwrap();
+    let filtered =
+        query_selected_attempt_metadata(source.clone(), &head.unwrap(), &[(1, 1, 20), (1, 1, 300)])
+            .await
+            .unwrap();
     assert_eq!(filtered.attempts.len(), 1);
     assert_eq!(filtered.attempts[0].round, Some(300));
 }

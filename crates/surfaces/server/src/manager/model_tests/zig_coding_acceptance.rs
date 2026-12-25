@@ -64,42 +64,75 @@ async fn coding_return_child_mounts_its_workspace_references() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
-    fs::write(workspace.join("AGENTS.md"), "# Delegated workspace fixture\n").unwrap();
-    let delegate = tool_reply("coding-child", "delegate", &json!({
-        "target": "coding", "mode": "build", "interaction": "return", "input": "child task"
-    }));
+    fs::write(
+        workspace.join("AGENTS.md"),
+        "# Delegated workspace fixture\n",
+    )
+    .unwrap();
+    let delegate = tool_reply(
+        "coding-child",
+        "delegate",
+        &json!({
+            "target": "coding", "mode": "build", "interaction": "return", "input": "child task"
+        }),
+    );
     let provider = scripted_provider(3, vec![delegate, stop_reply(), stop_reply()]).await;
     let mut config = config(root.path(), &provider, &provider);
-    crate::project::seed_test_projects(&config.data_dir, json!([
-        {"id":"project","name":"Project","root":workspace,"owners":[OWNER]}
-    ]));
+    crate::project::seed_test_projects(
+        &config.data_dir,
+        json!([
+            {"id":"project","name":"Project","root":workspace,"owners":[OWNER]}
+        ]),
+    );
     config.session_defaults.review = Some(false);
-    config.session_defaults.permissions = Some(serde_json::from_value(json!([
-        {"tool":{"kind":"exact","value":"delegate"},"action":"allow"}
-    ])).unwrap());
+    config.session_defaults.permissions = Some(
+        serde_json::from_value(json!([
+            {"tool":{"kind":"exact","value":"delegate"},"action":"allow"}
+        ]))
+        .unwrap(),
+    );
     let (coding, digest) = component("MICROCRAB_TEST_ZIG_CODING_COMPONENT");
     config.agent = Some(coding);
     let host = Arc::new(NativeHost::new(&workspace, Default::default()).unwrap());
     let owner = Principal::for_test(OWNER);
     let manager = Manager::with_host(config, host).await.unwrap();
     let catalog = catalog(&manager, &owner).await;
-    let (id, managed, _) = create_selected(&manager, &owner, catalog_entry(&catalog, "coding", &digest), "build").await;
+    let (id, managed, _) = create_selected(
+        &manager,
+        &owner,
+        catalog_entry(&catalog, "coding", &digest),
+        "build",
+    )
+    .await;
     let mut changed = managed.session.executions().subscribe();
     let operation = submit_scripted_turn(&manager, &owner, &id, "start delegate").await;
     settle_turn(&manager, &managed, &operation).await;
     let row = tokio::time::timeout(DEADLINE, async {
         loop {
-            if let Some(row) = managed.session.execution_snapshots().into_iter().find(|row| {
-                row.call_id == "coding-child" && !row.status.is_pending()
-            }) {
+            if let Some(row) = managed
+                .session
+                .execution_snapshots()
+                .into_iter()
+                .find(|row| row.call_id == "coding-child" && !row.status.is_pending())
+            {
                 break row;
             }
             changed.changed().await.unwrap();
         }
-    }).await.unwrap();
-    assert_eq!(row.status, microcrab_session::runtime::execution::ExecutionStatus::Succeeded, "{:?}", row.failure);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        row.status,
+        microcrab_session::runtime::execution::ExecutionStatus::Succeeded,
+        "{:?}",
+        row.failure
+    );
     assert!(row.delegate_child.is_some());
-    assert!(row.output.is_some_and(|output| output.bytes > 0 && output.closed));
+    assert!(
+        row.output
+            .is_some_and(|output| output.bytes > 0 && output.closed)
+    );
     manager.close().await.unwrap();
 }
 
@@ -156,11 +189,22 @@ async fn trajectory_execution_ids_survive_dormant_history() {
         {
             let call = event["call_id"].as_str().unwrap();
             let execution_id = event["execution_id"].as_u64().unwrap();
-            let row = managed.session.execution_snapshots().into_iter()
+            let row = managed
+                .session
+                .execution_snapshots()
+                .into_iter()
                 .find(|row| row.execution_id.0 == execution_id && row.call_id == call)
                 .expect("same actual runtime invocation");
             let status = serde_json::to_value(row.status).unwrap();
-            assert_eq!(event["phase"], if status == "succeeded" { json!("completed") } else { status }, "{call}");
+            assert_eq!(
+                event["phase"],
+                if status == "succeeded" {
+                    json!("completed")
+                } else {
+                    status
+                },
+                "{call}"
+            );
             if call == "read-missing" {
                 assert_eq!(event["phase"], "failed");
             }
@@ -765,7 +809,11 @@ async fn zig_coding_preserves_exact_pins_and_host_policy() {
     let operation = submit_scripted_turn(&original, &owner, &old_id, "predecessor-glob").await;
     settle_turn(&original, &old, &operation).await;
     let (predecessor_tools, glob) = wire_result(&provider, 0, "predecessor-glob", "glob");
-    assert_eq!(glob["groups"], json!([{"kind":"file","path":[FILE]}]), "glob result: {glob}");
+    assert_eq!(
+        glob["groups"],
+        json!([{"kind":"file","path":[FILE]}]),
+        "glob result: {glob}"
+    );
     assert_eq!(glob["truncated"], false);
     let pin = original
         .pins

@@ -434,7 +434,10 @@ async fn dev_oidc_supports_lan_listener_any_origin_and_named_failure_reasons() {
     ] {
         let mut headers = HeaderMap::new();
         headers.insert(header::ORIGIN, origin.parse().unwrap());
-        assert!(auth.check_origin(&headers).is_ok(), "expected origin {origin} to pass");
+        assert!(
+            auth.check_origin(&headers).is_ok(),
+            "expected origin {origin} to pass"
+        );
     }
     let mut bad_origin = HeaderMap::new();
     bad_origin.insert(header::ORIGIN, "javascript:alert(1)".parse().unwrap());
@@ -579,7 +582,10 @@ async fn dev_oidc_accepts_any_cross_origin_and_advertises_dev_mode_on_session_pr
     let callback = authorize.headers()[header::LOCATION].to_str().unwrap();
     let done = fixture.callback(callback, &binding).await;
     assert_eq!(done.status(), StatusCode::SEE_OTHER);
-    assert_eq!(done.headers()[header::LOCATION], format!("{remote_origin}/"));
+    assert_eq!(
+        done.headers()[header::LOCATION],
+        format!("{remote_origin}/")
+    );
     let session = set_cookie(&done, super::super::SESSION_COOKIE);
     let session_cookie = done
         .headers()
@@ -695,7 +701,10 @@ async fn dev_oidc_https_proxy_origin_completes_callback_in_process() {
     assert_eq!(authorize.status(), StatusCode::TEMPORARY_REDIRECT);
     let callback_url =
         url::Url::parse(authorize.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-    assert_eq!(callback_url.origin().ascii_serialization(), "https://microcrab.lan.internal");
+    assert_eq!(
+        callback_url.origin().ascii_serialization(),
+        "https://microcrab.lan.internal"
+    );
     let callback_path = format!(
         "{}?{}",
         callback_url.path(),

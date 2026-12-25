@@ -1,9 +1,11 @@
 //! Authoritative per-session client tool store backed by `AppStorage`
 //! (`client_catalogs`, `client_calls`, and `interaction_receipts` with `kind = "secret_op"`).
 use super::model::{CallRecord, CallStatus, Catalog, Durable, SecretOperation, identifier};
-use crate::storage::orchestrator::map_store_error;
 use crate::storage::app::AppStorage;
-use crate::storage::domain::ir::{ClientCallRow, ClientCatalogRow, InteractionReceiptRow};
+use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
+use crate::storage::orchestrator::map_store_error;
 use microcrab_session::Error;
 use microcrab_storage::ir::{Digest32, OwnerScope};
 #[cfg(test)]
@@ -78,7 +80,7 @@ pub(super) fn run_sync<T: Send + 'static>(
 
 #[derive(Clone)]
 pub(super) struct Store {
-    revisions: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String,u64>>>,
+    revisions: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String, u64>>>,
     storage: AppStorage,
     owner: String,
     session_id: String,
@@ -126,9 +128,17 @@ impl Store {
     pub(super) fn open_test_sqlite(root: &Path, session_id: &str) -> Result<AppStorage, Error> {
         identifier(session_id)?;
         std::fs::create_dir_all(root)?;
-        let db = root.join("client_tools_test.sqlite");
-        let storage = AppStorage::open_sqlite(&db, "client-tools-test", 1024 * 1024)
+        #[cfg(feature = "storage-sqlite")]
+        let storage = {
+            let db = root.join("client_tools_test.sqlite");
+            AppStorage::open_sqlite(&db, "client-tools-test", 1024 * 1024)
+                .map_err(map_store_error)?
+        };
+        #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-file"))]
+        let storage = AppStorage::open_file(root, "client-tools-test", 1024 * 1024)
             .map_err(map_store_error)?;
+        #[cfg(all(not(feature = "storage-sqlite"), not(feature = "storage-file")))]
+        let storage = AppStorage::open_memory("client-tools-test", 1024 * 1024);
         let scope = SessionScope {
             owner: "owner".into(),
             root_session: session_id.to_owned(),
@@ -174,19 +184,37 @@ impl Store {
     #[cfg(test)]
     pub fn open_readonly(root: &Path, session_id: &str) -> Result<(Self, Durable), Error> {
         identifier(session_id)?;
-        let db = root.join("client_tools_test.sqlite");
-        let storage = AppStorage::open_sqlite_readonly(&db, "client-tools-test", 1024 * 1024)
-            .map_err(map_store_error)?;
-        let store = Self {
-            revisions: Default::default(),
-            storage,
-            owner: "owner".to_owned(),
-            session_id: session_id.to_owned(),
-            fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        #[cfg(feature = "storage-sqlite")]
+        let storage = {
+            let db = root.join("client_tools_test.sqlite");
+            AppStorage::open_sqlite_readonly(&db, "client-tools-test", 1024 * 1024)
+                .map_err(map_store_error)?
         };
-        let store_c = store.clone();
-        let durable = run_sync(async move { store_c.load_durable().await })?;
-        Ok((store, durable))
+        #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-file"))]
+        let storage = AppStorage::open_file_readonly(root, "client-tools-test", 1024 * 1024)
+            .map_err(map_store_error)?;
+        #[cfg(all(not(feature = "storage-sqlite"), not(feature = "storage-file")))]
+        {
+            let _ = root;
+            return Err(map_store_error(
+                microcrab_storage::ir::StoreError::Unsupported(
+                    "no local durable storage compiled".into(),
+                ),
+            ));
+        }
+        #[cfg(any(feature = "storage-sqlite", feature = "storage-file"))]
+        {
+            let store = Self {
+                revisions: Default::default(),
+                storage,
+                owner: "owner".to_owned(),
+                session_id: session_id.to_owned(),
+                fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let store_c = store.clone();
+            let durable = run_sync(async move { store_c.load_durable().await })?;
+            Ok((store, durable))
+        }
     }
 
     #[cfg(test)]
@@ -234,8 +262,10 @@ impl Store {
             .map_err(map_store_error)?;
         let mut revisions = BTreeMap::new();
         for row in call_rows {
-            let mut request: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&row.request_bytes)?;
-            let flags: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&row.flags_bytes)?;
+            let mut request: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&row.request_bytes)?;
+            let flags: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&row.flags_bytes)?;
             request.extend(flags);
             request.insert("status".into(), row.status.into());
             if let Some(bytes) = row.outcome_bytes {
@@ -253,15 +283,20 @@ impl Store {
         let mut best: BTreeMap<String, SecretOperation> = BTreeMap::new();
         for row in secret_rows {
             {
-                let (id, _) = row.decision_id.rsplit_once(':').ok_or_else(|| Error::audit("invalid secret receipt identity"))?;
+                let (id, _) = row
+                    .decision_id
+                    .rsplit_once(':')
+                    .ok_or_else(|| Error::audit("invalid secret receipt identity"))?;
                 let op = SecretOperation {
                     operation_id: id.into(),
-                    invocation_id: row.invocation.ok_or_else(|| Error::audit("missing secret invocation"))?,
+                    invocation_id: row
+                        .invocation
+                        .ok_or_else(|| Error::audit("missing secret invocation"))?,
                     status: row.status,
                 };
-                let replace = best
-                    .get(&op.operation_id)
-                    .is_none_or(|prev| secret_status_rank(&op.status) >= secret_status_rank(&prev.status));
+                let replace = best.get(&op.operation_id).is_none_or(|prev| {
+                    secret_status_rank(&op.status) >= secret_status_rank(&prev.status)
+                });
                 if replace {
                     best.insert(op.operation_id.clone(), op);
                 }
@@ -320,12 +355,18 @@ impl Store {
             }
             ClientToolWalEntry::Calls(calls) => self.persist_batch(calls, Vec::new()).await?,
             ClientToolWalEntry::SecretOp(op) => self.persist_batch(Vec::new(), vec![op]).await?,
-            ClientToolWalEntry::Batch { calls, secret_ops } => self.persist_batch(calls, secret_ops).await?,
+            ClientToolWalEntry::Batch { calls, secret_ops } => {
+                self.persist_batch(calls, secret_ops).await?
+            }
         }
         Ok(())
     }
 
-    async fn persist_batch(&self, calls: Vec<CallRecord>, secret_ops: Vec<SecretOperation>) -> Result<(), Error> {
+    async fn persist_batch(
+        &self,
+        calls: Vec<CallRecord>,
+        secret_ops: Vec<SecretOperation>,
+    ) -> Result<(), Error> {
         let mut revisions = self.revisions.lock().await;
         let mut changed = BTreeMap::new();
         let mut rows = Vec::new();
@@ -351,32 +392,52 @@ impl Store {
                     }
                 }
             }
-            let rev = revisions.get(&call.invocation_id).copied().unwrap_or(0)
-                .checked_add(1).ok_or_else(||Error::protocol("client revision exhausted"))?;
+            let rev = revisions
+                .get(&call.invocation_id)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| Error::protocol("client revision exhausted"))?;
             if changed.insert(call.invocation_id.clone(), rev).is_some() {
                 return Err(Error::protocol("duplicate invocation in batch"));
             }
             rows.push(ClientCallRow {
-                owner: self.owner.clone(), session_id: self.session_id.clone(),
-                invocation: call.invocation_id.clone(), epoch: call.epoch,
-                catalog: parse_digest(&call.catalog_digest), call_id: call.call_id.clone(),
-                attempt: call.invocation_id.clone(), status: call_status_str(call.status).into(),
-                rev, request_bytes: serde_json::to_vec(&request)?,
+                owner: self.owner.clone(),
+                session_id: self.session_id.clone(),
+                invocation: call.invocation_id.clone(),
+                epoch: call.epoch,
+                catalog: parse_digest(&call.catalog_digest),
+                call_id: call.call_id.clone(),
+                attempt: call.invocation_id.clone(),
+                status: call_status_str(call.status).into(),
+                rev,
+                request_bytes: serde_json::to_vec(&request)?,
                 outcome_bytes: call.result.as_ref().map(serde_json::to_vec).transpose()?,
-                created_ms: call.created_at_ms, deadline_ms: call.deadline_ms,
-                settled_ms: call.settled_at_ms, flags_bytes: serde_json::to_vec(&flags)?,
+                created_ms: call.created_at_ms,
+                deadline_ms: call.deadline_ms,
+                settled_ms: call.settled_at_ms,
+                flags_bytes: serde_json::to_vec(&flags)?,
             });
         }
         let mut receipts = Vec::new();
         for op in secret_ops {
             let input_hash = Digest32::of_bytes(&serde_json::to_vec(&op)?);
             receipts.push(InteractionReceiptRow {
-                owner: self.owner.clone(), session_id: self.session_id.clone(),
-                kind: "secret_operation".into(), decision_id: format!("{}:{}", op.operation_id, op.status),
-                invocation: Some(op.invocation_id), input_hash, status: op.status, outcome_bytes: None,
+                owner: self.owner.clone(),
+                session_id: self.session_id.clone(),
+                kind: "secret_operation".into(),
+                decision_id: format!("{}:{}", op.operation_id, op.status),
+                invocation: Some(op.invocation_id),
+                input_hash,
+                status: op.status,
+                outcome_bytes: None,
             });
         }
-        self.storage.backend().commit_client_batch(rows, receipts).await.map_err(map_store_error)?;
+        self.storage
+            .backend()
+            .commit_client_batch(rows, receipts)
+            .await
+            .map_err(map_store_error)?;
         revisions.extend(changed);
         Ok(())
     }

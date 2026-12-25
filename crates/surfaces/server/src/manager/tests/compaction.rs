@@ -111,7 +111,10 @@ async fn compact_is_owned_idempotent_and_restores_its_explicit_marker() {
     assert_eq!(receipt.result.as_ref().unwrap()["trigger"], "user");
     let marker = managed.session.compaction().unwrap();
     assert_eq!(marker.summary, "canonical answer");
-    assert_eq!(marker.trigger, Some(microcrab_session::CompactTrigger::User));
+    assert_eq!(
+        marker.trigger,
+        Some(microcrab_session::CompactTrigger::User)
+    );
     assert!(
         managed
             .session

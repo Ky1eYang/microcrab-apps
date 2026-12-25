@@ -6,18 +6,18 @@ mod media_tests;
 // requests retain an immutable target before awaiting so retries never change it.
 use super::{Managed, Manager, hub::Hub};
 use crate::config::Config;
+use crate::storage::domain::SessionRecord;
 use async_trait::async_trait;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_creator::{RetryPolicy, RetryingClient};
+use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
 use microcrab_protocol::{Response, application::WireError};
-use microcrab_session::{Client, Error};
 use microcrab_session::decision_transport::{
     DecisionClient, DecisionError, DecisionRequest, DecisionResponse, client::DecisionObserver,
 };
 use microcrab_session::runtime::control_model::TerminalObservation;
-use microcrab_storage::{ModelSelection};
-use crate::storage::domain::{SessionRecord};
-use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
+use microcrab_session::{Client, Error};
+use microcrab_storage::ModelSelection;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -79,7 +79,9 @@ impl ModelOutput {
     }
 
     fn clamp_tokens(self, requested: u32) -> u32 {
-        self.effective((requested.max(1), "request")).effective.max(1)
+        self.effective((requested.max(1), "request"))
+            .effective
+            .max(1)
     }
 }
 
@@ -93,9 +95,17 @@ pub(super) struct AppliedRoles {
 impl AppliedRoles {
     pub(super) fn from_settings(settings: &crate::config::settings::SettingsOverrides) -> Self {
         Self {
-            functional_generate: settings.functional_generate.clone().flatten().map(normalize),
+            functional_generate: settings
+                .functional_generate
+                .clone()
+                .flatten()
+                .map(normalize),
             delegate_generate: settings.delegate_generate.clone().flatten().map(normalize),
-            functional_decision: settings.functional_decision.clone().flatten().map(normalize),
+            functional_decision: settings
+                .functional_decision
+                .clone()
+                .flatten()
+                .map(normalize),
         }
     }
 }
@@ -154,11 +164,11 @@ impl microcrab_session::context::TokenEstimator for RouteEstimator {
 impl Routing {
     /// Recover the exact authorized route captured when this delegation was issued.
     pub(super) fn from_delegate(client: &dyn Client) -> Result<Self, Error> {
-        (client as &dyn std::any::Any).downcast_ref::<RoutedClient>()
+        (client as &dyn std::any::Any)
+            .downcast_ref::<RoutedClient>()
             .map(|routed| routed.routing.frozen())
             .ok_or_else(|| Error::config("delegate model lacks a Server route witness"))
     }
-
 
     pub(super) fn witness(&self) -> String {
         self.target
@@ -286,7 +296,12 @@ impl Routing {
             .unwrap_or_else(|error| error.into_inner())
             .get(&epoch)
             .cloned()
-            .unwrap_or_else(|| self.target.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            .unwrap_or_else(|| {
+                self.target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
         Some(microcrab_session::ModelIdentity {
             protocol: microcrab_session::ModelProtocol::Generate(target.protocol),
             model: target.selection.model.clone(),
@@ -557,7 +572,8 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
     ) -> Result<Response, microcrab_generate_transport::Error> {
-        let control_plane = content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
+        let control_plane =
+            content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
         let (client, target) = self.snapshot_for(false, control_plane);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -585,7 +601,8 @@ impl Client for RoutedClient {
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
     ) -> Result<Response, microcrab_generate_transport::Error> {
-        let control_plane = content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
+        let control_plane =
+            content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
         let (client, target) = self.snapshot_for(false, control_plane);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
@@ -702,92 +719,102 @@ async fn prepare_route(
     selection: &ModelSelection,
 ) -> Result<PreparedModelRoute, Error> {
     Box::pin(async move {
-    let super::providers::ResolvedModel {
-        resolved,
-        configuration_revision,
-        legacy_response_limit,
-        metadata,
-    } = super::providers::resolve(manager, owner, selection)
-        .await
-        .map_err(|error| {
-            Error::Config(
-                format!(
-                    "selected model unavailable ({}): {}",
-                    error.code, error.message
+        let super::providers::ResolvedModel {
+            resolved,
+            configuration_revision,
+            legacy_response_limit,
+            metadata,
+        } = super::providers::resolve(manager, owner, selection)
+            .await
+            .map_err(|error| {
+                Error::Config(
+                    format!(
+                        "selected model unavailable ({}): {}",
+                        error.code, error.message
+                    )
+                    .into(),
                 )
-                .into(),
-            )
-        })?;
-    use sha2::Digest;
-    let transport = resolved.provider.try_client_transport_config().map_err(|error| {
-        Error::Config(format!("selected model unavailable ({}): {}", error.code, error.cause).into())
-    })?;
-    let protocol = transport.protocol;
-    let endpoint = transport.request_endpoint()?;
-    let route_witness = |legacy_limit: Option<u64>| -> Result<String, serde_json::Error> {
-        let mut route = serde_json::json!({
-            "version": 1,
-            "protocol": resolved.provider.protocol,
-            "endpoint": endpoint.as_str(),
-            "auth": resolved.provider.auth,
-            "model": resolved.provider.model,
-            "variant": resolved.options.reasoning_effort,
-            "projection": "state-first-neutral-v1",
-        });
-        if resolved.provider.google_function_response_media {
-            route["google_function_response_media"] = serde_json::json!(true);
-        }
-        if selection.provider_id.starts_with("user:") {
-            route["owner"] = serde_json::json!(owner);
-            route["provider_id"] = serde_json::json!(selection.provider_id);
-            route["configuration_revision"] = serde_json::json!(configuration_revision);
-            route["timeout_ms"] = serde_json::json!(resolved.provider.timeout_ms);
-            match legacy_limit {
-                Some(cap) => route["max_response_bytes"] = serde_json::json!(cap),
-                None => {
-                    route["max_request_bytes"] =
-                        serde_json::json!(resolved.provider.max_request_bytes)
+            })?;
+        use sha2::Digest;
+        let transport = resolved
+            .provider
+            .try_client_transport_config()
+            .map_err(|error| {
+                Error::Config(
+                    format!(
+                        "selected model unavailable ({}): {}",
+                        error.code, error.cause
+                    )
+                    .into(),
+                )
+            })?;
+        let protocol = transport.protocol;
+        let endpoint = transport.request_endpoint()?;
+        let route_witness = |legacy_limit: Option<u64>| -> Result<String, serde_json::Error> {
+            let mut route = serde_json::json!({
+                "version": 1,
+                "protocol": resolved.provider.protocol,
+                "endpoint": endpoint.as_str(),
+                "auth": resolved.provider.auth,
+                "model": resolved.provider.model,
+                "variant": resolved.options.reasoning_effort,
+                "projection": "state-first-neutral-v1",
+            });
+            if resolved.provider.google_function_response_media {
+                route["google_function_response_media"] = serde_json::json!(true);
+            }
+            if selection.provider_id.starts_with("user:") {
+                route["owner"] = serde_json::json!(owner);
+                route["provider_id"] = serde_json::json!(selection.provider_id);
+                route["configuration_revision"] = serde_json::json!(configuration_revision);
+                route["timeout_ms"] = serde_json::json!(resolved.provider.timeout_ms);
+                match legacy_limit {
+                    Some(cap) => route["max_response_bytes"] = serde_json::json!(cap),
+                    None => {
+                        route["max_request_bytes"] =
+                            serde_json::json!(resolved.provider.max_request_bytes)
+                    }
+                }
+                route["credential_digest"] = serde_json::json!(
+                    resolved
+                        .provider
+                        .api_key
+                        .as_ref()
+                        .map(|key| format!("{:x}", sha2::Sha256::digest(key.as_bytes())))
+                );
+                if !resolved.provider.headers.is_empty() {
+                    route["headers_digest"] = serde_json::json!(format!(
+                        "{:x}",
+                        sha2::Sha256::digest(serde_json::to_vec(&resolved.provider.headers)?)
+                    ));
                 }
             }
-            route["credential_digest"] = serde_json::json!(
-                resolved
-                    .provider
-                    .api_key
-                    .as_ref()
-                    .map(|key| format!("{:x}", sha2::Sha256::digest(key.as_bytes())))
-            );
-            if !resolved.provider.headers.is_empty() {
-                route["headers_digest"] = serde_json::json!(format!(
-                    "{:x}",
-                    sha2::Sha256::digest(serde_json::to_vec(&resolved.provider.headers)?)
-                ));
-            }
-        }
-        Ok(format!(
-            "{:x}",
-            sha2::Sha256::digest(serde_json::to_vec(&route)?)
-        ))
-    };
-    let witness = route_witness(None)?;
-    let legacy_witness = legacy_response_limit
-        .map(|cap| route_witness(Some(cap)))
-        .transpose()?;
-    let model = microcrab_session::Model::generate(transport, resolved.options)?;
-    let client = RetryingClient::from_model(model, retry_policy())?
-        .with_function_response_media(resolved.provider.google_function_response_media);
-    Ok(PreparedModelRoute {
-        witness,
-        legacy_witness,
-        protocol,
-        endpoint,
-        client,
-        context_window_tokens: metadata.context_window_tokens,
-        model_output: ModelOutput {
-            configured: metadata.max_output_tokens,
-            provider_limit: metadata.provider_output_token_limit,
-        },
+            Ok(format!(
+                "{:x}",
+                sha2::Sha256::digest(serde_json::to_vec(&route)?)
+            ))
+        };
+        let witness = route_witness(None)?;
+        let legacy_witness = legacy_response_limit
+            .map(|cap| route_witness(Some(cap)))
+            .transpose()?;
+        let model = microcrab_session::Model::generate(transport, resolved.options)?;
+        let client = RetryingClient::from_model(model, retry_policy())?
+            .with_function_response_media(resolved.provider.google_function_response_media);
+        Ok(PreparedModelRoute {
+            witness,
+            legacy_witness,
+            protocol,
+            endpoint,
+            client,
+            context_window_tokens: metadata.context_window_tokens,
+            model_output: ModelOutput {
+                configured: metadata.max_output_tokens,
+                provider_limit: metadata.provider_output_token_limit,
+            },
+        })
     })
-    }).await
+    .await
 }
 
 pub(super) async fn target(
@@ -864,7 +891,11 @@ pub(super) async fn validate_roles(
             ));
         }
     }
-    if let Some(selection) = settings.functional_decision.as_ref().and_then(|s| s.as_ref()) {
+    if let Some(selection) = settings
+        .functional_decision
+        .as_ref()
+        .and_then(|s| s.as_ref())
+    {
         let normalized = normalize(selection.clone());
         let resolved = super::providers::resolve(manager, owner, &normalized).await?;
         resolved
@@ -907,7 +938,10 @@ impl DecisionClient for RoutedDecision {
     ) -> Result<DecisionResponse, DecisionError> {
         self.observation
             .clone()
-            .scope(self.client.evaluate_observed(request, cancellation, observer))
+            .scope(
+                self.client
+                    .evaluate_observed(request, cancellation, observer),
+            )
             .await
     }
 }
@@ -932,7 +966,9 @@ async fn resolve_generate_role(
         variant: resolved_target.selection.variant.clone(),
     };
     let mut routing = Routing::new(resolved_target);
-    routing.dashboard = session_routing.dashboard_sink().map(super::dashboard::SessionSink::for_role);
+    routing.dashboard = session_routing
+        .dashboard_sink()
+        .map(super::dashboard::SessionSink::for_role);
     let client = routing.client(false);
     Ok(Some(
         microcrab_session::Model::from_client_with_identity(client, identity)
@@ -948,52 +984,51 @@ pub(super) async fn model_roles(
     hub: Arc<Hub>,
 ) -> Result<microcrab_session::ModelRoles, Error> {
     Box::pin(async move {
-    let functional_decision = if let Some(Some(selected)) = &settings.functional_decision {
-        let normalized = normalize(selected.clone());
-        let resolved = super::providers::resolve(manager, owner, &normalized)
-            .await
-            .map_err(|error| {
-                Error::Config(
-                    format!(
-                        "selected model unavailable ({}): {}",
-                        error.code, error.message
+        let functional_decision = if let Some(Some(selected)) = &settings.functional_decision {
+            let normalized = normalize(selected.clone());
+            let resolved = super::providers::resolve(manager, owner, &normalized)
+                .await
+                .map_err(|error| {
+                    Error::Config(
+                        format!(
+                            "selected model unavailable ({}): {}",
+                            error.code, error.message
+                        )
+                        .into(),
                     )
-                    .into(),
-                )
-            })?;
-        match resolved.resolved.provider.protocol {
-            crate::config::ProviderProtocol::Decision(decision_protocol) => {
-                let decision_cfg = resolved
-                    .resolved
-                    .provider
-                    .decision_transport_config(decision_protocol);
-                let mut model = microcrab_session::Model::decision(decision_cfg)
-                    .map_err(|error| Error::Config(error.to_string().into()))?;
-                if let Some(sink) = session_routing.dashboard_sink() {
-                    let identity = model
-                        .identity()
-                        .expect("configured Decision transport always has a model identity")
-                        .clone();
-                    let route = super::dashboard::Model {
-                        provider_id: normalized.provider_id.clone(),
-                        model: identity.model.clone(),
-                        // The Dashboard protocol field covers Generate transports only.
-                        protocol: None,
-                    };
-                    let routed = RoutedDecision {
-                        client: model.client(),
-                        observation: sink.for_role().observation(route, false),
-                    };
-                    model = microcrab_session::Model::from_decision_client_with_identity(
-                        Arc::new(routed),
-                        identity,
-                    )
-                    .with_max_output_tokens(model.max_output_tokens());
+                })?;
+            match resolved.resolved.provider.protocol {
+                crate::config::ProviderProtocol::Decision(decision_protocol) => {
+                    let decision_cfg = resolved
+                        .resolved
+                        .provider
+                        .decision_transport_config(decision_protocol);
+                    let mut model = microcrab_session::Model::decision(decision_cfg)
+                        .map_err(|error| Error::Config(error.to_string().into()))?;
+                    if let Some(sink) = session_routing.dashboard_sink() {
+                        let identity = model
+                            .identity()
+                            .expect("configured Decision transport always has a model identity")
+                            .clone();
+                        let route = super::dashboard::Model {
+                            provider_id: normalized.provider_id.clone(),
+                            model: identity.model.clone(),
+                            // The Dashboard protocol field covers Generate transports only.
+                            protocol: None,
+                        };
+                        let routed = RoutedDecision {
+                            client: model.client(),
+                            observation: sink.for_role().observation(route, false),
+                        };
+                        model = microcrab_session::Model::from_decision_client_with_identity(
+                            Arc::new(routed),
+                            identity,
+                        )
+                        .with_max_output_tokens(model.max_output_tokens());
+                    }
+                    Some(microcrab_session::DecisionModel::Native(model))
                 }
-                Some(microcrab_session::DecisionModel::Native(model))
-            }
-            crate::config::ProviderProtocol::Generate(_) => {
-                resolve_generate_role(
+                crate::config::ProviderProtocol::Generate(_) => resolve_generate_role(
                     manager,
                     owner,
                     session_routing,
@@ -1002,34 +1037,34 @@ pub(super) async fn model_roles(
                     4_096,
                 )
                 .await?
-                .map(microcrab_session::DecisionModel::Generate)
+                .map(microcrab_session::DecisionModel::Generate),
             }
-        }
-    } else {
-        None
-    };
-    Ok(microcrab_session::ModelRoles {
-        functional_generate: resolve_generate_role(
-            manager,
-            owner,
-            session_routing,
-            &settings.functional_generate,
-            hub.clone(),
-            32_768,
-        )
-        .await?,
-        delegate_generate: resolve_generate_role(
-            manager,
-            owner,
-            session_routing,
-            &settings.delegate_generate,
-            hub,
-            32_768,
-        )
-        .await?,
-        functional_decision,
+        } else {
+            None
+        };
+        Ok(microcrab_session::ModelRoles {
+            functional_generate: resolve_generate_role(
+                manager,
+                owner,
+                session_routing,
+                &settings.functional_generate,
+                hub.clone(),
+                32_768,
+            )
+            .await?,
+            delegate_generate: resolve_generate_role(
+                manager,
+                owner,
+                session_routing,
+                &settings.delegate_generate,
+                hub,
+                32_768,
+            )
+            .await?,
+            functional_decision,
+        })
     })
-    }).await
+    .await
 }
 
 impl Manager {
@@ -1130,7 +1165,8 @@ pub(super) async fn select(
             // A failed disk publication can be ambiguous. Refuse subsequent work
             // until reopening reconciles the durable selection.
             managed
-                .flags.faulted
+                .flags
+                .faulted
                 .store(true, std::sync::atomic::Ordering::Release);
             return Err(super::safe(error));
         }

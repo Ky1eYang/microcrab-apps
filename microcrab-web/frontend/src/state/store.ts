@@ -4125,6 +4125,11 @@ export class AppStore {
           if (state.hostConnection?.projectId)
             await this.host.loadHostCatalog(state.hostConnection.projectId);
           else {
+            const activeFlavor = state.sessionId
+              ? state.sessions.find((session) => session.id === state.sessionId)
+                  ?.hostFlavor
+              : undefined;
+            if (activeFlavor === "android_sandbox") return;
             const ticket = this.attaching;
             const id =
               state.sessionId ?? this.host.ensureDraftConversationId();

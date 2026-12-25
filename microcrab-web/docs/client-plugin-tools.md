@@ -353,6 +353,24 @@ output-translator, prompt-redactor and the external-speaker-test fixture for
 the full suite. Include the Rust fixture as `fixture.wasm`. Verify each digest
 against the selected build. Point `MICROCRAB_TEST_PLUGIN_DIR` at this directory.
 
+The opt-in External Speaker Test fixture uses the existing resource, storage
+and network imports. The current Session shortcut uses the connected Server
+origin. A remote destination requires its exact advertised A2A RPC address
+and fresh POST consent. The Host applies the same grant to `message/send`,
+`tasks/resubscribe`, `tasks/get`, explicit operation checks and dialogue close.
+Older Inbox grants remain available for removal. The guest waits for Host
+storage confirmation of the operation UUID before sending. Separate sidebar
+and expanded-page state bindings update the mounted HTML as replies arrive.
+
+Stage `external-speaker-test` to `frontend/public/plugins` and set
+`MICROCRAB_TEST_SPEAKER_COMPONENT` to the absolute path of
+`external_speaker_test.component.wasm`. Run `npm run test:browser --
+tests/zig-speaker-relay.spec.ts --workers=1` from `frontend`. The suite checks
+that the served index selects those exact bytes with the default disabled,
+then enables the fixture for the test. It exercises the real Worker with
+same-origin and loopback Browser and Wisp v1/v2 peers, lost acknowledgements,
+manual recovery, grant replacement and stream retirement.
+
 Native MCP tests cover RPC identity/unknown outcomes, pagination, schema pins, and
 argument envelopes. `frontend/tests/client-plugin-tool-hub.spec.ts` exercises
 LocalStorage/grant isolation, artifact replacement, revocation, incremental live

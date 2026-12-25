@@ -3,10 +3,10 @@
 use super::*;
 use crate::auth::Principal;
 use crate::config::Config;
-use microcrab_auditor::{Auditor, VariableView};
-use microcrab_protocol::{Response, Usage};
 use crate::storage::domain::library::{CreateLibraryObject, LocalBlobOrigin};
+use microcrab_auditor::{Auditor, VariableView};
 use microcrab_generate_transport::Content;
+use microcrab_protocol::{Response, Usage};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -92,17 +92,38 @@ async fn shared_upload_cannot_reintroduce_a_restore_only_component() {
     let identity = json!([{"name":"retained", "modes":[{
         "name":"chat", "role":"main_agent", "description":"", "prompt":""
     }]}]);
-    StaticCatalog::from_json(identity.to_string().as_bytes()).unwrap().append_to(&mut bytes).unwrap();
+    StaticCatalog::from_json(identity.to_string().as_bytes())
+        .unwrap()
+        .append_to(&mut bytes)
+        .unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    let (mgr, root) = setup_with_agents(4096, vec![Agent {
-        path, name: Some("retained".into()), mode: Some("chat".into()), restore_only: true,
-    }]).await;
+    let (mgr, root) = setup_with_agents(
+        4096,
+        vec![Agent {
+            path,
+            name: Some("retained".into()),
+            mode: Some("chat".into()),
+            restore_only: true,
+        }],
+    )
+    .await;
     let owner = Principal::for_test("alice");
-    assert!(mgr.resolve_owner_agent_sources("alice", false).await.is_empty());
-    let upload = mgr.user_agents_upload(&owner, Some("copy.wasm"), bytes, None).await.unwrap();
+    assert!(
+        mgr.resolve_owner_agent_sources("alice", false)
+            .await
+            .is_empty()
+    );
+    let upload = mgr
+        .user_agents_upload(&owner, Some("copy.wasm"), bytes, None)
+        .await
+        .unwrap();
     assert_eq!(upload["deduplicated"], true);
-    assert!(mgr.resolve_owner_agent_sources("alice", false).await.is_empty(),
-        "a deduplicated reference must not grant fresh selection");
+    assert!(
+        mgr.resolve_owner_agent_sources("alice", false)
+            .await
+            .is_empty(),
+        "a deduplicated reference must not grant fresh selection"
+    );
     assert_eq!(upload["entry"]["restore_only"], true);
     let restored = mgr.resolve_owner_agent_sources("alice", true).await;
     assert_eq!(restored.len(), 1);
@@ -157,8 +178,15 @@ async fn shared_root_scan_deduplication_and_disable_restore() {
         .await
         .unwrap();
     assert_eq!(toggled["item"]["enabled"], false);
-    assert!(mgr.resolve_owner_agent_sources("alice", false).await.is_empty());
-    assert_eq!(mgr.resolve_owner_agent_sources("alice", true).await.len(), 1);
+    assert!(
+        mgr.resolve_owner_agent_sources("alice", false)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        mgr.resolve_owner_agent_sources("alice", true).await.len(),
+        1
+    );
 
     // Deleting a SharedRootRef removes only the owner's pointer; shared root binary stays intact.
     let deleted = mgr.user_agents_delete(&owner, &shared_sha).await.unwrap();
@@ -179,7 +207,10 @@ async fn listing_and_toggles_read_all_roles_without_running_a_guest() {
         "name":"assist", "role":"sub_agent", "description":"Child only", "prompt":""
     }]}]);
     let mut bytes = wat::parse_str("(component)").unwrap();
-    StaticCatalog::from_json(agents.to_string().as_bytes()).unwrap().append_to(&mut bytes).unwrap();
+    StaticCatalog::from_json(agents.to_string().as_bytes())
+        .unwrap()
+        .append_to(&mut bytes)
+        .unwrap();
     let digest = microcrab_host_protocol::sha256(&bytes);
     std::fs::write(shared.join("helper.wasm"), &bytes).unwrap();
     let listed = mgr.user_agents_list(&owner, Some("offline")).await.unwrap();
@@ -187,9 +218,15 @@ async fn listing_and_toggles_read_all_roles_without_running_a_guest() {
     assert_eq!(view["agents"], agents);
     assert_eq!(view.get("healthy"), Some(&Value::Null));
     assert!(view.get("failure_phase").is_none());
-    let toggled = mgr.user_agents_set_enabled(&owner, &digest, false).await.unwrap();
+    let toggled = mgr
+        .user_agents_set_enabled(&owner, &digest, false)
+        .await
+        .unwrap();
     assert_eq!(toggled["item"]["probe"], *view);
-    let probed = mgr.user_agents_probe(&owner, Some(&digest), None).await.unwrap();
+    let probed = mgr
+        .user_agents_probe(&owner, Some(&digest), None)
+        .await
+        .unwrap();
     assert_eq!(probed["item"]["probe"]["healthy"], false);
     assert!(probed["item"]["probe"]["failure_phase"].is_string());
     let mismatch = inspection_view(&bytes, &"0".repeat(64), None);

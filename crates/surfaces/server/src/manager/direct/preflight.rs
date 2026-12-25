@@ -1,12 +1,12 @@
 //! Authenticated pre-admission evidence. No endpoint cache substitutes for a fresh
 //! descriptor witness, and a probe never authorizes execution.
 use super::*;
+use crate::storage::domain::execution::ProjectBinding;
 use microcrab_host_protocol::{
     BindingScope, ErrorCode, FILE_READ_V1, InspectRequest,
     decode_frame_with_native_control_features, encode_frame_with_native_control_features,
     file_read_v1_negotiated,
 };
-use crate::storage::domain::execution::ProjectBinding;
 
 fn mismatch(
     reason: &'static str,

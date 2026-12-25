@@ -1,6 +1,8 @@
 //! Completed retry replays never invert Journal-before-command lifecycle locks.
 use super::*;
-use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
+use crate::storage::domain::{
+    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
+};
 use serde_json::json;
 
 struct ReplayDirectory {
@@ -88,9 +90,9 @@ async fn completed_retry_replay_releases_commands_before_journal(method: &str) {
     drop(bootstrap);
     let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(ReplayDirectory {
-        inner: Arc::new(
-            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
-        ),
+        inner: Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        )),
         target: Mutex::new(None),
         lookups: AtomicUsize::new(0),
         second_lookup: Semaphore::new(0),

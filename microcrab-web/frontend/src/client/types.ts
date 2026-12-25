@@ -50,7 +50,8 @@ export interface NativeModelCatalog {
   }[];
 }
 
-export type ConversationHostFlavor = "browser_sandbox";
+export type BrowserHostFlavor = "browser_sandbox";
+export type ConversationHostFlavor = "browser_sandbox" | "android_sandbox";
 
 export interface ModelOutputTokenBudget {
   configured: number;
@@ -1140,7 +1141,7 @@ export interface ModelChoice {
   variants: string[];
 }
 export interface DraftWorkspace {
-  kind: ConversationHostFlavor | "local" | "remote" | "direct-remote";
+  kind: BrowserHostFlavor | "local" | "remote" | "direct-remote";
   path?: string;
   host?: string;
   label?: string;
@@ -1735,7 +1736,7 @@ export type AppAction =
     }
   | {
       type: "SelectDraftWorkspace";
-      value?: { kind?: ConversationHostFlavor };
+      value?: { kind?: BrowserHostFlavor };
     }
   | { type: "OpenSettings" }
   | { type: "SetSettingsTab"; value: string }

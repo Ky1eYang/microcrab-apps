@@ -1,11 +1,9 @@
 //! SQLite `InboxPort` and `StreamPort` implementations (strict O(1) inbox & delta display).
 
-use super::{
-    SqliteStorageInstance, blob_to_digest, map_sql_err, put_content_tx, require_live_session_tx,
-};
+use super::{SqliteStorageInstance, map_sql_err, put_content_tx, require_live_session_tx};
+use crate::storage::domain::dialogue_reply::{DialogueReplyEntry, DialogueReplyPort};
+use crate::storage::sql::codecs::{decode_digest32, display_link_kind_str, stream_kind_str};
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
-use crate::storage::sql::codecs::{display_link_kind_str, stream_kind_str};
 use microcrab_storage::ir::*;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -18,7 +16,13 @@ fn load_inbox_head(
         .query_row(
             "SELECT agent, rev, next_ordinal FROM inbox_heads WHERE owner = ?1 AND sid = ?2",
             params![owner, sid],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(map_sql_err)?;
@@ -97,9 +101,9 @@ fn load_stream_head(conn: &Connection, key: &StreamKey) -> StoreResult<Option<St
     Ok(Some(StreamHeadEntry {
         key: key.clone(),
         seq: seq as u64,
-        chain: chain.map(blob_to_digest).transpose()?,
+        chain: chain.map(decode_digest32).transpose()?,
         checkpoint_seq: cp_seq.map(|v| v as u64),
-        checkpoint: cp.map(blob_to_digest).transpose()?,
+        checkpoint: cp.map(decode_digest32).transpose()?,
         dashboard_through: dash.map(|v| v as u64),
     }))
 }
@@ -359,7 +363,9 @@ impl InboxPort for SqliteStorageInstance {
         let owner = owner.owner.clone();
         let sid = session_id.to_owned();
         let agent = agent.to_owned();
-        let limit = limit.and_then(|n| i64::try_from(n).ok()).unwrap_or(i64::MAX);
+        let limit = limit
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(i64::MAX);
         self.run_read(move |conn| {
             let mut stmt = conn
                 .prepare(
@@ -368,14 +374,20 @@ impl InboxPort for SqliteStorageInstance {
                      ORDER BY ordinal ASC LIMIT ?4",
                 )
                 .map_err(map_sql_err)?;
-            let mut rows = stmt.query(params![&owner, &sid, &agent, limit]).map_err(map_sql_err)?;
+            let mut rows = stmt
+                .query(params![&owner, &sid, &agent, limit])
+                .map_err(map_sql_err)?;
             let mut out = Vec::new();
             while let Some(r) = rows.next().map_err(map_sql_err)? {
                 let status_s: String = r.get(4).map_err(map_sql_err)?;
                 let status = match status_s.as_str() {
                     "queued" => InboxStatus::Queued,
                     "consumed" => InboxStatus::Consumed,
-                    other => return Err(StoreError::Corrupt(format!("unknown inbox status: {other}"))),
+                    other => {
+                        return Err(StoreError::Corrupt(format!(
+                            "unknown inbox status: {other}"
+                        )));
+                    }
                 };
                 out.push(InboxMessageEntry {
                     owner: owner.clone(),
@@ -384,9 +396,13 @@ impl InboxPort for SqliteStorageInstance {
                     message_op: r.get(0).map_err(map_sql_err)?,
                     ordinal: r.get::<_, i64>(1).map_err(map_sql_err)? as u64,
                     receipt_seq: r.get::<_, i64>(2).map_err(map_sql_err)? as u64,
-                    input_hash: blob_to_digest(r.get(3).map_err(map_sql_err)?)?,
+                    input_hash: decode_digest32(r.get(3).map_err(map_sql_err)?)?,
                     status,
-                    carrier: r.get::<_, Option<Vec<u8>>>(5).map_err(map_sql_err)?.map(blob_to_digest).transpose()?,
+                    carrier: r
+                        .get::<_, Option<Vec<u8>>>(5)
+                        .map_err(map_sql_err)?
+                        .map(decode_digest32)
+                        .transpose()?,
                     dialogue_bytes: r.get(6).map_err(map_sql_err)?,
                 });
             }
@@ -394,7 +410,6 @@ impl InboxPort for SqliteStorageInstance {
         })
         .await
     }
-
 
     async fn apply_inbox_batch(
         &self,
@@ -413,7 +428,9 @@ impl InboxPort for SqliteStorageInstance {
                 || !seen_ops.insert(row.message_op.as_str())
                 || !seen_ords.insert(row.ordinal)
             {
-                return Err(StoreError::InvalidInput("invalid inbox batch receipt".into()));
+                return Err(StoreError::InvalidInput(
+                    "invalid inbox batch receipt".into(),
+                ));
             }
         }
         let cap = self.frame_cap();
@@ -636,7 +653,6 @@ impl InboxPort for SqliteStorageInstance {
         })
         .await
     }
-
 }
 
 #[async_trait]
@@ -777,10 +793,10 @@ impl SqliteStorageInstance {
                             seq: seq as u64,
                             origin,
                             input_hash,
-                            body: blob_to_digest(body)?,
+                            body: decode_digest32(body)?,
                             event_kind: ek,
-                            prev_hash: ph.map(blob_to_digest).transpose()?,
-                            record_hash: rh.map(blob_to_digest).transpose()?,
+                            prev_hash: ph.map(decode_digest32).transpose()?,
+                            record_hash: rh.map(decode_digest32).transpose()?,
                             epoch: None,
                             turn_no: None,
                             round_no: None,
@@ -1004,7 +1020,8 @@ impl StreamPort for SqliteStorageInstance {
     async fn get_head(&self, key: &StreamKey) -> StoreResult<Option<StreamHeadEntry>> {
         key.validate()?;
         let key = key.clone();
-        self.run_read(move |conn| load_stream_head(conn, &key)).await
+        self.run_read(move |conn| load_stream_head(conn, &key))
+            .await
     }
 
     async fn read_events(
@@ -1055,11 +1072,11 @@ impl StreamPort for SqliteStorageInstance {
                     key: key.clone(),
                     seq: seq as u64,
                     origin,
-                    input_hash: blob_to_digest(inp)?,
-                    body: blob_to_digest(body)?,
+                    input_hash: decode_digest32(inp)?,
+                    body: decode_digest32(body)?,
                     event_kind,
-                    prev_hash: ph.map(blob_to_digest).transpose()?,
-                    record_hash: rh.map(blob_to_digest).transpose()?,
+                    prev_hash: ph.map(decode_digest32).transpose()?,
+                    record_hash: rh.map(decode_digest32).transpose()?,
                     epoch: None,
                     turn_no: None,
                     round_no: None,
@@ -1240,7 +1257,6 @@ impl StreamPort for SqliteStorageInstance {
         .await
     }
 
-
     async fn list_display_blocks(
         &self,
         owner: &OwnerScope,
@@ -1280,7 +1296,6 @@ impl StreamPort for SqliteStorageInstance {
         .await
     }
 
-
     async fn list_display_links(
         &self,
         owner: &OwnerScope,
@@ -1317,5 +1332,4 @@ impl StreamPort for SqliteStorageInstance {
         })
         .await
     }
-
 }

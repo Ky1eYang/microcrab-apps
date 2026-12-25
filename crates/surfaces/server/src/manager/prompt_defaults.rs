@@ -22,10 +22,17 @@ pub(super) fn freeze_initial(
     settings: &SettingsOverrides,
     prepared: Option<&super::assembly::PreparedAgent>,
 ) -> Result<microcrab_session::PromptProvenance, microcrab_session::Error> {
-    let selected = prepared.map(|guest| {
-        guest.agents().iter().find(|entry| Some(&entry.name) == record.agent.as_ref())
-            .ok_or_else(|| microcrab_session::Error::config("Resolved catalog omits selected Agent"))
-    }).transpose()?;
+    let selected = prepared
+        .map(|guest| {
+            guest
+                .agents()
+                .iter()
+                .find(|entry| Some(&entry.name) == record.agent.as_ref())
+                .ok_or_else(|| {
+                    microcrab_session::Error::config("Resolved catalog omits selected Agent")
+                })
+        })
+        .transpose()?;
     let (config, provenance) = resolve_with_agent(settings, selected)?;
     config.render_system(selected)?;
     record.prompt_config = Some(config);
@@ -206,7 +213,10 @@ mod tests {
         let (config, prov) = resolve_with_agent(&settings, Some(&agent)).unwrap();
         assert_eq!(config.compact_template, "SESSION COMPACT {{ user_input }}");
         assert_eq!(config.auto_compact_template, "AGENT AUTO");
-        assert_eq!(config.rename_template, microcrab_session::context::system::DEFAULT_RENAME);
+        assert_eq!(
+            config.rename_template,
+            microcrab_session::context::system::DEFAULT_RENAME
+        );
         assert_eq!(
             config.action_review_template,
             microcrab_session::context::system::DEFAULT_ACTION_REVIEW

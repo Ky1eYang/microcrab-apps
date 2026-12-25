@@ -4,22 +4,23 @@
 //! so identical payloads reuse manifests inside the owner's library domain without ever
 //! sharing references with session content scopes.
 
-use super::map_store_error;
+use super::{map_store_error, unix_ms};
 use crate::storage::app::AppStorage;
-use crate::storage::domain::ir::RawLibraryObjectRow;
+use crate::storage::domain::library::{
+    CreateLibraryObject, LibraryLimits, LibraryObjectRecord, LibraryObjectSummary, LibraryQuota,
+    LibrarySource, LocalBlobOrigin, PersonalLibrary, StagedLibraryImage, UpdateLibraryObject,
+    normalize_shortcut,
+};
+use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
+use crate::storage::domain::operations::{OwnerReceipt, RequestBinding, TargetKind};
+use crate::storage::orchestrator::receipts::{OwnerMutation, observe_owner_operation};
 use async_trait::async_trait;
 use microcrab_session::Error;
 use microcrab_session::budget::{LimitKind, check};
 use microcrab_session::state::reference::{
     canonical_mime, inspect_binary_for_storage, valid_library_id,
 };
-use crate::storage::domain::ir::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
 use microcrab_storage::ir::{Digest32, OwnerScope};
-use crate::storage::domain::library::{
-    CreateLibraryObject, LibraryLimits, LibraryObjectRecord, LibraryObjectSummary, LibraryQuota,
-    LibrarySource, LocalBlobOrigin, PersonalLibrary, StagedLibraryImage, UpdateLibraryObject,
-    normalize_shortcut,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -50,9 +51,9 @@ impl AppPersonalLibrary {
         session_mount: Option<&str>,
         project_mount: Option<&str>,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
+    ) -> Result<(OwnerReceipt, bool), Error> {
         check_object_size_limit(limits, bytes.as_deref())?;
-        let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryCreate {
+        let mutation = OwnerMutation::LibraryCreate {
             entry,
             bytes,
             max_user_entries: limits.max_user_entries,
@@ -82,9 +83,18 @@ impl AppPersonalLibrary {
         entry: LibraryObjectEntry,
         bytes: Option<Vec<u8>>,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
-        self.update_with_op_hash(op_id, owner, limits, expected_revision, entry, bytes, None, now_ms)
-            .await
+    ) -> Result<(OwnerReceipt, bool), Error> {
+        self.update_with_op_hash(
+            op_id,
+            owner,
+            limits,
+            expected_revision,
+            entry,
+            bytes,
+            None,
+            now_ms,
+        )
+        .await
     }
 
     pub async fn update_with_op_hash(
@@ -97,9 +107,9 @@ impl AppPersonalLibrary {
         bytes: Option<Vec<u8>>,
         request_hash: Option<Digest32>,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
+    ) -> Result<(OwnerReceipt, bool), Error> {
         check_object_size_limit(limits, bytes.as_deref())?;
-        let mutation = crate::storage::orchestrator::receipts::OwnerMutation::LibraryCas {
+        let mutation = OwnerMutation::LibraryCas {
             entry,
             bytes,
             quota_limit_bytes: limits.max_user_bytes,
@@ -124,35 +134,18 @@ impl AppPersonalLibrary {
         &self,
         owner: &str,
         op_id: &str,
-        expected: &crate::storage::domain::ir::RequestBinding,
-    ) -> Result<Option<crate::storage::domain::ir::OwnerReceipt>, Error> {
-        use crate::storage::domain::ir::TargetKind;
-        use microcrab_storage::ir::StoreError;
-        expected.validate().map_err(map_store_error)?;
-        if expected.owner != owner
-            || expected.op_id != op_id
-            || expected.target_kind != TargetKind::Library
-        {
-            return Err(map_store_error(StoreError::InvalidInput(
-                "library observe_operation binding mismatch".into(),
-            )));
-        }
-        let scope = OwnerScope::new(owner).map_err(map_store_error)?;
-        let Some(entry) = self
-            .storage
-            .backend()
-            .get_operation(&scope, op_id)
-            .await
-            .map_err(map_store_error)?
-        else {
-            return Ok(None);
-        };
-        if entry.binding != *expected {
-            return Err(map_store_error(StoreError::Conflict(
-                "owner operation id bound to different request".into(),
-            )));
-        }
-        Ok(entry.owner_receipt)
+        expected: &RequestBinding,
+    ) -> Result<Option<OwnerReceipt>, Error> {
+        observe_owner_operation(
+            &self.storage,
+            owner,
+            op_id,
+            TargetKind::Library,
+            "library",
+            expected,
+        )
+        .await
+        .map_err(map_store_error)
     }
 }
 
@@ -166,12 +159,6 @@ struct StoredLibraryMetadata {
     height: Option<u32>,
     read_only: bool,
     subjects: Option<Vec<Value>>,
-}
-
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 pub(crate) fn normalize_title(raw: &str, fallback: &str) -> Result<String, Error> {
@@ -188,7 +175,7 @@ pub(crate) fn normalize_title(raw: &str, fallback: &str) -> Result<String, Error
     }
 }
 
-fn decode_summary(row: RawLibraryObjectRow) -> Result<LibraryObjectSummary, Error> {
+fn decode_summary(row: LibraryObjectEntry) -> Result<LibraryObjectSummary, Error> {
     let meta: StoredLibraryMetadata = serde_json::from_slice(&row.metadata_bytes)?;
     Ok(LibraryObjectSummary {
         id: row.object_id,
@@ -221,7 +208,11 @@ fn encode_metadata(summary: &LibraryObjectSummary) -> Result<Vec<u8>, Error> {
     })?)
 }
 
-pub(crate) fn into_entry(owner: &str, summary: &LibraryObjectSummary, digest: Option<Digest32>) -> Result<LibraryObjectEntry, Error> {
+pub(crate) fn into_entry(
+    owner: &str,
+    summary: &LibraryObjectSummary,
+    digest: Option<Digest32>,
+) -> Result<LibraryObjectEntry, Error> {
     Ok(LibraryObjectEntry {
         owner: owner.to_owned(),
         object_id: summary.id.clone(),
@@ -415,10 +406,9 @@ impl PersonalLibrary for AppPersonalLibrary {
             let mut mounted_projects = Vec::new();
             for m in &mounts {
                 if m.object_id == oid {
-                    match m.target_kind.as_str() {
-                        "session" => mounted_sessions.push(m.target_id.clone()),
-                        "project" => mounted_projects.push(m.target_id.clone()),
-                        _ => {}
+                    match m.target_kind {
+                        MountTargetKind::Session => mounted_sessions.push(m.target_id.clone()),
+                        MountTargetKind::Project => mounted_projects.push(m.target_id.clone()),
                     }
                 }
             }
@@ -434,7 +424,11 @@ impl PersonalLibrary for AppPersonalLibrary {
     }
 
     async fn get(&self, owner: &str, id: &str) -> Result<Option<LibraryObjectRecord>, Error> {
-        Ok(self.list(owner).await?.into_iter().find(|r| r.summary.id == id))
+        Ok(self
+            .list(owner)
+            .await?
+            .into_iter()
+            .find(|r| r.summary.id == id))
     }
 
     async fn read_blob(&self, owner: &str, id: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -565,7 +559,10 @@ impl PersonalLibrary for AppPersonalLibrary {
                     "cannot replace blob bytes on a shortcut reference",
                 ));
             }
-            let mime_hint = update.media_type.as_deref().unwrap_or(&rec.summary.media_type);
+            let mime_hint = update
+                .media_type
+                .as_deref()
+                .unwrap_or(&rec.summary.media_type);
             let (mime, width, height) = inspect_binary_for_storage(mime_hint, &data)?;
             rec.summary.media_type = mime;
             rec.summary.byte_length = Some(data.len() as u64);
@@ -610,7 +607,12 @@ impl PersonalLibrary for AppPersonalLibrary {
         let entry = into_entry(owner, &rec.summary, new_digest)?;
         self.storage
             .backend()
-            .cas_library_object(entry, new_blob.as_deref(), limits.max_user_bytes, &expected_rev)
+            .cas_library_object(
+                entry,
+                new_blob.as_deref(),
+                limits.max_user_bytes,
+                &expected_rev,
+            )
             .await
             .map_err(map_store_error)?;
         Ok(rec)

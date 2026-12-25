@@ -1,7 +1,7 @@
 //! Client-owned immutable conversation flavor, bound to the complete Core grant.
 //! Both file and SQLite deployments already keep execution identities on disk.
-use microcrab_session::Error;
 use crate::storage::domain::execution::{ConversationBinding, ConversationGrant};
+use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -16,6 +16,7 @@ pub(crate) enum HostFlavor {
     #[serde(rename = "chat_only")]
     RetiredChatOnly,
     BrowserSandbox,
+    AndroidSandbox,
 }
 impl HostFlavor {
     pub(crate) fn is_retired(self) -> bool {
@@ -186,7 +187,7 @@ impl Flavors {
             return Ok(pin.host_flavor);
         }
         Err(Error::config(
-            "conversation execution identity lacks positive browser evidence",
+            "conversation execution identity lacks positive flavor evidence",
         ))
     }
     /// Reuse a staged grant after a crash between flavor and Core grant
@@ -414,8 +415,11 @@ mod tests {
     async fn sidecarless_grants_require_positive_browser_evidence() {
         let root = tempfile::tempdir().unwrap();
         let db = crate::storage::app::AppStorage::open_sqlite(
-            root.path().join("pins.sqlite"), "pins", 65536,
-        ).unwrap();
+            root.path().join("pins.sqlite"),
+            "pins",
+            65536,
+        )
+        .unwrap();
         let pins = crate::storage::orchestrator::execution::AppExecutionPins::new(db);
         let sandbox = grant();
         pins.pin_conversation_grant(sandbox.clone()).await.unwrap();
@@ -448,10 +452,7 @@ mod tests {
             store.get("owner", &sandbox.conversation_id),
             Some(HostFlavor::BrowserSandbox)
         );
-        assert_eq!(
-            store.resolve(&sandbox).unwrap(),
-            HostFlavor::BrowserSandbox
-        );
+        assert_eq!(store.resolve(&sandbox).unwrap(), HostFlavor::BrowserSandbox);
         assert_eq!(
             store.get("owner", &retired.conversation_id),
             Some(HostFlavor::RetiredChatOnly)
@@ -463,5 +464,45 @@ mod tests {
         assert_eq!(store.get("owner", &orphan.conversation_id), None);
         assert!(store.resolve(&orphan).is_err());
         assert_eq!(store.get("owner", "unrelated-projectless-session"), None);
+    }
+    #[test]
+    fn android_sandbox_pins_reload_immutably_and_rejects_cross_flavor_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Flavors::open(root.path()).unwrap();
+        let android = grant();
+        store
+            .pin(android.clone(), HostFlavor::AndroidSandbox)
+            .unwrap();
+        let sidecar = root
+            .path()
+            .join("conversation-flavors")
+            .join(format!("{}.json", android.conversation_id));
+        let bytes = std::fs::read(sidecar).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["host_flavor"],
+            "android_sandbox",
+        );
+        let restarted = Flavors::open(root.path()).unwrap();
+        assert_eq!(
+            restarted.get(&android.owner, &android.conversation_id),
+            Some(HostFlavor::AndroidSandbox)
+        );
+        assert_eq!(
+            restarted.resolve(&android).unwrap(),
+            HostFlavor::AndroidSandbox
+        );
+        assert!(
+            restarted
+                .pin(android.clone(), HostFlavor::BrowserSandbox)
+                .is_err()
+        );
+        assert!(
+            restarted
+                .pin(android.clone(), HostFlavor::RetiredChatOnly)
+                .is_err()
+        );
+        restarted
+            .pin(android.clone(), HostFlavor::AndroidSandbox)
+            .unwrap();
     }
 }

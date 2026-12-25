@@ -89,6 +89,7 @@ pub(in crate::manager) async fn enqueue_teamwork_update(
 
 use super::{Managed, Manager, now, safe, unavailable, view};
 use crate::auth::Principal;
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 #[allow(unused_imports)]
 use microcrab_protocol::{
     InputPart,
@@ -97,7 +98,6 @@ use microcrab_protocol::{
 use microcrab_session::{Error, runtime::execution::ExecutionId};
 #[allow(unused_imports)]
 use microcrab_storage::{ModelSelection, Travel};
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 #[cfg(test)]
 use serde::de::DeserializeOwned;
@@ -868,7 +868,15 @@ async fn dispatch_session(
     } else {
         Box::pin(manager.active(record, true)).await?
     };
-    Box::pin(dispatch_active(manager, owner, id, managed, command, sender_socket)).await
+    Box::pin(dispatch_active(
+        manager,
+        owner,
+        id,
+        managed,
+        command,
+        sender_socket,
+    ))
+    .await
 }
 
 async fn dispatch_active(

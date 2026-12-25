@@ -116,9 +116,12 @@ pub(super) async fn delete_session_with_policy(
     }
     // The same fence archive uses: deletion cannot race a restore or activation.
     let _activation = if force {
-        tokio::time::timeout(FORCE_LOCK_TIMEOUT, manager.journal_open_gate(id).lock_owned())
-            .await
-            .ok()
+        tokio::time::timeout(
+            FORCE_LOCK_TIMEOUT,
+            manager.journal_open_gate(id).lock_owned(),
+        )
+        .await
+        .ok()
     } else {
         Some(manager.journal_open_gate(id).lock_owned().await)
     };
@@ -163,12 +166,10 @@ pub(super) async fn delete_session_with_policy(
             .get(id)
             .cloned();
         match slot {
-            Some(slot) if force => {
-                tokio::time::timeout(FORCE_LOCK_TIMEOUT, slot.active.lock())
-                    .await
-                    .ok()
-                    .and_then(|guard| guard.clone())
-            }
+            Some(slot) if force => tokio::time::timeout(FORCE_LOCK_TIMEOUT, slot.active.lock())
+                .await
+                .ok()
+                .and_then(|guard| guard.clone()),
             Some(slot) => slot.active.lock().await.clone(),
             None => None,
         }
@@ -177,7 +178,8 @@ pub(super) async fn delete_session_with_policy(
     // an already submitted naming CAS may own that gate while Directory stalls.
     if let Some(managed) = active.as_ref() {
         managed
-            .flags.closing
+            .flags
+            .closing
             .store(true, std::sync::atomic::Ordering::Release);
         managed
             .session
@@ -186,11 +188,9 @@ pub(super) async fn delete_session_with_policy(
         managed.hub.interrupt_operation();
     }
     let _commands = match active.as_ref() {
-        Some(managed) if force => {
-            tokio::time::timeout(FORCE_LOCK_TIMEOUT, managed.commands.lock())
-                .await
-                .ok()
-        }
+        Some(managed) if force => tokio::time::timeout(FORCE_LOCK_TIMEOUT, managed.commands.lock())
+            .await
+            .ok(),
         Some(managed) => Some(managed.commands.lock().await),
         None => None,
     };
@@ -304,7 +304,8 @@ async fn reconcile_record(manager: &Manager, owner: &str, id: &str) -> Result<()
             && let Some(managed) = slot.active.lock().await.as_ref()
         {
             managed
-                .flags.closing
+                .flags
+                .closing
                 .store(true, std::sync::atomic::Ordering::Release);
             managed
                 .session
@@ -406,7 +407,8 @@ fn schedule_cleanup(manager: &Manager, owner: &str, id: &str) {
 
 async fn cleanup_bytes(manager: &Manager, owner: &str, id: &str) -> Result<(), WireError> {
     let scope = microcrab_storage::ir::OwnerScope::new(owner)
-        .map_err(crate::storage::orchestrator::map_store_error).map_err(safe)?;
+        .map_err(crate::storage::orchestrator::map_store_error)
+        .map_err(safe)?;
     // Stage 1: verify the sealed tree and preserve any committed Usage whose
     // Dashboard notification was lost. Failure keeps both local files and facts.
     let pending_usage = manager
@@ -416,12 +418,21 @@ async fn cleanup_bytes(manager: &Manager, owner: &str, id: &str) -> Result<(), W
         .await
         .map_err(crate::storage::orchestrator::map_store_error)
         .map_err(safe)?;
-    manager.dashboard.project_before_purge(pending_usage).await.map_err(safe)?;
+    manager
+        .dashboard
+        .project_before_purge(pending_usage)
+        .await
+        .map_err(safe)?;
     // Stage 2: idempotently remove local files while DB still keeps `retired` + `settings`.
     remove_session_directory(manager, id).await?;
     // Stage 3: re-verify under write tx and purge database rows atomically.
-    manager.storage.backend().purge_retired_root(&scope, id).await
-        .map_err(crate::storage::orchestrator::map_store_error).map_err(safe)
+    manager
+        .storage
+        .backend()
+        .purge_retired_root(&scope, id)
+        .await
+        .map_err(crate::storage::orchestrator::map_store_error)
+        .map_err(safe)
 }
 
 /// Startup convergence for deletions acknowledged before a crash or shutdown.

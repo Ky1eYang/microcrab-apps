@@ -10,9 +10,12 @@
 pub mod memory;
 pub mod server;
 
-use crate::storage::domain::ir::*;
+use crate::storage::domain::directory::{DirectoryPayload, OperationEntry, SessionDescriptor};
+use crate::storage::domain::operations::OperationPhase;
+use crate::storage::domain::server_rows::DashboardEventRow;
 use crate::storage::orchestrator::dashboard::{
-    UsageWindowEvent, check_dashboard_watermark, is_aggregate_usage_ledger, plan_dashboard_projection,
+    UsageWindowEvent, check_dashboard_watermark, is_aggregate_usage_ledger,
+    plan_dashboard_projection,
 };
 use crate::storage::orchestrator::lifecycle::{
     is_operation_removable_on_retire, validate_purge_root, validate_session_retire,
@@ -49,21 +52,34 @@ impl AppTableKernel {
     pub fn to_snapshot_bytes(&self) -> StoreResult<Vec<u8>> {
         #[derive(Serialize)]
         struct RuntimeSnapshotRef<'a> {
-            history_nodes: &'a std::collections::BTreeMap<String, microcrab_storage::ir::HistoryNodeEntry>,
-            redo_links: &'a std::collections::BTreeMap<String, Option<microcrab_storage::ir::Digest32>>,
-            journal_heads: &'a std::collections::BTreeMap<String, microcrab_storage::ir::JournalHeadEntry>,
-            journal_commits: &'a std::collections::BTreeMap<String, microcrab_storage::ir::JournalCommitWitness>,
-            evidence: &'a std::collections::BTreeMap<String, microcrab_storage::ir::EvidenceSlotRef>,
-            mutation_states: &'a std::collections::BTreeMap<String, microcrab_storage::ir::MutationStateEntry>,
-            mutation_barriers: &'a std::collections::BTreeMap<String, microcrab_storage::ir::MutationBarrierEntry>,
-            file_versions: &'a std::collections::BTreeMap<String, microcrab_storage::ir::FileVersionEntry>,
-            inbox_heads: &'a std::collections::BTreeMap<String, microcrab_storage::ir::InboxHeadEntry>,
-            inbox_messages: &'a std::collections::BTreeMap<String, microcrab_storage::ir::InboxMessageEntry>,
+            history_nodes:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::HistoryNodeEntry>,
+            redo_links:
+                &'a std::collections::BTreeMap<String, Option<microcrab_storage::ir::Digest32>>,
+            journal_heads:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::JournalHeadEntry>,
+            journal_commits:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::JournalCommitWitness>,
+            evidence:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::EvidenceSlotRef>,
+            mutation_states:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::MutationStateEntry>,
+            mutation_barriers:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::MutationBarrierEntry>,
+            file_versions:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::FileVersionEntry>,
+            inbox_heads:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::InboxHeadEntry>,
+            inbox_messages:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::InboxMessageEntry>,
             streams: &'a std::collections::BTreeMap<String, microcrab_storage::ir::StreamHeadEntry>,
-            stream_events: &'a std::collections::BTreeMap<String, microcrab_storage::ir::StreamEventEntry>,
+            stream_events:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::StreamEventEntry>,
             stream_origins: &'a std::collections::BTreeMap<String, u64>,
-            display_blocks: &'a std::collections::BTreeMap<String, microcrab_storage::ir::DisplayBlockEntry>,
-            display_links: &'a std::collections::BTreeMap<String, microcrab_storage::ir::DisplayLinkEntry>,
+            display_blocks:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::DisplayBlockEntry>,
+            display_links:
+                &'a std::collections::BTreeMap<String, microcrab_storage::ir::DisplayLinkEntry>,
         }
         #[derive(Serialize)]
         struct AppSnapshotRef<'a> {
@@ -204,7 +220,9 @@ impl AppTableKernel {
             sess.state,
             SessionStateKind::Retiring | SessionStateKind::Retired
         ) {
-            return Err(StoreError::Conflict("session is retiring or retired".into()));
+            return Err(StoreError::Conflict(
+                "session is retiring or retired".into(),
+            ));
         }
         let key = format!("{}\0{}", owner.owner, sid);
         let head = self.runtime.journal_heads.get(&key);
@@ -277,7 +295,13 @@ impl AppTableKernel {
         let Some(mut cur) = self.server.sessions.get(session_id).cloned() else {
             return Err(StoreError::NotFound("session not found".into()));
         };
-        validate_session_retire(&owner.owner, &cur.scope.owner, cur.rev, expected_rev, cur.state)?;
+        validate_session_retire(
+            &owner.owner,
+            &cur.scope.owner,
+            cur.rev,
+            expected_rev,
+            cur.state,
+        )?;
         let prefix = format!("{}\0{session_id}\0", owner.owner);
         let referenced_ops: HashSet<&str> = self
             .runtime
@@ -488,13 +512,8 @@ impl AppTableKernel {
                 })
                 .collect()
         };
-        let plan = plan_dashboard_projection(
-            key,
-            expected_through,
-            next_through,
-            &window_events,
-            rows,
-        )?;
+        let plan =
+            plan_dashboard_projection(key, expected_through, next_through, &window_events, rows)?;
         // Empty cleanup targets the hashed owner plus the raw identity. Relay and
         // projection share the same expiry, ordering and retention rules.
         let mut prepared = self.server.prepare_dashboard_rows(

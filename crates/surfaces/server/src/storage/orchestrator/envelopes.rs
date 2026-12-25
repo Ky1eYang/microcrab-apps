@@ -5,7 +5,8 @@
 //! inside `SegmentedBodyEnvelope::Inline { value }` so arbitrary user JSON objects can
 //! never collide with segmented envelopes.
 
-use crate::storage::domain::ir::{OperationEntry, RequestBinding, TargetKind};
+use crate::storage::domain::directory::OperationEntry;
+use crate::storage::domain::operations::{RequestBinding, TargetKind};
 use microcrab_storage::ir::{Digest32, StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

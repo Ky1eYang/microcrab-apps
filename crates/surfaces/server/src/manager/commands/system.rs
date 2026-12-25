@@ -1,4 +1,5 @@
 //! Global, project, provider, model, host, and session-list command dispatch.
+use super::super::{Manager, safe, unavailable};
 use super::{
     METHODS, SERVER_CAPABILITIES, SESSION_LIST, build,
     params::{
@@ -6,7 +7,6 @@ use super::{
         ProjectParams, RenameProject, invalid, list_item, parse, serialization, validate_text,
     },
 };
-use super::super::{Manager, safe, unavailable};
 use crate::auth::Principal;
 use microcrab_protocol::application::{Command, WireError};
 use serde_json::{Value, json};
@@ -45,11 +45,14 @@ fn static_catalog_keeps_healthy_unique_main_modes_without_guest_exports() {
         .into_iter()
         .map(|path| serde_json::from_value(json!({"path":path})).unwrap())
         .collect();
-    assert_eq!(static_agent_catalog(sources), json!({
-        "items":[{"component":format!("{:x}", Sha256::digest(&bytes)),
-                  "name":"mixed","modes":[metadata[0]["modes"][0]]}],
-        "unavailable":1
-    }));
+    assert_eq!(
+        static_agent_catalog(sources),
+        json!({
+            "items":[{"component":format!("{:x}", Sha256::digest(&bytes)),
+                      "name":"mixed","modes":[metadata[0]["modes"][0]]}],
+            "unavailable":1
+        })
+    );
 }
 
 pub(super) async fn try_dispatch(
@@ -71,13 +74,17 @@ async fn dispatch_inner(
 ) -> Result<Option<Value>, WireError> {
     let owner = &principal.owner;
     if command.method == "child.enter" {
-        return Ok(Some(super::super::child_input::enter(manager, owner, command).await?));
+        return Ok(Some(
+            super::super::child_input::enter(manager, owner, command).await?,
+        ));
     }
     if matches!(
         command.method.as_str(),
         "child.turn.submit" | "child.turn.get"
     ) {
-        return Ok(Some(super::super::child_input::command(manager, owner, command).await?));
+        return Ok(Some(
+            super::super::child_input::command(manager, owner, command).await?,
+        ));
     }
     if matches!(
         command.method.as_str(),
@@ -90,10 +97,20 @@ async fn dispatch_inner(
             | "session.external_speakers.set"
             | "session.external_speakers.key"
     ) {
-        return Ok(Some(super::super::external_speakers::command(manager, owner, command).await?));
+        return Ok(Some(
+            super::super::external_speakers::command(manager, owner, command).await?,
+        ));
     }
     if command.method.starts_with("provider.") {
-        return Ok(Some(super::super::providers::command(manager, owner, &command.method, command.params.clone()).await?));
+        return Ok(Some(
+            super::super::providers::command(
+                manager,
+                owner,
+                &command.method,
+                command.params.clone(),
+            )
+            .await?,
+        ));
     }
     if matches!(
         command.method.as_str(),
@@ -109,7 +126,9 @@ async fn dispatch_inner(
             | "session.variables.patch"
             | "session.variables.operation"
     ) {
-        return Ok(Some(super::super::settings::command(manager, owner, command).await?));
+        return Ok(Some(
+            super::super::settings::command(manager, owner, command).await?,
+        ));
     }
     match command.method.as_str() {
         SERVER_CAPABILITIES => {
@@ -153,19 +172,37 @@ async fn dispatch_inner(
         }
         "project.host_state" => {
             let params: ProjectParams = parse(command)?;
-            return Ok(Some(manager.host_state(principal, &params.project_id).await?));
+            return Ok(Some(
+                manager.host_state(principal, &params.project_id).await?,
+            ));
         }
         "project.operations" => {
             let params: ProjectOperations = parse(command)?;
-            return Ok(Some(manager.host_operations(principal, &params.project_id, params.limit.unwrap_or(100)).await?));
+            return Ok(Some(
+                manager
+                    .host_operations(principal, &params.project_id, params.limit.unwrap_or(100))
+                    .await?,
+            ));
         }
         "project.host_reconcile" => {
             let params: HostReconcile = parse(command)?;
-            return Ok(Some(manager.reconcile_host(principal, &params.project_id, params.connection_generation.as_deref()).await?));
+            return Ok(Some(
+                manager
+                    .reconcile_host(
+                        principal,
+                        &params.project_id,
+                        params.connection_generation.as_deref(),
+                    )
+                    .await?,
+            ));
         }
         "project.delete_provisional" => {
             let params: ProjectParams = parse(command)?;
-            return Ok(Some(manager.delete_provisional(principal, &params.project_id).await?));
+            return Ok(Some(
+                manager
+                    .delete_provisional(principal, &params.project_id)
+                    .await?,
+            ));
         }
         "project.list" => {
             let _: Empty = parse(command)?;
@@ -277,7 +314,15 @@ async fn dispatch_inner(
         }
         "project.delete" => {
             let params: DeleteProject = parse(command)?;
-            return Ok(Some(super::super::deletion::delete_project_with_policy(manager, owner, &params.project_id, params.force).await?));
+            return Ok(Some(
+                super::super::deletion::delete_project_with_policy(
+                    manager,
+                    owner,
+                    &params.project_id,
+                    params.force,
+                )
+                .await?,
+            ));
         }
         "model.list" => {
             let _: Empty = parse(command)?;
@@ -311,7 +356,10 @@ async fn dispatch_inner(
                 return Err(invalid("This command does not accept session_id"));
             }
             let params: super::super::conversations::Binding = parse(command)?;
-            return Ok(Some(serde_json::to_value(manager.conversation_scope(owner, params).await?).map_err(|_| serialization())?));
+            return Ok(Some(
+                serde_json::to_value(manager.conversation_scope(owner, params).await?)
+                    .map_err(|_| serialization())?,
+            ));
         }
         "conversation.attach" | "conversation.detach" => {
             return Err(WireError::new(
@@ -353,20 +401,32 @@ async fn dispatch_inner(
             if command.session_id.is_some() {
                 return Err(invalid("This command does not accept session_id"));
             }
-            return Ok(Some(manager.connect_direct_host(principal, parse(command)?).await?));
+            return Ok(Some(
+                manager
+                    .connect_direct_host(principal, parse(command)?)
+                    .await?,
+            ));
         }
         "project.host_disconnect" => {
             if command.session_id.is_some() {
                 return Err(invalid("This command does not accept session_id"));
             }
-            return Ok(Some(manager.disconnect_direct_host(principal, parse(command)?).await?));
+            return Ok(Some(
+                manager
+                    .disconnect_direct_host(principal, parse(command)?)
+                    .await?,
+            ));
         }
         "project.host_refresh" => {
             if command.session_id.is_some() {
                 return Err(invalid("This command does not accept session_id"));
             }
             let params: ProjectParams = parse(command)?;
-            return Ok(Some(manager.refresh_direct_host(principal, params.project_id).await?));
+            return Ok(Some(
+                manager
+                    .refresh_direct_host(principal, params.project_id)
+                    .await?,
+            ));
         }
         super::HOST_SSH_CONFIG_HOSTS => {
             if command.session_id.is_some() {
@@ -387,7 +447,9 @@ async fn dispatch_inner(
                 return Err(invalid("This command does not accept session_id"));
             }
             return Ok(Some(
-                manager.ssh_remove_known_host(owner, parse(command)?).await?,
+                manager
+                    .ssh_remove_known_host(owner, parse(command)?)
+                    .await?,
             ));
         }
         super::HOST_SSH_VAULT_SAVE_PROFILE => {
@@ -395,7 +457,9 @@ async fn dispatch_inner(
                 return Err(invalid("This command does not accept session_id"));
             }
             return Ok(Some(
-                manager.ssh_save_vault_profile(owner, parse(command)?).await?,
+                manager
+                    .ssh_save_vault_profile(owner, parse(command)?)
+                    .await?,
             ));
         }
         super::HOST_SSH_VAULT_DELETE_PROFILE => {

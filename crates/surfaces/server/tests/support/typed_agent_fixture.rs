@@ -40,9 +40,7 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
         arguments: serde_json::Value,
         mut context: microcrab_session::runtime::tool::ToolContext,
     ) -> Result<microcrab_session::runtime::tool::ToolContext, microcrab_session::Error> {
-        use microcrab_session::{
-            runtime::{Runtime, ToolRegistration, tool::AllowTools},
-        };
+        use microcrab_session::runtime::{Runtime, ToolRegistration, tool::AllowTools};
         static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let runtime = Runtime::new(
@@ -197,26 +195,36 @@ fn preparation_exports(
     for agent in agents {
         let name_at = store(agent.name.as_bytes());
         for mode in &agent.modes {
-            let (resolved, projection) = catalog.resolve(&agent.name, &mode.name, |_| {
-                Resolution::Ready(agent.clone())
-            }).unwrap();
+            let (resolved, projection) = catalog
+                .resolve(&agent.name, &mode.name, |_| {
+                    Resolution::Ready(agent.clone())
+                })
+                .unwrap();
             let metadata = serde_json::to_vec(&resolved).unwrap();
             let tools = serde_json::to_vec(&projection).unwrap();
             let mode_at = store(mode.name.as_bytes());
             let resolved_at = store(&metadata);
             let tools_at = store(&tools);
-            writeln!(choices, r#"
+            writeln!(
+                choices,
+                r#"
               local.get 0 local.get 1 i32.const {name_at} i32.const {name_len} call $matches
               local.get 2 local.get 3 i32.const {mode_at} i32.const {mode_len} call $matches
               i32.and if
                 i32.const 4 i32.const {tools_at} i32.store
                 i32.const 8 i32.const {tools_len} i32.store
                 i32.const 0 i32.const {resolved_at} i32.const {metadata_len} call $return return
-              end"#, name_len = agent.name.len(), mode_len = mode.name.len(),
-                tools_len = tools.len(), metadata_len = metadata.len()).unwrap();
+              end"#,
+                name_len = agent.name.len(),
+                mode_len = mode.name.len(),
+                tools_len = tools.len(),
+                metadata_len = metadata.len()
+            )
+            .unwrap();
         }
     }
-    format!(r#"
+    format!(
+        r#"
       (type $resolution_result (result string (error string)))
       (core module $payload_module
         (memory (export "memory") {pages})
@@ -263,7 +271,9 @@ fn preparation_exports(
           (realloc (core func $payload "realloc")) string-encoding=utf8 async))
       (func (export "project-tools") (result $resolution_result)
         (canon lift (core func $prepare "project") (memory (core memory $payload "memory"))))
-    "#, pages = offset.div_ceil(65536) + 1)
+    "#,
+        pages = offset.div_ceil(65536) + 1
+    )
 }
 
 fn component_text_with_init(text: &str, init_body: &str, exports: &str) -> String {

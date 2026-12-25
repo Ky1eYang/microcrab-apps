@@ -1,20 +1,22 @@
 //! SQLite `JournalPort` with O(1) persistent linked redo stack inside `contents`.
 
 use super::{
-    SqliteStorageInstance, blob_to_digest, map_sql_err, put_content_tx, read_content_conn,
-    require_live_session_tx,
+    SqliteStorageInstance, map_sql_err, put_content_tx, read_content_conn, require_live_session_tx,
+};
+use crate::storage::sql::codecs::{decode_digest32, evidence_kind_str, node_kind_str};
+use crate::storage::sql::queries::{
+    HISTORY_NODE_EXISTS, INSERT_HISTORY_NODE, INSERT_JOURNAL_COMMIT, INSERT_JOURNAL_HEAD,
+    INSERT_MUTATION_BARRIER, SELECT_EVIDENCE_SLOT, SELECT_FILE_VERSIONS, SELECT_HISTORY_NODE,
+    SELECT_JOURNAL_HEAD, SELECT_JOURNAL_WITNESS, SELECT_LATEST_TRAVEL_INTENT,
+    SELECT_MUTATION_BARRIERS, UPDATE_JOURNAL_HEAD, UPSERT_FILE_VERSION, UPSERT_MUTATION_STATE,
+};
+use crate::storage::sql::rows::{
+    RedoLinkNode, evidence_slot_from_row, history_node_from_row, journal_commit_witness_from_row,
+    journal_head_from_row,
 };
 use async_trait::async_trait;
-use crate::storage::sql::codecs::{evidence_kind_str, node_kind_str, parse_node_kind};
 use microcrab_storage::ir::*;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize)]
-struct RedoLinkNode {
-    node: Digest32,
-    prev: Option<Digest32>,
-}
 
 fn read_redo_link(
     conn: &Connection,
@@ -36,7 +38,7 @@ fn load_witness(
 ) -> StoreResult<Option<JournalCommitWitness>> {
     let row = conn
         .query_row(
-            crate::storage::sql::queries::SELECT_JOURNAL_WITNESS,
+            SELECT_JOURNAL_WITNESS,
             params![owner, sid, commit_id],
             |r| {
                 Ok((
@@ -58,27 +60,20 @@ fn load_witness(
     else {
         return Ok(None);
     };
-    let travel = match travel_b {
-        Some(b) => Some(
-            serde_json::from_slice(&b)
-                .map_err(|e| StoreError::Corrupt(format!("bad travel intent: {e}")))?,
-        ),
-        None => None,
-    };
-    Ok(Some(JournalCommitWitness {
-        owner: owner.to_owned(),
-        session_id: sid.to_owned(),
-        commit_id: commit_id.to_owned(),
+    Ok(Some(journal_commit_witness_from_row(
+        owner.to_owned(),
+        sid.to_owned(),
+        commit_id.to_owned(),
         op_id,
-        step: step as u64,
-        input_hash: blob_to_digest(input)?,
-        before_rev: before_rev as u64,
-        after_rev: after_rev as u64,
-        prior: prior.map(blob_to_digest).transpose()?,
-        target: blob_to_digest(target)?,
+        step,
+        input,
+        before_rev,
+        after_rev,
+        prior,
+        target,
         action,
-        travel,
-    }))
+        travel_b,
+    )?))
 }
 
 fn load_head(
@@ -88,24 +83,20 @@ fn load_head(
     frame_cap: usize,
 ) -> StoreResult<Option<(JournalHeadEntry, Option<Digest32>)>> {
     let row = conn
-        .query_row(
-            "SELECT rev, selected, redo, witness FROM journal_heads WHERE owner = ?1 AND sid = ?2",
-            params![owner, sid],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<Vec<u8>>>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
+        .query_row(SELECT_JOURNAL_HEAD, params![owner, sid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
         .optional()
         .map_err(map_sql_err)?;
     let Some((rev, selected, redo_ref, witness)) = row else {
         return Ok(None);
     };
-    let redo_manifest = redo_ref.map(blob_to_digest).transpose()?;
+    let redo_manifest = redo_ref.map(decode_digest32).transpose()?;
     let redo_top = match redo_manifest {
         Some(d) => {
             let domain = ContentDomain::Session {
@@ -117,15 +108,14 @@ fn load_head(
         None => None,
     };
     Ok(Some((
-        JournalHeadEntry {
-            owner: owner.to_owned(),
-            session_id: sid.to_owned(),
-            rev: rev as u64,
-            selected: selected.map(blob_to_digest).transpose()?,
+        journal_head_from_row(
+            owner.to_owned(),
+            sid.to_owned(),
+            rev,
+            selected,
             redo_top,
-            redo_depth: 0,
             witness,
-        },
+        )?,
         redo_manifest,
     )))
 }
@@ -141,7 +131,7 @@ impl JournalPort for SqliteStorageInstance {
         let sid = session_id.to_owned();
         let cap = self.frame_cap();
         self.run_read(move |conn| Ok(load_head(conn, &owner, &sid, cap)?.map(|(h, _)| h)))
-        .await
+            .await
     }
 
     async fn get_node(
@@ -155,7 +145,7 @@ impl JournalPort for SqliteStorageInstance {
         self.run_read(move |conn| {
             let row = conn
                 .query_row(
-                    "SELECT parent_node, epoch, request_head, kind, payload, header, replay_nodes, replay_bytes FROM history_nodes WHERE owner = ?1 AND sid = ?2 AND node = ?3",
+                    SELECT_HISTORY_NODE,
                     params![owner, sid, node.as_bytes().as_slice()],
                     |r| {
                         Ok((
@@ -172,23 +162,32 @@ impl JournalPort for SqliteStorageInstance {
                 )
                 .optional()
                 .map_err(map_sql_err)?;
-            let Some((parent, epoch, req_head, kind_s, payload, header_bytes, replay_nodes, replay_bytes)) = row
+            let Some((
+                parent,
+                epoch,
+                req_head,
+                kind_s,
+                payload,
+                header_bytes,
+                replay_nodes,
+                replay_bytes,
+            )) = row
             else {
                 return Ok(None);
             };
-            Ok(Some(HistoryNodeEntry {
+            Ok(Some(history_node_from_row(
                 owner,
-                session_id: sid,
+                sid,
                 node,
-                parent_node: parent.map(blob_to_digest).transpose()?,
-                epoch: epoch as u64,
-                request_head: req_head.map(blob_to_digest).transpose()?,
-                kind: parse_node_kind(&kind_s)?,
-                payload: blob_to_digest(payload)?,
+                parent,
+                epoch,
+                req_head,
+                &kind_s,
+                payload,
                 header_bytes,
-                replay_nodes: replay_nodes as u64,
-                replay_bytes: replay_bytes as u64,
-            }))
+                replay_nodes,
+                replay_bytes,
+            )?))
         })
         .await
     }
@@ -246,7 +245,9 @@ impl JournalPort for SqliteStorageInstance {
         self.run_write(move |tx| {
             let _ = require_live_session_tx(tx, &commit.owner, &commit.session_id, true)?;
 
-            if let Some(existing) = load_witness(tx, &commit.owner, &commit.session_id, &commit.commit_id)? {
+            if let Some(existing) =
+                load_witness(tx, &commit.owner, &commit.session_id, &commit.commit_id)?
+            {
                 existing.verify_replay(&commit)?;
                 let (head, _) = load_head(tx, &commit.owner, &commit.session_id, cap)?
                     .ok_or_else(|| StoreError::Corrupt("witness without head".into()))?;
@@ -276,8 +277,12 @@ impl JournalPort for SqliteStorageInstance {
             };
             let node_exists: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM history_nodes WHERE owner = ?1 AND sid = ?2 AND node = ?3",
-                    params![commit.owner, commit.session_id, commit.node.node.as_bytes().as_slice()],
+                    HISTORY_NODE_EXISTS,
+                    params![
+                        commit.owner,
+                        commit.session_id,
+                        commit.node.node.as_bytes().as_slice()
+                    ],
                     |r| r.get(0),
                 )
                 .optional()
@@ -288,10 +293,12 @@ impl JournalPort for SqliteStorageInstance {
                 }
                 let cref = put_content_tx(tx, &domain, &commit.payload_bytes, cap, &mut writes)?;
                 if cref.digest != commit.node.payload {
-                    return Err(StoreError::Corrupt("history payload digest mismatch".into()));
+                    return Err(StoreError::Corrupt(
+                        "history payload digest mismatch".into(),
+                    ));
                 }
                 tx.execute(
-                    "INSERT INTO history_nodes(owner, sid, node, parent_node, epoch, request_head, kind, payload, header, replay_nodes, replay_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    INSERT_HISTORY_NODE,
                     params![
                         commit.owner,
                         commit.session_id,
@@ -337,7 +344,7 @@ impl JournalPort for SqliteStorageInstance {
                 .transpose()
                 .map_err(|e| StoreError::InvalidInput(format!("encode travel: {e}")))?;
             tx.execute(
-                "INSERT INTO journal_commits(owner, sid, commit_id, op, step, input, before_rev, after_rev, prior, target, action, travel) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                INSERT_JOURNAL_COMMIT,
                 params![
                     commit.owner,
                     commit.session_id,
@@ -363,7 +370,7 @@ impl JournalPort for SqliteStorageInstance {
             };
             if prior.is_some() {
                 tx.execute(
-                    "UPDATE journal_heads SET rev = ?1, selected = ?2, redo = ?3, witness = ?4 WHERE owner = ?5 AND sid = ?6",
+                    UPDATE_JOURNAL_HEAD,
                     params![
                         after_rev as i64,
                         commit.node.node.as_bytes().as_slice(),
@@ -377,7 +384,7 @@ impl JournalPort for SqliteStorageInstance {
                 writes.rows_updated += 1;
             } else {
                 tx.execute(
-                    "INSERT INTO journal_heads(owner, sid, rev, selected, redo, witness) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    INSERT_JOURNAL_HEAD,
                     params![
                         commit.owner,
                         commit.session_id,
@@ -416,13 +423,13 @@ impl JournalPort for SqliteStorageInstance {
             let sk = evidence_kind_str(evidence.source_kind);
             let existing = tx
                 .query_row(
-                    crate::storage::sql::queries::SELECT_EVIDENCE_SLOT,
+                    SELECT_EVIDENCE_SLOT,
                     params![evidence.owner, evidence.session_id, sk, evidence.source_id, evidence.slot],
                     |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()
                 .map_err(map_sql_err)?
-                .map(|(d, l)| blob_to_digest(d).map(|digest| (digest, l as u64)))
+                .map(|(d, l)| decode_digest32(d).map(|digest| (digest, l as u64)))
                 .transpose()?;
             if evidence.validate_put(&bytes, existing)? {
                 return Ok(CommitOutcome {
@@ -476,7 +483,7 @@ impl JournalPort for SqliteStorageInstance {
         self.run_read(move |conn| {
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
-                    crate::storage::sql::queries::SELECT_EVIDENCE_SLOT,
+                    SELECT_EVIDENCE_SLOT,
                     params![owner, sid, sk, src, slot],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -485,19 +492,18 @@ impl JournalPort for SqliteStorageInstance {
             let Some((d, l)) = row else {
                 return Ok(None);
             };
-            Ok(Some(EvidenceSlotRef {
+            Ok(Some(evidence_slot_from_row(
                 owner,
-                session_id: sid,
+                sid,
                 source_kind,
-                source_id: src,
+                src,
                 slot,
-                digest: blob_to_digest(d)?,
-                length: l as u64,
-            }))
+                decode_digest32(d)?,
+                l as u64,
+            )))
         })
         .await
     }
-
 
     async fn get_latest_travel_intent(
         &self,
@@ -508,11 +514,9 @@ impl JournalPort for SqliteStorageInstance {
         let sid = session_id.to_owned();
         self.run_read(move |conn| {
             let raw: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT travel FROM journal_commits WHERE owner = ?1 AND sid = ?2 AND travel IS NOT NULL ORDER BY after_rev DESC LIMIT 1",
-                    params![&owner, &sid],
-                    |r| r.get(0),
-                )
+                .query_row(SELECT_LATEST_TRAVEL_INTENT, params![&owner, &sid], |r| {
+                    r.get(0)
+                })
                 .optional()
                 .map_err(map_sql_err)?;
             let Some(bytes) = raw else {
@@ -525,44 +529,112 @@ impl JournalPort for SqliteStorageInstance {
         .await
     }
 
-
-    async fn read_recovery(&self, owner: &OwnerScope, sid: &str, versions: bool) -> StoreResult<Option<RecoveryRead>> {
-        let o=owner.owner.clone();
-        let sid=sid.to_owned();
-        self.run_read(move|conn|{
-        let tx=conn.unchecked_transaction().map_err(map_sql_err)?;
-        let Some(state)=super::recovery::state(&tx,&o,&sid)? else {return Ok(None)};
-        let mut data=RecoveryRead {state,barriers:vec![],versions:vec![]};
-        let sql=if versions {"SELECT alias,entry FROM file_versions WHERE owner=?1 AND sid=?2"} else {"SELECT seq,barrier FROM mutation_barriers WHERE owner=?1 AND sid=?2 ORDER BY seq"};
-        {
-        let mut stmt=tx.prepare(sql).map_err(map_sql_err)?;
-        let mut rows=stmt.query(params![o,sid]).map_err(map_sql_err)?;
-        while let Some(r)=rows.next().map_err(map_sql_err)?{
-            if versions {data.versions.push((r.get(0).map_err(map_sql_err)?,blob_to_digest(r.get(1).map_err(map_sql_err)?)?));}
-            else {let seq:i64=r.get(0).map_err(map_sql_err)?;data.barriers.push((seq as u64,r.get(1).map_err(map_sql_err)?));}
-        }}
-        tx.commit().map_err(map_sql_err)?;
-        Ok(Some(data))
-        }).await
+    async fn read_recovery(
+        &self,
+        owner: &OwnerScope,
+        sid: &str,
+        versions: bool,
+    ) -> StoreResult<Option<RecoveryRead>> {
+        let o = owner.owner.clone();
+        let sid = sid.to_owned();
+        self.run_read(move |conn| {
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            let Some(state) = super::recovery::state(&tx, &o, &sid)? else {
+                return Ok(None);
+            };
+            let mut data = RecoveryRead {
+                state,
+                barriers: vec![],
+                versions: vec![],
+            };
+            let sql = if versions {
+                SELECT_FILE_VERSIONS
+            } else {
+                SELECT_MUTATION_BARRIERS
+            };
+            {
+                let mut stmt = tx.prepare(sql).map_err(map_sql_err)?;
+                let mut rows = stmt.query(params![o, sid]).map_err(map_sql_err)?;
+                while let Some(r) = rows.next().map_err(map_sql_err)? {
+                    if versions {
+                        data.versions.push((
+                            r.get(0).map_err(map_sql_err)?,
+                            decode_digest32(r.get(1).map_err(map_sql_err)?)?,
+                        ));
+                    } else {
+                        let seq: i64 = r.get(0).map_err(map_sql_err)?;
+                        data.barriers
+                            .push((seq as u64, r.get(1).map_err(map_sql_err)?));
+                    }
+                }
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(Some(data))
+        })
+        .await
     }
 
-    async fn write_recovery(&self, owner:&OwnerScope, sid:&str, update: RecoveryWrite)->StoreResult<()>{
-        let o=owner.owner.clone();
-        let sid=sid.to_owned();
-        let cap=self.frame_cap();
+    async fn write_recovery(
+        &self,
+        owner: &OwnerScope,
+        sid: &str,
+        update: RecoveryWrite,
+    ) -> StoreResult<()> {
+        let o = owner.owner.clone();
+        let sid = sid.to_owned();
+        let cap = self.frame_cap();
         self.run_write(move |tx| {
-        require_live_session_tx(tx,&o,&sid,true)?;
-        let domain=ContentDomain::Session{owner:o.clone(),session_id:sid.clone()};
-        let prior=super::recovery::state(tx,&o,&sid)?;
-        let (delta,mut bodies)=crate::storage::recovery::prepare(&o,&sid,prior,update,Digest32::of_bytes(&[]))?;
-        let h=delta.state;
-        if h.rev==0 && h.version_rev==1{bodies.push(vec![]);}
-        let mut writes=WriteCounts::zero();
-        for body in bodies {put_content_tx(tx,&domain,&body,cap,&mut writes)?;}
-        tx.execute("INSERT INTO mutation_state(owner,sid,rev,ledger,version_rev,generation,salt,authority) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(owner,sid) DO UPDATE SET rev=excluded.rev,ledger=excluded.ledger,version_rev=excluded.version_rev,generation=excluded.generation,salt=excluded.salt,authority=excluded.authority",params![&o,&sid,&(h.rev as i64),&h.ledger.as_bytes().as_slice(),&(h.version_rev as i64),&(h.generation as i64),&h.salt,&h.authority_bytes]).map_err(map_sql_err)?;
-        for row in delta.versions {tx.execute("INSERT INTO file_versions(owner,sid,alias,entry) VALUES(?1,?2,?3,?4) ON CONFLICT(owner,sid,alias) DO UPDATE SET entry=excluded.entry",params![&o,&sid,&row.alias,&row.entry.as_bytes().as_slice()]).map_err(map_sql_err)?;}
-        for row in delta.barriers {tx.execute("INSERT INTO mutation_barriers(owner,sid,seq,barrier) VALUES(?1,?2,?3,?4)",params![&o,&sid,&(row.seq as i64),&row.barrier]).map_err(map_sql_err)?;}
-        Ok(())
-        }).await
+            require_live_session_tx(tx, &o, &sid, true)?;
+            let domain = ContentDomain::Session {
+                owner: o.clone(),
+                session_id: sid.clone(),
+            };
+            let prior = super::recovery::state(tx, &o, &sid)?;
+            let (delta, mut bodies) = crate::storage::recovery::prepare(
+                &o,
+                &sid,
+                prior,
+                update,
+                Digest32::of_bytes(&[]),
+            )?;
+            let h = delta.state;
+            if h.rev == 0 && h.version_rev == 1 {
+                bodies.push(vec![]);
+            }
+            let mut writes = WriteCounts::zero();
+            for body in bodies {
+                put_content_tx(tx, &domain, &body, cap, &mut writes)?;
+            }
+            tx.execute(
+                UPSERT_MUTATION_STATE,
+                params![
+                    &o,
+                    &sid,
+                    &(h.rev as i64),
+                    &h.ledger.as_bytes().as_slice(),
+                    &(h.version_rev as i64),
+                    &(h.generation as i64),
+                    &h.salt,
+                    &h.authority_bytes
+                ],
+            )
+            .map_err(map_sql_err)?;
+            for row in delta.versions {
+                tx.execute(
+                    UPSERT_FILE_VERSION,
+                    params![&o, &sid, &row.alias, &row.entry.as_bytes().as_slice()],
+                )
+                .map_err(map_sql_err)?;
+            }
+            for row in delta.barriers {
+                tx.execute(
+                    INSERT_MUTATION_BARRIER,
+                    params![&o, &sid, &(row.seq as i64), &row.barrier],
+                )
+                .map_err(map_sql_err)?;
+            }
+            Ok(())
+        })
+        .await
     }
 }

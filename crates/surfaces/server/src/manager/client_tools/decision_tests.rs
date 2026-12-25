@@ -26,7 +26,11 @@ fn replay_accepts_identical_outcomes_and_rejects_conflicting_ones() {
     assert_eq!(reopened.for_session("permission", "s"), [receipt]);
     assert!(
         reopened
-            .record("permission", "fixture", &json!({"session_id":"s", "decision":"allow"}))
+            .record(
+                "permission",
+                "fixture",
+                &json!({"session_id":"s", "decision":"allow"})
+            )
             .is_err()
     );
 }

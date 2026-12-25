@@ -2,15 +2,15 @@
 //! content-addressed bodies within one session scope and isolate foreign scopes.
 
 use crate::storage::app::AppStorage;
+use crate::storage::domain::operations::{RequestBinding, TargetKind};
 use microcrab_protocol::ToolDefinition;
 use microcrab_session::context::system::PromptConfig;
-use microcrab_session::{Journal, Limits, NavigationBoundary, Recover, SessionState, context::Context};
-use microcrab_storage::audit::{AuditHandle, AuditScope};
-use crate::storage::domain::ir::{RequestBinding, TargetKind};
-use microcrab_storage::ir::{
-    ContentDomain, Digest32, SessionScope, StreamKey, StreamKind,
+use microcrab_session::{
+    Journal, Limits, NavigationBoundary, Recover, SessionState, context::Context,
 };
 use microcrab_storage::CreatorJournal;
+use microcrab_storage::audit::{AuditHandle, AuditScope};
+use microcrab_storage::ir::{ContentDomain, Digest32, SessionScope, StreamKey, StreamKind};
 use serde_json::json;
 
 fn make_recover(ctx: &Context) -> Recover {
@@ -101,7 +101,12 @@ async fn check_storage(storage: AppStorage) {
         session_id: "frame-a".into(),
     };
     assert_eq!(
-        storage.backend().get_bytes(&domain, digest).await.unwrap().unwrap(),
+        storage
+            .backend()
+            .get_bytes(&domain, digest)
+            .await
+            .unwrap()
+            .unwrap(),
         body.as_bytes()
     );
 
@@ -116,8 +121,14 @@ async fn check_storage(storage: AppStorage) {
             serde_json::to_vec(&json!({"id":seq,"envelope":{"payload":[{"text":body}]}})).unwrap();
         raw.push(b'\n');
         let hash = Digest32::of_bytes(&raw).to_hex();
-        audit.append(seq - 1, previous.as_deref(), seq, &hash, &raw).await.unwrap();
-        audit.append(seq - 1, previous.as_deref(), seq, &hash, &raw).await.unwrap();
+        audit
+            .append(seq - 1, previous.as_deref(), seq, &hash, &raw)
+            .await
+            .unwrap();
+        audit
+            .append(seq - 1, previous.as_deref(), seq, &hash, &raw)
+            .await
+            .unwrap();
         previous = Some(hash);
         ledger.extend_from_slice(&raw);
     }
@@ -139,7 +150,12 @@ async fn check_storage(storage: AppStorage) {
     assert_eq!(events.len(), 3);
     for event in events {
         assert_eq!(event.event_kind, microcrab_storage::ir::AUDIT_BODIES);
-        let envelope = storage.backend().get_bytes(&domain, event.body).await.unwrap().unwrap();
+        let envelope = storage
+            .backend()
+            .get_bytes(&domain, event.body)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(envelope.len() < body.len());
     }
     let page = audit.read_events_page(0, 10).await.unwrap().unwrap();
@@ -149,7 +165,10 @@ async fn check_storage(storage: AppStorage) {
     let orphan = "rejected".repeat(500);
     let rejected = serde_json::to_vec(&json!({"text":orphan})).unwrap();
     assert!(
-        audit.append(0, None, 4, &"f".repeat(64), &rejected).await.is_err()
+        audit
+            .append(0, None, 4, &"f".repeat(64), &rejected)
+            .await
+            .is_err()
     );
     assert!(
         storage
@@ -168,7 +187,14 @@ async fn check_storage(storage: AppStorage) {
             owner: "owner".into(),
         },
     ] {
-        assert!(storage.backend().get_bytes(&other, digest).await.unwrap().is_none());
+        assert!(
+            storage
+                .backend()
+                .get_bytes(&other, digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     storage.drain().await.unwrap();
 }

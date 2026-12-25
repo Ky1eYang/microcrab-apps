@@ -4,6 +4,7 @@ use super::{
     ComponentCatalog, Error, Host, MainComponent, Manager, PreparedAgent, ResolveBootstrap, Runtime,
 };
 use crate::manager::{agent_init, commands, now, prompt_defaults, safe};
+use crate::storage::domain::SessionRecord;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{
     Limits, SessionState,
@@ -12,7 +13,6 @@ use microcrab_session::{
         tool::{DenyAll, ToolContext},
     },
 };
-use crate::storage::domain::SessionRecord;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -97,9 +97,7 @@ impl PendingCleanup {
                 .resolution_cleanup
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let std::collections::hash_map::Entry::Vacant(slot) =
-                pending.entry(key.clone())
-            else {
+            let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(key.clone()) else {
                 return Err(Error::lifecycle("Previous Resolve cleanup still pending"));
             };
             slot.insert(entry.clone());

@@ -4,6 +4,7 @@
 //! Each test creates a unique isolated schema and drops it upon completion.
 
 use super::*;
+use crate::storage::domain::operations::{OperationPhase, RequestBinding, TargetKind};
 
 mod pool;
 
@@ -94,7 +95,9 @@ async fn admit_ready(store: &PostgresStorageInstance, owner: &str, sid: &str, op
 async fn postgres_introspects_30_64_13_2_and_passes_parity_suite() {
     let url = std::env::var("MICROCRAB_TEST_POSTGRES_URL")
         .expect("MICROCRAB_TEST_POSTGRES_URL must be set for live postgres parity test");
-    let schema = TempSchema::create(&url).await.expect("connect test postgres");
+    let schema = TempSchema::create(&url)
+        .await
+        .expect("connect test postgres");
     let pg = PostgresStorageInstance::open(&url, &schema.name, "ns-pg-test", 64, 8)
         .await
         .expect("bootstrap 30-table postgres schema");
@@ -189,7 +192,12 @@ async fn postgres_introspects_30_64_13_2_and_passes_parity_suite() {
     admit_ready(&pg, "alice", "s1", "op-s1").await;
     let n_a = Digest32::of_bytes(b"na");
     let n_b = Digest32::of_bytes(b"nb");
-    let mk = |cid: &str, rev: u64, sel: Option<Digest32>, node: Digest32, data: &[u8], redo: RedoUpdate| HistoryCommit {
+    let mk = |cid: &str,
+              rev: u64,
+              sel: Option<Digest32>,
+              node: Digest32,
+              data: &[u8],
+              redo: RedoUpdate| HistoryCommit {
         segments: Vec::new(),
         owner: "alice".into(),
         session_id: "s1".into(),
@@ -217,36 +225,78 @@ async fn postgres_introspects_30_64_13_2_and_passes_parity_suite() {
         travel: None,
         redo_update: redo,
     };
-    pg.commit_history(mk("c1", 0, None, n_a, b"a", RedoUpdate::Keep)).await.expect("c1");
-    pg.commit_history(mk("c2", 1, Some(n_a), n_b, b"b", RedoUpdate::Push(n_a))).await.expect("c2");
+    pg.commit_history(mk("c1", 0, None, n_a, b"a", RedoUpdate::Keep))
+        .await
+        .expect("c1");
+    pg.commit_history(mk("c2", 1, Some(n_a), n_b, b"b", RedoUpdate::Push(n_a)))
+        .await
+        .expect("c2");
     let mut c3 = mk("c3", 2, Some(n_b), n_a, b"a", RedoUpdate::Push(n_b));
     c3.node.parent_node = None;
     pg.commit_history(c3).await.expect("c3");
-    assert_eq!(pg.get_redo_stack(&owner, "s1", 10).await.expect("redo"), vec![n_b, n_a]);
-    assert!(pg.commit_history(mk("stale", 1, Some(n_a), Digest32::of_bytes(b"x"), b"x", RedoUpdate::Keep)).await.is_err());
+    assert_eq!(
+        pg.get_redo_stack(&owner, "s1", 10).await.expect("redo"),
+        vec![n_b, n_a]
+    );
+    assert!(
+        pg.commit_history(mk(
+            "stale",
+            1,
+            Some(n_a),
+            Digest32::of_bytes(b"x"),
+            b"x",
+            RedoUpdate::Keep
+        ))
+        .await
+        .is_err()
+    );
 
     // O(1) inbox
-    pg.init_agent(&owner, "s1", "coding".into()).await.expect("init");
+    pg.init_agent(&owner, "s1", "coding".into())
+        .await
+        .expect("init");
     let mut rev = 0;
     for i in 1..=50u64 {
         let out = pg
-            .admit_message(&owner, "s1", "coding", format!("m-{i}"), Digest32::of_bytes(format!("i-{i}").as_bytes()), b"body", None)
+            .admit_message(
+                &owner,
+                "s1",
+                "coding",
+                format!("m-{i}"),
+                Digest32::of_bytes(format!("i-{i}").as_bytes()),
+                b"body",
+                None,
+            )
             .await
             .expect("msg");
         assert_eq!(out.writes.rows_updated, 1);
         assert_eq!(out.writes.rows_inserted, if i == 1 { 2 } else { 1 });
         rev = out.value.0.rev;
     }
-    let c = pg.consume_message(&owner, "s1", "m-1", rev).await.expect("consume");
+    let c = pg
+        .consume_message(&owner, "s1", "m-1", rev)
+        .await
+        .expect("consume");
     assert_eq!(c.writes.rows_updated, 2);
     assert_eq!(c.writes.rows_inserted, 0);
 
     // Multi-frame content > F=64
     let big = vec![0x99u8; 64 * 3 + 9];
-    let dom = ContentDomain::Session { owner: "alice".into(), session_id: "s1".into() };
+    let dom = ContentDomain::Session {
+        owner: "alice".into(),
+        session_id: "s1".into(),
+    };
     let cref = pg.put_bytes(&dom, &big).await.expect("put big");
-    assert_eq!(pg.chunk_count(&dom, cref.value.digest).await.expect("cc"), Some(4));
-    assert_eq!(pg.get_bytes(&dom, cref.value.digest).await.expect("get big"), Some(big));
+    assert_eq!(
+        pg.chunk_count(&dom, cref.value.digest).await.expect("cc"),
+        Some(4)
+    );
+    assert_eq!(
+        pg.get_bytes(&dom, cref.value.digest)
+            .await
+            .expect("get big"),
+        Some(big)
+    );
 
     // 4. Writer epoch takeover fences old authority.
     let pg2 = PostgresStorageInstance::open(&url, &schema.name, "ns-pg-test", 64, 4)

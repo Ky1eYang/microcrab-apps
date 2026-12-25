@@ -380,14 +380,17 @@ async fn server_parent_child_flow_delivers_collaboration_lifecycle_events_inner(
                 .unwrap(),
         );
         let (base, _root) = manager(
-            Arc::new(ServerCollabClient(std::sync::atomic::AtomicBool::new(false))),
+            Arc::new(ServerCollabClient(std::sync::atomic::AtomicBool::new(
+                false,
+            ))),
             "file",
         )
         .await;
         let mut config = base.config.clone();
         base.close().await.unwrap();
         drop(base);
-        config.agent = Some(serde_json::from_value(serde_json::json!({"path": wasm_path})).unwrap());
+        config.agent =
+            Some(serde_json::from_value(serde_json::json!({"path": wasm_path})).unwrap());
         config.session_defaults.permissions = Some(
             serde_json::from_value(serde_json::json!([{
                 "tool": {"kind": "exact", "value": "delegate"},
@@ -399,7 +402,9 @@ async fn server_parent_child_flow_delivers_collaboration_lifecycle_events_inner(
         let manager = Manager::initialize_test(
             config,
             fs_host,
-            Some(Arc::new(ServerCollabClient(std::sync::atomic::AtomicBool::new(true)))),
+            Some(Arc::new(ServerCollabClient(
+                std::sync::atomic::AtomicBool::new(true),
+            ))),
             true,
         )
         .await
@@ -450,11 +455,17 @@ async fn server_parent_child_flow_delivers_collaboration_lifecycle_events_inner(
                 .find(|row| row.tool == "delegate")
                 .expect("delegate row admitted");
             if let Some(binding) = &row.delegate_child
-                && let Ok(child) = parent.session.inspect_child(&binding.session_id, "collab-agent")
+                && let Ok(child) = parent
+                    .session
+                    .inspect_child(&binding.session_id, "collab-agent")
             {
                 break (binding.session_id.clone(), child);
             }
-            assert!(row.status.is_pending(), "delegate failed: {:?}", row.failure);
+            assert!(
+                row.status.is_pending(),
+                "delegate failed: {:?}",
+                row.failure
+            );
             changes.changed().await.unwrap();
         };
         let mut activity = child.subscribe_activity();

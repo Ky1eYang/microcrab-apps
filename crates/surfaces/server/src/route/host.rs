@@ -64,10 +64,13 @@ fn spawn_transport(socket: WebSocket) -> OutboundByteTransport {
             while let Some(message) = stream.next().await {
                 match message {
                     Ok(Message::Binary(bytes)) if bytes.len() <= MAX_FRAME_BYTES => {
-                        tokio::time::timeout(Duration::from_secs(10), bytes_tx.send(bytes.to_vec()))
-                            .await
-                            .map_err(|_| ())?
-                            .map_err(|_| ())?;
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            bytes_tx.send(bytes.to_vec()),
+                        )
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
                     }
                     Ok(Message::Ping(_) | Message::Pong(_)) => (),
                     _ => break,

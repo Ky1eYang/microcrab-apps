@@ -3,13 +3,26 @@
 use super::directory::put_directory_payload_tx;
 use super::owner::bind_library_content_tx;
 use super::{
-    SqliteStorageInstance, blob_to_digest, ensure_owner_tx, map_sql_err, put_content_tx,
-    read_content_conn, require_live_session_tx,
+    SqliteStorageInstance, ensure_owner_tx, map_sql_err, put_content_tx, read_content_conn,
+    require_live_session_tx,
 };
-use crate::storage::domain::ir::*;
+use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
+use crate::storage::domain::configuration::ConfigurationEntry;
+use crate::storage::domain::dialogue_reply::DialogueReplyEntry;
+use crate::storage::domain::directory::{DirectoryPayload, OperationEntry};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind};
+use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry};
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
+};
+use crate::storage::domain::ports::ServerExtensionPort;
+use crate::storage::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use crate::storage::domain::teamwork::TeamworkEntry;
 use crate::storage::orchestrator::dashboard::{
-    UsageWindowEvent, check_dashboard_watermark, decide_dashboard_row_insert, is_aggregate_usage_ledger,
-    plan_dashboard_projection, validate_and_dedup_dashboard_rows,
+    UsageWindowEvent, check_dashboard_watermark, decide_dashboard_row_insert,
+    is_aggregate_usage_ledger, plan_dashboard_projection, validate_and_dedup_dashboard_rows,
 };
 use crate::storage::orchestrator::envelopes::{self as operation};
 use crate::storage::orchestrator::lifecycle::{validate_purge_root, validate_session_retire};
@@ -20,14 +33,19 @@ use crate::storage::orchestrator::receipts::{
     OwnerMutation, decode_replayed_owner_receipt, prepare_teamwork_cleanup,
 };
 use crate::storage::sql::codecs::{
-    dashboard_offset, parse_session_state, parse_target_kind, pin_kind_str, target_kind_str,
+    dashboard_offset, decode_digest32, parse_session_state, parse_target_kind, pin_kind_str,
+    session_state_str, target_kind_str,
 };
 use crate::storage::sql::queries::{
     DASHBOARD_INSERT_EVENT, DASHBOARD_PRUNE_BOTH_OWNERS, DASHBOARD_PRUNE_SINGLE_OWNER,
-    DASHBOARD_TRIM_BOTH_OWNERS, DASHBOARD_TRIM_SINGLE_OWNER, LIBRARY_COUNT_BY_OWNER,
-    LIBRARY_INSERT_OBJECT, LIBRARY_UPDATE_OBJECT_CAS, LIST_LAGGING_USAGE_STREAMS,
-    OWNER_UPDATE_LIBRARY_BYTES, PURGE_SESSION, RETIRE_DELETE_UNREFERENCED_OPS,
-    RETIRE_MARK_SESSION, ROOT_PENDING_USAGE, UPDATE_DASHBOARD_WATERMARK,
+    DASHBOARD_TRIM_BOTH_OWNERS, DASHBOARD_TRIM_SINGLE_OWNER, DELETE_TEAMWORK,
+    LIBRARY_COUNT_BY_OWNER, LIBRARY_INSERT_OBJECT, LIBRARY_UPDATE_OBJECT_CAS, LIST_CONFIGURATIONS,
+    LIST_LAGGING_USAGE_STREAMS, LIST_LIBRARY_MOUNTS, LIST_LIBRARY_OBJECTS, LIST_PINS_BY_KIND,
+    LIST_TEAMWORKS, OWNER_UPDATE_LIBRARY_BYTES, PURGE_SESSION, RETIRE_DELETE_UNREFERENCED_OPS,
+    RETIRE_MARK_SESSION, ROOT_PENDING_USAGE, SELECT_TEAMWORK_REV, UPDATE_DASHBOARD_WATERMARK,
+};
+use crate::storage::sql::rows::{
+    library_mount_from_row, library_object_from_row, teamwork_entry_from_row,
 };
 use async_trait::async_trait;
 use microcrab_storage::ir::*;
@@ -150,12 +168,8 @@ fn apply_library_cas_tx(
         )
         .map_err(map_sql_err)?;
     let new_bytes = bytes.map_or(entry.logical_bytes, |b| b.len() as u64);
-    let projected = project_library_cas_quota(
-        used as u64,
-        old_bytes as u64,
-        new_bytes,
-        quota_limit_bytes,
-    )?;
+    let projected =
+        project_library_cas_quota(used as u64, old_bytes as u64, new_bytes, quota_limit_bytes)?;
     bind_library_content_tx(tx, &mut entry, bytes, cap, writes)?;
     let updated = tx
         .execute(
@@ -193,7 +207,9 @@ fn pending_root_usage(
     owner: &str,
     root: &str,
 ) -> StoreResult<Vec<StreamKey>> {
-    let mut stmt = conn.prepare_cached(ROOT_PENDING_USAGE).map_err(map_sql_err)?;
+    let mut stmt = conn
+        .prepare_cached(ROOT_PENDING_USAGE)
+        .map_err(map_sql_err)?;
     let mut rows = stmt.query(params![owner, root]).map_err(map_sql_err)?;
     let mut keys = Vec::new();
     while let Some(row) = rows.next().map_err(map_sql_err)? {
@@ -245,7 +261,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 .map_err(map_sql_err)?;
                 default_ms
             };
-            
+
             Ok(out)
         })
         .await
@@ -337,7 +353,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                     owner: r.get(0).map_err(map_sql_err)?,
                     source: r.get(1).map_err(map_sql_err)?,
                     origin: r.get(2).map_err(map_sql_err)?,
-                    input_hash: blob_to_digest(r.get(3).map_err(map_sql_err)?)?,
+                    input_hash: decode_digest32(r.get(3).map_err(map_sql_err)?)?,
                     occurred_ms: r.get::<_, i64>(4).map_err(map_sql_err)? as u64,
                     session_ref: r.get(5).map_err(map_sql_err)?,
                     source_id: r.get(6).map_err(map_sql_err)?,
@@ -387,7 +403,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
             Ok(Some(RelayKeyRow {
                 owner,
                 key_id,
-                digest: blob_to_digest(d)?,
+                digest: decode_digest32(d)?,
                 rev: rev as u64,
                 credential_bytes,
             }))
@@ -415,7 +431,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 out.push(RelayKeyRow {
                     owner: r.get(0).map_err(map_sql_err)?,
                     key_id: r.get(1).map_err(map_sql_err)?,
-                    digest: blob_to_digest(r.get(2).map_err(map_sql_err)?)?,
+                    digest: decode_digest32(r.get(2).map_err(map_sql_err)?)?,
                     rev: r.get::<_, i64>(3).map_err(map_sql_err)? as u64,
                     credential_bytes: r.get(4).map_err(map_sql_err)?,
                 });
@@ -455,7 +471,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 ],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(())
         })
         .await
@@ -484,19 +500,19 @@ impl ServerExtensionPort for SqliteStorageInstance {
             if cur_rev as u64 != expected_rev {
                 return Err(StoreError::Conflict("relay key revision changed".into()));
             }
-            let next_rev = expected_rev.checked_add(1).ok_or_else(|| {
-                StoreError::Conflict("relay key revision overflow".into())
-            })?;
+            let next_rev = expected_rev
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Conflict("relay key revision overflow".into()))?;
             tx.execute(
                 "UPDATE relay_keys SET rev = ?1, credential = ?2 WHERE owner = ?3 AND key_id = ?4",
                 params![next_rev as i64, &credential_bytes, &owner, &key_id],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(RelayKeyRow {
                 owner,
                 key_id,
-                digest: blob_to_digest(digest_b)?,
+                digest: decode_digest32(digest_b)?,
                 rev: next_rev,
                 credential_bytes,
             })
@@ -532,7 +548,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 params![&owner, &key_id],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(())
         })
         .await
@@ -564,7 +580,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                     params![updated, &owner, &key_id],
                 )
                 .map_err(map_sql_err)?;
-                
+
                 return Ok(true);
             }
             Ok(false)
@@ -608,7 +624,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 ],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(())
         })
         .await
@@ -623,20 +639,25 @@ impl ServerExtensionPort for SqliteStorageInstance {
         let session_id = session_id.to_owned();
         let cap = self.frame_cap();
         self.run_read(move |conn| {
-            let domain = ContentDomain::Session { owner: owner.clone(), session_id: session_id.clone() };
+            let domain = ContentDomain::Session {
+                owner: owner.clone(),
+                session_id: session_id.clone(),
+            };
             let mut stmt = conn
                 .prepare(
                     "SELECT epoch, digest, definitions, configured, staged FROM client_catalogs \
                      WHERE owner = ?1 AND sid = ?2 ORDER BY epoch ASC, digest ASC",
                 )
                 .map_err(map_sql_err)?;
-            let mut rows = stmt.query(params![&owner, &session_id]).map_err(map_sql_err)?;
+            let mut rows = stmt
+                .query(params![&owner, &session_id])
+                .map_err(map_sql_err)?;
             let mut meta = Vec::new();
             while let Some(r) = rows.next().map_err(map_sql_err)? {
                 meta.push((
                     r.get::<_, i64>(0).map_err(map_sql_err)? as u64,
-                    blob_to_digest(r.get(1).map_err(map_sql_err)?)?,
-                    blob_to_digest(r.get(2).map_err(map_sql_err)?)?,
+                    decode_digest32(r.get(1).map_err(map_sql_err)?)?,
+                    decode_digest32(r.get(2).map_err(map_sql_err)?)?,
                     r.get::<_, i64>(3).map_err(map_sql_err)? != 0,
                     r.get::<_, i64>(4).map_err(map_sql_err)? != 0,
                 ));
@@ -645,8 +666,10 @@ impl ServerExtensionPort for SqliteStorageInstance {
             drop(stmt);
             let mut out = Vec::with_capacity(meta.len());
             for (epoch, digest, def_digest, configured, staged) in meta {
-                let bytes = read_content_conn(conn, &domain, def_digest, cap)?
-                    .ok_or_else(|| StoreError::Corrupt("missing client_catalogs definitions content".into()))?;
+                let bytes =
+                    read_content_conn(conn, &domain, def_digest, cap)?.ok_or_else(|| {
+                        StoreError::Corrupt("missing client_catalogs definitions content".into())
+                    })?;
                 out.push(ClientCatalogRow {
                     owner: owner.clone(),
                     session_id: session_id.clone(),
@@ -662,7 +685,11 @@ impl ServerExtensionPort for SqliteStorageInstance {
         .await
     }
 
-    async fn commit_client_batch(&self, calls: Vec<ClientCallRow>, receipts: Vec<InteractionReceiptRow>) -> StoreResult<()> {
+    async fn commit_client_batch(
+        &self,
+        calls: Vec<ClientCallRow>,
+        receipts: Vec<InteractionReceiptRow>,
+    ) -> StoreResult<()> {
         let cap = self.frame_cap();
         self.run_write(move |tx| {
             for row in calls {
@@ -753,7 +780,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
             )
             .map_err(map_sql_err)?;
              }
-        
+
             Ok(())
         })
         .await
@@ -781,13 +808,13 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 meta.push((
                     r.get::<_, String>(0).map_err(map_sql_err)?,
                     r.get::<_, i64>(1).map_err(map_sql_err)? as u64,
-                    blob_to_digest(r.get(2).map_err(map_sql_err)?)?,
+                    decode_digest32(r.get(2).map_err(map_sql_err)?)?,
                     r.get::<_, String>(3).map_err(map_sql_err)?,
                     r.get::<_, String>(4).map_err(map_sql_err)?,
                     r.get::<_, String>(5).map_err(map_sql_err)?,
                     r.get::<_, i64>(6).map_err(map_sql_err)? as u64,
-                    blob_to_digest(r.get(7).map_err(map_sql_err)?)?,
-                    r.get::<_, Option<Vec<u8>>>(8).map_err(map_sql_err)?.map(blob_to_digest).transpose()?,
+                    decode_digest32(r.get(7).map_err(map_sql_err)?)?,
+                    r.get::<_, Option<Vec<u8>>>(8).map_err(map_sql_err)?.map(decode_digest32).transpose()?,
                     r.get::<_, i64>(9).map_err(map_sql_err)? as u64,
                     r.get::<_, i64>(10).map_err(map_sql_err)? as u64,
                     r.get::<_, Option<i64>>(11).map_err(map_sql_err)?.map(|v| v as u64),
@@ -870,7 +897,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 ],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(true)
         })
         .await
@@ -908,11 +935,15 @@ impl ServerExtensionPort for SqliteStorageInstance {
             let Some((invocation, input_b, status, out_b)) = row else {
                 return Ok(None);
             };
-            let domain = ContentDomain::Session { owner: owner.clone(), session_id: session_id.clone() };
+            let domain = ContentDomain::Session {
+                owner: owner.clone(),
+                session_id: session_id.clone(),
+            };
             let outcome_bytes = match out_b {
                 Some(b) => Some(
-                    read_content_conn(conn, &domain, blob_to_digest(b)?, cap)?
-                        .ok_or_else(|| StoreError::Corrupt("missing interaction outcome content".into()))?,
+                    read_content_conn(conn, &domain, decode_digest32(b)?, cap)?.ok_or_else(
+                        || StoreError::Corrupt("missing interaction outcome content".into()),
+                    )?,
                 ),
                 None => None,
             };
@@ -922,7 +953,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 kind,
                 decision_id,
                 invocation,
-                input_hash: blob_to_digest(input_b)?,
+                input_hash: decode_digest32(input_b)?,
                 status,
                 outcome_bytes,
             }))
@@ -957,9 +988,9 @@ impl ServerExtensionPort for SqliteStorageInstance {
                             r.get::<_, String>(0).map_err(map_sql_err)?,
                             r.get::<_, String>(1).map_err(map_sql_err)?,
                             r.get::<_, Option<String>>(2).map_err(map_sql_err)?,
-                            blob_to_digest(r.get(3).map_err(map_sql_err)?)?,
+                            decode_digest32(r.get(3).map_err(map_sql_err)?)?,
                             r.get::<_, String>(4).map_err(map_sql_err)?,
-                            r.get::<_, Option<Vec<u8>>>(5).map_err(map_sql_err)?.map(blob_to_digest).transpose()?,
+                            r.get::<_, Option<Vec<u8>>>(5).map_err(map_sql_err)?.map(decode_digest32).transpose()?,
                         ));
                     }
                 }
@@ -976,9 +1007,9 @@ impl ServerExtensionPort for SqliteStorageInstance {
                             r.get::<_, String>(0).map_err(map_sql_err)?,
                             r.get::<_, String>(1).map_err(map_sql_err)?,
                             r.get::<_, Option<String>>(2).map_err(map_sql_err)?,
-                            blob_to_digest(r.get(3).map_err(map_sql_err)?)?,
+                            decode_digest32(r.get(3).map_err(map_sql_err)?)?,
                             r.get::<_, String>(4).map_err(map_sql_err)?,
-                            r.get::<_, Option<Vec<u8>>>(5).map_err(map_sql_err)?.map(blob_to_digest).transpose()?,
+                            r.get::<_, Option<Vec<u8>>>(5).map_err(map_sql_err)?.map(decode_digest32).transpose()?,
                         ));
                     }
                 }
@@ -1073,19 +1104,15 @@ impl ServerExtensionPort for SqliteStorageInstance {
         &self,
         owner: &OwnerScope,
         kind: &str,
-    ) -> StoreResult<Vec<RawConfigurationRow>> {
+    ) -> StoreResult<Vec<ConfigurationEntry>> {
         let owner = owner.owner.clone();
         let kind = kind.to_owned();
         self.run_read(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT target, rev, deleted, value FROM configuration WHERE owner = ?1 AND kind = ?2 ORDER BY target ASC",
-                )
-                .map_err(map_sql_err)?;
+            let mut stmt = conn.prepare(LIST_CONFIGURATIONS).map_err(map_sql_err)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params![&owner, &kind]).map_err(map_sql_err)?;
             while let Some(r) = rows.next().map_err(map_sql_err)? {
-                out.push(RawConfigurationRow {
+                out.push(ConfigurationEntry {
                     owner: owner.clone(),
                     kind: kind.clone(),
                     target: r.get(0).map_err(map_sql_err)?,
@@ -1099,30 +1126,25 @@ impl ServerExtensionPort for SqliteStorageInstance {
         .await
     }
 
-    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<RawTeamworkRow>> {
+    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<TeamworkEntry>> {
         let owner = owner.owner.clone();
         self.run_read(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT team, team_session, project, rev, name, description, members, created, updated \
-                     FROM teamworks WHERE owner = ?1 ORDER BY team ASC",
-                )
-                .map_err(map_sql_err)?;
+            let mut stmt = conn.prepare(LIST_TEAMWORKS).map_err(map_sql_err)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params![&owner]).map_err(map_sql_err)?;
             while let Some(r) = rows.next().map_err(map_sql_err)? {
-                out.push(RawTeamworkRow {
-                    owner: owner.clone(),
-                    team_id: r.get(0).map_err(map_sql_err)?,
-                    team_session: r.get(1).map_err(map_sql_err)?,
-                    project_id: r.get(2).map_err(map_sql_err)?,
-                    rev: r.get::<_, i64>(3).map_err(map_sql_err)? as u64,
-                    name: r.get(4).map_err(map_sql_err)?,
-                    description: r.get(5).map_err(map_sql_err)?,
-                    members_bytes: r.get(6).map_err(map_sql_err)?,
-                    created_ms: r.get::<_, i64>(7).map_err(map_sql_err)? as u64,
-                    updated_ms: r.get::<_, i64>(8).map_err(map_sql_err)? as u64,
-                });
+                out.push(teamwork_entry_from_row(
+                    owner.clone(),
+                    r.get(0).map_err(map_sql_err)?,
+                    r.get(1).map_err(map_sql_err)?,
+                    r.get(2).map_err(map_sql_err)?,
+                    r.get(3).map_err(map_sql_err)?,
+                    r.get(4).map_err(map_sql_err)?,
+                    r.get(5).map_err(map_sql_err)?,
+                    r.get(6).map_err(map_sql_err)?,
+                    r.get(7).map_err(map_sql_err)?,
+                    r.get(8).map_err(map_sql_err)?,
+                ));
             }
             Ok(out)
         })
@@ -1139,11 +1161,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
         let team_id = team_id.to_owned();
         self.run_write(move |tx| {
             let cur: Option<i64> = tx
-                .query_row(
-                    "SELECT rev FROM teamworks WHERE owner = ?1 AND team = ?2",
-                    params![&owner, &team_id],
-                    |r| r.get(0),
-                )
+                .query_row(SELECT_TEAMWORK_REV, params![&owner, &team_id], |r| r.get(0))
                 .optional()
                 .map_err(map_sql_err)?;
             let Some(cur_rev) = cur else {
@@ -1152,19 +1170,22 @@ impl ServerExtensionPort for SqliteStorageInstance {
             if cur_rev as u64 != expected_rev {
                 return Err(StoreError::Conflict("teamwork revision conflict".into()));
             }
-            tx.execute(
-                "DELETE FROM teamworks WHERE owner = ?1 AND team = ?2",
-                params![&owner, &team_id],
-            )
-            .map_err(map_sql_err)?;
-            
+            tx.execute(DELETE_TEAMWORK, params![&owner, &team_id])
+                .map_err(map_sql_err)?;
+
             Ok(true)
         })
         .await
     }
 
-    async fn read_library_blob(&self, owner: &OwnerScope, id: &str) -> StoreResult<Option<Vec<u8>>> {
-        let domain = ContentDomain::OwnerLibrary { owner: owner.owner.clone() };
+    async fn read_library_blob(
+        &self,
+        owner: &OwnerScope,
+        id: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let domain = ContentDomain::OwnerLibrary {
+            owner: owner.owner.clone(),
+        };
         domain.validate()?;
         let id = id.to_owned();
         let cap = self.frame_cap();
@@ -1176,13 +1197,17 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(map_sql_err)?;
             let Some((Some(digest), length)) = row else { return Ok(None) };
-            let data = read_content_conn(&tx, &domain, blob_to_digest(digest)?, cap)?;
+            let data = read_content_conn(&tx, &domain, decode_digest32(digest)?, cap)?;
             tx.commit().map_err(map_sql_err)?;
             crate::storage::content::library_payload(data, length as u64).map(Some)
         }).await
     }
 
-    async fn collect_library_content(&self, owner: &OwnerScope, digest: Digest32) -> StoreResult<bool> {
+    async fn collect_library_content(
+        &self,
+        owner: &OwnerScope,
+        digest: Digest32,
+    ) -> StoreResult<bool> {
         let owner = OwnerScope::new(owner.owner.clone())?.owner;
         self.run_write(move |tx| {
             tx.execute(
@@ -1196,56 +1221,45 @@ impl ServerExtensionPort for SqliteStorageInstance {
     async fn list_library_objects(
         &self,
         owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryObjectRow>> {
+    ) -> StoreResult<Vec<LibraryObjectEntry>> {
         let owner = owner.owner.clone();
         self.run_read(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT object_id, revision, digest, title, media_type, logical_bytes, metadata, created, updated \
-                     FROM library_objects WHERE owner = ?1 ORDER BY object_id ASC",
-                )
-                .map_err(map_sql_err)?;
+            let mut stmt = conn.prepare(LIST_LIBRARY_OBJECTS).map_err(map_sql_err)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params![&owner]).map_err(map_sql_err)?;
             while let Some(r) = rows.next().map_err(map_sql_err)? {
-                out.push(RawLibraryObjectRow {
-                    owner: owner.clone(),
-                    object_id: r.get(0).map_err(map_sql_err)?,
-                    revision: r.get(1).map_err(map_sql_err)?,
-                    digest: r.get::<_, Option<Vec<u8>>>(2).map_err(map_sql_err)?.map(blob_to_digest).transpose()?,
-                    title: r.get(3).map_err(map_sql_err)?,
-                    media_type: r.get(4).map_err(map_sql_err)?,
-                    logical_bytes: r.get::<_, i64>(5).map_err(map_sql_err)? as u64,
-                    metadata_bytes: r.get(6).map_err(map_sql_err)?,
-                    created_ms: r.get::<_, i64>(7).map_err(map_sql_err)? as u64,
-                    updated_ms: r.get::<_, i64>(8).map_err(map_sql_err)? as u64,
-                });
+                out.push(library_object_from_row(
+                    owner.clone(),
+                    r.get(0).map_err(map_sql_err)?,
+                    r.get(1).map_err(map_sql_err)?,
+                    r.get(2).map_err(map_sql_err)?,
+                    r.get(3).map_err(map_sql_err)?,
+                    r.get(4).map_err(map_sql_err)?,
+                    r.get(5).map_err(map_sql_err)?,
+                    r.get(6).map_err(map_sql_err)?,
+                    r.get(7).map_err(map_sql_err)?,
+                    r.get(8).map_err(map_sql_err)?,
+                )?);
             }
             Ok(out)
         })
         .await
     }
 
-    async fn list_library_mounts(
-        &self,
-        owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryMountRow>> {
+    async fn list_library_mounts(&self, owner: &OwnerScope) -> StoreResult<Vec<LibraryMountEntry>> {
         let owner = owner.owner.clone();
         self.run_read(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT target_kind, target_id, object_id FROM library_mounts WHERE owner = ?1",
-                )
-                .map_err(map_sql_err)?;
+            let mut stmt = conn.prepare(LIST_LIBRARY_MOUNTS).map_err(map_sql_err)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params![&owner]).map_err(map_sql_err)?;
             while let Some(r) = rows.next().map_err(map_sql_err)? {
-                out.push(RawLibraryMountRow {
-                    owner: owner.clone(),
-                    target_kind: r.get(0).map_err(map_sql_err)?,
-                    target_id: r.get(1).map_err(map_sql_err)?,
-                    object_id: r.get(2).map_err(map_sql_err)?,
-                });
+                let target_kind: String = r.get(0).map_err(map_sql_err)?;
+                out.push(library_mount_from_row(
+                    owner.clone(),
+                    &target_kind,
+                    r.get(1).map_err(map_sql_err)?,
+                    r.get(2).map_err(map_sql_err)?,
+                )?);
             }
             Ok(out)
         })
@@ -1256,24 +1270,21 @@ impl ServerExtensionPort for SqliteStorageInstance {
         &self,
         owner: &OwnerScope,
         kind: ExecutionPinKind,
-    ) -> StoreResult<Vec<RawPinRow>> {
+    ) -> StoreResult<Vec<ExecutionPinEntry>> {
         let owner = owner.owner.clone();
         let kind_s = pin_kind_str(kind);
         self.run_read(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT binding, digest, pin FROM execution_pins WHERE owner = ?1 AND kind = ?2 ORDER BY binding ASC",
-                )
-                .map_err(map_sql_err)?;
+            let mut stmt = conn.prepare(LIST_PINS_BY_KIND).map_err(map_sql_err)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params![&owner, kind_s]).map_err(map_sql_err)?;
             while let Some(r) = rows.next().map_err(map_sql_err)? {
-                out.push(RawPinRow {
+                out.push(ExecutionPinEntry {
                     owner: owner.clone(),
                     kind,
                     binding: r.get(0).map_err(map_sql_err)?,
-                    digest: blob_to_digest(r.get(1).map_err(map_sql_err)?)?,
-                    value_bytes: r.get(2).map_err(map_sql_err)?,
+                    scope: r.get(1).map_err(map_sql_err)?,
+                    digest: decode_digest32(r.get(2).map_err(map_sql_err)?)?,
+                    pin_bytes: r.get(3).map_err(map_sql_err)?,
                 });
             }
             Ok(out)
@@ -1339,7 +1350,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 )
                 .optional()
                 .map_err(map_sql_err)?;
-            let state_s = super::session_state_str(state);
+            let state_s = session_state_str(state);
             if is_create {
                 if current.is_some() {
                     return Err(StoreError::Conflict("session already exists".into()));
@@ -1397,7 +1408,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 )
                 .map_err(map_sql_err)?;
             }
-            
+
             Ok(())
         })
         .await
@@ -1503,7 +1514,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 )
                 .map_err(map_sql_err)?;
             }
-            
+
             Ok(())
         })
         .await
@@ -1657,24 +1668,22 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 reply_id: rid,
                 rev: rev as u64,
                 state,
-                body: blob_to_digest(body)?,
+                body: decode_digest32(body)?,
             }))
         })
         .await
     }
 
-    async fn ensure_child_session(
-        &self,
-        scope: SessionScope,
-        now_ms: u64,
-    ) -> StoreResult<()> {
+    async fn ensure_child_session(&self, scope: SessionScope, now_ms: u64) -> StoreResult<()> {
         let parent = scope
             .parent_session
             .as_deref()
             .ok_or_else(|| StoreError::InvalidInput("child session requires parent".into()))?
             .to_owned();
         if scope.root_session == scope.session_id || parent == scope.session_id {
-            return Err(StoreError::InvalidInput("invalid child session scope".into()));
+            return Err(StoreError::InvalidInput(
+                "invalid child session scope".into(),
+            ));
         }
         self.run_write(move |tx| {
             let mut writes = WriteCounts::zero();
@@ -1728,7 +1737,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                 ],
             )
             .map_err(map_sql_err)?;
-            
+
             Ok(())
         })
         .await
@@ -1893,7 +1902,7 @@ impl ServerExtensionPort for SqliteStorageInstance {
                     session_id: None,
                     subject: ex_subj,
                     method: ex_method,
-                    input_hash: blob_to_digest(ex_inp)?,
+                    input_hash: decode_digest32(ex_inp)?,
                 };
                 let receipt = decode_replayed_owner_receipt(
                     &existing_binding,

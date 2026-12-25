@@ -211,11 +211,20 @@ impl PersonalLibraryConfig {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct SpeakerEndpoints {
+    pub(crate) card_url: String,
+    pub(crate) rpc_url: String,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "listen")]
     pub listen: String,
+    /// Canonical external API origin used in the Session Agent Card and owner settings.
+    #[serde(default)]
+    pub public_origin: Option<String>,
     /// Maximum encoded bytes in one application WebSocket frame.
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: usize,
@@ -336,9 +345,8 @@ fn default_pg_max_conns() -> usize {
 }
 impl PostgresConfig {
     pub(crate) fn resolved_url(&self) -> Result<String, ConfigError> {
-        resolve_secret(&self.url).map_err(|err| {
-            ConfigError::with_cause("postgres", "invalid_url", &err.to_string())
-        })
+        resolve_secret(&self.url)
+            .map_err(|err| ConfigError::with_cause("postgres", "invalid_url", &err.to_string()))
     }
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if self.url.trim().is_empty() {
@@ -423,7 +431,9 @@ fn timeout() -> u64 {
 }
 impl Provider {
     pub(crate) fn validate_media_capability(&self) -> Result<(), ConfigError> {
-        if self.google_function_response_media && self.protocol != ProviderProtocol::Generate(Protocol::Google) {
+        if self.google_function_response_media
+            && self.protocol != ProviderProtocol::Generate(Protocol::Google)
+        {
             return Err(ConfigError::new(
                 "provider",
                 "google_media_requires_google_protocol",
@@ -494,19 +504,13 @@ impl Provider {
     pub(crate) fn validate_transport_route(&self) -> Result<(), ConfigError> {
         self.validate_media_capability()?;
         match self.protocol {
-            ProviderProtocol::Generate(_) => {
-                microcrab_generate_transport::TransportClient::new(
-                    self.try_client_transport_config()?,
-                )
-                    .map(|_| ())
-                    .map_err(|error| {
-                        ConfigError::with_cause(
-                            "provider",
-                            "invalid_options",
-                            &error.diagnostic_reason(),
-                        )
-                    })
-            }
+            ProviderProtocol::Generate(_) => microcrab_generate_transport::TransportClient::new(
+                self.try_client_transport_config()?,
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                ConfigError::with_cause("provider", "invalid_options", &error.diagnostic_reason())
+            }),
             ProviderProtocol::Decision(protocol) => {
                 microcrab_session::create_decision_client(self.decision_transport_config(protocol))
                     .map(|_| ())
@@ -832,6 +836,31 @@ impl Config {
         }
         Ok(())
     }
+    /// Only a configured Server URL can select the destination for speaker credentials.
+    pub(crate) fn advertised_origin(&self) -> Option<String> {
+        let origin = self
+            .public_origin
+            .clone()
+            .or_else(|| self.auth.server_origin())?;
+        let url = url::Url::parse(&origin).ok()?;
+        let concrete = match url.host()? {
+            url::Host::Ipv4(ip) => !ip.is_unspecified(),
+            url::Host::Ipv6(ip) => !ip.is_unspecified(),
+            url::Host::Domain(host) => !host.contains('*'),
+        };
+        (concrete && url.port() != Some(0) && crate::auth::is_valid_http_origin(&origin))
+            .then_some(origin)
+    }
+
+    pub(crate) fn speaker_endpoints(&self, session: &str) -> Option<SpeakerEndpoints> {
+        let origin = self.advertised_origin()?;
+        let rpc = format!("{origin}/api/v1/a2a/sessions/{session}");
+        Some(SpeakerEndpoints {
+            card_url: format!("{rpc}/.well-known/agent-card.json"),
+            rpc_url: rpc,
+        })
+    }
+
     pub(crate) fn validate_frame_bytes(&self) -> Result<(), ConfigError> {
         if self.max_frame_bytes < MIN_FRAME_BYTES {
             return Err(ConfigError::with_cause(
@@ -845,6 +874,13 @@ impl Config {
 
     pub fn resolve(&mut self, startup: &Path) -> Result<(), Box<dyn std::error::Error>> {
         self.validate_frame_bytes()?;
+        if self.public_origin.is_some() && self.advertised_origin().is_none() {
+            return Err(ConfigError::with_cause(
+                "configuration",
+                "invalid_public_origin",
+                "public_origin must be a canonical HTTP(S) origin with a concrete host and no trailing slash",
+            ).into());
+        }
         self.personal_library.validate()?;
         self.relay.validate()?;
         self.auto_compaction

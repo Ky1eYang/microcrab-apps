@@ -206,7 +206,8 @@ impl Manager {
             ));
         }
         let permit = self
-            .permits.control
+            .permits
+            .control
             .clone()
             .acquire_owned()
             .await

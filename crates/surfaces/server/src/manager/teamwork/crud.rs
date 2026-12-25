@@ -3,8 +3,8 @@ use super::{
     super::{Manager, commands, now, safe, unavailable},
     check_member_shape, generate_teamwork_id, speaker_identity_for, validate_opt_in_list,
 };
-use microcrab_protocol::application::{Command, VERSION, WireError};
 use crate::storage::domain::{TeamworkMember, TeamworkRecord, teamwork::TEAMWORK_RECORD_VERSION};
+use microcrab_protocol::application::{Command, VERSION, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,13 +129,21 @@ fn map_store_error(error: microcrab_session::Error) -> WireError {
     if matches!(&error, microcrab_session::Error::Protocol(detail)
         if detail.public_reason() == Some("stale configuration rev"))
     {
-        WireError::new("revision_conflict", "External speakers changed; reload before saving")
+        WireError::new(
+            "revision_conflict",
+            "External speakers changed; reload before saving",
+        )
     } else if reason.contains("teamwork revision conflict")
         || matches!(&error, microcrab_session::Error::Protocol(detail)
             if detail.public_reason() == Some("stale teamwork rev"))
     {
-        WireError::new("revision_conflict", "Teamwork changed; reload before saving")
-    } else if reason.contains("bound to a different") || reason.contains("bound to different request") {
+        WireError::new(
+            "revision_conflict",
+            "Teamwork changed; reload before saving",
+        )
+    } else if reason.contains("bound to a different")
+        || reason.contains("bound to different request")
+    {
         WireError::new("conflict", reason)
     } else if matches!(error, microcrab_session::Error::Config(_)) {
         WireError::new("invalid_params", reason)
@@ -154,18 +162,20 @@ async fn session_runtime_status(manager: &Manager, owner: &str, session_id: &str
     if let Some(slot) = slot
         && let Some(managed) = slot.active.lock().await.as_ref()
     {
-            let rec = managed.record.lock().await;
-            if rec.owner == owner {
-                if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire) {
-                    return "faulted".into();
-                }
-                if managed.hub.operation().is_some()
-                    || managed.session.inbox_snapshot().active
-                {
-                    return "running".into();
-                }
-                return "idle".into();
+        let rec = managed.record.lock().await;
+        if rec.owner == owner {
+            if managed
+                .flags
+                .faulted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return "faulted".into();
             }
+            if managed.hub.operation().is_some() || managed.session.inbox_snapshot().active {
+                return "running".into();
+            }
+            return "idle".into();
+        }
     }
     "idle".into()
 }
@@ -204,7 +214,10 @@ fn static_member_mode<'a>(
     if matches.next().is_some() {
         return None;
     }
-    agent.modes.iter().find(|entry| entry.name == mode && entry.role.allows_main())
+    agent
+        .modes
+        .iter()
+        .find(|entry| entry.name == mode && entry.role.allows_main())
         .map(|entry| entry.description.as_str())
 }
 
@@ -218,8 +231,13 @@ async fn resolve_member_agent_descriptions(
     let root = manager.config.data_dir.join("sessions");
     for (index, session) in sessions.iter().enumerate() {
         let Some(record) = session else { continue };
-        let Some(name) = record.agent.as_deref() else { continue };
-        let Ok(point) = manager.child_checkpoint(&root.join(&record.id), &record.id).await else {
+        let Some(name) = record.agent.as_deref() else {
+            continue;
+        };
+        let Ok(point) = manager
+            .child_checkpoint(&root.join(&record.id), &record.id)
+            .await
+        else {
             tracing::warn!("Cannot inspect Teamwork member checkpoint for display");
             continue;
         };
@@ -228,9 +246,13 @@ async fn resolve_member_agent_descriptions(
         if history.is_some_and(|agent| agent.name() != Some(name)) {
             continue;
         }
-        let description = history.and_then(|agent| agent.description()).unwrap_or_default();
+        let description = history
+            .and_then(|agent| agent.description())
+            .unwrap_or_default();
         descriptions[index] = (description.to_owned(), String::new());
-        let Some(mode) = record.mode.as_deref() else { continue };
+        let Some(mode) = record.mode.as_deref() else {
+            continue;
+        };
         if let Some(text) = history.and_then(|agent| agent.mode_description(mode)) {
             descriptions[index].1 = text.to_owned();
             continue;
@@ -242,16 +264,19 @@ async fn resolve_member_agent_descriptions(
         };
         let recorded = recover.and_then(|recover| recover.state.agent_component());
         let pinned = pin.and_then(|pin| pin.component_digest);
-        if let (Some(a), Some(b)) = (recorded, pinned.as_deref()) && a != b {
+        if let (Some(a), Some(b)) = (recorded, pinned.as_deref())
+            && a != b
+        {
             continue;
         }
         missing.push((index, recorded.map(str::to_owned).or(pinned), name, mode));
     }
     if !missing.is_empty() {
         let sources = manager.resolve_owner_agent_sources(owner, false).await;
-        let Ok((components, unavailable)) = tokio::task::spawn_blocking(move || {
-            super::super::assembly::main_components(sources)
-        }).await else {
+        let Ok((components, unavailable)) =
+            tokio::task::spawn_blocking(move || super::super::assembly::main_components(sources))
+                .await
+        else {
             tracing::warn!("Teamwork member catalog worker failed");
             return descriptions;
         };
@@ -310,7 +335,9 @@ async fn project_teamwork_view_inner(
         "idle".into()
     };
     let active_dialogues = if include_live_status {
-        manager.teamwork_broker.open_dialogues_for_teamwork(&record.id)
+        manager
+            .teamwork_broker
+            .open_dialogues_for_teamwork(&record.id)
     } else {
         Vec::new()
     };
@@ -322,18 +349,16 @@ async fn project_teamwork_view_inner(
             .get(owner, &member.session_id)
             .await
             .map_err(safe)?
-            .filter(|rec| !rec.archived && rec.project_id.as_deref() == Some(member.project_id.as_str()));
+            .filter(|rec| {
+                !rec.archived && rec.project_id.as_deref() == Some(member.project_id.as_str())
+            });
         sessions.push(session);
     }
-    let descriptions =
-        resolve_member_agent_descriptions(manager, owner, &sessions).await;
+    let descriptions = resolve_member_agent_descriptions(manager, owner, &sessions).await;
 
     let mut members = Vec::with_capacity(record.members.len());
-    for ((member, session), (agent_description, mode_description)) in record
-        .members
-        .into_iter()
-        .zip(sessions)
-        .zip(descriptions)
+    for ((member, session), (agent_description, mode_description)) in
+        record.members.into_iter().zip(sessions).zip(descriptions)
     {
         let project = project_map.get(&member.project_id);
         let available = project.is_some() && session.is_some();
@@ -446,11 +471,15 @@ fn coordinator_candidate(
 ) -> (Option<String>, Option<String>) {
     let (components, _) = super::super::assembly::main_components(sources);
     let name = requested.as_deref().unwrap_or("orchestrator");
-    let mut matches = components.iter().filter(|component| component.main_agent(name).is_some());
+    let mut matches = components
+        .iter()
+        .filter(|component| component.main_agent(name).is_some());
     if let (Some(component), None) = (matches.next(), matches.next()) {
         return (Some(name.to_owned()), Some(component.digest.clone()));
     }
-    if requested.is_none() && let [only] = components.as_slice() {
+    if requested.is_none()
+        && let [only] = components.as_slice()
+    {
         return (None, Some(only.digest.clone()));
     }
     (requested, None)
@@ -466,8 +495,10 @@ fn coordinator_selection_reads_static_main_modes_without_executing_candidates() 
         let metadata = json!([{"name":name,"modes":[{
             "name":"execute", "role":role, "description":file, "prompt":""
         }]}]);
-        StaticCatalog::from_json(metadata.to_string().as_bytes()).unwrap()
-            .append_to(&mut bytes).unwrap();
+        StaticCatalog::from_json(metadata.to_string().as_bytes())
+            .unwrap()
+            .append_to(&mut bytes)
+            .unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let source: crate::config::Agent = serde_json::from_value(json!({"path":path})).unwrap();
         (source, microcrab_host_protocol::sha256(&bytes))
@@ -483,16 +514,32 @@ fn coordinator_selection_reads_static_main_modes_without_executing_candidates() 
     assert_eq!(lookup(Some(&digest)), Some("main.wasm"));
     assert_eq!(lookup(Some(&other_digest)), None);
     assert_eq!(lookup(Some(&"0".repeat(64))), None);
-    let (ambiguous, _) = super::super::assembly::main_components(vec![main.clone(), duplicate.clone()]);
-    assert_eq!(static_member_mode(&ambiguous, None, "orchestrator", "execute"), None);
-    assert_eq!(static_member_mode(&ambiguous, Some(&digest), "orchestrator", "execute"), Some("main.wasm"));
-    assert_eq!(coordinator_candidate(sources.clone(), None),
-        (Some("orchestrator".into()), Some(digest)));
-    assert_eq!(coordinator_candidate(sources, Some("other".into())),
-        (Some("other".into()), Some(other_digest.clone())));
-    assert_eq!(coordinator_candidate(vec![child, other], None), (None, Some(other_digest)));
-    assert_eq!(coordinator_candidate(vec![main, duplicate], Some("orchestrator".into())),
-        (Some("orchestrator".into()), None));
+    let (ambiguous, _) =
+        super::super::assembly::main_components(vec![main.clone(), duplicate.clone()]);
+    assert_eq!(
+        static_member_mode(&ambiguous, None, "orchestrator", "execute"),
+        None
+    );
+    assert_eq!(
+        static_member_mode(&ambiguous, Some(&digest), "orchestrator", "execute"),
+        Some("main.wasm")
+    );
+    assert_eq!(
+        coordinator_candidate(sources.clone(), None),
+        (Some("orchestrator".into()), Some(digest))
+    );
+    assert_eq!(
+        coordinator_candidate(sources, Some("other".into())),
+        (Some("other".into()), Some(other_digest.clone()))
+    );
+    assert_eq!(
+        coordinator_candidate(vec![child, other], None),
+        (None, Some(other_digest))
+    );
+    assert_eq!(
+        coordinator_candidate(vec![main, duplicate], Some("orchestrator".into())),
+        (Some("orchestrator".into()), None)
+    );
 }
 
 pub(crate) async fn create_teamwork(
@@ -532,7 +579,8 @@ pub(crate) async fn create_teamwork(
             .await
             .map_err(|e| map_store_error(crate::storage::orchestrator::map_store_error(e)))?
         {
-            if existing_op.binding.target_kind != crate::storage::domain::ir::TargetKind::Teamwork
+            if existing_op.binding.target_kind
+                != crate::storage::domain::operations::TargetKind::Teamwork
                 || existing_op.binding.method != "teamwork.create"
                 || existing_op.binding.subject.as_deref() != Some(id.as_str())
                 || existing_op.binding.input_hash != create_req_hash
@@ -636,8 +684,20 @@ pub(crate) async fn create_teamwork(
     };
     check_member_shape(&record)?;
     let created = if let Some(op_id) = req.operation_id.as_deref() {
-        let store = crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
-        match store.put_with_op_hash(op_id, owner, 0, record.clone(), None, Some(create_req_hash), timestamp).await {
+        let store =
+            crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
+        match store
+            .put_with_op_hash(
+                op_id,
+                owner,
+                0,
+                record.clone(),
+                None,
+                Some(create_req_hash),
+                timestamp,
+            )
+            .await
+        {
             Ok((receipt, _)) => manager
                 .teamworks
                 .get(owner, &receipt.object_id)
@@ -656,7 +716,8 @@ pub(crate) async fn create_teamwork(
                 match obs {
                     Ok(Some(committed)) => {
                         if let Some(receipt) = committed.owner_receipt
-                            && let Ok(Some(rec)) = manager.teamworks.get(owner, &receipt.object_id).await
+                            && let Ok(Some(rec)) =
+                                manager.teamworks.get(owner, &receipt.object_id).await
                         {
                             if rec.teamwork_session_id != teamwork_session_id {
                                 let _ = super::super::deletion::delete_session(
@@ -768,7 +829,8 @@ pub(crate) async fn update_teamwork(
             .await
             .map_err(|e| map_store_error(crate::storage::orchestrator::map_store_error(e)))?
         {
-            if existing_op.binding.target_kind != crate::storage::domain::ir::TargetKind::Teamwork
+            if existing_op.binding.target_kind
+                != crate::storage::domain::operations::TargetKind::Teamwork
                 || existing_op.binding.method != "teamwork.replace"
                 || existing_op.binding.subject.as_deref() != Some(teamwork_id)
                 || existing_op.binding.input_hash != update_req_hash
@@ -836,9 +898,18 @@ pub(crate) async fn update_teamwork(
     current.updated_at_ms = now().max(current.updated_at_ms);
     check_member_shape(&current)?;
     let updated = if let Some(op_id) = req.operation_id.as_deref() {
-        let store = crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
+        let store =
+            crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
         let (receipt, _) = store
-            .put_with_op_hash(op_id, owner, req.expected_revision, current.clone(), None, Some(update_req_hash), current.updated_at_ms)
+            .put_with_op_hash(
+                op_id,
+                owner,
+                req.expected_revision,
+                current.clone(),
+                None,
+                Some(update_req_hash),
+                current.updated_at_ms,
+            )
             .await
             .map_err(map_store_error)?;
         manager
@@ -863,7 +934,9 @@ async fn refresh_teamwork_speakers(manager: &Manager, owner: &str, enabled: &[St
         manager.synchronize_live_speakers(owner, None).await;
     } else {
         for project in enabled {
-            manager.synchronize_live_speakers(owner, Some(project)).await;
+            manager
+                .synchronize_live_speakers(owner, Some(project))
+                .await;
         }
     }
 }
@@ -877,7 +950,15 @@ pub(crate) async fn replace_teamwork_members(
     let members_req_payload: Vec<(&str, &str, &str, &str, bool)> = req
         .members
         .iter()
-        .map(|m| (m.alias.as_str(), m.project_id.as_str(), m.session_id.as_str(), m.role_summary.as_str(), m.enabled))
+        .map(|m| {
+            (
+                m.alias.as_str(),
+                m.project_id.as_str(),
+                m.session_id.as_str(),
+                m.role_summary.as_str(),
+                m.enabled,
+            )
+        })
         .collect();
     let replace_req_hash = microcrab_storage::ir::Digest32::of_bytes(
         &serde_json::to_vec(&(
@@ -902,7 +983,8 @@ pub(crate) async fn replace_teamwork_members(
             .await
             .map_err(|e| map_store_error(crate::storage::orchestrator::map_store_error(e)))?
         {
-            if existing_op.binding.target_kind != crate::storage::domain::ir::TargetKind::Teamwork
+            if existing_op.binding.target_kind
+                != crate::storage::domain::operations::TargetKind::Teamwork
                 || existing_op.binding.method != "teamwork.replace"
                 || existing_op.binding.subject.as_deref() != Some(teamwork_id)
                 || existing_op.binding.input_hash != replace_req_hash
@@ -920,7 +1002,8 @@ pub(crate) async fn replace_teamwork_members(
             {
                 // The membership and speaker CAS share one durable commit. Only refresh live caches.
                 drop(gate);
-                refresh_teamwork_speakers(manager, owner, &req.enable_project_external_messaging).await;
+                refresh_teamwork_speakers(manager, owner, &req.enable_project_external_messaging)
+                    .await;
                 refresh_live_coordinator_state(manager, owner, &rec.teamwork_session_id).await;
                 return project_teamwork_view(manager, owner, rec).await;
             }
@@ -1011,18 +1094,38 @@ pub(crate) async fn replace_teamwork_members(
         }
     }
 
-    let speakers = manager.prepare_teamwork_speakers(
-        owner, &desired, &removed, &req.enable_project_external_messaging,
-    ).await?;
-    let store = crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
-    let op_id = req.operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (receipt, _) = store.put_with_op_hash(
-        &op_id, owner, req.expected_revision, candidate.clone(), speakers,
-        Some(replace_req_hash), candidate.updated_at_ms,
-    ).await.map_err(map_store_error)?;
+    let speakers = manager
+        .prepare_teamwork_speakers(
+            owner,
+            &desired,
+            &removed,
+            &req.enable_project_external_messaging,
+        )
+        .await?;
+    let store =
+        crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
+    let op_id = req
+        .operation_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (receipt, _) = store
+        .put_with_op_hash(
+            &op_id,
+            owner,
+            req.expected_revision,
+            candidate.clone(),
+            speakers,
+            Some(replace_req_hash),
+            candidate.updated_at_ms,
+        )
+        .await
+        .map_err(map_store_error)?;
     drop(gate);
-    let updated = manager.teamworks.get(owner, &receipt.object_id).await
-        .map_err(map_store_error)?.ok_or_else(not_found)?;
+    let updated = manager
+        .teamworks
+        .get(owner, &receipt.object_id)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(not_found)?;
     refresh_teamwork_speakers(manager, owner, &req.enable_project_external_messaging).await;
     refresh_live_coordinator_state(manager, owner, &updated.teamwork_session_id).await;
     project_teamwork_view(manager, owner, updated).await
@@ -1049,7 +1152,9 @@ pub(crate) async fn delete_teamwork_with_op(
     use microcrab_storage::ir::StoreError;
 
     let gate = manager.speaker_gate(owner).lock_owned().await;
-    let operation = op_id.map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let operation = op_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let command = |expected_rev, speakers| OwnerMutation::TeamworkDelete {
         team_id: teamwork_id.to_owned(),
         delete_session,
@@ -1061,28 +1166,42 @@ pub(crate) async fn delete_teamwork_with_op(
     let binding = command(0, None)
         .canonical_binding(&operation, owner)
         .map_err(|e| map_store_error(crate::storage::orchestrator::map_store_error(e)))?;
-    let store = crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
+    let store =
+        crate::storage::orchestrator::teamwork::AppTeamworkStore::new(manager.storage.clone());
     let observed = if op_id.is_some() {
-        store.observe_operation(owner, &operation, &binding).await.map_err(map_store_error)?
+        store
+            .observe_operation(owner, &operation, &binding)
+            .await
+            .map_err(map_store_error)?
     } else {
         None
     };
     let (receipt, replayed) = if let Some(receipt) = observed {
         (receipt, true)
     } else {
-        let current = manager.teamworks.get(owner, teamwork_id).await.map_err(safe)?;
+        let current = manager
+            .teamworks
+            .get(owner, teamwork_id)
+            .await
+            .map_err(safe)?;
         let expected_rev = current.as_ref().map_or(0, |r| r.revision);
-        let removed: Vec<_> = current.iter().flat_map(|record| &record.members)
+        let removed: Vec<_> = current
+            .iter()
+            .flat_map(|record| &record.members)
             .map(|member| (member.session_id.clone(), member.speaker_identity.clone()))
             .collect();
         let speakers = if removed.is_empty() {
             None
         } else {
-            manager.prepare_teamwork_speakers(owner, &[], &removed, &[]).await?
+            manager
+                .prepare_teamwork_speakers(owner, &[], &removed, &[])
+                .await?
         };
         // The backend checks the receipt again before CAS, including when the row was
         // just removed by a concurrent caller. A missing row alone never means success.
-        let outcome = manager.storage.backend()
+        let outcome = manager
+            .storage
+            .backend()
             .execute_owner_mutation_with_op(binding, command(expected_rev, speakers), now())
             .await
             .map_err(|e| match e {
@@ -1092,12 +1211,24 @@ pub(crate) async fn delete_teamwork_with_op(
         (outcome.value, outcome.replayed)
     };
     let invalid = || WireError::new("operation_failed", "Invalid teamwork cleanup receipt");
-    let team_session_id = receipt.teamwork_cleanup_session().ok_or_else(invalid)?.to_owned();
-    if receipt.object_id != teamwork_id || receipt.outcome != "deleted" || !crate::config::valid_id(&team_session_id) {
+    let team_session_id = receipt
+        .teamwork_cleanup_session()
+        .ok_or_else(invalid)?
+        .to_owned();
+    if receipt.object_id != teamwork_id
+        || receipt.outcome != "deleted"
+        || !crate::config::valid_id(&team_session_id)
+    {
         return Err(invalid());
     }
     // A stale receipt must never cancel dialogues or remove a Session of a recreated team.
-    let superseded = replayed && manager.teamworks.get(owner, teamwork_id).await.map_err(safe)?.is_some();
+    let superseded = replayed
+        && manager
+            .teamworks
+            .get(owner, teamwork_id)
+            .await
+            .map_err(safe)?
+            .is_some();
     let active = if superseded {
         Vec::new()
     } else {
@@ -1105,13 +1236,17 @@ pub(crate) async fn delete_teamwork_with_op(
     };
     drop(gate);
     for (target_session_id, dialogue_id) in active {
-        manager.close_internal_dialogue(&target_session_id, &dialogue_id).await;
+        manager
+            .close_internal_dialogue(&target_session_id, &dialogue_id)
+            .await;
     }
     // Reconcile running Sessions using the latest durable state, never the old removal list.
     manager.synchronize_live_speakers(owner, None).await;
     if !superseded {
         if delete_session {
-            match super::super::deletion::delete_session(manager, owner, &team_session_id, None).await {
+            match super::super::deletion::delete_session(manager, owner, &team_session_id, None)
+                .await
+            {
                 Ok(_) => {}
                 Err(err) if err.code == "not_found" => {}
                 Err(err) => return Err(err),

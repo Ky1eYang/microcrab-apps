@@ -5,12 +5,12 @@ use super::params::{
     serialization, validate_input,
 };
 use super::{SESSION_SLASH, turn};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use microcrab_protocol::{
     SessionInput,
     application::{Command, WireError},
 };
 use microcrab_session::{Error, SessionEvent, SlashArgSpec, SlashCommandSpec, SlashInvocation};
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -518,8 +518,8 @@ mod tests {
     use microcrab_generate_transport::Content;
     use microcrab_protocol::{Response, Usage};
     use std::path::PathBuf;
-    use tokio_util::sync::CancellationToken;
     use std::sync::atomic::AtomicUsize;
+    use tokio_util::sync::CancellationToken;
 
     struct DummyModel {
         calls: AtomicUsize,
@@ -689,7 +689,7 @@ mod tests {
     #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn session_slash_lists_only_server_compact_for_universal_and_rejects_removed_guest_commands()
-    {
+     {
         let wasm = universal_wasm_path();
         let model = Arc::new(DummyModel {
             calls: AtomicUsize::new(0),

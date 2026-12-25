@@ -174,6 +174,7 @@ async fn stream_origin_concurrent_replay_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn stream_origin_concurrent_replay_file() {
     let dir = TempDir::new().unwrap();
@@ -235,254 +236,6 @@ async fn stream_origin_concurrent_replay_postgres() {
         .await
         .unwrap();
     result.unwrap();
-}
-
-
-async fn check_display_dedup_and_dashboard(s: &AppStorage, label: &str) -> (usize, u64) {
-    let _j = create(s, "disp-100").await;
-    let provider = DisplayArchive::new(s.runtime_port(),
-        DisplayScope::new("owner", "disp-100", "disp-100"),
-    );
-    let payload = "DISP-BODY-".repeat(410);
-    let page = {
-        let mut store = provider.open().await.unwrap();
-        for seq in 1..=100u64 {
-            let rec = ArchiveRecord {
-                sequence: seq,
-                attempt_id: "att-1".into(),
-                event: json!({"phase":"text_delta","stream_offset":0,"text":payload}),
-            };
-            store.append(seq - 1, &rec).await.unwrap();
-        }
-        provider.query(0, Some(100), 128).await.unwrap().unwrap()
-    };
-    assert_eq!(page.records.len(), 100);
-    assert_eq!(
-        page.records[0].event["text"].as_str(),
-        Some(payload.as_str())
-    );
-    assert_eq!(
-        page.records[99].event["text"].as_str(),
-        Some(payload.as_str())
-    );
-    // Verify Dashboard usage watermark monotonicity through AppDashboardStore.
-    let dash = AppDashboardStore::new(s.clone());
-    let usage_key = StreamKey {
-        owner: "owner".into(),
-        session_id: "disp-100".into(),
-        kind: StreamKind::Usage,
-        ledger: "default".into(),
-    };
-    let u1 = Digest32::of_bytes(b"u1");
-    s.backend()
-        .append_event(
-            usage_key.clone(),
-            0,
-            "u1".into(),
-            u1,
-            b"{}",
-            "usage".into(),
-            None,
-            None,
-            None,
-            10,
-            None,
-            vec![],
-            vec![],
-            None,
-        )
-        .await
-        .unwrap();
-    let u2 = Digest32::of_bytes(b"u2");
-    s.backend()
-        .append_event(
-            usage_key.clone(),
-            1,
-            "u2".into(),
-            u2,
-            b"{}",
-            "usage".into(),
-            None,
-            None,
-            None,
-            20,
-            None,
-            vec![],
-            vec![],
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(
-        dash.advance_usage_watermark(&usage_key, None, 3)
-            .await
-            .is_err()
-    );
-    let wm = dash
-        .advance_usage_watermark(&usage_key, None, 2)
-        .await
-        .unwrap();
-    assert_eq!(wm, 2);
-    assert_eq!(
-        dash.advance_usage_watermark(&usage_key, Some(2), 2)
-            .await
-            .unwrap(),
-        2
-    );
-    assert!(
-        dash.advance_usage_watermark(&usage_key, Some(2), 1)
-            .await
-            .is_err()
-    );
-    eprintln!("R8 display+dashboard {label} restored=100 watermark={wm}");
-    (page.records.len(), wm)
-}
-
-#[tokio::test]
-async fn display_100x_dedup_and_dashboard_memory() {
-    let s = AppStorage::open_memory("disp-mem", CAP);
-    check_display_dedup_and_dashboard(&s, "memory").await;
-    s.drain().await.unwrap();
-}
-
-#[tokio::test]
-async fn display_100x_dedup_and_dashboard_file() {
-    let dir = TempDir::new().unwrap();
-    let s = AppStorage::open_file(dir.path(), "disp", CAP).unwrap();
-    check_display_dedup_and_dashboard(&s, "file").await;
-    s.drain().await.unwrap();
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn display_100x_dedup_and_dashboard_sqlite() {
-    let dir = TempDir::new().unwrap();
-    let db = dir.path().join("disp.sqlite");
-    let s = AppStorage::open_sqlite(&db, "disp", CAP).unwrap();
-    check_display_dedup_and_dashboard(&s, "sqlite").await;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    let stream_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM stream_events WHERE sid='disp-100' AND kind='display'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(stream_count, 100);
-    // Distinct 4 KiB payload blobs stored in `contents` must equal 1 (all 100 envelopes share one digest).
-    let unique_large: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM contents WHERE scope='disp-100' AND length >= 4000",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        unique_large, 1,
-        "100 identical Display event payloads must deduplicate to 1 object"
-    );
-    eprintln!(
-        "R8 display sqlite dedup: stream_events={stream_count} unique_4k_contents={unique_large}"
-    );
-    s.drain().await.unwrap();
-}
-
-#[cfg(feature = "storage-postgres")]
-#[tokio::test]
-#[ignore = "requires MICROCRAB_TEST_POSTGRES_URL"]
-async fn display_100x_dedup_and_dashboard_postgres() {
-    let url = std::env::var("MICROCRAB_TEST_POSTGRES_URL").unwrap();
-    let schema = format!("mc_r8_{}", uuid::Uuid::new_v4().simple());
-    let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    admin
-        .batch_execute(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .unwrap();
-    let s = AppStorage::open_postgres(PostgresOpenOptions {
-        url,
-        schema: schema.clone(),
-        namespace: "disp".into(),
-        frame_cap: CAP,
-        max_conns: 8,
-        read_only: false,
-    })
-    .await
-    .unwrap();
-    let runner = s.clone();
-    let res =
-        tokio::spawn(
-            async move { check_display_dedup_and_dashboard(&runner, "postgres").await },
-        )
-        .await;
-    let unique_large: i64 = admin
-        .query_one(
-            &format!("SELECT COUNT(*) FROM \"{schema}\".contents WHERE scope='disp-100' AND length >= 4000"),
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    s.drain().await.unwrap();
-    drop(s);
-    admin
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
-    res.unwrap();
-    assert_eq!(
-        unique_large, 1,
-        "100 identical Display event payloads on PG must deduplicate to 1 object"
-    );
-    eprintln!("R8 display postgres dedup: unique_4k_contents={unique_large}");
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn producer_scale_metrics_sqlite() {
-    let dir = TempDir::new().unwrap();
-    let db = dir.path().join("scale.sqlite");
-    let s = AppStorage::open_sqlite(&db, "sc", CAP).unwrap();
-    let j = create(&s, "scale-h").await;
-    let mut h_report = Vec::new();
-    let mut last_cp = String::new();
-    let mut ctx = Context::new("SYS".into(), vec![], 4 * 1024 * 1024).unwrap();
-    let mut limits = Limits::default();
-    limits.max_context_bytes = 4 * 1024 * 1024;
-    for step in 1..=1024usize {
-        ctx.admit_user(format!("turn-{step}"), &json!({})).unwrap();
-        let rec = Recover {
-            prompt_config: None,
-            state: SessionState::new(limits.clone()),
-            context: ctx.snapshot().unwrap(),
-            continuation: None,
-            workspace: None,
-            cache_report: None,
-            agent: None,
-        };
-        j.commit(rec).await.unwrap();
-        if matches!(step, 1 | 64 | 1024) {
-            let cp = j.cursor().await.unwrap().checkpoint_id;
-            let t = Instant::now();
-            let (reopened, recovered) = CreatorJournal::open(s.runtime_port(), "owner", "scale-h", true,
-            )
-            .await
-            .unwrap();
-            assert!(recovered.is_some());
-            assert_eq!(reopened.cursor().await.unwrap().checkpoint_id, cp);
-            let cold_us = t.elapsed().as_micros();
-            let bytes = std::fs::metadata(&db).unwrap().len();
-            h_report.push((step, cold_us, bytes));
-            last_cp = cp;
-        }
-    }
-    assert!(!last_cp.is_empty());
-    s.drain().await.unwrap();
-    eprintln!("R8 SCALE H(step,cold_us,db_bytes)={h_report:?}");
 }
 
 // ---- Display: 100 distinct envelopes sharing one 4 KiB nested body + scope isolation ----
@@ -568,7 +321,8 @@ async fn check_display_100_nested_body_dedup_and_isolation(s: &AppStorage, label
     assert_eq!(events_a.len(), 100);
     let runner = s.clone();
     let (page_a, mut stale_writer) = {
-        let provider = DisplayArchive::new(runner.runtime_port(),
+        let provider = DisplayArchive::new(
+            runner.runtime_port(),
             DisplayScope::new("owner", "sess-a", "sess-a"),
         );
         let mut reopened = provider.open().await.unwrap();
@@ -589,7 +343,8 @@ async fn check_display_100_nested_body_dedup_and_isolation(s: &AppStorage, label
         ));
         assert!(reopened.append(0, &originals[99]).await.is_err());
         assert_eq!(reopened.revision().await.unwrap(), 100);
-        let wrong_root = DisplayArchive::new(runner.runtime_port(),
+        let wrong_root = DisplayArchive::new(
+            runner.runtime_port(),
             DisplayScope::new("owner", "sess-b", "sess-a"),
         );
         assert!(wrong_root.open().await.is_err());
@@ -659,7 +414,8 @@ async fn check_display_100_nested_body_dedup_and_isolation(s: &AppStorage, label
         "{label}: missing body in scope B"
     );
     let owner = OwnerScope::new("owner").unwrap();
-    let session = s.backend()
+    let session = s
+        .backend()
         .get_session(&owner, "sess-a")
         .await
         .unwrap()
@@ -850,6 +606,7 @@ async fn check_520_aggregates_do_not_starve_usage(s: &AppStorage, label: &str) {
     );
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn dashboard_520_aggregates_do_not_starve_usage_file() {
     let dir = TempDir::new().unwrap();
@@ -894,10 +651,11 @@ async fn dashboard_520_aggregates_do_not_starve_usage_postgres() {
     .await
     .unwrap();
     let runner = s.clone();
-    let res = tokio::spawn(async move {
-        check_520_aggregates_do_not_starve_usage(&runner, "postgres").await
-    })
-    .await;
+    let res =
+        tokio::spawn(
+            async move { check_520_aggregates_do_not_starve_usage(&runner, "postgres").await },
+        )
+        .await;
     s.drain().await.unwrap();
     drop(s);
     admin

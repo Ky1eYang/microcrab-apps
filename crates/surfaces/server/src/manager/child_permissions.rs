@@ -1,5 +1,6 @@
 //! Owner-authorized live inspection, persistence, and editing of child Session permissions.
 use super::{Manager, safe, unavailable};
+use crate::storage::domain::configuration::Configuration;
 use microcrab_permission::{DelegatedGrant, Permission, PermissionConfig, PolicySnapshot};
 use microcrab_protocol::application::WireError;
 use microcrab_session::{
@@ -7,8 +8,7 @@ use microcrab_session::{
     policy::{PermissionController, PermissionError},
     state::communication::SessionInteraction,
 };
-use microcrab_storage::{history::RestorePoint};
-use crate::storage::domain::{configuration::Configuration};
+use microcrab_storage::history::RestorePoint;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -227,7 +227,9 @@ async fn resolve_child_context(
 ) -> Result<ChildPolicyContext, WireError> {
     // The owner-scoped Directory verifies project visibility, direct parentage and
     // retirement before any checkpoint, controller or permission record is read.
-    let child_dir = manager.verified_child_path(owner, parent_id, child_id).await?;
+    let child_dir = manager
+        .verified_child_path(owner, parent_id, child_id)
+        .await?;
     let parent_dir = manager.config.data_dir.join("sessions").join(parent_id);
 
     let parent_managed = {
@@ -244,15 +246,23 @@ async fn resolve_child_context(
         }
     };
 
-    let parent_point = manager.child_checkpoint(&parent_dir, parent_id).await.ok().flatten();
+    let parent_point = manager
+        .child_checkpoint(&parent_dir, parent_id)
+        .await
+        .ok()
+        .flatten();
     let binding = manager
         .parent_child_executions(parent_id, parent_point.as_ref())
         .await
         .remove(child_id);
-    let receipt = parent_point
-        .as_ref()
-        .and_then(|point| super::child_inspection::receipts(&point.checkpoint.recover).remove(child_id));
-    let checkpoint_point = manager.child_checkpoint(&child_dir, child_id).await.ok().flatten();
+    let receipt = parent_point.as_ref().and_then(|point| {
+        super::child_inspection::receipts(&point.checkpoint.recover).remove(child_id)
+    });
+    let checkpoint_point = manager
+        .child_checkpoint(&child_dir, child_id)
+        .await
+        .ok()
+        .flatten();
 
     let live_ctrl = parent_managed
         .as_ref()
@@ -294,7 +304,9 @@ async fn resolve_child_context(
                 .map(|c| c.identity.interaction)
         });
     let accepts_user_input = if let Some(ref m) = parent_managed {
-        m.session.child_accepts_user_input(child_id).unwrap_or(false)
+        m.session
+            .child_accepts_user_input(child_id)
+            .unwrap_or(false)
     } else {
         interaction == Some(SessionInteraction::Persistent) && checkpoint_point.is_some()
     };
@@ -359,18 +371,26 @@ pub(super) async fn inspect_child_permission(
         .transpose()
         .map_err(|_| WireError::new("child_unavailable", "Stored child permissions are corrupt"))?;
 
-    let (revision, child_snap, overrides, delegated_grants) = if let Some(ref ctrl) = ctx.live_controller {
-        let snap = ctrl.snapshot().map_err(|e| WireError::new("invalid_state", e.to_string()))?;
-        let grants = ctrl
-            .delegated_grants()
-            .map_err(|e| WireError::new("invalid_state", e.to_string()))?;
-        let overrides = snap.config.overrides.clone();
-        (snap.revision, Some(snap), overrides, grants)
-    } else if let Some(stored) = stored {
-        (stored.revision, None, stored.overrides, stored.delegated_grants)
-    } else {
-        (0, None, Vec::new(), Vec::new())
-    };
+    let (revision, child_snap, overrides, delegated_grants) =
+        if let Some(ref ctrl) = ctx.live_controller {
+            let snap = ctrl
+                .snapshot()
+                .map_err(|e| WireError::new("invalid_state", e.to_string()))?;
+            let grants = ctrl
+                .delegated_grants()
+                .map_err(|e| WireError::new("invalid_state", e.to_string()))?;
+            let overrides = snap.config.overrides.clone();
+            (snap.revision, Some(snap), overrides, grants)
+        } else if let Some(stored) = stored {
+            (
+                stored.revision,
+                None,
+                stored.overrides,
+                stored.delegated_grants,
+            )
+        } else {
+            (0, None, Vec::new(), Vec::new())
+        };
 
     let inherited_rules = inherited_summary(child_snap.as_ref().or(parent_snap.as_ref()));
     let effective_permissions = effective_summary(&inherited_rules, &overrides, &delegated_grants);
@@ -467,7 +487,9 @@ pub(super) async fn update_child_permission(
             .and_then(|r| r.value)
             .map(serde_json::from_value::<StoredChildPermissions>)
             .transpose()
-            .map_err(|_| WireError::new("child_unavailable", "Stored child permissions are corrupt"))?
+            .map_err(|_| {
+                WireError::new("child_unavailable", "Stored child permissions are corrupt")
+            })?
             .unwrap_or_default();
         if current.revision != params.expected_revision {
             return Err(WireError::new(
@@ -489,10 +511,9 @@ pub(super) async fn update_child_permission(
             grant.revoked = true;
         }
         current.overrides = params.overrides;
-        current.revision = current
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| WireError::new("revision_conflict", "Child permission revision exhausted"))?;
+        current.revision = current.revision.checked_add(1).ok_or_else(|| {
+            WireError::new("revision_conflict", "Child permission revision exhausted")
+        })?;
         current
     };
 
@@ -513,9 +534,11 @@ pub(super) async fn update_child_permission(
     let projection =
         inspect_child_permission(manager, owner, &params.session_id, &params.child_id).await?;
     if let Some(managed) = ctx.parent_managed {
-        managed.hub.publish(super::SessionRuntimeEvent::ChildPermissionUpdated(
-            projection.clone(),
-        ));
+        managed
+            .hub
+            .publish(super::SessionRuntimeEvent::ChildPermissionUpdated(
+                projection.clone(),
+            ));
     }
     Ok(projection)
 }

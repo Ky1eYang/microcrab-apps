@@ -3,13 +3,26 @@
 use super::directory::put_directory_payload_pg;
 use super::owner::bind_library_content_pg;
 use super::{
-    PostgresStorageInstance, bytes_to_digest, ensure_owner_pg, map_pg_err, put_content_pg,
-    read_content_pg, require_live_session_pg,
+    PostgresStorageInstance, ensure_owner_pg, map_pg_err, put_content_pg, read_content_pg,
+    require_live_session_pg,
 };
-use crate::storage::domain::ir::*;
+use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
+use crate::storage::domain::configuration::ConfigurationEntry;
+use crate::storage::domain::dialogue_reply::DialogueReplyEntry;
+use crate::storage::domain::directory::{DirectoryPayload, OperationEntry};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind};
+use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry};
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
+};
+use crate::storage::domain::ports::ServerExtensionPort;
+use crate::storage::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use crate::storage::domain::teamwork::TeamworkEntry;
 use crate::storage::orchestrator::dashboard::{
-    UsageWindowEvent, check_dashboard_watermark, decide_dashboard_row_insert, is_aggregate_usage_ledger,
-    plan_dashboard_projection, validate_and_dedup_dashboard_rows,
+    UsageWindowEvent, check_dashboard_watermark, decide_dashboard_row_insert,
+    is_aggregate_usage_ledger, plan_dashboard_projection, validate_and_dedup_dashboard_rows,
 };
 use crate::storage::orchestrator::envelopes::{self as operation};
 use crate::storage::orchestrator::lifecycle::{validate_purge_root, validate_session_retire};
@@ -20,14 +33,19 @@ use crate::storage::orchestrator::receipts::{
     OwnerMutation, decode_replayed_owner_receipt, prepare_teamwork_cleanup,
 };
 use crate::storage::sql::codecs::{
-    dashboard_offset, parse_session_state, parse_target_kind, pin_kind_str, target_kind_str,
+    dashboard_offset, decode_digest32, parse_session_state, parse_target_kind, pin_kind_str,
+    session_state_str, target_kind_str,
 };
 use crate::storage::sql::queries::{
     DASHBOARD_INSERT_EVENT, DASHBOARD_PRUNE_BOTH_OWNERS, DASHBOARD_PRUNE_SINGLE_OWNER,
-    DASHBOARD_TRIM_BOTH_OWNERS, DASHBOARD_TRIM_SINGLE_OWNER, LIBRARY_COUNT_BY_OWNER,
-    LIBRARY_INSERT_OBJECT, LIBRARY_UPDATE_OBJECT_CAS, LIST_LAGGING_USAGE_STREAMS,
-    OWNER_UPDATE_LIBRARY_BYTES, PURGE_SESSION, RETIRE_DELETE_UNREFERENCED_OPS,
+    DASHBOARD_TRIM_BOTH_OWNERS, DASHBOARD_TRIM_SINGLE_OWNER, DELETE_TEAMWORK,
+    LIBRARY_COUNT_BY_OWNER, LIBRARY_INSERT_OBJECT, LIBRARY_UPDATE_OBJECT_CAS, LIST_CONFIGURATIONS,
+    LIST_LAGGING_USAGE_STREAMS, LIST_LIBRARY_MOUNTS, LIST_LIBRARY_OBJECTS, LIST_PINS_BY_KIND,
+    LIST_TEAMWORKS, OWNER_UPDATE_LIBRARY_BYTES, PURGE_SESSION, RETIRE_DELETE_UNREFERENCED_OPS,
     RETIRE_MARK_SESSION, ROOT_PENDING_USAGE, UPDATE_DASHBOARD_WATERMARK,
+};
+use crate::storage::sql::rows::{
+    library_mount_from_row, library_object_from_row, teamwork_entry_from_row,
 };
 use async_trait::async_trait;
 use microcrab_storage::ir::*;
@@ -351,7 +369,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 owner: r.get(0),
                 source: r.get(1),
                 origin: r.get(2),
-                input_hash: bytes_to_digest(r.get(3))?,
+                input_hash: decode_digest32(r.get(3))?,
                 occurred_ms: r.get::<_, i64>(4) as u64,
                 session_ref: r.get(5),
                 source_id: r.get(6),
@@ -395,7 +413,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
         Ok(Some(RelayKeyRow {
             owner: r.get(0),
             key_id: r.get(1),
-            digest: bytes_to_digest(r.get(2))?,
+            digest: decode_digest32(r.get(2))?,
             rev: r.get::<_, i64>(3) as u64,
             credential_bytes: r.get(4),
         }))
@@ -416,14 +434,16 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .await
             .map_err(map_pg_err)?;
         if rows.len() > limit {
-            return Err(StoreError::Corrupt("oversized relay key owner index".into()));
+            return Err(StoreError::Corrupt(
+                "oversized relay key owner index".into(),
+            ));
         }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(RelayKeyRow {
                 owner: r.get(0),
                 key_id: r.get(1),
-                digest: bytes_to_digest(r.get(2))?,
+                digest: decode_digest32(r.get(2))?,
                 rev: r.get::<_, i64>(3) as u64,
                 credential_bytes: r.get(4),
             });
@@ -501,7 +521,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
         Ok(RelayKeyRow {
             owner: owner.owner.clone(),
             key_id: key_id.to_owned(),
-            digest: bytes_to_digest(row.get(0))?,
+            digest: decode_digest32(row.get(0))?,
             rev: next_rev,
             credential_bytes,
         })
@@ -580,10 +600,18 @@ impl ServerExtensionPort for PostgresStorageInstance {
         self.check_writer_epoch(&tx).await?;
         require_live_session_pg(&tx, &row.owner, &row.session_id, true).await?;
         let mut writes = WriteCounts::zero();
-        let domain = ContentDomain::Session { owner: row.owner.clone(), session_id: row.session_id.clone() };
-        let def_ref =
-            put_content_pg(&tx, &domain, &row.definitions_bytes, self.frame_cap(), &mut writes)
-                .await?;
+        let domain = ContentDomain::Session {
+            owner: row.owner.clone(),
+            session_id: row.session_id.clone(),
+        };
+        let def_ref = put_content_pg(
+            &tx,
+            &domain,
+            &row.definitions_bytes,
+            self.frame_cap(),
+            &mut writes,
+        )
+        .await?;
         if row.configured {
             tx.execute(
                 "UPDATE client_catalogs SET configured = false WHERE owner = $1 AND sid = $2 AND configured = true",
@@ -630,7 +658,10 @@ impl ServerExtensionPort for PostgresStorageInstance {
     ) -> StoreResult<Vec<ClientCatalogRow>> {
         let mut client = self.acquire().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
-        let domain = ContentDomain::Session { owner: owner.owner.clone(), session_id: session_id.to_owned() };
+        let domain = ContentDomain::Session {
+            owner: owner.owner.clone(),
+            session_id: session_id.to_owned(),
+        };
         let rows = tx
             .query(
                 "SELECT epoch, digest, definitions, configured, staged FROM client_catalogs \
@@ -641,7 +672,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let def_d = bytes_to_digest(r.get(2))?;
+            let def_d = decode_digest32(r.get(2))?;
             let definitions_bytes = read_content_pg(&tx, &domain, def_d, self.frame_cap())
                 .await?
                 .ok_or_else(|| StoreError::Corrupt("missing client_catalogs definitions".into()))?;
@@ -649,7 +680,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 owner: owner.owner.clone(),
                 session_id: session_id.to_owned(),
                 epoch: r.get::<_, i64>(0) as u64,
-                digest: bytes_to_digest(r.get(1))?,
+                digest: decode_digest32(r.get(1))?,
                 definitions_bytes,
                 configured: r.get(3),
                 staged: r.get(4),
@@ -659,7 +690,11 @@ impl ServerExtensionPort for PostgresStorageInstance {
         Ok(out)
     }
 
-    async fn commit_client_batch(&self, calls: Vec<ClientCallRow>, receipts: Vec<InteractionReceiptRow>) -> StoreResult<()> {
+    async fn commit_client_batch(
+        &self,
+        calls: Vec<ClientCallRow>,
+        receipts: Vec<InteractionReceiptRow>,
+    ) -> StoreResult<()> {
         self.ensure_writable()?;
         let mut client = self.acquire().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
@@ -674,25 +709,40 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 .await
                 .map_err(map_pg_err)?;
             if existing_rev.is_none() && row.rev != 1 {
-                return Err(StoreError::Conflict("new client invocation must start at revision 1".into()));
+                return Err(StoreError::Conflict(
+                    "new client invocation must start at revision 1".into(),
+                ));
             }
             let mut writes = WriteCounts::zero();
-        let domain = ContentDomain::Session { owner: row.owner.clone(), session_id: row.session_id.clone() };
-        let req_ref =
-            put_content_pg(&tx, &domain, &row.request_bytes, self.frame_cap(), &mut writes).await?;
-        let out_digest = match &row.outcome_bytes {
-            Some(b) => Some(put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes).await?.digest),
-            None => None,
-        };
-        let epoch_i = row.epoch as i64;
-        let rev_i = row.rev as i64;
-        let created_i = row.created_ms as i64;
-        let deadline_i = row.deadline_ms as i64;
-        let settled_i = row.settled_ms.map(|v| v as i64);
-        let cat_slice: &[u8] = row.catalog.as_bytes();
-        let req_slice: &[u8] = req_ref.digest.as_bytes();
-        let out_slice: Option<&[u8]> = out_digest.as_ref().map(|d| d.as_bytes().as_slice());
-        let changed = tx.execute(
+            let domain = ContentDomain::Session {
+                owner: row.owner.clone(),
+                session_id: row.session_id.clone(),
+            };
+            let req_ref = put_content_pg(
+                &tx,
+                &domain,
+                &row.request_bytes,
+                self.frame_cap(),
+                &mut writes,
+            )
+            .await?;
+            let out_digest = match &row.outcome_bytes {
+                Some(b) => Some(
+                    put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes)
+                        .await?
+                        .digest,
+                ),
+                None => None,
+            };
+            let epoch_i = row.epoch as i64;
+            let rev_i = row.rev as i64;
+            let created_i = row.created_ms as i64;
+            let deadline_i = row.deadline_ms as i64;
+            let settled_i = row.settled_ms.map(|v| v as i64);
+            let cat_slice: &[u8] = row.catalog.as_bytes();
+            let req_slice: &[u8] = req_ref.digest.as_bytes();
+            let out_slice: Option<&[u8]> = out_digest.as_ref().map(|d| d.as_bytes().as_slice());
+            let changed = tx.execute(
             "INSERT INTO client_calls(owner, sid, invocation, epoch, catalog, call_id, attempt, status, rev, request, outcome, created, deadline, settled, flags) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              ON CONFLICT (owner, sid, invocation) DO UPDATE SET \
@@ -717,8 +767,10 @@ impl ServerExtensionPort for PostgresStorageInstance {
         )
         .await
         .map_err(map_pg_err)?;
-        if changed != 1 {
-                return Err(StoreError::Conflict("client invocation revision or input changed".into()));
+            if changed != 1 {
+                return Err(StoreError::Conflict(
+                    "client invocation revision or input changed".into(),
+                ));
             }
         }
         for row in receipts {
@@ -730,24 +782,31 @@ impl ServerExtensionPort for PostgresStorageInstance {
             )
             .await
             .map_err(map_pg_err)?;
-        if let Some(prev) = existing {
-            let prev_input: Vec<u8> = prev.get(0);
-            if prev_input.as_slice() == row.input_hash.as_bytes() {
-                continue;
+            if let Some(prev) = existing {
+                let prev_input: Vec<u8> = prev.get(0);
+                if prev_input.as_slice() == row.input_hash.as_bytes() {
+                    continue;
+                }
+                return Err(StoreError::Conflict(
+                    "interaction outcome is immutable".into(),
+                ));
             }
-            return Err(StoreError::Conflict(
-                "interaction outcome is immutable".into(),
-            ));
-        }
-        let mut writes = WriteCounts::zero();
-        let domain = ContentDomain::Session { owner: row.owner.clone(), session_id: row.session_id.clone() };
-        let out_digest = match &row.outcome_bytes {
-            Some(b) => Some(put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes).await?.digest),
-            None => None,
-        };
-        let input_slice: &[u8] = row.input_hash.as_bytes();
-        let out_slice: Option<&[u8]> = out_digest.as_ref().map(|d| d.as_bytes().as_slice());
-        tx.execute(
+            let mut writes = WriteCounts::zero();
+            let domain = ContentDomain::Session {
+                owner: row.owner.clone(),
+                session_id: row.session_id.clone(),
+            };
+            let out_digest = match &row.outcome_bytes {
+                Some(b) => Some(
+                    put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes)
+                        .await?
+                        .digest,
+                ),
+                None => None,
+            };
+            let input_slice: &[u8] = row.input_hash.as_bytes();
+            let out_slice: Option<&[u8]> = out_digest.as_ref().map(|d| d.as_bytes().as_slice());
+            tx.execute(
             "INSERT INTO interaction_receipts(owner, sid, kind, decision_id, invocation, input, status, outcome) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
@@ -763,7 +822,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
         )
         .await
         .map_err(map_pg_err)?;
-         }
+        }
         super::commit_write_pg(tx).await?;
         Ok(())
     }
@@ -775,7 +834,10 @@ impl ServerExtensionPort for PostgresStorageInstance {
     ) -> StoreResult<Vec<ClientCallRow>> {
         let mut client = self.acquire().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
-        let domain = ContentDomain::Session { owner: owner.owner.clone(), session_id: session_id.to_owned() };
+        let domain = ContentDomain::Session {
+            owner: owner.owner.clone(),
+            session_id: session_id.to_owned(),
+        };
         let rows = tx
             .query(
                 "SELECT invocation, epoch, catalog, call_id, attempt, status, rev, request, outcome, created, deadline, settled, flags \
@@ -786,16 +848,23 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let req_d = bytes_to_digest(r.get(7))?;
-            let out_d = r.get::<_, Option<Vec<u8>>>(8).map(bytes_to_digest).transpose()?;
+            let req_d = decode_digest32(r.get(7))?;
+            let out_d = r
+                .get::<_, Option<Vec<u8>>>(8)
+                .map(decode_digest32)
+                .transpose()?;
             let request_bytes = read_content_pg(&tx, &domain, req_d, self.frame_cap())
                 .await?
-                .ok_or_else(|| StoreError::Corrupt("missing client_calls request content".into()))?;
+                .ok_or_else(|| {
+                    StoreError::Corrupt("missing client_calls request content".into())
+                })?;
             let outcome_bytes = match out_d {
                 Some(d) => Some(
                     read_content_pg(&tx, &domain, d, self.frame_cap())
                         .await?
-                        .ok_or_else(|| StoreError::Corrupt("missing client_calls outcome content".into()))?,
+                        .ok_or_else(|| {
+                            StoreError::Corrupt("missing client_calls outcome content".into())
+                        })?,
                 ),
                 None => None,
             };
@@ -804,7 +873,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 session_id: session_id.to_owned(),
                 invocation: r.get(0),
                 epoch: r.get::<_, i64>(1) as u64,
-                catalog: bytes_to_digest(r.get(2))?,
+                catalog: decode_digest32(r.get(2))?,
                 call_id: r.get(3),
                 attempt: r.get(4),
                 status: r.get(5),
@@ -843,9 +912,16 @@ impl ServerExtensionPort for PostgresStorageInstance {
             ));
         }
         let mut writes = WriteCounts::zero();
-        let domain = ContentDomain::Session { owner: row.owner.clone(), session_id: row.session_id.clone() };
+        let domain = ContentDomain::Session {
+            owner: row.owner.clone(),
+            session_id: row.session_id.clone(),
+        };
         let out_digest = match &row.outcome_bytes {
-            Some(b) => Some(put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes).await?.digest),
+            Some(b) => Some(
+                put_content_pg(&tx, &domain, b, self.frame_cap(), &mut writes)
+                    .await?
+                    .digest,
+            ),
             None => None,
         };
         let input_slice: &[u8] = row.input_hash.as_bytes();
@@ -890,13 +966,21 @@ impl ServerExtensionPort for PostgresStorageInstance {
         let Some(r) = row else {
             return Ok(None);
         };
-        let domain = ContentDomain::Session { owner: owner.owner.clone(), session_id: session_id.to_owned() };
-        let out_d = r.get::<_, Option<Vec<u8>>>(3).map(bytes_to_digest).transpose()?;
+        let domain = ContentDomain::Session {
+            owner: owner.owner.clone(),
+            session_id: session_id.to_owned(),
+        };
+        let out_d = r
+            .get::<_, Option<Vec<u8>>>(3)
+            .map(decode_digest32)
+            .transpose()?;
         let outcome_bytes = match out_d {
             Some(d) => Some(
                 read_content_pg(&tx, &domain, d, self.frame_cap())
                     .await?
-                    .ok_or_else(|| StoreError::Corrupt("missing interaction outcome content".into()))?,
+                    .ok_or_else(|| {
+                        StoreError::Corrupt("missing interaction outcome content".into())
+                    })?,
             ),
             None => None,
         };
@@ -907,7 +991,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
             kind: kind.to_owned(),
             decision_id: decision_id.to_owned(),
             invocation: r.get(0),
-            input_hash: bytes_to_digest(r.get(1))?,
+            input_hash: decode_digest32(r.get(1))?,
             status: r.get(2),
             outcome_bytes,
         }))
@@ -941,15 +1025,23 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 .map_err(map_pg_err)?
             }
         };
-        let domain = ContentDomain::Session { owner: owner.owner.clone(), session_id: session_id.to_owned() };
+        let domain = ContentDomain::Session {
+            owner: owner.owner.clone(),
+            session_id: session_id.to_owned(),
+        };
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let out_d = r.get::<_, Option<Vec<u8>>>(5).map(bytes_to_digest).transpose()?;
+            let out_d = r
+                .get::<_, Option<Vec<u8>>>(5)
+                .map(decode_digest32)
+                .transpose()?;
             let outcome_bytes = match out_d {
                 Some(d) => Some(
                     read_content_pg(&tx, &domain, d, self.frame_cap())
                         .await?
-                        .ok_or_else(|| StoreError::Corrupt("missing interaction outcome content".into()))?,
+                        .ok_or_else(|| {
+                            StoreError::Corrupt("missing interaction outcome content".into())
+                        })?,
                 ),
                 None => None,
             };
@@ -959,7 +1051,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 kind: r.get(0),
                 decision_id: r.get(1),
                 invocation: r.get(2),
-                input_hash: bytes_to_digest(r.get(3))?,
+                input_hash: decode_digest32(r.get(3))?,
                 status: r.get(4),
                 outcome_bytes,
             });
@@ -987,26 +1079,22 @@ impl ServerExtensionPort for PostgresStorageInstance {
         let client = self.acquire().await?;
         let lim_i = limit as i64;
         let rows = match after_sid {
-            Some(cursor) => {
-                client
-                    .query(
-                        "SELECT sid FROM sessions WHERE owner = $1 AND parent = $2 AND sid > $3 \
+            Some(cursor) => client
+                .query(
+                    "SELECT sid FROM sessions WHERE owner = $1 AND parent = $2 AND sid > $3 \
                          ORDER BY sid ASC LIMIT $4",
-                        &[&owner.owner, &parent_session, &cursor, &lim_i],
-                    )
-                    .await
-                    .map_err(map_pg_err)?
-            }
-            None => {
-                client
-                    .query(
-                        "SELECT sid FROM sessions WHERE owner = $1 AND parent = $2 \
+                    &[&owner.owner, &parent_session, &cursor, &lim_i],
+                )
+                .await
+                .map_err(map_pg_err)?,
+            None => client
+                .query(
+                    "SELECT sid FROM sessions WHERE owner = $1 AND parent = $2 \
                          ORDER BY sid ASC LIMIT $3",
-                        &[&owner.owner, &parent_session, &lim_i],
-                    )
-                    .await
-                    .map_err(map_pg_err)?
-            }
+                    &[&owner.owner, &parent_session, &lim_i],
+                )
+                .await
+                .map_err(map_pg_err)?,
         };
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
@@ -1015,18 +1103,15 @@ impl ServerExtensionPort for PostgresStorageInstance {
         &self,
         owner: &OwnerScope,
         kind: &str,
-    ) -> StoreResult<Vec<RawConfigurationRow>> {
+    ) -> StoreResult<Vec<ConfigurationEntry>> {
         let client = self.acquire().await?;
         let rows = client
-            .query(
-                "SELECT target, rev, deleted, value FROM configuration WHERE owner = $1 AND kind = $2 ORDER BY target ASC",
-                &[&owner.owner, &kind],
-            )
+            .query(LIST_CONFIGURATIONS, &[&owner.owner, &kind])
             .await
             .map_err(map_pg_err)?;
         Ok(rows
             .into_iter()
-            .map(|r| RawConfigurationRow {
+            .map(|r| ConfigurationEntry {
                 owner: owner.owner.clone(),
                 kind: kind.to_owned(),
                 target: r.get(0),
@@ -1037,29 +1122,27 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .collect())
     }
 
-    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<RawTeamworkRow>> {
+    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<TeamworkEntry>> {
         let client = self.acquire().await?;
         let rows = client
-            .query(
-                "SELECT team, team_session, project, rev, name, description, members, created, updated \
-                 FROM teamworks WHERE owner = $1 ORDER BY team ASC",
-                &[&owner.owner],
-            )
+            .query(LIST_TEAMWORKS, &[&owner.owner])
             .await
             .map_err(map_pg_err)?;
         Ok(rows
             .into_iter()
-            .map(|r| RawTeamworkRow {
-                owner: owner.owner.clone(),
-                team_id: r.get(0),
-                team_session: r.get(1),
-                project_id: r.get(2),
-                rev: r.get::<_, i64>(3) as u64,
-                name: r.get(4),
-                description: r.get(5),
-                members_bytes: r.get(6),
-                created_ms: r.get::<_, i64>(7) as u64,
-                updated_ms: r.get::<_, i64>(8) as u64,
+            .map(|r| {
+                teamwork_entry_from_row(
+                    owner.owner.clone(),
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                    r.get(7),
+                    r.get(8),
+                )
             })
             .collect())
     }
@@ -1088,35 +1171,49 @@ impl ServerExtensionPort for PostgresStorageInstance {
         if cur_rev as u64 != expected_rev {
             return Err(StoreError::Conflict("teamwork revision conflict".into()));
         }
-        tx.execute(
-            "DELETE FROM teamworks WHERE owner = $1 AND team = $2",
-            &[&owner.owner, &team_id],
-        )
-        .await
-        .map_err(map_pg_err)?;
+        tx.execute(DELETE_TEAMWORK, &[&owner.owner, &team_id])
+            .await
+            .map_err(map_pg_err)?;
         super::commit_write_pg(tx).await?;
         Ok(true)
     }
 
-    async fn read_library_blob(&self, owner: &OwnerScope, id: &str) -> StoreResult<Option<Vec<u8>>> {
-        let domain = ContentDomain::OwnerLibrary { owner: owner.owner.clone() };
+    async fn read_library_blob(
+        &self,
+        owner: &OwnerScope,
+        id: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let domain = ContentDomain::OwnerLibrary {
+            owner: owner.owner.clone(),
+        };
         domain.validate()?;
         let mut client = self.acquire().await?;
-        let tx = client.build_transaction().read_only(true)
+        let tx = client
+            .build_transaction()
+            .read_only(true)
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-            .start().await.map_err(map_pg_err)?;
+            .start()
+            .await
+            .map_err(map_pg_err)?;
         let Some(row) = tx.query_opt(
             "SELECT digest, logical_bytes FROM library_objects WHERE owner=$1 AND object_id=$2 AND scope=''",
             &[&owner.owner, &id],
         ).await.map_err(map_pg_err)? else { return Ok(None) };
-        let Some(digest) = row.get::<_, Option<Vec<u8>>>(0) else { return Ok(None) };
+        let Some(digest) = row.get::<_, Option<Vec<u8>>>(0) else {
+            return Ok(None);
+        };
         let length: i64 = row.get(1);
-        let data = read_content_pg(&tx, &domain, bytes_to_digest(digest)?, self.frame_cap()).await?;
+        let data =
+            read_content_pg(&tx, &domain, decode_digest32(digest)?, self.frame_cap()).await?;
         tx.commit().await.map_err(map_pg_err)?;
         crate::storage::content::library_payload(data, length as u64).map(Some)
     }
 
-    async fn collect_library_content(&self, owner: &OwnerScope, digest: Digest32) -> StoreResult<bool> {
+    async fn collect_library_content(
+        &self,
+        owner: &OwnerScope,
+        digest: Digest32,
+    ) -> StoreResult<bool> {
         self.ensure_writable()?;
         let owner = OwnerScope::new(owner.owner.clone())?.owner;
         let mut client = self.acquire().await?;
@@ -1125,7 +1222,8 @@ impl ServerExtensionPort for PostgresStorageInstance {
         // Same lock order as create, CAS and delete. Use a fresh statement
         // snapshot after waiting for a concurrent object publication.
         tx.query_opt("SELECT 1 FROM owners WHERE owner=$1 FOR UPDATE", &[&owner])
-            .await.map_err(map_pg_err)?;
+            .await
+            .map_err(map_pg_err)?;
         let bytes: &[u8] = digest.as_bytes();
         let removed = tx.execute(
             "DELETE FROM contents WHERE owner=$1 AND scope='' AND digest=$2 \
@@ -1139,79 +1237,69 @@ impl ServerExtensionPort for PostgresStorageInstance {
     async fn list_library_objects(
         &self,
         owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryObjectRow>> {
+    ) -> StoreResult<Vec<LibraryObjectEntry>> {
         let client = self.acquire().await?;
         let rows = client
-            .query(
-                "SELECT object_id, revision, digest, title, media_type, logical_bytes, metadata, created, updated \
-                 FROM library_objects WHERE owner = $1 ORDER BY object_id ASC",
-                &[&owner.owner],
-            )
+            .query(LIST_LIBRARY_OBJECTS, &[&owner.owner])
             .await
             .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(RawLibraryObjectRow {
-                owner: owner.owner.clone(),
-                object_id: r.get(0),
-                revision: r.get(1),
-                digest: r.get::<_, Option<Vec<u8>>>(2).map(bytes_to_digest).transpose()?,
-                title: r.get(3),
-                media_type: r.get(4),
-                logical_bytes: r.get::<_, i64>(5) as u64,
-                metadata_bytes: r.get(6),
-                created_ms: r.get::<_, i64>(7) as u64,
-                updated_ms: r.get::<_, i64>(8) as u64,
-            });
+            out.push(library_object_from_row(
+                owner.owner.clone(),
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+            )?);
         }
         Ok(out)
     }
 
-    async fn list_library_mounts(
-        &self,
-        owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryMountRow>> {
+    async fn list_library_mounts(&self, owner: &OwnerScope) -> StoreResult<Vec<LibraryMountEntry>> {
         let client = self.acquire().await?;
         let rows = client
-            .query(
-                "SELECT target_kind, target_id, object_id FROM library_mounts WHERE owner = $1",
-                &[&owner.owner],
-            )
+            .query(LIST_LIBRARY_MOUNTS, &[&owner.owner])
             .await
             .map_err(map_pg_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| RawLibraryMountRow {
-                owner: owner.owner.clone(),
-                target_kind: r.get(0),
-                target_id: r.get(1),
-                object_id: r.get(2),
-            })
-            .collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let target_kind: String = r.get(0);
+            out.push(library_mount_from_row(
+                owner.owner.clone(),
+                &target_kind,
+                r.get(1),
+                r.get(2),
+            )?);
+        }
+        Ok(out)
     }
 
     async fn list_pins_by_kind(
         &self,
         owner: &OwnerScope,
         kind: ExecutionPinKind,
-    ) -> StoreResult<Vec<RawPinRow>> {
+    ) -> StoreResult<Vec<ExecutionPinEntry>> {
         let client = self.acquire().await?;
         let kind_s = pin_kind_str(kind);
         let rows = client
-            .query(
-                "SELECT binding, digest, pin FROM execution_pins WHERE owner = $1 AND kind = $2 ORDER BY binding ASC",
-                &[&owner.owner, &kind_s],
-            )
+            .query(LIST_PINS_BY_KIND, &[&owner.owner, &kind_s])
             .await
             .map_err(map_pg_err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(RawPinRow {
+            out.push(ExecutionPinEntry {
                 owner: owner.owner.clone(),
                 kind,
                 binding: r.get(0),
-                digest: bytes_to_digest(r.get(1))?,
-                value_bytes: r.get(2),
+                scope: r.get(1),
+                digest: decode_digest32(r.get(2))?,
+                pin_bytes: r.get(3),
             });
         }
         Ok(out)
@@ -1258,7 +1346,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
             )
             .await
             .map_err(map_pg_err)?;
-        let state_s = super::session_state_str(state);
+        let state_s = session_state_str(state);
         let next_i = next_rev as i64;
         let created_i = created_ms as i64;
         let updated_i = updated_ms as i64;
@@ -1287,7 +1375,8 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .await
             .map_err(map_pg_err)?;
             let cref =
-                put_directory_payload_pg(&tx, &domain, &settings, self.frame_cap(), &mut writes).await?;
+                put_directory_payload_pg(&tx, &domain, &settings, self.frame_cap(), &mut writes)
+                    .await?;
             let d_slice: &[u8] = cref.digest.as_bytes();
             tx.execute(
                 "UPDATE sessions SET state = $1, settings = $2 WHERE owner = $3 AND sid = $4",
@@ -1302,11 +1391,15 @@ impl ServerExtensionPort for PostgresStorageInstance {
             let row_owner: String = r.get(0);
             let cur_rev: i64 = r.get(1);
             let cur_state: String = r.get(2);
-            if row_owner != scope.owner || cur_rev as u64 != expected_rev || cur_state == "retired" {
-                return Err(StoreError::Conflict("session revision or ownership conflict".into()));
+            if row_owner != scope.owner || cur_rev as u64 != expected_rev || cur_state == "retired"
+            {
+                return Err(StoreError::Conflict(
+                    "session revision or ownership conflict".into(),
+                ));
             }
             let cref =
-                put_directory_payload_pg(&tx, &domain, &settings, self.frame_cap(), &mut writes).await?;
+                put_directory_payload_pg(&tx, &domain, &settings, self.frame_cap(), &mut writes)
+                    .await?;
             let d_slice: &[u8] = cref.digest.as_bytes();
             tx.execute(
                 "UPDATE sessions SET project = $1, agent = $2, state = $3, rev = $4, archived = $5, title = $6, pending = $7, settings = $8, updated = $9 \
@@ -1368,11 +1461,10 @@ impl ServerExtensionPort for PostgresStorageInstance {
             ));
         }
         if !is_create {
-            let current = super::directory::lock_op_row(&tx, &binding.op_id).await?
+            let current = super::directory::lock_op_row(&tx, &binding.op_id)
+                .await?
                 .ok_or_else(|| StoreError::NotFound("operation not found".into()))?;
-            operation::check_replacement(
-                &current, &binding, expected_rev, next_rev, created_ms,
-            )?;
+            operation::check_replacement(&current, &binding, expected_rev, next_rev, created_ms)?;
         }
         let error_code = operation::encode_code(error_code, false);
         let result_digest = match &result {
@@ -1381,7 +1473,11 @@ impl ServerExtensionPort for PostgresStorageInstance {
                     owner: binding.owner.clone(),
                     session_id: sid.to_owned(),
                 };
-                Some(put_directory_payload_pg(&tx, &domain, b, self.frame_cap(), &mut writes).await?.digest)
+                Some(
+                    put_directory_payload_pg(&tx, &domain, b, self.frame_cap(), &mut writes)
+                        .await?
+                        .digest,
+                )
             }
             None => None,
         };
@@ -1451,7 +1547,10 @@ impl ServerExtensionPort for PostgresStorageInstance {
     ) -> StoreResult<Vec<StreamKey>> {
         let client = self.acquire().await?;
         let sessions = client
-            .query("SELECT sid,state FROM sessions WHERE owner=$1 AND root=$2 ORDER BY sid", &[&owner.owner, &root])
+            .query(
+                "SELECT sid,state FROM sessions WHERE owner=$1 AND root=$2 ORDER BY sid",
+                &[&owner.owner, &root],
+            )
             .await
             .map_err(map_pg_err)?;
         let root_state = sessions
@@ -1461,7 +1560,11 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .transpose()?;
         match root_state {
             Some(st) => validate_purge_root(root, &owner.owner, &owner.owner, root, st)?,
-            None => return Err(StoreError::Conflict("cleanup requires an owned retired root".into())),
+            None => {
+                return Err(StoreError::Conflict(
+                    "cleanup requires an owned retired root".into(),
+                ));
+            }
         }
         for session in sessions {
             let sid: String = session.get(0);
@@ -1482,7 +1585,13 @@ impl ServerExtensionPort for PostgresStorageInstance {
         let mut client = self.acquire().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         self.check_writer_epoch(&tx).await?;
-        let sessions = tx.query("SELECT sid,state FROM sessions WHERE owner=$1 AND root=$2 ORDER BY sid FOR UPDATE", &[&owner.owner,&root]).await.map_err(map_pg_err)?;
+        let sessions = tx
+            .query(
+                "SELECT sid,state FROM sessions WHERE owner=$1 AND root=$2 ORDER BY sid FOR UPDATE",
+                &[&owner.owner, &root],
+            )
+            .await
+            .map_err(map_pg_err)?;
         let root_state = sessions
             .iter()
             .find(|r| r.get::<_, String>(0) == root)
@@ -1490,11 +1599,20 @@ impl ServerExtensionPort for PostgresStorageInstance {
             .transpose()?;
         match root_state {
             Some(st) => validate_purge_root(root, &owner.owner, &owner.owner, root, st)?,
-            None => return Err(StoreError::Conflict("cleanup requires an owned retired root".into())),
+            None => {
+                return Err(StoreError::Conflict(
+                    "cleanup requires an owned retired root".into(),
+                ));
+            }
         }
         // Session locks above serialize this check with all stream appenders.
-        if !pending_root_usage(&tx, &owner.owner, root).await?.is_empty() {
-            return Err(StoreError::Pending("project outstanding usage before purge".into()));
+        if !pending_root_usage(&tx, &owner.owner, root)
+            .await?
+            .is_empty()
+        {
+            return Err(StoreError::Pending(
+                "project outstanding usage before purge".into(),
+            ));
         }
         for session in sessions {
             let sid: String = session.get(0);
@@ -1502,7 +1620,9 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 return Err(StoreError::Pending("reconcile uncertain operation before purge".into()));
             }
             for sql in PURGE_SESSION {
-                tx.execute(*sql, &[&owner.owner,&sid]).await.map_err(map_pg_err)?;
+                tx.execute(*sql, &[&owner.owner, &sid])
+                    .await
+                    .map_err(map_pg_err)?;
             }
         }
         super::commit_write_pg(tx).await
@@ -1569,7 +1689,9 @@ impl ServerExtensionPort for PostgresStorageInstance {
         };
         let row_agent: String = row.get(0);
         if row_agent != agent {
-            return Err(StoreError::DeniedScope("dialogue reply agent mismatch".into()));
+            return Err(StoreError::DeniedScope(
+                "dialogue reply agent mismatch".into(),
+            ));
         }
         let rev: i64 = row.get(1);
         let state: String = row.get(2);
@@ -1581,22 +1703,20 @@ impl ServerExtensionPort for PostgresStorageInstance {
             reply_id: reply_id.to_owned(),
             rev: rev as u64,
             state,
-            body: bytes_to_digest(body)?,
+            body: decode_digest32(body)?,
         }))
     }
 
-    async fn ensure_child_session(
-        &self,
-        scope: SessionScope,
-        now_ms: u64,
-    ) -> StoreResult<()> {
+    async fn ensure_child_session(&self, scope: SessionScope, now_ms: u64) -> StoreResult<()> {
         let parent = scope
             .parent_session
             .as_deref()
             .ok_or_else(|| StoreError::InvalidInput("child session requires parent".into()))?
             .to_owned();
         if scope.root_session == scope.session_id || parent == scope.session_id {
-            return Err(StoreError::InvalidInput("invalid child session scope".into()));
+            return Err(StoreError::InvalidInput(
+                "invalid child session scope".into(),
+            ));
         }
         self.ensure_writable()?;
         let mut client = self.acquire().await?;
@@ -1828,7 +1948,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 session_id: None,
                 subject: ex_subj,
                 method: ex_method,
-                input_hash: bytes_to_digest(ex_inp)?,
+                input_hash: decode_digest32(ex_inp)?,
             };
             let receipt = decode_replayed_owner_receipt(
                 &existing_binding,
@@ -2190,7 +2310,11 @@ impl ServerExtensionPort for PostgresStorageInstance {
         }.await;
         match tx_res {
             Ok(out) => Ok(out),
-            Err(orig_err @ (StoreError::Conflict(_) | StoreError::ExhaustedBudget(_) | StoreError::NotFound(_))) => {
+            Err(
+                orig_err @ (StoreError::Conflict(_)
+                | StoreError::ExhaustedBudget(_)
+                | StoreError::NotFound(_)),
+            ) => {
                 // Concurrent first submission race (including last-slot/last-byte quota exhaustion):
                 // after rollback, check whether a winner committed this exact `op_id` and converge.
                 if let Some(r) = client
@@ -2214,7 +2338,7 @@ impl ServerExtensionPort for PostgresStorageInstance {
                         session_id: None,
                         subject: ex_subj,
                         method: ex_method,
-                        input_hash: bytes_to_digest(ex_inp)?,
+                        input_hash: decode_digest32(ex_inp)?,
                     };
                     let receipt = decode_replayed_owner_receipt(
                         &existing_binding,
@@ -2307,13 +2431,8 @@ impl ServerExtensionPort for PostgresStorageInstance {
                 }
             }
         }
-        let plan = plan_dashboard_projection(
-            key,
-            expected_through,
-            next_through,
-            &window_events,
-            rows,
-        )?;
+        let plan =
+            plan_dashboard_projection(key, expected_through, next_through, &window_events, rows)?;
         let hashed_owner = plan.hashed_owner;
         let replay_only = plan.replay_only;
         let cleanup_both = plan.cleanup_both;
@@ -2340,7 +2459,17 @@ impl ServerExtensionPort for PostgresStorageInstance {
             let n = tx
                 .execute(
                     DASHBOARD_INSERT_EVENT,
-                    &[&dash_owner, &row.source, &row.origin, &input_b, &occ, &row.session_ref, &row.source_id, &row.metrics_bytes, &exp],
+                    &[
+                        &dash_owner,
+                        &row.source,
+                        &row.origin,
+                        &input_b,
+                        &occ,
+                        &row.session_ref,
+                        &row.source_id,
+                        &row.metrics_bytes,
+                        &exp,
+                    ],
                 )
                 .await
                 .map_err(map_pg_err)?;
@@ -2374,7 +2503,9 @@ impl ServerExtensionPort for PostgresStorageInstance {
             tx.execute(
                 UPDATE_DASHBOARD_WATERMARK,
                 &[&ns_i, &key.owner, &key.session_id, &key.ledger],
-            ).await.map_err(map_pg_err)?;
+            )
+            .await
+            .map_err(map_pg_err)?;
         }
         super::commit_write_pg(tx).await?;
         Ok(inserted)

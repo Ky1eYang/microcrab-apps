@@ -114,7 +114,7 @@ pub(super) fn loopback_url(url: &Url) -> bool {
         None => false,
     }
 }
-pub(super) fn is_valid_http_origin(value: &str) -> bool {
+pub(crate) fn is_valid_http_origin(value: &str) -> bool {
     if value.len() > 2048 {
         return false;
     }
@@ -220,10 +220,12 @@ impl AuthConfig {
                 "explicit_oidc_endpoints_missing",
             ));
         }
-        let redirect = self.endpoint_url(&self.redirect_uri).map_err(|err| match err {
-            AuthError::ConfigurationReason("cookie_secure_requires_https") => err,
-            _ => AuthError::ConfigurationReason("redirect_uri_invalid"),
-        })?;
+        let redirect = self
+            .endpoint_url(&self.redirect_uri)
+            .map_err(|err| match err {
+                AuthError::ConfigurationReason("cookie_secure_requires_https") => err,
+                _ => AuthError::ConfigurationReason("redirect_uri_invalid"),
+            })?;
         if self.dev_oidc && redirect.path() != "/api/auth/callback" {
             return Err(AuthError::ConfigurationReason("redirect_uri_invalid"));
         }
@@ -247,9 +249,9 @@ impl AuthConfig {
                     return Err(AuthError::ConfigurationReason("allowed_origins_invalid"));
                 }
             } else {
-                let url = self.valid_url(origin).map_err(|_| {
-                    AuthError::ConfigurationReason("allowed_origins_invalid")
-                })?;
+                let url = self
+                    .valid_url(origin)
+                    .map_err(|_| AuthError::ConfigurationReason("allowed_origins_invalid"))?;
                 if url.path() != "/"
                     || url.origin().ascii_serialization() != *origin
                     || (!self.cookie_secure && !loopback_url(&url))

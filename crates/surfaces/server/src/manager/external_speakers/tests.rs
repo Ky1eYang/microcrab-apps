@@ -306,14 +306,12 @@ async fn storage_contract(storage: &dyn crate::storage::domain::configuration::C
 async fn external_speakers_cross_4096_operations_and_1mib() {
     let root = tempfile::tempdir().unwrap();
     let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
-        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024)
+            .unwrap(),
     );
     let mut config = configuration();
-    config
-        .validate_scope(Some("project"), None)
-        .unwrap();
-    let snapshot =
-        super::snapshot(&config, 1, Some("project"), None, Some("op-0".into())).unwrap();
+    config.validate_scope(Some("project"), None).unwrap();
+    let snapshot = super::snapshot(&config, 1, Some("project"), None, Some("op-0".into())).unwrap();
     for i in 0..4150 {
         let op_id = format!("op-{i}");
         let op = Operation {
@@ -334,7 +332,8 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
     drop(storage);
 
     let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(
-        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024)
+            .unwrap(),
     );
     let (_, loaded) = store::load(&reopened, "owner").await.unwrap();
     assert!(
@@ -344,10 +343,17 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
             .is_some()
     );
     assert!(
-        super::find_receipt(&reopened, "owner", &loaded, "op-4149", Some("project"), None)
-            .await
-            .unwrap()
-            .is_some()
+        super::find_receipt(
+            &reopened,
+            "owner",
+            &loaded,
+            "op-4149",
+            Some("project"),
+            None
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     crate::storage::domain::configuration::Configuration::close(&reopened)
         .await
@@ -358,12 +364,14 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
 async fn file_persistence_cas_owner_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
-        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024)
+            .unwrap(),
     );
     storage_contract(&storage).await;
     drop(storage);
     let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
-        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024)
+            .unwrap(),
     );
     assert_eq!(store::load(&storage, "owner").await.unwrap().0, 2);
     assert_eq!(

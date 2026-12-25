@@ -3,8 +3,8 @@
 //! Covers `File`, `Sqlite`, `Memory` (via `storage::kernel::memory`), and live `Postgres`
 //! (when `MICROCRAB_TEST_POSTGRES_URL` is configured at runtime).
 
-pub(super) mod harness;
 mod crash_and_host_recovery;
+pub(super) mod harness;
 mod idempotency_and_owners;
 mod journal_inbox_and_travel;
 mod scale_and_concurrency;

@@ -11,7 +11,7 @@ import type {
   AppState,
   BlockAttachment,
   ComposerImage,
-  ConversationHostFlavor,
+  BrowserHostFlavor,
   NativeOperation,
   NativePart,
   NativeSession,
@@ -89,7 +89,7 @@ export interface InboxAndSubmissionDeps {
     preserveComposer?: boolean,
     activateRuntime?: boolean,
   ) => Promise<void>;
-  getDraftFlavor: () => ConversationHostFlavor | undefined;
+  getDraftFlavor: () => BrowserHostFlavor | undefined;
   ensureDraftConversationId: () => string;
   getDraftConversationId: () => string | null;
   connectBrowserConversation: (id: string, draft?: boolean) => Promise<void>;

@@ -187,6 +187,9 @@ test("shares one sparse CAS draft, routes cross-tab validation, and retains conf
     "Project revision changed",
   );
   const body = {
+    operation_id: expect.stringMatching(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    ),
     expected_revision: 7,
     overrides: {
       agent: "configured-agent",
@@ -207,6 +210,7 @@ test("shares one sparse CAS draft, routes cross-tab validation, and retains conf
   conflict = false;
   await save();
   expect(writes).toEqual([body, body]);
+  expect(writes[1].operation_id).not.toBe(writes[0].operation_id);
   await go("models");
   await expect(dialog.getByTestId("settings-revisions")).toContainText("8");
   await go("prompts");

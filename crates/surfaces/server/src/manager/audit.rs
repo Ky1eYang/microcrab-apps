@@ -1,8 +1,8 @@
 //! Authorized audit reads do not assemble a runtime or require a connected Host.
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, feature = "storage-file"))]
 pub(super) mod fixture;
+#[cfg(test)]
+mod tests;
 
 use super::{Manager, hub::Hub};
 use microcrab_creator::audit::{AuditQuery, AuditQueryResult, CommitObserver};
@@ -137,12 +137,7 @@ pub(super) async fn query(
     .await
     .map_err(|_| WireError::new("audit_unavailable", "Audit path worker failed"))?
     .map_err(|error| WireError::new("audit_unavailable", error.to_string()))?;
-    let audit_source = source_with_storage(
-        &manager.storage,
-        owner,
-        session_id,
-        &audit_id,
-    );
+    let audit_source = source_with_storage(&manager.storage, owner, session_id, &audit_id);
     if is_child {
         let scoped = audit_source
             .revision()
@@ -174,12 +169,17 @@ pub(super) async fn query(
             .get(session_id)
             .cloned()?;
         let active = slot.active.lock().await;
-        active.as_ref().map(|managed| managed.journal.history_anchor())
+        active
+            .as_ref()
+            .map(|managed| managed.journal.history_anchor())
     };
     let live = live_anchor().await;
     let mut anchor = microcrab_storage::history::AuditAnchor::default();
     if let Some(current) = &live {
-        anchor = current.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        anchor = current
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
     } else if let Some(point) = manager
         .child_checkpoint(&directory, &audit_id)
         .await
@@ -203,13 +203,22 @@ pub(super) async fn query(
         ancestry.map_err(|error| {
             use microcrab_session::Error;
             let (category, message) = match error {
-                Error::Limit(_) => ("budget", "Selected Journal ancestry needs more verification work"),
+                Error::Limit(_) => (
+                    "budget",
+                    "Selected Journal ancestry needs more verification work",
+                ),
                 Error::Busy => ("busy", "Selected Journal ancestry verification is busy"),
-                Error::Json(_) | Error::Config(_) | Error::Audit(_) | Error::Protocol(_) =>
-                    ("invalid_or_missing", "Selected Journal ancestry has missing or invalid evidence"),
+                Error::Json(_) | Error::Config(_) | Error::Audit(_) | Error::Protocol(_) => (
+                    "invalid_or_missing",
+                    "Selected Journal ancestry has missing or invalid evidence",
+                ),
                 _ => ("storage", "Selected Journal ancestry is unavailable"),
             };
-            tracing::warn!(event = "audit.ancestry.failed", category, "Selected audit ancestry could not be verified");
+            tracing::warn!(
+                event = "audit.ancestry.failed",
+                category,
+                "Selected audit ancestry could not be verified"
+            );
             let mut wire = WireError::new("audit_unavailable", message);
             wire.details = Some(Box::new(serde_json::json!({"category":category})));
             wire
@@ -258,12 +267,15 @@ pub(super) async fn query(
             }
             (None, None) => {
                 use microcrab_storage::ir::{JournalPort, OwnerScope};
-                let unavailable = |_| WireError::new("audit_unavailable", "Cannot verify selected Journal head");
+                let unavailable =
+                    |_| WireError::new("audit_unavailable", "Cannot verify selected Journal head");
                 let scope = OwnerScope::new(owner).map_err(unavailable)?;
-                let current = JournalPort::get_head(manager.storage.backend().as_ref(), &scope, &audit_id)
-                    .await
-                    .map_err(unavailable)?;
-                current.and_then(|head| head.selected).map(|id| id.to_hex()) == selected.history_head
+                let current =
+                    JournalPort::get_head(manager.storage.backend().as_ref(), &scope, &audit_id)
+                        .await
+                        .map_err(unavailable)?;
+                current.and_then(|head| head.selected).map(|id| id.to_hex())
+                    == selected.history_head
             }
             _ => false,
         };

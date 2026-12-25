@@ -45,7 +45,11 @@ fn direct_provider_protocol_and_auth_are_effective_not_display_metadata() {
     assert_eq!(selected.provider.protocol, Protocol::Anthropic);
     assert_eq!(selected.provider.auth, AuthMode::Bearer);
     assert_eq!(
-        selected.provider.try_client_transport_config().unwrap().auth,
+        selected
+            .provider
+            .try_client_transport_config()
+            .unwrap()
+            .auth,
         AuthMode::Bearer
     );
     assert_eq!(config.model_choices()[0].protocol, Protocol::Anthropic);
@@ -86,7 +90,8 @@ fn single_provider_request_budget_maps_to_transport() {
     assert!(
         config
             .provider
-            .try_client_transport_config().unwrap()
+            .try_client_transport_config()
+            .unwrap()
             .validate()
             .is_err()
     );
@@ -122,7 +127,11 @@ fn startup_ignores_only_named_retired_provider_and_relay_keys() {
         let original = std::fs::read(&path).unwrap();
         let config = Config::read_at(&path, root.path()).unwrap();
         assert_eq!(
-            config.provider.try_client_transport_config().unwrap().max_request_bytes,
+            config
+                .provider
+                .try_client_transport_config()
+                .unwrap()
+                .max_request_bytes,
             request_budget
         );
         assert!(config.relay.enabled);
@@ -222,9 +231,8 @@ fn assert_redacted_unknown_field(
 ) {
     let error = error.downcast_ref::<ConfigError>().unwrap();
     let expected_fields = vec!["[redacted]"; known_fields].join(", ");
-    let cause = format!(
-        "unknown field [redacted], expected one of {expected_fields} (line 0, column 0)"
-    );
+    let cause =
+        format!("unknown field [redacted], expected one of {expected_fields} (line 0, column 0)");
     assert_eq!(error.stage, stage);
     assert_eq!(error.code, code);
     assert_eq!(error.cause, cause);
@@ -258,7 +266,10 @@ fn frame_bytes_defaults_and_rejects_an_unusable_cap() {
 fn private_layout_and_host_anchor_follow_startup() {
     let startup = tempfile::tempdir().unwrap();
     let mut missing_agent_path = example();
-    missing_agent_path["agent"].as_object_mut().unwrap().remove("path");
+    missing_agent_path["agent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("path");
     assert!(
         serde_json::from_value::<Config>(missing_agent_path).is_err(),
         "agent.path must be explicitly configured without a hardcoded agent default"
@@ -339,7 +350,6 @@ fn single_and_additional_agents_use_trusted_paths_and_preserve_defaults() {
     value["agent"]["path"] = serde_json::to_value(public).unwrap();
     let mut invalid: Config = serde_json::from_value(value).unwrap();
     assert!(invalid.resolve(root.path()).is_err());
-
 }
 
 #[test]
@@ -788,6 +798,50 @@ fn startup_settings_reject_retired_agent_budget_fields() {
         let mut raw = example();
         raw[field] = 10_000_000.into();
         let error = serde_json::from_value::<Config>(raw).err().unwrap();
-        assert!(error.to_string().contains(&format!("unknown field `{field}`")));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unknown field `{field}`"))
+        );
+    }
+}
+
+#[test]
+fn advertised_origin_uses_only_canonical_server_addresses() {
+    let mut cfg: Config = serde_json::from_value(example()).unwrap();
+    cfg.listen = "0.0.0.0:4096".into();
+    cfg.auth.allowed_origins = vec!["https://frontend.example".into()];
+    assert_eq!(
+        cfg.advertised_origin().as_deref(),
+        Some("http://127.0.0.1:4096")
+    );
+    cfg.auth.redirect_uri = "http://[::]:4096/api/auth/callback".into();
+    assert!(cfg.advertised_origin().is_none());
+    cfg.public_origin = Some("https://agent.example:8443".into());
+    assert_eq!(
+        cfg.speaker_endpoints("s1").unwrap().rpc_url,
+        "https://agent.example:8443/api/v1/a2a/sessions/s1"
+    );
+    for bad in [
+        "https://agent.example/",
+        "https://agent.example/path",
+        "https://agent.example?x=1",
+        "ftp://agent.example",
+        "https://secret@agent.example",
+        "http://0.0.0.0:4096",
+        "http://[::]",
+        "https://*.example",
+        "http://example:0",
+        "https://Example:443",
+        "invalid",
+    ] {
+        cfg.public_origin = Some(bad.into());
+        assert!(cfg.advertised_origin().is_none());
+        let startup = tempfile::tempdir().unwrap();
+        let err = cfg.resolve(startup.path()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConfigError>().unwrap().code,
+            "invalid_public_origin"
+        );
     }
 }

@@ -882,7 +882,8 @@ mod tests {
         assert_eq!(next.snapshot["messages"][0]["text"], "canonical");
     }
     #[test]
-    fn control_plane_observations_stream_thinking_and_single_deciding_transition_without_touching_snapshot() {
+    fn control_plane_observations_stream_thinking_and_single_deciding_transition_without_touching_snapshot()
+     {
         let hub = Hub::new();
         hub.replace(json!({"session":{"id":"s"},"messages":[]}));
         let mut sub = hub.subscribe();

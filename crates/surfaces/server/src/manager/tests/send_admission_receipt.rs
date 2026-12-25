@@ -1,6 +1,8 @@
 //! A durable inbox receipt is independent from blocked observational Directory I/O.
 use super::*;
-use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
+use crate::storage::domain::{
+    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
+};
 
 async fn create(manager: &Manager) -> String {
     manager.command(&Principal::for_test("owner"), &command("session.create", None,
@@ -144,9 +146,9 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
     drop(bootstrap);
     let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(SnapshotDirectory {
-        inner: Arc::new(
-            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
-        ),
+        inner: Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        )),
         blocked: AtomicBool::new(false),
         entered: Semaphore::new(0),
         release: CancellationToken::new(),
@@ -197,9 +199,13 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
     let operation_id = receipt["id"].as_str().unwrap();
     let baseline = managed.hub.snapshot();
     let lineage = baseline["history_view"]["lineage"].as_str().unwrap();
-    let resumed = tokio::time::timeout(std::time::Duration::from_secs(2),
-        manager.subscribe_with_lineage(&owner, &id, Some(lineage)))
-        .await.expect("same-lineage resume must not wait for history projection").unwrap();
+    let resumed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        manager.subscribe_with_lineage(&owner, &id, Some(lineage)),
+    )
+    .await
+    .expect("same-lineage resume must not wait for history projection")
+    .unwrap();
     assert_eq!(resumed.snapshot["history_view"]["lineage"], lineage);
     assert_eq!(
         serde_json::to_value(
@@ -215,8 +221,14 @@ async fn durable_inbox_receipts_return_while_owned_snapshot_observer_is_blocked(
     // Losing the first transport result does not change the intent identity.
     // The same UUID with different input must conflict rather than enqueue.
     let mut changed = insert.clone();
-    changed.params["input"] = serde_json::to_value(microcrab_session::SessionInput::text("different payload after disconnect")).unwrap();
-    assert_eq!(manager.command(&owner, &changed).await.unwrap_err().code, "operation_conflict");
+    changed.params["input"] = serde_json::to_value(microcrab_session::SessionInput::text(
+        "different payload after disconnect",
+    ))
+    .unwrap();
+    assert_eq!(
+        manager.command(&owner, &changed).await.unwrap_err().code,
+        "operation_conflict"
+    );
     let inbox = managed.session.inbox_snapshot();
     assert_eq!(inbox.items.len(), 1);
     let item = &inbox.items[0];
@@ -316,9 +328,9 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
     drop(bootstrap);
     let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(SnapshotDirectory {
-        inner: Arc::new(
-            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
-        ),
+        inner: Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        )),
         blocked: AtomicBool::new(false),
         entered: Semaphore::new(0),
         release: CancellationToken::new(),
@@ -391,7 +403,8 @@ async fn accepted_turn_and_terminal_receipt_survive_busy_projection_without_repl
     .forget();
     let admitted = |snapshot: &Value| {
         snapshot["messages"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| row["role"] == "user" && row["text"] == text)
+            rows.iter()
+                .any(|row| row["role"] == "user" && row["text"] == text)
         })
     };
     assert!(!admitted(&managed.hub.snapshot()));

@@ -2,6 +2,7 @@
 //! and the selected Journal backend; preview observation stays on the main client.
 use super::{Managed, Manager, hub::Hub, view};
 use crate::config::{Agent, Config};
+use crate::storage::domain::SessionRecord;
 use async_trait::async_trait;
 use microcrab_agent_types::catalog::AgentIdentity;
 use microcrab_agent_types::{AgentInfo, AgentRole};
@@ -22,12 +23,9 @@ use microcrab_session::{
         wasm::{ResolveBootstrap, WasmAgent},
     },
 };
-use microcrab_storage::{CreatorJournal};
-use crate::storage::domain::{SessionRecord};
-#[cfg(feature = "storage-sqlite")]
-use std::path::PathBuf;
+use microcrab_storage::CreatorJournal;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -883,12 +881,7 @@ async fn create_admitted_inner(
         .unwrap_or_else(|| selection.clone());
     let legacy_witness = legacy_cursor.zip(known_legacy);
     let auditor = Box::pin(NativeAuditor::open_with_observer(
-        super::audit::source_with_storage(
-            &manager.storage,
-            &record.owner,
-            &record.id,
-            &record.id,
-        ),
+        super::audit::source_with_storage(&manager.storage, &record.owner, &record.id, &record.id),
         journal.history_anchor(),
         RecorderOptions {
             max_frame_bytes: manager.config.max_frame_bytes,
@@ -999,7 +992,10 @@ async fn create_admitted_inner(
         .map(crate::config::settings::SettingsOverrides::from_stored)
         .transpose()?;
     let roles = match &saved_settings {
-        Some(settings) => super::model::model_roles(manager, &record.owner, &routing, settings, hub.clone()).await?,
+        Some(settings) => {
+            super::model::model_roles(manager, &record.owner, &routing, settings, hub.clone())
+                .await?
+        }
         None => Default::default(),
     };
     let limits = match saved_settings.as_ref() {
@@ -1179,7 +1175,8 @@ async fn create_admitted_inner(
             .mount_project_to_session(&record.owner, project_id, &record.id)
             .await?;
     }
-    let assembled_refs = Box::pin(assemble_session_references(manager, &record, host.clone())).await?;
+    let assembled_refs =
+        Box::pin(assemble_session_references(manager, &record, host.clone())).await?;
     let builder = builder
         .references(assembled_refs)
         .default_writable_reference("references");

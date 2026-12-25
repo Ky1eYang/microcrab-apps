@@ -9,6 +9,10 @@
 
   // Bind locally behind a reverse proxy. Expose the public HTTPS origin below.
   "listen": "127.0.0.1:4096",
+  // Optional external origin for A2A discovery and browser requests.
+  // Defaults to the auth redirect origin. Use a concrete host without a path
+  // or trailing slash. Request Host and forwarded headers never select it.
+  // "public_origin": "https://crab.example.com",
   // Encoded bytes per application WebSocket frame, including any fragment envelope.
   // Minimum: 1024. Larger logical messages travel in several frames.
   "max_frame_bytes": 1048576,

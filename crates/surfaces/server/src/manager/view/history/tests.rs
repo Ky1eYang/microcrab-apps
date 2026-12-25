@@ -23,8 +23,17 @@ fn large_history_row_advances_both_directions_without_truncating_the_body() {
     assert_eq!(latest["items"], json!(rows));
     assert_eq!(latest["history_view"]["start_cursor"], 0);
     assert!(latest["next_cursor"].is_null());
-    let forward = message_page(rows.clone(), "lineage", 0, None, 64,
-        Some("lineage"), None, Some("earlier")).unwrap();
+    let forward = message_page(
+        rows.clone(),
+        "lineage",
+        0,
+        None,
+        64,
+        Some("lineage"),
+        None,
+        Some("earlier"),
+    )
+    .unwrap();
     assert_eq!(forward["items"], json!([rows[1]]));
     assert_eq!(forward["end_cursor"], 2);
     assert!(forward["next_cursor"].is_null());

@@ -1,6 +1,7 @@
 //! OIDC browser login and revocable application cookies.
 //! Auth owns identity only; SessionManager still authorizes every session access.
 mod config;
+pub(crate) use config::is_valid_http_origin;
 #[cfg(feature = "dev")]
 pub(crate) mod dev;
 mod discovery;

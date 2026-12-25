@@ -6,14 +6,19 @@ mod inbox_prefix;
 pub(in crate::storage::tests) mod write_probe;
 
 pub(super) use super::harness::*;
+use crate::storage::domain::directory::DirectoryPort;
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn repair_journal_delta_stays_bounded_with_depth() {
     let dir = TempDir::new().unwrap();
     let store = AppStorage::open_sqlite(dir.path().join("delta.sqlite"), "delta-ns", CAP).unwrap();
     let dir_port = AppDirectory::new(store.clone());
     let sid = "s-delta";
-    dir_port.create(repair_sample_session("owner", sid, 0)).await.unwrap();
+    dir_port
+        .create(repair_sample_session("owner", sid, 0))
+        .await
+        .unwrap();
     let journal = RuntimeJournalBackend::new(store.runtime_port(), "owner", sid);
     let limits = Limits::default();
     let mut ctx = Context::new("SYSTEM".into(), vec![], limits.max_context_bytes).unwrap();
@@ -21,7 +26,11 @@ async fn repair_journal_delta_stays_bounded_with_depth() {
     let mut node_sizes = Vec::new();
     let owner = OwnerScope::new("owner").unwrap();
     for step in 1..=64u64 {
-        ctx.admit_user(format!("message-{step}-{}", "x".repeat(512)), &serde_json::json!({})).unwrap();
+        ctx.admit_user(
+            format!("message-{step}-{}", "x".repeat(512)),
+            &serde_json::json!({}),
+        )
+        .unwrap();
         let env = CreatorEnvelope {
             session_id: sid.into(),
             recover: Recover {
@@ -40,7 +49,12 @@ async fn repair_journal_delta_stays_bounded_with_depth() {
         };
         let next = journal.commit(cursor, env).await.unwrap();
         let d = Digest32::from_hex(&next.checkpoint_id).unwrap();
-        let node = store.backend().get_node(&owner, sid, d).await.unwrap().unwrap();
+        let node = store
+            .backend()
+            .get_node(&owner, sid, d)
+            .await
+            .unwrap()
+            .unwrap();
         let frame_bytes = store
             .backend()
             .get_bytes(
@@ -53,8 +67,14 @@ async fn repair_journal_delta_stays_bounded_with_depth() {
             .await
             .unwrap()
             .unwrap();
-        assert!(node.replay_nodes == step, "replay_nodes must track cumulative depth");
-        assert!(node.replay_bytes >= frame_bytes.len() as u64, "replay_bytes must cover frame+segments");
+        assert!(
+            node.replay_nodes == step,
+            "replay_nodes must track cumulative depth"
+        );
+        assert!(
+            node.replay_bytes >= frame_bytes.len() as u64,
+            "replay_bytes must cover frame+segments"
+        );
         node_sizes.push(frame_bytes.len() as u64);
         cursor = Some(next);
     }
@@ -73,13 +93,16 @@ async fn repair_journal_delta_stays_bounded_with_depth() {
     );
 }
 
-
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn repair_regressions_accounting_after_cold_restore() {
     async fn measure(cold: bool) -> (Digest32, u64) {
         let dir = TempDir::new().unwrap();
         let store = AppStorage::open_sqlite(dir.path().join("probe.sqlite"), "cold", CAP).unwrap();
-        AppDirectory::new(store.clone()).create(repair_sample_session("owner", "cold", 0)).await.unwrap();
+        AppDirectory::new(store.clone())
+            .create(repair_sample_session("owner", "cold", 0))
+            .await
+            .unwrap();
         let mut journal = RuntimeJournalBackend::new(store.runtime_port(), "owner", "cold");
         let mut cursor = None;
         for step in 1..=4 {
@@ -87,7 +110,15 @@ async fn repair_regressions_accounting_after_cold_restore() {
                 journal = RuntimeJournalBackend::new(store.runtime_port(), "owner", "cold");
                 journal.restore(RestoreTarget::Head).await.unwrap();
             }
-            cursor = Some(journal.commit(cursor, repair_sample_envelope("cold", &format!("step-{step}"))).await.unwrap());
+            cursor = Some(
+                journal
+                    .commit(
+                        cursor,
+                        repair_sample_envelope("cold", &format!("step-{step}")),
+                    )
+                    .await
+                    .unwrap(),
+            );
         }
         let id = Digest32::from_hex(&cursor.unwrap().checkpoint_id).unwrap();
         let node = store
@@ -101,7 +132,10 @@ async fn repair_regressions_accounting_after_cold_restore() {
     let warm = measure(false).await;
     let cold = measure(true).await;
     assert_eq!(warm.0, cold.0);
-    assert_eq!(warm.1, cold.1, "warm and cold replay_bytes must match identically");
+    assert_eq!(
+        warm.1, cold.1,
+        "warm and cold replay_bytes must match identically"
+    );
 }
 
 // ---- R19 P0-1: create -> append -> travel -> settle -> retire -> purge -> reopen across File, SQLite, live PG ----
@@ -112,13 +146,14 @@ async fn check_r19_p0_1_travel_then_delete(s: &AppStorage, label: &str) {
     let dir = AppDirectory::new(s.clone());
     let rec = dir.create(sample_session(owner, sid, 0)).await.unwrap();
     let jb = RuntimeJournalBackend::new(s.runtime_port(), owner, sid);
-    let c1 = jb.commit(None, sample_envelope(sid, "turn-1", 65536))
+    let c1 = jb
+        .commit(None, sample_envelope(sid, "turn-1", 65536))
         .await
         .unwrap();
-    let c2 =
-        jb.commit(Some(c1.clone()), sample_envelope(sid, "turn-2", 65536))
-            .await
-            .unwrap();
+    let c2 = jb
+        .commit(Some(c1.clone()), sample_envelope(sid, "turn-2", 65536))
+        .await
+        .unwrap();
 
     // Execute history.travel with a real operation_id referenced by journal_commits.op (FK RESTRICT!)
     let op_id = uuid::Uuid::new_v4();
@@ -178,6 +213,7 @@ async fn r19_p0_1_travel_then_delete_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn r19_p0_1_travel_then_delete_file() {
     let dir = TempDir::new().unwrap();
@@ -225,10 +261,8 @@ async fn r19_p0_1_travel_then_delete_postgres() {
     .unwrap();
     let runner = s.clone();
     let res =
-        tokio::spawn(
-            async move { check_r19_p0_1_travel_then_delete(&runner, "postgres").await },
-        )
-        .await;
+        tokio::spawn(async move { check_r19_p0_1_travel_then_delete(&runner, "postgres").await })
+            .await;
     s.drain().await.unwrap();
     drop(s);
     admin
@@ -363,19 +397,21 @@ async fn check_display_scope(
         for (blocks, links) in [(vec![wrong], vec![]), (vec![], vec![link])] {
             // Test the segmented path on fresh appends and the raw path on an existing origin.
             let fresh = b
-                .append_display_event(
-                    key.clone(),
-                    before.seq,
-                    "ev-2".into(),
-                    Digest32::of_bytes(b"ev-in-2"),
-                    b"display-2",
-                    vec![extra.to_vec()],
-                    Some("att-2".into()),
-                    101,
-                    blocks.clone(),
-                    links.clone(),
-                    None,
-                )
+                .append_segmented_event(SegmentedEvent {
+                    key: key.clone(),
+                    expected_seq: before.seq,
+                    origin: "ev-2".into(),
+                    input_hash: Digest32::of_bytes(b"ev-in-2"),
+                    envelope_bytes: b"display-2",
+                    extra_blobs: vec![extra.to_vec()],
+                    occurred_ms: 101,
+                    details: EventDetails::Display {
+                        attempt: Some("att-2".into()),
+                        blocks: blocks.clone(),
+                        links: links.clone(),
+                        checkpoint: None,
+                    },
+                })
                 .await;
             assert!(matches!(fresh, Err(StoreError::DeniedScope(_))));
             let replay = b
@@ -520,7 +556,10 @@ async fn check_four_backend_contract(s: &AppStorage, label: &str) {
     let mut altered = c1.clone();
     altered.action = "different-action".into();
     assert!(
-        matches!(b.commit_history(altered).await, Err(StoreError::Conflict(_))),
+        matches!(
+            b.commit_history(altered).await,
+            Err(StoreError::Conflict(_))
+        ),
         "{label}: altered action under same commit_id must conflict"
     );
 
@@ -589,7 +628,9 @@ async fn check_four_backend_contract(s: &AppStorage, label: &str) {
     );
 
     // Seed Inbox + Display stream
-    b.init_agent(&alice, sid, "agt_1".to_string()).await.unwrap();
+    b.init_agent(&alice, sid, "agt_1".to_string())
+        .await
+        .unwrap();
     b.admit_message(
         &alice,
         sid,
@@ -649,22 +690,75 @@ async fn check_four_backend_contract(s: &AppStorage, label: &str) {
     check_display_scope(s, &alice_disp, &alice, &alice_dom).await;
 
     // 3. Cross-owner READS must return Ok(None) / Ok(vec![]) uniformly (non-leaking).
-    assert_eq!(b.get_bytes(&bob_spoof_dom, blob_ref.digest).await.unwrap(), None, "{label}: get_bytes");
-    assert_eq!(b.chunk_count(&bob_spoof_dom, blob_ref.digest).await.unwrap(), None, "{label}: chunk_count");
-    assert_eq!(JournalPort::get_head(b, &bob, sid).await.unwrap(), None, "{label}: journal get_head");
-    assert_eq!(b.get_node(&bob, sid, n1.node).await.unwrap(), None, "{label}: get_node");
-    assert_eq!(b.get_commit_witness(&bob, sid, "c-op1-s1").await.unwrap(), None, "{label}: get_commit_witness");
-    assert_eq!(InboxPort::get_head(b, &bob, sid).await.unwrap(), None, "{label}: inbox get_head");
-    assert_eq!(b.get_message(&bob, sid, "msg-1").await.unwrap(), None, "{label}: get_message");
-    assert!(b.list_queued(&bob, sid).await.unwrap().is_empty(), "{label}: list_queued");
-    assert!(b.list_inbox_messages(&bob, sid, "agt_1", None).await.unwrap().is_empty(), "{label}: list_inbox_messages");
-    assert_eq!(StreamPort::get_head(b, &bob_disp).await.unwrap(), None, "{label}: stream get_head");
-    assert!(b.read_events(&bob_disp, 0, 10).await.unwrap().is_empty(), "{label}: read_events");
-    assert_eq!(b.read_display_block(&bob, sid, "blk-1").await.unwrap(), None, "{label}: read_display_block");
+    assert_eq!(
+        b.get_bytes(&bob_spoof_dom, blob_ref.digest).await.unwrap(),
+        None,
+        "{label}: get_bytes"
+    );
+    assert_eq!(
+        b.chunk_count(&bob_spoof_dom, blob_ref.digest)
+            .await
+            .unwrap(),
+        None,
+        "{label}: chunk_count"
+    );
+    assert_eq!(
+        JournalPort::get_head(b, &bob, sid).await.unwrap(),
+        None,
+        "{label}: journal get_head"
+    );
+    assert_eq!(
+        b.get_node(&bob, sid, n1.node).await.unwrap(),
+        None,
+        "{label}: get_node"
+    );
+    assert_eq!(
+        b.get_commit_witness(&bob, sid, "c-op1-s1").await.unwrap(),
+        None,
+        "{label}: get_commit_witness"
+    );
+    assert_eq!(
+        InboxPort::get_head(b, &bob, sid).await.unwrap(),
+        None,
+        "{label}: inbox get_head"
+    );
+    assert_eq!(
+        b.get_message(&bob, sid, "msg-1").await.unwrap(),
+        None,
+        "{label}: get_message"
+    );
+    assert!(
+        b.list_queued(&bob, sid).await.unwrap().is_empty(),
+        "{label}: list_queued"
+    );
+    assert!(
+        b.list_inbox_messages(&bob, sid, "agt_1", None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "{label}: list_inbox_messages"
+    );
+    assert_eq!(
+        StreamPort::get_head(b, &bob_disp).await.unwrap(),
+        None,
+        "{label}: stream get_head"
+    );
+    assert!(
+        b.read_events(&bob_disp, 0, 10).await.unwrap().is_empty(),
+        "{label}: read_events"
+    );
+    assert_eq!(
+        b.read_display_block(&bob, sid, "blk-1").await.unwrap(),
+        None,
+        "{label}: read_display_block"
+    );
 
     // 4. Cross-owner WRITES must return DeniedScope uniformly.
     assert!(
-        matches!(b.put_bytes(&bob_spoof_dom, b"spoof").await, Err(StoreError::DeniedScope(_))),
+        matches!(
+            b.put_bytes(&bob_spoof_dom, b"spoof").await,
+            Err(StoreError::DeniedScope(_))
+        ),
         "{label}: put_bytes write must be DeniedScope"
     );
     let mut bob_c = c1;
@@ -672,7 +766,10 @@ async fn check_four_backend_contract(s: &AppStorage, label: &str) {
     bob_c.node.owner = "bob".into();
     bob_c.commit_id = "c-bob-spoof".into();
     assert!(
-        matches!(b.commit_history(bob_c).await, Err(StoreError::DeniedScope(_))),
+        matches!(
+            b.commit_history(bob_c).await,
+            Err(StoreError::DeniedScope(_))
+        ),
         "{label}: commit_history write must be DeniedScope"
     );
     assert!(
@@ -723,6 +820,7 @@ async fn four_backend_journal_replay_and_cross_owner_contract_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn four_backend_journal_replay_and_cross_owner_contract_file() {
     let dir = TempDir::new().unwrap();
@@ -767,7 +865,8 @@ async fn four_backend_journal_replay_and_cross_owner_contract_postgres() {
     .await
     .unwrap();
     let runner = s.clone();
-    let res = tokio::spawn(async move { check_four_backend_contract(&runner, "postgres").await }).await;
+    let res =
+        tokio::spawn(async move { check_four_backend_contract(&runner, "postgres").await }).await;
     s.drain().await.unwrap();
     drop(s);
     admin

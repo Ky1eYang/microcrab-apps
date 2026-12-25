@@ -4,12 +4,12 @@ mod tests;
 use super::{Manager, normalize};
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_creator::RetryingClient;
-use microcrab_protocol::Response;
-use microcrab_storage::ModelSelection;
 use microcrab_generate_transport::{
     Content, Error, ImageHostingConfig, ImageHostingGrant, ImageHostingScope, ImageUrlResolver,
     ModelEvent, Protocol, ToolImagePosition,
 };
+use microcrab_protocol::Response;
+use microcrab_storage::ModelSelection;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

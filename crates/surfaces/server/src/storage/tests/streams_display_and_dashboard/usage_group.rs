@@ -4,10 +4,10 @@ use super::{
     AppDirectory, AppStorage, CAP, ContentDomain, Directory, SessionScope, StoreResult, StreamKey,
     StreamKind, StreamPort, WriteCounts, sample_session,
 };
-use microcrab_storage::usage::UsageStreamHandle;
 use microcrab_auditor::{AuditBody, AuditOutcome, Auditor, Moment, NoopAuditor};
 use microcrab_creator::{UsageAuditor, UsageLedger};
 use microcrab_protocol::Usage;
+use microcrab_storage::usage::UsageStreamHandle;
 use std::sync::Arc;
 
 const OWNER: &str = "usage-owner";
@@ -91,7 +91,9 @@ async fn verify<F: std::future::Future<Output = StoreResult<AppStorage>>>(open: 
                 .await
                 .unwrap();
         }
-        let (main, group) = UsageLedger::open_group(source(&storage, ROOT)).await.unwrap();
+        let (main, group) = UsageLedger::open_group(source(&storage, ROOT))
+            .await
+            .unwrap();
         let child = UsageLedger::open(source(&storage, CHILD)).await.unwrap();
         let first = UsageAuditor::new(main.clone(), group.clone(), Arc::new(NoopAuditor));
         let second = UsageAuditor::new(child.clone(), group.clone(), Arc::new(NoopAuditor));
@@ -111,7 +113,9 @@ async fn verify<F: std::future::Future<Output = StoreResult<AppStorage>>>(open: 
         assert_eq!(group.snapshot().cache.paired_samples, 2);
         assert_eq!(group.snapshot().cache.cache_read_tokens, Some(30));
         assert_eq!(
-            UsageLedger::read_group(&mut source(&storage, ROOT)).await.unwrap(),
+            UsageLedger::read_group(&mut source(&storage, ROOT))
+                .await
+                .unwrap(),
             (main.snapshot(), group.snapshot())
         );
 
@@ -183,7 +187,9 @@ async fn verify<F: std::future::Future<Output = StoreResult<AppStorage>>>(open: 
     }
 
     let storage = open().await.unwrap();
-    let detached = UsageLedger::read_group(&mut source(&storage, ROOT)).await.unwrap();
+    let detached = UsageLedger::read_group(&mut source(&storage, ROOT))
+        .await
+        .unwrap();
     assert_eq!(detached.0.total.samples, 2);
     assert_eq!(detached.1.total.samples, 5);
     assert_eq!(detached.1.total.input_tokens, Some(160));
@@ -191,7 +197,9 @@ async fn verify<F: std::future::Future<Output = StoreResult<AppStorage>>>(open: 
     assert_eq!(detached.1.cache.paired_samples, 4);
     assert_eq!(detached.1.cache.input_tokens, Some(150));
     assert_eq!(detached.1.cache.cache_read_tokens, Some(34));
-    let (main, group) = UsageLedger::open_group(source(&storage, ROOT)).await.unwrap();
+    let (main, group) = UsageLedger::open_group(source(&storage, ROOT))
+        .await
+        .unwrap();
     assert_eq!((main.snapshot(), group.snapshot()), detached);
     let auditor = UsageAuditor::new(main.clone(), group.clone(), Arc::new(NoopAuditor));
     publish(&auditor, "a", attempt(100, Some(20)));
@@ -201,7 +209,9 @@ async fn verify<F: std::future::Future<Output = StoreResult<AppStorage>>>(open: 
     assert_eq!(group.total().input_tokens, Some(200));
     assert_eq!(group.total().samples, 6);
     assert_eq!(
-        UsageLedger::read_group(&mut source(&storage, ROOT)).await.unwrap(),
+        UsageLedger::read_group(&mut source(&storage, ROOT))
+            .await
+            .unwrap(),
         (main.snapshot(), group.snapshot())
     );
     for sid in [ROOT, CHILD, LEAF] {

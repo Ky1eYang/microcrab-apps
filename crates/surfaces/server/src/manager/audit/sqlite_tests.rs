@@ -1,9 +1,9 @@
 //! Detached HTTP-facing audit authorization and lifecycle on SQLite.
 use super::*;
+use crate::storage::domain::SessionRecord;
 use microcrab_creator::audit::{AuditStatus, EffectiveRequest, Recorder, RecorderOptions};
 use microcrab_session::Journal;
 use microcrab_storage::CreatorJournal;
-use crate::storage::domain::{SessionRecord};
 use serde_json::json;
 
 fn selector(child: Option<&str>) -> Request {
@@ -78,10 +78,14 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
                 .await
                 .unwrap();
         }
-        let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false).await.unwrap();
+        let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false)
+            .await
+            .unwrap();
         journal.close().await.unwrap();
         let source = super::source_with_storage(&manager.storage, "owner", root_id, id);
-        let mut recorder = Recorder::open(source, RecorderOptions::default()).await.unwrap();
+        let mut recorder = Recorder::open(source, RecorderOptions::default())
+            .await
+            .unwrap();
         recorder
             .effective(EffectiveRequest {
                 call_id: "call".into(),
@@ -136,19 +140,9 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
         .await
         .unwrap();
     assert!(super::super::deletion::cleanup_settled(&manager, "root").await);
-    let deleted = source_with_storage(
-        &manager.storage,
-        "owner",
-        "root",
-        child,
-    );
+    let deleted = source_with_storage(&manager.storage, "owner", "root", child);
     assert!(deleted.revision().await.unwrap().is_none());
-    let retained = source_with_storage(
-        &manager.storage,
-        "owner",
-        "other-root",
-        unrelated,
-    );
+    let retained = source_with_storage(&manager.storage, "owner", "other-root", unrelated);
     assert!(retained.revision().await.unwrap().is_some());
     assert!(
         !manager

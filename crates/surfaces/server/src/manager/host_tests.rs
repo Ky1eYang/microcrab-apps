@@ -306,7 +306,11 @@ async fn injected_backend_is_shared_across_projects_children_and_restoration() {
         lineage: microcrab_creator::delegate::ParentLineageScope::ephemeral("parent"),
         system: None,
         auditors: None,
-        journals: Some(assembly::test_child_journals(manager.storage.clone(), "owner", &id)),
+        journals: Some(assembly::test_child_journals(
+            manager.storage.clone(),
+            "owner",
+            &id,
+        )),
     }));
     let parent = microcrab_session::Session::builder(
         DelegateModel(std::sync::atomic::AtomicBool::new(true)),
@@ -725,13 +729,23 @@ async fn restore_refuses_pinned_component_and_project_root_mismatch() {
     // legacy unbound Session must never acquire a new identity during attach.
     let mut conversation = record.clone();
     conversation.project_id = None;
-    for (candidate, cause) in [(&record, "no execution identity"), (&conversation, "execution pin missing")] {
+    for (candidate, cause) in [
+        (&record, "no execution identity"),
+        (&conversation, "execution pin missing"),
+    ] {
         let missing = super::safe(remote.session_host(candidate).await.err().unwrap());
         assert!(missing.message.contains(cause));
         assert!(!missing.message.contains("Fork"));
     }
     assert!(remote.pins.session(&record.id).await.unwrap().is_none());
-    assert!(remote.pins.conversation_session(&record.id).await.unwrap().is_none());
+    assert!(
+        remote
+            .pins
+            .conversation_session(&record.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     remote.pins.pin_project(project.clone()).await.unwrap();
     remote
         .pins

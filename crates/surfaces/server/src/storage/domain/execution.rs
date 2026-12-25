@@ -1,5 +1,45 @@
 //! Immutable execution identity records. Apps owns durable pin publication.
+use async_trait::async_trait;
+use microcrab_storage::ir::{CommitOutcome, Digest32, OwnerScope, StoreResult};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPinKind {
+    Backend,
+    Project,
+    Session,
+    Grant,
+    Component,
+    ConversationGrant,
+    Conversation,
+    ConversationWorkspace,
+    ConversationSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPinEntry {
+    pub owner: String,
+    pub kind: ExecutionPinKind,
+    pub binding: String,
+    pub scope: String,
+    pub digest: Digest32,
+    pub pin_bytes: Vec<u8>,
+}
+
+#[async_trait]
+pub trait ExecutionPinPort: Send + Sync {
+    async fn put_pin(
+        &self,
+        entry: ExecutionPinEntry,
+    ) -> StoreResult<CommitOutcome<ExecutionPinEntry>>;
+    async fn get_pin(
+        &self,
+        owner: &OwnerScope,
+        kind: ExecutionPinKind,
+        binding: &str,
+    ) -> StoreResult<Option<ExecutionPinEntry>>;
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectBinding {

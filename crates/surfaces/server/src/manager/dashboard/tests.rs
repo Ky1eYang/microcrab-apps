@@ -5,11 +5,7 @@ use serde_json::json;
 
 mod recovery;
 
-async fn create_session(
-    storage: &crate::storage::app::AppStorage,
-    owner: &str,
-    session_id: &str,
-) {
+async fn create_session(storage: &crate::storage::app::AppStorage, owner: &str, session_id: &str) {
     use crate::storage::domain::directory::Directory;
     crate::storage::orchestrator::directory::AppDirectory::new(storage.clone())
         .create(crate::storage::domain::directory::SessionRecord {
@@ -310,7 +306,12 @@ async fn dashboard_live_usage_bridge_projects_once_and_resumes_after_restart() {
         ttft_ms: Some(9),
     };
     let dim_bytes = serde_json::to_vec(&dims).unwrap();
-    let mut s = crate::storage::usage_bridge::usage_handle(&storage, "owner", "s-unnotified", "usage.jsonl");
+    let mut s = crate::storage::usage_bridge::usage_handle(
+        &storage,
+        "owner",
+        "s-unnotified",
+        "usage.jsonl",
+    );
     s.append_with_metrics(
         "origin-unnotified-1",
         b"{\"samples\":1,\"input_tokens\":5,\"output_tokens\":4,\"total_tokens\":9}\n",
@@ -374,9 +375,9 @@ async fn session_auditor_forwards_lifecycle_observation_when_enabled() {
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn dashboard_close_reports_unprojectable_persisted_usage() {
-    use crate::storage::orchestrator::directory::AppDirectory;
     use crate::storage::app::AppStorage;
     use crate::storage::domain::directory::Directory;
+    use crate::storage::orchestrator::directory::AppDirectory;
     use microcrab_storage::ir::{StreamKey, StreamKind, StreamPort};
 
     let directory = tempfile::tempdir().unwrap();
@@ -408,7 +409,8 @@ async fn dashboard_close_reports_unprojectable_persisted_usage() {
         .unwrap();
 
     let dashboard = Dashboard::open_with_storage(storage.clone()).await.unwrap();
-    let mut usage = crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "usage.jsonl");
+    let mut usage =
+        crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "usage.jsonl");
     usage
         .append_with_metrics(
             "accepted-but-corrupt-metrics",
@@ -420,7 +422,8 @@ async fn dashboard_close_reports_unprojectable_persisted_usage() {
 
     // A full Event was previously accepted as a fallback, bypassing the
     // canonical body and copying arbitrary fields into Dashboard storage.
-    let mut embedded = crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "embedded");
+    let mut embedded =
+        crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "embedded");
     let mut metrics = json!({
         "event_id": Uuid::new_v4(), "ts_ms": crate::manager::now(),
         "source": "session", "source_id": "session", "outcome": "accepted",
@@ -429,11 +432,16 @@ async fn dashboard_close_reports_unprojectable_persisted_usage() {
     });
     assert!(serde_json::from_value::<Event>(metrics.clone()).is_ok());
     embedded
-        .append_with_metrics("embedded", b"{", Some(serde_json::to_vec(&metrics).unwrap()))
+        .append_with_metrics(
+            "embedded",
+            b"{",
+            Some(serde_json::to_vec(&metrics).unwrap()),
+        )
         .await
         .unwrap();
     metrics.as_object_mut().unwrap().remove("private");
-    let mut duplicate = crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "duplicate");
+    let mut duplicate =
+        crate::storage::usage_bridge::usage_handle(&storage, "owner", "session", "duplicate");
     duplicate
         .append_with_metrics(
             "contradictory-counters",
@@ -470,7 +478,10 @@ async fn dashboard_close_reports_unprojectable_persisted_usage() {
         "the failed projection cannot advance its watermark"
     );
     for ledger in ["embedded", "duplicate"] {
-        let key = StreamKey { ledger: ledger.into(), ..key.clone() };
+        let key = StreamKey {
+            ledger: ledger.into(),
+            ..key.clone()
+        };
         let head = StreamPort::get_head(&**storage.backend(), &key)
             .await
             .unwrap()

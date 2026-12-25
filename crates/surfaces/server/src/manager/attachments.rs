@@ -2,6 +2,7 @@
 //! resolving a reference never reads another Session's object directory.
 use super::{Manager, now, safe};
 use crate::auth::Principal;
+use crate::storage::domain::library::{StagedLibraryImage, types::check_byte_budget};
 use async_trait::async_trait;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{
@@ -10,7 +11,6 @@ use microcrab_session::{
         AttachmentResolver, ResolvedAttachment, validate_image, validate_image_reader,
     },
 };
-use crate::storage::domain::library::{StagedLibraryImage, types::check_byte_budget};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

@@ -302,22 +302,23 @@ pub(super) fn discover(provider: Provider) -> Result<BTreeMap<String, ModelMeta>
 }
 
 async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, ConfigError> {
-    provider
-        .validate_transport_config()
-        .map_err(|failure| ConfigError::with_cause("provider_catalog", "invalid_options", &failure.cause))?;
+    provider.validate_transport_config().map_err(|failure| {
+        ConfigError::with_cause("provider_catalog", "invalid_options", &failure.cause)
+    })?;
     let base = models_url(&provider.endpoint, provider.protocol)?;
     let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(provider.timeout_ms))
         .build()
         .map_err(request_error)?;
-    let custom_headers = microcrab_generate_transport::parse_custom_headers(&provider.headers).map_err(|failure| {
-        ConfigError::with_cause(
-            "provider_catalog",
-            "invalid_options",
-            &microcrab_protocol::diagnostic::describe(&failure, 2048),
-        )
-    })?;
+    let custom_headers = microcrab_generate_transport::parse_custom_headers(&provider.headers)
+        .map_err(|failure| {
+            ConfigError::with_cause(
+                "provider_catalog",
+                "invalid_options",
+                &microcrab_protocol::diagnostic::describe(&failure, 2048),
+            )
+        })?;
     let auth_protocol = match provider.protocol {
         ProviderProtocol::Generate(p) => p,
         ProviderProtocol::Decision(DecisionProtocol::Google) => Protocol::Google,
@@ -588,7 +589,10 @@ mod tests {
     async fn discovery_sends_configured_custom_headers() {
         use axum::{Json, Router, http::HeaderMap, routing::get};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         let app = Router::new().route(
             "/v1/models",
             get(|headers: HeaderMap| async move {

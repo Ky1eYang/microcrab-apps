@@ -10,6 +10,20 @@ mod tests;
 pub const TEAMWORK_RECORD_VERSION: u32 = 1;
 pub const MAX_TEAMWORK_MEMBERS: usize = 16;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamworkEntry {
+    pub owner: String,
+    pub team_id: String,
+    pub team_session_id: String,
+    pub project_id: String,
+    pub rev: u64,
+    pub name: String,
+    pub description: String,
+    pub members_bytes: Vec<u8>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TeamworkMember {
@@ -46,8 +60,9 @@ pub struct TeamworkRecord {
 }
 
 pub(crate) fn valid_teamwork_id(id: &str) -> bool {
-    id.strip_prefix("tw_")
-        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    id.strip_prefix("tw_").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 pub(crate) fn valid_alias(alias: &str) -> bool {
@@ -106,7 +121,9 @@ impl TeamworkRecord {
         }
         validate_identity("owner", &self.owner, 1024)?;
         if self.name.trim().is_empty() || self.name.len() > 128 || self.name.contains('\0') {
-            return Err(Error::config("teamwork name must be 1..=128 non-blank bytes"));
+            return Err(Error::config(
+                "teamwork name must be 1..=128 non-blank bytes",
+            ));
         }
         if self.description.len() > 1024 || self.description.contains('\0') {
             return Err(Error::config(

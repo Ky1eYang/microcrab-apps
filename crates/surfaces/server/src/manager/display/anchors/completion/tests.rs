@@ -23,17 +23,11 @@ fn only_positive_date_compatible_json_integers_are_completion_times() {
 async fn fallback_requires_exact_producer_complete_selected_audit_and_unique_canonical_row() {
     use crate::storage::app::AppStorage;
     use microcrab_creator::audit::{EffectiveRequest, Recorder, RecorderOptions};
-    use microcrab_storage::audit::{AuditScope, AuditHandle};
-    let directory = tempfile::tempdir().unwrap();
-    let storage = AppStorage::open_sqlite(
-        directory.path().join("test.sqlite3"),
-        "completion-test",
-        4 * 1024 * 1024,
-    )
-    .unwrap();
+    use microcrab_storage::audit::{AuditHandle, AuditScope};
+    let storage = AppStorage::open_memory("completion-test", 4 * 1024 * 1024);
     {
-        use crate::storage::orchestrator::directory::AppDirectory;
         use crate::storage::domain::Directory;
+        use crate::storage::orchestrator::directory::AppDirectory;
         let dir = AppDirectory::new(storage.clone());
         let rec = crate::storage::domain::SessionRecord {
             version: 1,
@@ -66,8 +60,9 @@ async fn fallback_requires_exact_producer_complete_selected_audit_and_unique_can
         },
     );
     {
-        let mut recorder =
-            Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+        let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+            .await
+            .unwrap();
         let mut terminal = async |call: &str, parent_request, elapsed| {
             let head = recorder
                 .effective(EffectiveRequest {
@@ -107,14 +102,16 @@ async fn fallback_requires_exact_producer_complete_selected_audit_and_unique_can
             vec![(1, 1, 1)],
         );
         let row = json!({"role":"assistant","id":"native","canonical_source_id":"source","position":{"epoch":1,"turn":1,"round":1}});
-        let selected =
-            query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 1)]).await.unwrap();
+        let selected = query_selected_attempt_metadata(source.clone(), &head, &[(1, 1, 1)])
+            .await
+            .unwrap();
         let mut page = vec![row.clone()];
         project(&evidence, &selected, &page.clone(), &mut page);
         assert_eq!(page[0][FIELD], 1053);
         for unproven in [sibling, ambiguous] {
-            let result =
-                query_selected_attempt_metadata(source.clone(), &unproven, &[(1, 1, 1)]).await.unwrap();
+            let result = query_selected_attempt_metadata(source.clone(), &unproven, &[(1, 1, 1)])
+                .await
+                .unwrap();
             let mut page = vec![row.clone()];
             project(&evidence, &result, std::slice::from_ref(&row), &mut page);
             assert!(page[0].get(FIELD).is_none());

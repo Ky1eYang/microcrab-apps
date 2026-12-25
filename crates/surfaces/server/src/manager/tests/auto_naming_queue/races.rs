@@ -1,6 +1,8 @@
 //! Submitted Directory writes settle before deletion acknowledges removal.
 use super::*;
-use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
+use crate::storage::domain::{
+    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
+};
 
 struct TitleDirectory {
     inner: Arc<dyn Directory>,

@@ -1,8 +1,8 @@
 //! Mixed legacy/new archives retain selected historical bytes without inventing graph placement.
 use super::*;
 use microcrab_creator::display::DisplayRecorder;
-use microcrab_storage::display::ArchiveRecord;
 use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
+use microcrab_storage::display::ArchiveRecord;
 
 async fn mixed_legacy(storage: Storage) {
     let root = tempfile::tempdir().unwrap();
@@ -20,12 +20,8 @@ async fn mixed_legacy(storage: Storage) {
     drop(managed);
     drop(manager);
     let reopened_storage = crate::manager::open_app_storage(&config).await.unwrap();
-    let source = super::super::super::display::source_with_storage(
-        &reopened_storage,
-        "owner",
-        &id,
-        &id,
-    );
+    let source =
+        super::super::super::display::source_with_storage(&reopened_storage, "owner", &id, &id);
     // These are append-only historical-format fixtures, never rewritten current bytes.
     let mut writer = source.open().await.unwrap();
     let start = writer.revision().await.unwrap();

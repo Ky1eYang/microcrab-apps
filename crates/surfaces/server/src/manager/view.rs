@@ -1,8 +1,8 @@
 //! Native browser projections are explicit: State frames and raw wire audit bodies
 //! never become UI messages. Socket subscribe clones only the settled hub snapshot.
 use super::Managed;
-use microcrab_session::{Error, context::ContentItem};
 use crate::storage::domain::{Directory, OperationRecord, SessionRecord};
+use microcrab_session::{Error, context::ContentItem};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::atomic::Ordering};
 mod history;

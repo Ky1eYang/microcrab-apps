@@ -60,11 +60,19 @@ impl microcrab_session::Client for InboxModel {
                         },
                     ),
                 ),
-                "provider_status" => microcrab_generate_transport::Error::provider_status_with_detail(
-                    429,
-                    microcrab_generate_transport::ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("Quota exceeded; Bearer sk-secret12345678901234567890")),
-                ),
-                "limit" => microcrab_generate_transport::Error::Limit("private limit details".into()),
+                "provider_status" => {
+                    microcrab_generate_transport::Error::provider_status_with_detail(
+                        429,
+                        microcrab_generate_transport::ProviderStatusDetail::new(
+                            Some("rate_limit_exceeded"),
+                            Some("tokens"),
+                            Some("Quota exceeded; Bearer sk-secret12345678901234567890"),
+                        ),
+                    )
+                }
+                "limit" => {
+                    microcrab_generate_transport::Error::Limit("private limit details".into())
+                }
                 "cancelled" => microcrab_generate_transport::Error::Cancelled,
                 _ => unreachable!(),
             });
@@ -186,7 +194,11 @@ async fn autonomous_pre_admission_errors_keep_exact_retry_evidence_without_provi
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn autonomous_known_protocol_causes_survive_queue_publication_without_private_ids() {
-    for kind in ["known_protocol", "known_provider_protocol", "empty_completion"] {
+    for kind in [
+        "known_protocol",
+        "known_provider_protocol",
+        "empty_completion",
+    ] {
         // Both producers fail within Client.complete before response admission;
         // wrapping the same cause as Provider cannot change that phase witness.
         let retry_ready = true;
@@ -227,7 +239,10 @@ async fn autonomous_known_protocol_causes_survive_queue_publication_without_priv
         let result = &failures[0]["result"];
         if kind == "empty_completion" {
             assert_eq!(result["error"]["code"], "provider");
-            assert_eq!(result["error"]["details"]["provider_code"], "empty_assistant_response");
+            assert_eq!(
+                result["error"]["details"]["provider_code"],
+                "empty_assistant_response"
+            );
             assert_eq!(result["error"]["details"]["reasoning_present"], true);
             assert_eq!(result["error"]["details"]["finish_reason"], "stop");
         } else {
@@ -262,10 +277,7 @@ async fn autonomous_provider_status_detail_survives_inbox_settlement_sanitized()
     let id = create(&manager).await;
     let owner = Principal::for_test("owner");
     manager
-        .command(
-            &owner,
-            &insertion("turn.queue", &id, "queued 429 failure"),
-        )
+        .command(&owner, &insertion("turn.queue", &id, "queued 429 failure"))
         .await
         .unwrap();
     entered(&model).await;
@@ -275,27 +287,36 @@ async fn autonomous_provider_status_detail_survives_inbox_settlement_sanitized()
         .unwrap();
     model.release.add_permits(1);
     let snapshot = published(&managed, |snapshot| {
-        snapshot["operations"]
-            .as_array()
-            .is_some_and(|operations| {
-                operations
-                    .iter()
-                    .any(|operation| operation["method"] == "turn.inbox")
-            })
+        snapshot["operations"].as_array().is_some_and(|operations| {
+            operations
+                .iter()
+                .any(|operation| operation["method"] == "turn.inbox")
+        })
     })
     .await;
-    let ops = manager.directory.list_operations("owner", &id).await.unwrap();
+    let ops = manager
+        .directory
+        .list_operations("owner", &id)
+        .await
+        .unwrap();
     let inbox_op = ops.iter().find(|op| op.method == "turn.inbox").unwrap();
     let persisted_err = &inbox_op.result.as_ref().unwrap()["error"];
     assert_eq!(persisted_err["code"], "provider_status");
     assert_eq!(persisted_err["message"], "provider HTTP status 429");
     assert_eq!(persisted_err["details"]["provider_status"], 429);
-    assert_eq!(persisted_err["details"]["provider_code"], "rate_limit_exceeded");
+    assert_eq!(
+        persisted_err["details"]["provider_code"],
+        "rate_limit_exceeded"
+    );
     assert_eq!(persisted_err["details"]["provider_type"], "tokens");
     let reason = persisted_err["details"]["reason"].as_str().unwrap();
     assert!(reason.contains("Quota exceeded"), "{reason}");
     assert!(!snapshot.to_string().contains("sk-secret"));
-    assert!(!serde_json::to_string(inbox_op).unwrap().contains("sk-secret"));
+    assert!(
+        !serde_json::to_string(inbox_op)
+            .unwrap()
+            .contains("sk-secret")
+    );
     manager.close().await.unwrap();
 }
 

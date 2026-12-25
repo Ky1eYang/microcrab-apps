@@ -1,0 +1,791 @@
+import 'models.dart';
+
+enum SettledInteractionKind {
+  permission,
+  roundLimit,
+  question,
+  secret,
+}
+
+/// Compact archived summary of a settled interactive card.
+class SettledInteraction {
+  const SettledInteraction({
+    required this.id,
+    required this.kind,
+    required this.summary,
+    required this.accepted,
+  });
+
+  final String id;
+  final SettledInteractionKind kind;
+  final String summary;
+  final bool accepted;
+}
+
+/// Ephemeral live preview accumulated from WS `model_observation` deltas
+/// (`text_delta`, `reasoning_delta`, `tool_call_delta`) before authoritative
+/// `blocks.upsert` commits the assistant message.
+class LiveStreamingPreview {
+  const LiveStreamingPreview({
+    this.attemptId,
+    this.text = '',
+    this.reasoning = '',
+    this.toolCallArgs = const {},
+    this.startedAtMs,
+    this.lastDeltaAtMs,
+  });
+
+  static const empty = LiveStreamingPreview();
+
+  final String? attemptId;
+  final String text;
+  final String reasoning;
+  final Map<int, String> toolCallArgs;
+  final int? startedAtMs;
+  final int? lastDeltaAtMs;
+
+  bool get isEmpty => text.isEmpty && reasoning.isEmpty && toolCallArgs.isEmpty;
+  bool get hasText => text.isNotEmpty;
+  bool get hasReasoning => reasoning.isNotEmpty;
+
+  LiveStreamingPreview copyWith({
+    String? attemptId,
+    String? text,
+    String? reasoning,
+    Map<int, String>? toolCallArgs,
+    int? startedAtMs,
+    int? lastDeltaAtMs,
+  }) {
+    return LiveStreamingPreview(
+      attemptId: attemptId ?? this.attemptId,
+      text: text ?? this.text,
+      reasoning: reasoning ?? this.reasoning,
+      toolCallArgs: toolCallArgs ?? this.toolCallArgs,
+      startedAtMs: startedAtMs ?? this.startedAtMs,
+      lastDeltaAtMs: lastDeltaAtMs ?? this.lastDeltaAtMs,
+    );
+  }
+}
+
+/// Immutable snapshot of an active microcrab session transcript & interactive cards.
+class SessionTranscriptState {
+  const SessionTranscriptState({
+    this.sessionId,
+    this.sessionMeta,
+    this.historyLineage,
+    this.catalogDigest,
+    this.messages = const [],
+    this.pendingPermissions = const [],
+    this.pendingRoundLimits = const [],
+    this.pendingClientTools = const [],
+    this.settledInteractions = const [],
+    this.streamingPreview = LiveStreamingPreview.empty,
+    this.executionsVersion = 0,
+    this.canInteract = true,
+    this.leaseId,
+    this.hostDetached = false,
+    this.needsResync = false,
+    this.lastError,
+    this.slashCatalog = const [],
+    this.controlModel,
+  });
+
+  final String? sessionId;
+  final NativeSession? sessionMeta;
+  final String? historyLineage;
+  final String? catalogDigest;
+  final List<NativeMessage> messages;
+  final List<PermissionRequest> pendingPermissions;
+  final List<RoundLimitRequest> pendingRoundLimits;
+  final List<ClientToolCall> pendingClientTools;
+  final List<SettledInteraction> settledInteractions;
+  final LiveStreamingPreview streamingPreview;
+  final int executionsVersion;
+  final bool canInteract;
+  final String? leaseId;
+  final bool hostDetached;
+  final bool needsResync;
+  final String? lastError;
+  final List<SlashCatalogEntry> slashCatalog;
+  final ControlModelActivity? controlModel;
+
+  bool get hasPendingInteractions =>
+      pendingPermissions.isNotEmpty ||
+      pendingRoundLimits.isNotEmpty ||
+      pendingClientTools.isNotEmpty;
+
+  SessionTranscriptState copyWith({
+    String? sessionId,
+    NativeSession? sessionMeta,
+    String? historyLineage,
+    String? catalogDigest,
+    List<NativeMessage>? messages,
+    List<PermissionRequest>? pendingPermissions,
+    List<RoundLimitRequest>? pendingRoundLimits,
+    List<ClientToolCall>? pendingClientTools,
+    List<SettledInteraction>? settledInteractions,
+    LiveStreamingPreview? streamingPreview,
+    int? executionsVersion,
+    bool? canInteract,
+    String? leaseId,
+    bool? hostDetached,
+    bool? needsResync,
+    String? lastError,
+    bool clearError = false,
+    List<SlashCatalogEntry>? slashCatalog,
+    ControlModelActivity? controlModel,
+    bool clearControlModel = false,
+  }) {
+    return SessionTranscriptState(
+      sessionId: sessionId ?? this.sessionId,
+      sessionMeta: sessionMeta ?? this.sessionMeta,
+      historyLineage: historyLineage ?? this.historyLineage,
+      catalogDigest: catalogDigest ?? this.catalogDigest,
+      messages: messages ?? this.messages,
+      pendingPermissions: pendingPermissions ?? this.pendingPermissions,
+      pendingRoundLimits: pendingRoundLimits ?? this.pendingRoundLimits,
+      pendingClientTools: pendingClientTools ?? this.pendingClientTools,
+      settledInteractions: settledInteractions ?? this.settledInteractions,
+      streamingPreview: streamingPreview ?? this.streamingPreview,
+      executionsVersion: executionsVersion ?? this.executionsVersion,
+      canInteract: canInteract ?? this.canInteract,
+      leaseId: leaseId ?? this.leaseId,
+      hostDetached: hostDetached ?? this.hostDetached,
+      needsResync: needsResync ?? this.needsResync,
+      lastError: clearError ? null : (lastError ?? this.lastError),
+      slashCatalog: slashCatalog ?? this.slashCatalog,
+      controlModel: clearControlModel ? null : (controlModel ?? this.controlModel),
+    );
+  }
+}
+
+/// Pure reducer for microcrab session WebSocket (`?protocol=2`) frames.
+class SessionStateReducer {
+  const SessionStateReducer();
+
+  SessionTranscriptState applyFrame(
+    SessionTranscriptState state,
+    Map<String, dynamic> frame,
+  ) {
+    final type = frame['type']?.toString();
+    if (type == 'subscribed') {
+      return _applySubscribed(state, frame);
+    }
+    if (type == 'event') {
+      final eventName = frame['event']?.toString() ?? '';
+      final rawData = frame['data'];
+      final data = rawData is Map<String, dynamic> ? rawData : const <String, dynamic>{};
+      return _applyEvent(state, eventName, data);
+    }
+    if (type == 'error') {
+      final err = frame['error'];
+      final msg = err is Map<String, dynamic>
+          ? (err['message'] ?? err['code'] ?? 'Session socket error').toString()
+          : 'Session socket error';
+      return state.copyWith(lastError: msg);
+    }
+    return state;
+  }
+
+  SessionTranscriptState applyBindResult(
+    SessionTranscriptState state,
+    ClientToolBindResult bind,
+  ) {
+    final pendingMap = <String, ClientToolCall>{
+      for (final call in state.pendingClientTools) call.invocationId: call,
+    };
+    for (final call in bind.pending) {
+      if (call.status != 'settled' && call.status != 'completed' && call.status != 'cancelled') {
+        pendingMap[call.invocationId] = call;
+      }
+    }
+    return state.copyWith(
+      canInteract: bind.canInteract,
+      leaseId: bind.leaseId,
+      pendingClientTools: pendingMap.values.toList(),
+    );
+  }
+
+  SessionTranscriptState _applySubscribed(
+    SessionTranscriptState state,
+    Map<String, dynamic> frame,
+  ) {
+    final resume = frame['resume'];
+    final resumeMode = resume is Map<String, dynamic> ? resume['mode']?.toString() : null;
+    final resetHistory = resumeMode == 'reset';
+
+    final meta = frame['meta'];
+    NativeSession? sessionMeta = state.sessionMeta;
+    String? catalogDigest = state.catalogDigest;
+    if (meta is Map<String, dynamic>) {
+      if (meta['session'] is Map<String, dynamic>) {
+        sessionMeta = NativeSession.fromJson(meta['session'] as Map<String, dynamic>);
+      }
+      final ct = meta['client_tools'];
+      if (ct is Map<String, dynamic> && ct['catalog_digest'] != null) {
+        catalogDigest = ct['catalog_digest'].toString();
+      }
+    }
+    final topCt = frame['client_tools'];
+    if (topCt is Map<String, dynamic> && topCt['catalog_digest'] != null) {
+      catalogDigest = topCt['catalog_digest'].toString();
+    }
+
+    final pending = frame['pending'];
+    var permissions = state.pendingPermissions;
+    var roundLimits = state.pendingRoundLimits;
+    if (pending is Map<String, dynamic>) {
+      final permObj = pending['permissions'];
+      if (permObj is Map<String, dynamic> && permObj['requests'] is List) {
+        permissions = (permObj['requests'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map(PermissionRequest.fromJson)
+            .toList();
+      } else if (permObj == null) {
+        permissions = const [];
+      }
+
+      final rlObj = pending['round_limits'];
+      if (rlObj is Map<String, dynamic> && rlObj['requests'] is List) {
+        roundLimits = (rlObj['requests'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map(RoundLimitRequest.fromJson)
+            .toList();
+      } else if (rlObj == null) {
+        roundLimits = const [];
+      }
+    }
+
+    final catalog = _slashCatalogFrom(frame) ??
+        (meta is Map<String, dynamic> ? _slashCatalogFrom(meta) : null);
+
+    return state.copyWith(
+      slashCatalog: catalog,
+      sessionId: frame['session_id']?.toString() ?? state.sessionId,
+      sessionMeta: sessionMeta,
+      catalogDigest: catalogDigest,
+      messages: resetHistory ? const [] : state.messages,
+      pendingPermissions: permissions,
+      pendingRoundLimits: roundLimits,
+      needsResync: false,
+      clearError: true,
+      clearControlModel: resetHistory,
+    );
+  }
+
+  List<SettledInteraction> _appendSettled(
+    List<SettledInteraction> existing,
+    SettledInteraction item,
+  ) {
+    final filtered = existing.where((e) => e.id != item.id).toList();
+    filtered.add(item);
+    if (filtered.length > 20) {
+      return filtered.sublist(filtered.length - 20);
+    }
+    return filtered;
+  }
+
+  SessionTranscriptState _applyEvent(
+    SessionTranscriptState state,
+    String eventName,
+    Map<String, dynamic> data,
+  ) {
+    switch (eventName) {
+      case 'blocks.page':
+        return _applyBlocksPage(state, data);
+      case 'blocks.upsert':
+        return _applyBlocksUpsert(state, data);
+      case 'model_observation':
+        return _applyModelObservation(state, data);
+      case 'display.dirty':
+        return state;
+      case 'executions.updated':
+        return state.copyWith(executionsVersion: state.executionsVersion + 1);
+      case 'turn':
+        final turnStatus = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        if (turnStatus == 'completed' ||
+            turnStatus == 'failed' ||
+            turnStatus == 'cancelled' ||
+            turnStatus == 'stopped' ||
+            turnStatus == 'idle') {
+          return state.copyWith(
+            streamingPreview: LiveStreamingPreview.empty,
+            clearControlModel: true,
+          );
+        }
+        return state;
+      case 'history.reset':
+        final lineage = _extractLineage(data) ?? state.historyLineage;
+        return state.copyWith(
+          historyLineage: lineage,
+          messages: const [],
+          streamingPreview: LiveStreamingPreview.empty,
+          needsResync: false,
+          clearControlModel: true,
+        );
+      case 'session.meta':
+      case 'session':
+        final rawSession = data['session'] is Map<String, dynamic>
+            ? data['session'] as Map<String, dynamic>
+            : data;
+        if (rawSession['id'] != null) {
+          final nextMeta = NativeSession.fromJson(rawSession);
+          final clearTerminalControl = !nextMeta.isRunning &&
+              state.controlModel != null &&
+              !state.controlModel!.isActive;
+          return state.copyWith(
+            sessionMeta: nextMeta,
+            streamingPreview: nextMeta.isRunning
+                ? state.streamingPreview
+                : LiveStreamingPreview.empty,
+            clearControlModel: clearTerminalControl,
+          );
+        }
+        return state;
+      case 'permission.requested':
+      case 'permission.updated':
+        final rawReq = data['request'] is Map<String, dynamic>
+            ? data['request'] as Map<String, dynamic>
+            : data;
+        final req = PermissionRequest.fromJson(rawReq);
+        if (req.requestId.isEmpty) return state;
+        final next = [
+          ...state.pendingPermissions.where((r) => r.requestId != req.requestId),
+          req,
+        ];
+        return state.copyWith(pendingPermissions: next);
+      case 'permission.settled':
+        final id = (data['request_id'] ??
+                (data['request'] is Map<String, dynamic>
+                    ? (data['request'] as Map<String, dynamic>)['request_id']
+                    : null))
+            ?.toString();
+        if (id == null) return state;
+        final prior = state.pendingPermissions.where((r) => r.requestId == id).firstOrNull;
+        final toolName = data['tool']?.toString() ?? prior?.tool ?? 'tool';
+        final decision = data['decision']?.toString().toLowerCase() ?? '';
+        final allowed = decision == 'allow';
+        final settled = SettledInteraction(
+          id: 'perm:$id',
+          kind: SettledInteractionKind.permission,
+          summary: allowed ? 'Allowed · $toolName' : 'Denied · $toolName',
+          accepted: allowed,
+        );
+        return state.copyWith(
+          pendingPermissions:
+              state.pendingPermissions.where((r) => r.requestId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
+        );
+      case 'round_limit.requested':
+        final rawReq = data['request'] is Map<String, dynamic>
+            ? data['request'] as Map<String, dynamic>
+            : data;
+        final req = RoundLimitRequest.fromJson(rawReq);
+        if (req.requestId.isEmpty) return state;
+        final next = [
+          ...state.pendingRoundLimits.where((r) => r.requestId != req.requestId),
+          req,
+        ];
+        return state.copyWith(pendingRoundLimits: next);
+      case 'round_limit.settled':
+        final id = (data['request_id'] ??
+                (data['request'] is Map<String, dynamic>
+                    ? (data['request'] as Map<String, dynamic>)['request_id']
+                    : null))
+            ?.toString();
+        if (id == null) return state;
+        final decision = data['decision']?.toString().toLowerCase() ?? '';
+        final continued = decision == 'continue';
+        final settled = SettledInteraction(
+          id: 'rl:$id',
+          kind: SettledInteractionKind.roundLimit,
+          summary: continued ? 'Continued execution' : 'Stopped execution',
+          accepted: continued,
+        );
+        return state.copyWith(
+          pendingRoundLimits:
+              state.pendingRoundLimits.where((r) => r.requestId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
+        );
+      case 'client_tool.requested':
+      case 'client_tool.prepared':
+      case 'client_tool.paused':
+        final rawCall = data['call'] is Map<String, dynamic>
+            ? data['call'] as Map<String, dynamic>
+            : data;
+        final call = ClientToolCall.fromJson(rawCall);
+        if (call.invocationId.isEmpty) return state;
+        final next = [
+          ...state.pendingClientTools.where((c) => c.invocationId != call.invocationId),
+          call,
+        ];
+        return state.copyWith(pendingClientTools: next);
+      case 'client_tool.settled':
+      case 'client_tool.cancel_requested':
+        final callObj = data['call'] is Map<String, dynamic>
+            ? data['call'] as Map<String, dynamic>
+            : null;
+        final id = (data['invocation_id'] ?? callObj?['invocation_id'])?.toString();
+        if (id == null) return state;
+        final prior = state.pendingClientTools.where((c) => c.invocationId == id).firstOrNull;
+        final isSecret = prior?.isRequestSecret ??
+            (callObj?['tool_name']?.toString().toLowerCase().contains('secret') ?? false);
+        final status = (callObj?['status'] ?? data['status'] ?? '').toString().toLowerCase();
+        final cancelled = eventName == 'client_tool.cancel_requested' ||
+            status == 'cancelled' ||
+            status == 'declined' ||
+            status == 'dismissed';
+        final settled = SettledInteraction(
+          id: 'ct:$id',
+          kind: isSecret ? SettledInteractionKind.secret : SettledInteractionKind.question,
+          summary: isSecret
+              ? (cancelled ? 'Secret declined' : 'Secret provided')
+              : (cancelled ? 'Question skipped' : 'Answered'),
+          accepted: !cancelled,
+        );
+        return state.copyWith(
+          pendingClientTools:
+              state.pendingClientTools.where((c) => c.invocationId != id).toList(),
+          settledInteractions: _appendSettled(state.settledInteractions, settled),
+        );
+      case 'client_tools.lease_changed':
+        final canInteract = data['can_interact'] as bool?;
+        final leaseId = data['lease_id']?.toString();
+        return state.copyWith(
+          canInteract: canInteract ?? state.canInteract,
+          leaseId: leaseId ?? state.leaseId,
+        );
+      case 'host_detached':
+        return state.copyWith(hostDetached: true);
+      case 'host_connection':
+        final connected = data['connected'] == true;
+        return state.copyWith(hostDetached: !connected);
+      case 'resync_required':
+        return state.copyWith(needsResync: true);
+      case 'session.slash_catalog_updated':
+        return state.copyWith(slashCatalog: _slashCatalogFrom(data) ?? const []);
+      case 'control_model':
+        return _applyControlModel(state, data);
+      default:
+        return state;
+    }
+  }
+
+  SessionTranscriptState _applyModelObservation(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) {
+    final phase = (data['phase'] ?? '').toString();
+    if (phase == 'invalidated') {
+      return state.copyWith(streamingPreview: LiveStreamingPreview.empty);
+    }
+    if (phase != 'text_delta' &&
+        phase != 'reasoning_delta' &&
+        phase != 'tool_call_delta') {
+      return state;
+    }
+
+    final displayBlock = data['display_block'] is Map
+        ? Map<String, dynamic>.from(data['display_block'] as Map)
+        : const <String, dynamic>{};
+    final incomingAttemptId =
+        (data['attempt_id'] ?? displayBlock['attempt_id'])?.toString();
+    final nowMs = (displayBlock['timestamp_ms'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+
+    var preview = state.streamingPreview;
+    if (incomingAttemptId != null &&
+        incomingAttemptId.isNotEmpty &&
+        preview.attemptId != null &&
+        preview.attemptId != incomingAttemptId) {
+      // New model attempt (e.g. next round or retry) — start a fresh preview.
+      preview = LiveStreamingPreview(
+        attemptId: incomingAttemptId,
+        startedAtMs: nowMs,
+        lastDeltaAtMs: nowMs,
+      );
+    } else if (preview.isEmpty) {
+      preview = LiveStreamingPreview(
+        attemptId: incomingAttemptId ?? preview.attemptId,
+        startedAtMs: nowMs,
+        lastDeltaAtMs: nowMs,
+      );
+    }
+
+    if (phase == 'text_delta') {
+      final delta = (data['text'] ?? '').toString();
+      if (delta.isEmpty) return state;
+      return state.copyWith(
+        streamingPreview: preview.copyWith(
+          attemptId: incomingAttemptId ?? preview.attemptId,
+          text: preview.text + delta,
+          lastDeltaAtMs: nowMs,
+        ),
+      );
+    }
+
+    if (phase == 'reasoning_delta') {
+      final delta = (data['text'] ?? '').toString();
+      if (delta.isEmpty) return state;
+      return state.copyWith(
+        streamingPreview: preview.copyWith(
+          attemptId: incomingAttemptId ?? preview.attemptId,
+          reasoning: preview.reasoning + delta,
+          lastDeltaAtMs: nowMs,
+        ),
+      );
+    }
+
+    // phase == 'tool_call_delta'
+    final idx = (data['index'] as num?)?.toInt() ?? 0;
+    final argsDelta = (data['arguments'] ?? '').toString();
+    if (argsDelta.isEmpty) return state;
+    final nextArgs = Map<int, String>.from(preview.toolCallArgs);
+    nextArgs[idx] = (nextArgs[idx] ?? '') + argsDelta;
+    return state.copyWith(
+      streamingPreview: preview.copyWith(
+        attemptId: incomingAttemptId ?? preview.attemptId,
+        toolCallArgs: nextArgs,
+        lastDeltaAtMs: nowMs,
+      ),
+    );
+  }
+
+  SessionTranscriptState _applyBlocksPage(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) {
+    final incoming = _parseMessages(data['messages']);
+    final lineage = _extractLineage(data) ?? state.historyLineage;
+    final reason = data['reason']?.toString();
+    final replaceAll = reason == 'attach' || reason == 'reset' || state.messages.isEmpty;
+    final merged = replaceAll ? incoming : _mergeMessages(state.messages, incoming);
+    return state.copyWith(
+      historyLineage: lineage,
+      messages: merged,
+      streamingPreview: replaceAll ? LiveStreamingPreview.empty : state.streamingPreview,
+    );
+  }
+
+  SessionTranscriptState _applyBlocksUpsert(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) {
+    final incoming = _parseMessages(data['messages']);
+    final lineage = _extractLineage(data) ?? state.historyLineage;
+    final rawIds = data['ids'];
+    final authoritativeIds = rawIds is List
+        ? rawIds.whereType<String>().where((id) => id.isNotEmpty).toList()
+        : null;
+    final merged = _mergeMessages(
+      state.messages,
+      incoming,
+      authoritativeIds: authoritativeIds,
+    );
+    // Clear live streaming preview once authoritative assistant content or
+    // tool calls arrive so there is zero duplicate text or flicker.
+    final hasAuthoritativeAssistant = incoming.any(
+      (m) => m.role == 'assistant' && (m.renderedText.trim().isNotEmpty || m.toolCalls.isNotEmpty),
+    );
+    return state.copyWith(
+      historyLineage: lineage,
+      messages: merged,
+      executionsVersion: state.executionsVersion + 1,
+      streamingPreview: hasAuthoritativeAssistant
+          ? LiveStreamingPreview.empty
+          : state.streamingPreview,
+    );
+  }
+
+  List<NativeMessage> _parseMessages(dynamic raw) {
+    if (raw is! List) return const [];
+    return raw.whereType<Map<String, dynamic>>().map(NativeMessage.fromJson).toList();
+  }
+
+  List<NativeMessage> _mergeMessages(
+    List<NativeMessage> existing,
+    List<NativeMessage> incoming, {
+    List<String>? authoritativeIds,
+  }) {
+    if (incoming.isEmpty && (authoritativeIds == null || authoritativeIds.isEmpty)) {
+      return existing;
+    }
+    final byId = <String, NativeMessage>{
+      for (final msg in existing) msg.id: msg,
+    };
+    final order = <String>[for (final msg in existing) msg.id];
+    for (final msg in incoming) {
+      if (!byId.containsKey(msg.id)) {
+        order.add(msg.id);
+      }
+      byId[msg.id] = msg;
+    }
+    if (authoritativeIds != null && authoritativeIds.isNotEmpty) {
+      return [
+        for (final id in authoritativeIds)
+          if (byId.containsKey(id)) byId[id]!,
+      ];
+    }
+    final result = [for (final id in order) byId[id]!];
+    final hasPositions = result.every((m) => m.position != null);
+    if (hasPositions) {
+      final indexById = <String, int>{
+        for (var i = 0; i < result.length; i++) result[i].id: i,
+      };
+      result.sort((a, b) {
+        final cmp = a.position!.compareTo(b.position!);
+        if (cmp != 0) return cmp;
+        return (indexById[a.id] ?? 0).compareTo(indexById[b.id] ?? 0);
+      });
+    }
+    return result;
+  }
+
+  String? _extractLineage(Map<String, dynamic> data) {
+    final hv = data['history_view'];
+    if (hv is Map<String, dynamic> && hv['lineage'] != null) {
+      return hv['lineage'].toString();
+    }
+    if (data['history_lineage'] != null) {
+      return data['history_lineage'].toString();
+    }
+    return null;
+  }
+}
+
+
+List<SlashCatalogEntry>? _slashCatalogFrom(Map<String, dynamic> json) {
+  final raw = json['slash_catalog'] ?? json['items'];
+  if (raw is! List) return null;
+  return raw
+      .whereType<Map>()
+      .map((e) => SlashCatalogEntry.fromJson(Map<String, dynamic>.from(e)))
+      .toList();
+}
+
+class SlashCatalogEntry {
+  const SlashCatalogEntry({
+    required this.name,
+    this.canonicalName,
+    this.owner = 'server',
+    this.description = '',
+    this.usage = '',
+    this.allowWhileBusy = false,
+  });
+
+  final String name;
+  final String? canonicalName;
+  final String owner;
+  final String description;
+  final String usage;
+  final bool allowWhileBusy;
+
+  factory SlashCatalogEntry.fromJson(Map<String, dynamic> json) => SlashCatalogEntry(
+        name: (json['name'] ?? '').toString(),
+        canonicalName: json['canonical_name']?.toString(),
+        owner: (json['owner'] ?? 'server').toString(),
+        description: (json['description'] ?? '').toString(),
+        usage: (json['usage'] ?? '').toString(),
+        allowWhileBusy: json['allow_while_busy'] == true,
+      );
+}
+
+class ControlModelActivity {
+  const ControlModelActivity({
+    required this.callId,
+    required this.phase,
+    this.kind = 'decision',
+    this.model,
+    this.thinking = '',
+    this.outcome,
+  });
+
+  final String callId;
+  /// started | reasoning_delta | deciding | settled | failed | cancelled
+  final String phase;
+  final String kind;
+  final String? model;
+  final String thinking;
+  final String? outcome;
+
+  bool get isActive => phase == 'started' || phase == 'reasoning_delta' || phase == 'deciding';
+
+  String get label {
+    switch (phase) {
+      case 'deciding':
+        return 'Deciding…';
+      case 'settled':
+        return outcome == null || outcome!.isEmpty ? 'Decision settled' : 'Decision: $outcome';
+      case 'failed':
+        return 'Decision failed';
+      case 'cancelled':
+        return 'Decision cancelled';
+      default:
+        return 'Control model thinking…';
+    }
+  }
+
+  ControlModelActivity copyWith({String? phase, String? thinking, String? outcome}) =>
+      ControlModelActivity(
+        callId: callId,
+        phase: phase ?? this.phase,
+        kind: kind,
+        model: model,
+        thinking: thinking ?? this.thinking,
+        outcome: outcome ?? this.outcome,
+      );
+}
+
+extension ControlModelReducer on SessionStateReducer {
+  SessionTranscriptState applyControlModelForTest(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) =>
+      _applyControlModel(state, data);
+}
+
+SessionTranscriptState _applyControlModel(
+  SessionTranscriptState state,
+  Map<String, dynamic> data,
+) {
+  final callId = data['call_id']?.toString() ?? '';
+  if (callId.isEmpty) return state;
+  final phase = data['phase']?.toString() ?? '';
+  final current = state.controlModel;
+  switch (phase) {
+    case 'started':
+      return state.copyWith(
+        controlModel: ControlModelActivity(
+          callId: callId,
+          phase: 'started',
+          kind: data['kind'] == 'generate' ? 'generate' : 'decision',
+          model: data['model']?.toString(),
+        ),
+      );
+    case 'reasoning_delta':
+      final chunk = data['text']?.toString() ?? '';
+      final base = current != null && current.callId == callId
+          ? current
+          : ControlModelActivity(callId: callId, phase: 'reasoning_delta');
+      var thinking = base.thinking + chunk;
+      if (thinking.length > 65536) thinking = thinking.substring(thinking.length - 65536);
+      return state.copyWith(
+        controlModel: base.copyWith(phase: 'reasoning_delta', thinking: thinking),
+      );
+    case 'deciding':
+      final base = current != null && current.callId == callId
+          ? current
+          : ControlModelActivity(callId: callId, phase: 'deciding');
+      return state.copyWith(controlModel: base.copyWith(phase: 'deciding'));
+    case 'settled':
+    case 'failed':
+    case 'cancelled':
+      if (current != null && current.callId != callId) return state;
+      final base = current ?? ControlModelActivity(callId: callId, phase: phase);
+      return state.copyWith(
+        controlModel: base.copyWith(phase: phase, outcome: data['outcome']?.toString()),
+      );
+    default:
+      return state;
+  }
+}

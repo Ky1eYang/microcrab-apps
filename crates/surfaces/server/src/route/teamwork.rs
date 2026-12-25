@@ -49,7 +49,10 @@ async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
         .map_err(|error| super::http::body_error(error).into_response())
 }
 
-async fn list(State(state): State<Arc<Application>>, request: Request) -> Result<Response, Response> {
+async fn list(
+    State(state): State<Arc<Application>>,
+    request: Request,
+) -> Result<Response, Response> {
     let principal = guard::authenticate_active_request(&state, &request)?;
     parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
     let value = crud::list_teamworks(&state.manager, &principal.owner)
@@ -78,8 +81,9 @@ async fn get_one(
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let Path(teamwork_id) =
-        path.map_err(|_| Error::path("teamwork_id path parameter must be valid UTF-8").into_response())?;
+    let Path(teamwork_id) = path.map_err(|_| {
+        Error::path("teamwork_id path parameter must be valid UTF-8").into_response()
+    })?;
     let principal = guard::authenticate_active_request(&state, &request)?;
     parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
     let view = crud::get_teamwork(&state.manager, &principal.owner, &teamwork_id)
@@ -94,8 +98,9 @@ async fn update(
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let Path(teamwork_id) =
-        path.map_err(|_| Error::path("teamwork_id path parameter must be valid UTF-8").into_response())?;
+    let Path(teamwork_id) = path.map_err(|_| {
+        Error::path("teamwork_id path parameter must be valid UTF-8").into_response()
+    })?;
     let principal = guard::authenticate_active_request(&state, &request)?;
     parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
     let payload: crud::UpdateTeamworkRequest = read_json(&state, request).await?;
@@ -111,8 +116,9 @@ async fn replace_members(
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let Path(teamwork_id) =
-        path.map_err(|_| Error::path("teamwork_id path parameter must be valid UTF-8").into_response())?;
+    let Path(teamwork_id) = path.map_err(|_| {
+        Error::path("teamwork_id path parameter must be valid UTF-8").into_response()
+    })?;
     let principal = guard::authenticate_active_request(&state, &request)?;
     parse_query::<EmptyQuery>(request.uri()).map_err(IntoResponse::into_response)?;
     let payload: crud::ReplaceMembersRequest = read_json(&state, request).await?;
@@ -179,8 +185,9 @@ async fn remove(
     query: Result<Query<DeleteQuery>, axum::extract::rejection::QueryRejection>,
     request: Request,
 ) -> Result<Response, Response> {
-    let Path(teamwork_id) =
-        path.map_err(|_| Error::path("teamwork_id path parameter must be valid UTF-8").into_response())?;
+    let Path(teamwork_id) = path.map_err(|_| {
+        Error::path("teamwork_id path parameter must be valid UTF-8").into_response()
+    })?;
     let Query(query) = query.map_err(|e| Error::query(e).into_response())?;
     let principal = guard::authenticate_active_request(&state, &request)?;
     state

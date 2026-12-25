@@ -11,7 +11,7 @@ import type {
   AgentInfo,
   AppAction,
   AppState,
-  ConversationHostFlavor,
+  BrowserHostFlavor,
   NativeModelCatalog,
   NativeOperation,
   NativeProject,
@@ -73,7 +73,7 @@ export interface SecondaryDispatchContext {
     projectId: string,
     trigger: HostLifecycleTrigger,
   ) => Promise<void>;
-  getDraftFlavor: () => ConversationHostFlavor | undefined;
+  getDraftFlavor: () => BrowserHostFlavor | undefined;
   getDraftConversationId: () => string | null;
   selectProjectDraft: (project: NativeProject) => void;
   clearBrowserDraftState: () => void;
@@ -546,9 +546,12 @@ export async function handleSecondaryDispatch(
       ctx.update({ forkPending: id, menuSession: null });
       let allocated = false;
       let forkAttempted = false;
-      const conversationId = source.hostFlavor
-        ? crypto.randomUUID()
-        : undefined;
+      if (source.hostFlavor === "android_sandbox")
+        throw Error(t("mobileHost.remoteNotice"));
+      const conversationId =
+        source.hostFlavor === "browser_sandbox"
+          ? crypto.randomUUID()
+          : undefined;
       let target: NativeSession;
       try {
         if (conversationId) {
@@ -561,7 +564,7 @@ export async function handleSecondaryDispatch(
             .connectBrowserConversation(
               conversationId,
               owner,
-              source.hostFlavor!,
+              "browser_sandbox",
             );
         }
         forkAttempted = true;
@@ -932,7 +935,7 @@ export async function handleSecondaryDispatch(
       return { handled: true };
     }
     case "SelectDraftWorkspace": {
-      const flavor: ConversationHostFlavor = "browser_sandbox";
+      const flavor: BrowserHostFlavor = "browser_sandbox";
       // A mode choice always starts a new immutable conversation identity.
       const existing = !!state.sessionId;
       if (existing) ctx.newChat(false);

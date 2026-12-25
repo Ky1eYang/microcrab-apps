@@ -123,7 +123,8 @@ async fn exact_model_overrides_resolve_defaults_and_discovered_models_without_pr
         assert_eq!(
             selected
                 .provider
-                .try_client_transport_config().unwrap()
+                .try_client_transport_config()
+                .unwrap()
                 .max_request_bytes,
             Some(1)
         );
@@ -242,7 +243,10 @@ async fn google_cross_family_routes_require_explicit_endpoints_and_validate_ever
         ),
         (
             "gemini",
-            Some(format!("{}/v1beta/models/other:generateContent", gateway.base)),
+            Some(format!(
+                "{}/v1beta/models/other:generateContent",
+                gateway.base
+            )),
             "invalid_model_route",
             "differs from selected model",
         ),
@@ -290,8 +294,16 @@ async fn google_cross_family_routes_require_explicit_endpoints_and_validate_ever
 async fn variants_follow_effective_protocol_in_both_override_directions() {
     let gateway = catalog_gateway(vec![("/v1/models", 200, json!({"data":[]}).to_string())]).await;
     for (provider_protocol, model_protocol, expected_protocol) in [
-        ("anthropic", "openai-compatible", Some(Protocol::OpenaiCompatible)),
-        ("openai-compatible", "openai", Some(Protocol::OpenaiResponses)),
+        (
+            "anthropic",
+            "openai-compatible",
+            Some(Protocol::OpenaiCompatible),
+        ),
+        (
+            "openai-compatible",
+            "openai",
+            Some(Protocol::OpenaiResponses),
+        ),
         ("openai-compatible", "anthropic", None),
     ] {
         let mut value = json!({
@@ -318,7 +330,11 @@ async fn variants_follow_effective_protocol_in_both_override_directions() {
         } else {
             let error = result.unwrap_err();
             assert_eq!(error.code, "invalid_variants");
-            assert!(error.cause.contains("openai-compatible or openai-responses"));
+            assert!(
+                error
+                    .cause
+                    .contains("openai-compatible or openai-responses")
+            );
         }
     }
 }
@@ -362,8 +378,8 @@ fn recognized_suffixes_are_replaced_without_guessing_google_versions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn effective_model_routes_send_native_wire_requests_and_custom_headers_to_exact_endpoints() {
     use microcrab_auditor::{EmptyVariableView, NoopAuditor};
-    use microcrab_protocol::InputPart;
     use microcrab_generate_transport::{Client, Content, ContentItem, TransportClient};
+    use microcrab_protocol::InputPart;
     use std::sync::{Arc, Mutex};
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
@@ -469,7 +485,9 @@ async fn effective_model_routes_send_native_wire_requests_and_custom_headers_to_
     ] {
         let variant = (model == "chat-wire").then_some("high");
         let selection = config.resolve_selection("mixed", model, variant).unwrap();
-        let client = TransportClient::new(selection.provider.try_client_transport_config().unwrap()).unwrap();
+        let client =
+            TransportClient::new(selection.provider.try_client_transport_config().unwrap())
+                .unwrap();
         let client = match client {
             TransportClient::OpenAiCompatible(chat) => TransportClient::OpenAiCompatible(
                 chat.with_request_options(selection.options).unwrap(),
@@ -750,11 +768,7 @@ fn model_context_windows_propagate_through_jsonc_catalog_without_changing_routin
     first["models"] = json!({"alias": {"id": "grok", "context_window_tokens": 131072}});
     let mut second = compatible_entry();
     second["models"] = json!({"alias": {"id": "grok", "context_window_tokens": 262144}});
-    let config = read_multi_config(
-        root.path(),
-        "grok",
-        json!({"grok": first, "other": second}),
-    );
+    let config = read_multi_config(root.path(), "grok", json!({"grok": first, "other": second}));
     let choices = config.model_choices();
     assert_eq!(choices, config.available_models);
     assert_eq!(choices.len(), 2);
@@ -815,8 +829,8 @@ fn invalid_catalog_model_context_is_rejected_without_echoing_private_input() {
 
 #[test]
 fn native_protocol_models_remain_visible_selectable_and_use_native_adapters() {
-    use microcrab_protocol::{InputPart, Message, Request};
     use microcrab_generate_transport::{Protocol, TransportClient};
+    use microcrab_protocol::{InputPart, Message, Request};
 
     let providers = json!({
         "grok": compatible_entry(),
@@ -890,7 +904,8 @@ fn native_protocol_models_remain_visible_selectable_and_use_native_adapters() {
                 .unwrap();
             assert!(selected.options.reasoning_effort.is_none());
             let TransportClient::Google(client) =
-                TransportClient::new(selected.provider.try_client_transport_config().unwrap()).unwrap()
+                TransportClient::new(selected.provider.try_client_transport_config().unwrap())
+                    .unwrap()
             else {
                 panic!("Google catalog selection must construct the native Google client");
             };
@@ -1534,7 +1549,11 @@ async fn all_empty_provider_catalog_starts_without_inventing_model_choices() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_native_decision_protocols_discovery_fallback_and_capability_restrictions() {
     let gateway = catalog_gateway(vec![
-        ("/systemone/v1/models", 404, r#"{"error":"not found"}"#.into()),
+        (
+            "/systemone/v1/models",
+            404,
+            r#"{"error":"not found"}"#.into(),
+        ),
         (
             "/openai/v1/models",
             200,
@@ -1611,12 +1630,18 @@ async fn m8_native_decision_protocols_discovery_fallback_and_capability_restrict
         catalog.warnings
     );
     assert!(
-        catalog.routes.contains_key(&("g_dec".into(), "g-dec".into())),
+        catalog
+            .routes
+            .contains_key(&("g_dec".into(), "g-dec".into())),
         "expected Google Decision /models entry without generateContent filter"
     );
 
     // Main/model_selection resolution must reject native Decision models.
-    for (prov, model) in [("jev", "jev-1.14"), ("oai_dec", "oai-dec"), ("g_dec", "g-dec")] {
+    for (prov, model) in [
+        ("jev", "jev-1.14"),
+        ("oai_dec", "oai-dec"),
+        ("g_dec", "g-dec"),
+    ] {
         let err = config.resolve_selection(prov, model, None).err().unwrap();
         assert_eq!(err.code, "unsupported_capability", "{err:?}");
     }
@@ -1632,18 +1657,25 @@ async fn m8_native_decision_protocols_discovery_fallback_and_capability_restrict
             }
         }
     });
-    assert_eq!(resolve(&mut bad_default).err().unwrap().code, "unsupported_capability");
+    assert_eq!(
+        resolve(&mut bad_default).err().unwrap().code,
+        "unsupported_capability"
+    );
 
     let mut bad_single: serde_json::Value =
         serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
-    bad_single["auth"]["jwt_secret"] = json!("synthetic-signing-key-with-at-least-thirty-two-bytes");
+    bad_single["auth"]["jwt_secret"] =
+        json!("synthetic-signing-key-with-at-least-thirty-two-bytes");
     bad_single["provider"]["protocol"] = json!("openai-decision");
     let single_path = root.path().join("single_decision.json");
     std::fs::write(&single_path, serde_json::to_vec(&bad_single).unwrap()).unwrap();
     let single_err = super::super::Config::read_at(&single_path, root.path())
         .err()
         .unwrap();
-    assert!(single_err.to_string().contains("unsupported_capability"), "{single_err}");
+    assert!(
+        single_err.to_string().contains("unsupported_capability"),
+        "{single_err}"
+    );
 
     // Decision models must reject reasoning variants.
     let mut bad_variant = json!({
@@ -1658,7 +1690,10 @@ async fn m8_native_decision_protocols_discovery_fallback_and_capability_restrict
             }
         }
     });
-    assert_eq!(resolve(&mut bad_variant).err().unwrap().code, "invalid_variants");
+    assert_eq!(
+        resolve(&mut bad_variant).err().unwrap().code,
+        "invalid_variants"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1735,7 +1770,10 @@ async fn m8_live_jev_systemone_discovery_and_decision() {
         .get(&("jev".into(), "jev-1.14".into()))
         .expect("configured jev-1.14 route registered even if /models unsupported")
         .clone();
-    assert_eq!(route.protocol, ProviderProtocol::Decision(DecisionProtocol::SystemOne));
+    assert_eq!(
+        route.protocol,
+        ProviderProtocol::Decision(DecisionProtocol::SystemOne)
+    );
 
     let client = microcrab_session::create_decision_client(
         route.decision_transport_config(DecisionProtocol::SystemOne),
@@ -1780,16 +1818,14 @@ async fn m8_live_jev_systemone_discovery_and_decision() {
         .await
         .expect("live SystemOne evaluation succeeds");
     let elapsed_ms = started.elapsed().as_millis();
-    assert_eq!(res.backend, Some(microcrab_session::DecisionBackendKind::Native));
+    assert_eq!(
+        res.backend,
+        Some(microcrab_session::DecisionBackendKind::Native)
+    );
     assert!(res.answers.contains_key("ready"));
     assert!(res.answers.contains_key("next"));
     eprintln!(
         "LIVE_JEV_CHECK: discovery_warning={:?} model={:?} backend={:?} answers={:?} usage={:?} latency_ms={}",
-        jev_warning,
-        res.model,
-        res.backend,
-        res.answers,
-        res.usage,
-        elapsed_ms
+        jev_warning, res.model, res.backend, res.answers, res.usage, elapsed_ms
     );
 }

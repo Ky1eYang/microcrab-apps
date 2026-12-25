@@ -1,8 +1,8 @@
 //! Exercise the production Directory adapter in all three durable matrices.
 use super::*;
+use crate::storage::domain::directory::OperationSettlement;
 use microcrab_permission::{Action, Matcher, Permission};
 use microcrab_session::context::system::PromptConfig;
-use crate::storage::domain::directory::OperationSettlement;
 
 const OWNER: &str = "directory-owner";
 const SID: &str = "directory-segments";
@@ -22,7 +22,11 @@ fn session(revision: u64) -> SessionRecord {
             mode: None,
             tool: Some(Matcher::Exact(format!("directory-tool-{index}"))),
             args: vec![],
-            action: if revision >= 4 { Action::Deny } else { Action::Ask },
+            action: if revision >= 4 {
+                Action::Deny
+            } else {
+                Action::Ask
+            },
         })
         .collect();
     record
@@ -47,14 +51,28 @@ async fn check_compact(
     let backend = store.backend();
     let bytes = backend.get_bytes(&domain, manifest).await.unwrap().unwrap();
     assert!(bytes.len() < segment.len());
-    let body = backend.get_bytes(&domain, Digest32::of_bytes(segment)).await.unwrap();
+    let body = backend
+        .get_bytes(&domain, Digest32::of_bytes(segment))
+        .await
+        .unwrap();
     assert_eq!(body.as_deref(), Some(segment));
-    assert!(backend.get_bytes(&domain, Digest32::of_bytes(original)).await.unwrap().is_none());
+    assert!(
+        backend
+            .get_bytes(&domain, Digest32::of_bytes(original))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn check_session(store: &AppStorage, record: &SessionRecord) {
     let owner = OwnerScope::new(OWNER).unwrap();
-    let desc = store.backend().get_session(&owner, &record.id).await.unwrap().unwrap();
+    let desc = store
+        .backend()
+        .get_session(&owner, &record.id)
+        .await
+        .unwrap()
+        .unwrap();
     let original = serde_json::to_vec(record).unwrap();
     if let Some(prompt) = &record.prompt_config {
         check_compact(
@@ -75,12 +93,20 @@ async fn check_session(store: &AppStorage, record: &SessionRecord) {
     )
     .await;
     let dir = AppDirectory::new(store.clone());
-    assert_eq!(dir.get(OWNER, &record.id).await.unwrap().as_ref(), Some(record));
+    assert_eq!(
+        dir.get(OWNER, &record.id).await.unwrap().as_ref(),
+        Some(record)
+    );
 }
 
 async fn check_result(store: &AppStorage, operation: &OperationRecord) {
     let owner = OwnerScope::new(OWNER).unwrap();
-    let entry = store.backend().get_operation(&owner, &operation.id).await.unwrap().unwrap();
+    let entry = store
+        .backend()
+        .get_operation(&owner, &operation.id)
+        .await
+        .unwrap()
+        .unwrap();
     let value = operation.result.as_ref().unwrap();
     check_compact(
         store,
@@ -91,7 +117,13 @@ async fn check_result(store: &AppStorage, operation: &OperationRecord) {
     )
     .await;
     let dir = AppDirectory::new(store.clone());
-    assert_eq!(dir.get_operation(OWNER, &operation.id).await.unwrap().as_ref(), Some(operation));
+    assert_eq!(
+        dir.get_operation(OWNER, &operation.id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(operation)
+    );
 }
 
 async fn check_identity(store: &AppStorage, original: &OperationRecord) {
@@ -117,11 +149,19 @@ async fn check_identity(store: &AppStorage, original: &OperationRecord) {
             _ => unreachable!(),
         }
         replacement.validate().unwrap();
-        assert!(dir.replace_operation(OWNER, original.revision, replacement).await.is_err(), "{change}");
+        assert!(
+            dir.replace_operation(OWNER, original.revision, replacement)
+                .await
+                .is_err(),
+            "{change}"
+        );
     }
     let digest = Digest32::of_bytes(unpublished.as_bytes());
     for sid in [SID, OTHER_SID] {
-        let domain = ContentDomain::Session { owner: OWNER.into(), session_id: sid.into() };
+        let domain = ContentDomain::Session {
+            owner: OWNER.into(),
+            session_id: sid.into(),
+        };
         assert!(backend.get_bytes(&domain, digest).await.unwrap().is_none());
     }
     check_result(store, original).await;
@@ -133,7 +173,12 @@ async fn check_expired(store: &AppStorage) {
         dir.get_operation(OWNER, SECOND_OP).await,
         Err(microcrab_session::Error::ExpiredResult(_))
     ));
-    assert!(dir.get_operation("other", SECOND_OP).await.unwrap().is_none());
+    assert!(
+        dir.get_operation("other", SECOND_OP)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let listed = dir.list_operations(OWNER, SID).await.unwrap();
     let old = listed.iter().find(|op| op.id == SECOND_OP).unwrap();
     assert_eq!(old.status, "cancelled");
@@ -152,14 +197,22 @@ async fn check_shared_result(store: &AppStorage, original: &OperationRecord) {
     dir.create_operation(second.clone()).await.unwrap();
     check_result(store, &second).await;
     let first = backend.get_operation(&owner, OP).await.unwrap().unwrap();
-    let mut expected = backend.get_operation(&owner, SECOND_OP).await.unwrap().unwrap();
+    let mut expected = backend
+        .get_operation(&owner, SECOND_OP)
+        .await
+        .unwrap()
+        .unwrap();
     assert_ne!(first.binding, expected.binding);
     assert_eq!(first.result, expected.result);
     assert_eq!(expected.error_code.as_deref(), Some("status:cancelled"));
 
     // A terminal receipt is immutable even with the correct revision.
     second.revision += 1;
-    assert!(dir.replace_operation(OWNER, 1, second.clone()).await.is_err());
+    assert!(
+        dir.replace_operation(OWNER, 1, second.clone())
+            .await
+            .is_err()
+    );
     let unrelated = OwnerScope::new("other").unwrap();
     assert!(matches!(
         backend.expire_operation_result(&unrelated, SECOND_OP).await,
@@ -212,10 +265,20 @@ pub(super) async fn verify(store: &AppStorage) {
     other.prompt_config = None;
     dir.create(other.clone()).await.unwrap();
     check_session(store, &other).await;
-    let other_domain = ContentDomain::Session { owner: OWNER.into(), session_id: OTHER_SID.into() };
+    let other_domain = ContentDomain::Session {
+        owner: OWNER.into(),
+        session_id: OTHER_SID.into(),
+    };
     let prompt = serde_json::to_vec(&session(1).prompt_config.unwrap()).unwrap();
     let digest = Digest32::of_bytes(&prompt);
-    assert!(store.backend().get_bytes(&other_domain, digest).await.unwrap().is_none());
+    assert!(
+        store
+            .backend()
+            .get_bytes(&other_domain, digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
     dir.replace(OWNER, 1, session(2)).await.unwrap();
     check_session(store, &session(2)).await;
 
@@ -240,13 +303,24 @@ pub(super) async fn verify(store: &AppStorage) {
     };
     let mut invalid = settlement.clone();
     invalid.session.permissions[0].tool = Some(Matcher::Regex("not-a-tool-selector".into()));
-    let invalid_digest = Digest32::of_bytes(&serde_json::to_vec(&invalid.session.permissions).unwrap());
+    let invalid_digest =
+        Digest32::of_bytes(&serde_json::to_vec(&invalid.session.permissions).unwrap());
     assert!(matches!(
         dir.settle_operation(OWNER, invalid).await,
         Err(microcrab_session::Error::Config(_))
     ));
-    let domain = ContentDomain::Session { owner: OWNER.into(), session_id: SID.into() };
-    assert!(store.backend().get_bytes(&domain, invalid_digest).await.unwrap().is_none());
+    let domain = ContentDomain::Session {
+        owner: OWNER.into(),
+        session_id: SID.into(),
+    };
+    assert!(
+        store
+            .backend()
+            .get_bytes(&domain, invalid_digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let mut forged = settlement.clone();
     forged.operation.created_at_ms -= 1;
     assert!(dir.settle_operation(OWNER, forged).await.is_err());
@@ -257,7 +331,9 @@ pub(super) async fn verify(store: &AppStorage) {
     skipped.operation.revision += 1;
     assert!(dir.settle_operation(OWNER, skipped).await.is_err());
     check_session(store, &session(2)).await;
-    dir.settle_operation(OWNER, settlement.clone()).await.unwrap();
+    dir.settle_operation(OWNER, settlement.clone())
+        .await
+        .unwrap();
     check_session(store, &session(3)).await;
     check_result(store, &op).await;
 
@@ -265,14 +341,24 @@ pub(super) async fn verify(store: &AppStorage) {
     let mut latest = session(4);
     latest.title = "newer settings".into();
     dir.replace(OWNER, 3, latest.clone()).await.unwrap();
-    let replay = dir.settle_operation(OWNER, settlement.clone()).await.unwrap();
+    let replay = dir
+        .settle_operation(OWNER, settlement.clone())
+        .await
+        .unwrap();
     assert_eq!(replay, (latest.clone(), op.clone()));
     let mut conflict = settlement;
     let rejected = "uncommitted".repeat(512);
     conflict.operation.result.as_mut().unwrap()["content"] = json!(rejected);
     assert!(dir.settle_operation(OWNER, conflict).await.is_err());
     let digest = Digest32::of_bytes(rejected.as_bytes());
-    assert!(store.backend().get_bytes(&domain, digest).await.unwrap().is_none());
+    assert!(
+        store
+            .backend()
+            .get_bytes(&domain, digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
     check_session(store, &latest).await;
     check_shared_result(store, &op).await;
     assert!(dir.get("other", SID).await.unwrap().is_none());

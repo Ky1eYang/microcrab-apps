@@ -4,8 +4,8 @@ use crate::auth::Principal;
 use crate::config::Config;
 use crate::project::ProjectRecord;
 use microcrab_auditor::{Auditor, VariableView};
-use microcrab_protocol::{Response, Usage, application::Command};
 use microcrab_generate_transport::Content;
+use microcrab_protocol::{Response, Usage, application::Command};
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -64,7 +64,9 @@ async fn setup_manager(storage: &str) -> (Arc<Manager>, std::path::PathBuf) {
             {"id": "proj_b", "name": "Member Proj B", "root": proj_b_dir, "owners": ["owner"]}
         ]),
     );
-    let mgr = Manager::with_client(config, Arc::new(IdleClient)).await.unwrap();
+    let mgr = Manager::with_client(config, Arc::new(IdleClient))
+        .await
+        .unwrap();
     let _ = mgr
         .projects
         .create(
@@ -212,9 +214,21 @@ async fn teamwork_crud_cas_opt_in_gate_and_host_delete_guard() {
         state_view["teamwork"]["members"][0]["alias"],
         json!("member_b")
     );
-    assert!(state_view["teamwork"]["members"][0].get("agent_description").is_some());
-    assert!(state_view["teamwork"]["members"][0].get("mode_description").is_some());
-    assert!(state_view["teamwork"]["members"][0].get("session_status").is_none());
+    assert!(
+        state_view["teamwork"]["members"][0]
+            .get("agent_description")
+            .is_some()
+    );
+    assert!(
+        state_view["teamwork"]["members"][0]
+            .get("mode_description")
+            .is_some()
+    );
+    assert!(
+        state_view["teamwork"]["members"][0]
+            .get("session_status")
+            .is_none()
+    );
 
     // Delete teamwork revokes managed tw_* speaker but preserves member session/project
     let del = crud::delete_teamwork(&mgr, "owner", &created.id, true)
@@ -222,10 +236,23 @@ async fn teamwork_crud_cas_opt_in_gate_and_host_delete_guard() {
         .unwrap();
     assert_eq!(del["deleted"], true);
     assert!(del.get("replayed").is_none());
-    assert!(mgr.effective_external_speakers("owner", &member_sid).await.unwrap().is_empty());
-    let missing = crud::delete_teamwork(&mgr, "owner", &created.id, true).await.unwrap_err();
+    assert!(
+        mgr.effective_external_speakers("owner", &member_sid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let missing = crud::delete_teamwork(&mgr, "owner", &created.id, true)
+        .await
+        .unwrap_err();
     assert_eq!(missing.code, "not_found");
-    assert!(mgr.directory.get("owner", &member_sid).await.unwrap().is_some());
+    assert!(
+        mgr.directory
+            .get("owner", &member_sid)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(mgr.projects.find("proj_b").await.is_some());
 
     mgr.close().await.unwrap();
@@ -271,9 +298,15 @@ async fn teamwork_reply_wakeup_preserves_sourced_external_identity_and_status_to
     assert_eq!(receipt["status"], "completed");
     assert_eq!(receipt["result"]["admitted"], true);
     let observed = super::super::commands::enqueue_teamwork_update(
-        &mgr, "owner", &created.teamwork_session_id, &operation,
-        teamwork_reply_source_identity("core-comux"), "Final reply payload".into(),
-    ).await.unwrap();
+        &mgr,
+        "owner",
+        &created.teamwork_session_id,
+        &operation,
+        teamwork_reply_source_identity("core-comux"),
+        "Final reply payload".into(),
+    )
+    .await
+    .unwrap();
     assert_eq!(observed, receipt);
 
     let slot = mgr
@@ -286,19 +319,17 @@ async fn teamwork_reply_wakeup_preserves_sourced_external_identity_and_status_to
     let managed = slot.active.lock().await.clone().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let msgs = match super::super::view::coherent_messages(
-                &managed,
-                &created.teamwork_session_id,
-            )
-            .await
-            {
-                Ok(view) => view.display.messages,
-                Err(microcrab_session::Error::Busy) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    continue;
-                }
-                Err(other) => panic!("unexpected coherent_messages error: {other:?}"),
-            };
+            let msgs =
+                match super::super::view::coherent_messages(&managed, &created.teamwork_session_id)
+                    .await
+                {
+                    Ok(view) => view.display.messages,
+                    Err(microcrab_session::Error::Busy) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(other) => panic!("unexpected coherent_messages error: {other:?}"),
+                };
             if msgs.iter().any(|m| {
                 m["role"] == "user"
                     && m["source"]["external"]["identity"] == json!("teamwork_core-comux")
@@ -328,7 +359,9 @@ async fn teamwork_create_forwards_explicit_component_digest() {
             name: "Pinned Team".into(),
             description: String::new(),
             host_project_id: "proj_host".into(),
-            component: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+            component: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            ),
             agent: Some("orchestrator".into()),
             mode: None,
             model_selection: None,
@@ -394,7 +427,13 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
         .expect("delete_teamwork_with_op(delete_session=false) must succeed");
     assert_eq!(d1["deleted"], true);
     assert_eq!(d1["session_deleted"], false);
-    assert!(mgr.directory.get("owner", &created.teamwork_session_id).await.unwrap().is_some());
+    assert!(
+        mgr.directory
+            .get("owner", &created.teamwork_session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // Replaying same del_op with delete_session=true MUST conflict (not lie session_deleted: true!).
     let del_conflict =
@@ -411,8 +450,10 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
     assert_eq!(d2["session_deleted"], false);
 
     let unknown_op = uuid::Uuid::new_v4().to_string();
-    let missing = crud::delete_teamwork_with_op(&mgr, "owner", &created.id, false, Some(&unknown_op))
-        .await.unwrap_err();
+    let missing =
+        crud::delete_teamwork_with_op(&mgr, "owner", &created.id, false, Some(&unknown_op))
+            .await
+            .unwrap_err();
     assert_eq!(missing.code, "not_found");
 
     // Simulate a crash after the membership and speaker commit, before coordinator cleanup.
@@ -455,17 +496,17 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
     .unwrap();
     let replace_op = uuid::Uuid::new_v4().to_string();
     let replacement = || crud::ReplaceMembersRequest {
-            expected_revision: 1,
-            members: vec![crud::MemberInput {
-                alias: "member_b".into(),
-                project_id: "proj_b".into(),
-                session_id: member_sid.clone(),
-                role_summary: "Member".into(),
-                enabled: true,
-            }],
-            enable_project_external_messaging: vec!["proj_b".into()],
-            operation_id: Some(replace_op.clone()),
-        };
+        expected_revision: 1,
+        members: vec![crud::MemberInput {
+            alias: "member_b".into(),
+            project_id: "proj_b".into(),
+            session_id: member_sid.clone(),
+            role_summary: "Member".into(),
+            enabled: true,
+        }],
+        enable_project_external_messaging: vec!["proj_b".into()],
+        operation_id: Some(replace_op.clone()),
+    };
     let (first, duplicate) = tokio::join!(
         crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement()),
         crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement()),
@@ -473,20 +514,45 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
     assert_eq!(first.unwrap().revision, 2);
     assert_eq!(duplicate.unwrap().revision, 2);
     let speaker_revision = || async {
-        mgr.configuration.get("owner", "external_speakers", "resources").await.unwrap().unwrap().revision
+        mgr.configuration
+            .get("owner", "external_speakers", "resources")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision
     };
     let after_add = speaker_revision().await;
-    crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement()).await.unwrap();
+    crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement())
+        .await
+        .unwrap();
     assert_eq!(speaker_revision().await, after_add);
-    let original = mgr.configuration.get("owner", "external_speakers", "resources").await.unwrap().unwrap();
+    let original = mgr
+        .configuration
+        .get("owner", "external_speakers", "resources")
+        .await
+        .unwrap()
+        .unwrap();
     // Advance the configuration after the membership receipt. A later replay must observe
     // that receipt and leave the new configuration revision untouched.
-    let advanced = mgr.configuration.compare_exchange(
-        "owner", "external_speakers", "resources", after_add, original.value.clone(),
-    ).await.unwrap();
+    let advanced = mgr
+        .configuration
+        .compare_exchange(
+            "owner",
+            "external_speakers",
+            "resources",
+            after_add,
+            original.value.clone(),
+        )
+        .await
+        .unwrap();
     let after_advance = advanced.revision;
-    assert_eq!(crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement())
-        .await.unwrap().revision, 2);
+    assert_eq!(
+        crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement())
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
     assert_eq!(speaker_revision().await, after_advance);
     let speaker_id = mgr
         .teamworks
@@ -507,12 +573,18 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
     );
     let gate = mgr.speaker_gate("owner").lock_owned().await;
     let removed = [(member_sid.clone(), speaker_id.clone())];
-    let speakers = mgr.prepare_teamwork_speakers("owner", &[], &removed, &[]).await.unwrap().unwrap();
-    let delete = |expected_rev, speakers| crate::storage::orchestrator::receipts::OwnerMutation::TeamworkDelete {
-        team_id: created2.id.clone(),
-        delete_session: true,
-        expected_rev,
-        speakers: Some(speakers),
+    let speakers = mgr
+        .prepare_teamwork_speakers("owner", &[], &removed, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let delete = |expected_rev, speakers| {
+        crate::storage::orchestrator::receipts::OwnerMutation::TeamworkDelete {
+            team_id: created2.id.clone(),
+            delete_session: true,
+            expected_rev,
+            speakers: Some(speakers),
+        }
     };
     let scope = microcrab_storage::ir::OwnerScope::new("owner").unwrap();
     let mut stale = speakers.clone();
@@ -521,36 +593,89 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
     for mutation in [delete(1, speakers.clone()), delete(2, stale)] {
         let op = uuid::Uuid::new_v4().to_string();
         let binding = mutation.canonical_binding(&op, "owner").unwrap();
-        let error = mgr.storage.backend().execute_owner_mutation_with_op(binding, mutation, 950)
-            .await.unwrap_err();
-        assert!(matches!(error, microcrab_storage::ir::StoreError::Conflict(_)));
+        let error = mgr
+            .storage
+            .backend()
+            .execute_owner_mutation_with_op(binding, mutation, 950)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            microcrab_storage::ir::StoreError::Conflict(_)
+        ));
         assert_eq!(speaker_revision().await, after_advance);
-        assert_eq!(mgr.teamworks.get("owner", &created2.id).await.unwrap().unwrap().revision, 2);
-        assert!(mgr.storage.backend().get_operation(&scope, &op).await.unwrap().is_none());
+        assert_eq!(
+            mgr.teamworks
+                .get("owner", &created2.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            2
+        );
+        assert!(
+            mgr.storage
+                .backend()
+                .get_operation(&scope, &op)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     let crash_op = uuid::Uuid::new_v4().to_string();
     let mut_del = delete(2, speakers);
     let bind = mut_del.canonical_binding(&crash_op, "owner").unwrap();
-    let committed = mgr.storage.backend().execute_owner_mutation_with_op(bind, mut_del, 1000)
-        .await.unwrap();
+    let committed = mgr
+        .storage
+        .backend()
+        .execute_owner_mutation_with_op(bind, mut_del, 1000)
+        .await
+        .unwrap();
     drop(gate);
-    assert_eq!(committed.value.teamwork_cleanup_session(), Some(created2.teamwork_session_id.as_str()));
-    assert!(mgr.teamworks.get("owner", &created2.id).await.unwrap().is_none());
-    assert_eq!(speaker_revision().await, after_advance + 1);
-    assert!(mgr.directory.get("owner", &created2.teamwork_session_id).await.unwrap().is_some());
-    assert!(!mgr.effective_external_speakers("owner", &member_sid).await.unwrap()
-        .iter().any(|s| s.identity == speaker_id));
-    let resumed =
-        crud::delete_teamwork_with_op(&mgr, "owner", &created2.id, true, Some(&crash_op))
+    assert_eq!(
+        committed.value.teamwork_cleanup_session(),
+        Some(created2.teamwork_session_id.as_str())
+    );
+    assert!(
+        mgr.teamworks
+            .get("owner", &created2.id)
             .await
-            .unwrap();
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(speaker_revision().await, after_advance + 1);
+    assert!(
+        mgr.directory
+            .get("owner", &created2.teamwork_session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !mgr.effective_external_speakers("owner", &member_sid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.identity == speaker_id)
+    );
+    let resumed = crud::delete_teamwork_with_op(&mgr, "owner", &created2.id, true, Some(&crash_op))
+        .await
+        .unwrap();
     let after_remove = speaker_revision().await;
     assert_eq!(after_remove, after_advance + 1);
-    crud::delete_teamwork_with_op(&mgr, "owner", &created2.id, true, Some(&crash_op)).await.unwrap();
+    crud::delete_teamwork_with_op(&mgr, "owner", &created2.id, true, Some(&crash_op))
+        .await
+        .unwrap();
     assert_eq!(speaker_revision().await, after_remove);
     assert_eq!(resumed["replayed"], true);
     assert_eq!(resumed["session_deleted"], true);
-    assert!(mgr.directory.get("owner", &created2.teamwork_session_id).await.unwrap().is_none());
+    assert!(
+        mgr.directory
+            .get("owner", &created2.teamwork_session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         !mgr.effective_external_speakers("owner", &member_sid)
             .await
@@ -562,17 +687,32 @@ async fn teamwork_create_and_delete_with_op_id_uuid_replay_and_conflict() {
 
     // A later configuration can explicitly restore this identity. Replaying a superseded
     // membership or delete receipt must never publish a stale speaker edit over it.
-    let restored = mgr.configuration.compare_exchange(
-        "owner", "external_speakers", "resources", after_remove, original.value,
-    ).await.unwrap();
+    let restored = mgr
+        .configuration
+        .compare_exchange(
+            "owner",
+            "external_speakers",
+            "resources",
+            after_remove,
+            original.value,
+        )
+        .await
+        .unwrap();
     let stale_member = crud::replace_teamwork_members(&mgr, "owner", &created2.id, replacement())
-        .await.unwrap_err();
+        .await
+        .unwrap_err();
     assert_eq!(stale_member.code, "not_found");
     crud::delete_teamwork_with_op(&mgr, "owner", &created2.id, true, Some(&crash_op))
-        .await.unwrap();
+        .await
+        .unwrap();
     assert_eq!(speaker_revision().await, restored.revision);
-    assert!(mgr.effective_external_speakers("owner", &member_sid).await.unwrap()
-        .iter().any(|s| s.identity == speaker_id));
+    assert!(
+        mgr.effective_external_speakers("owner", &member_sid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.identity == speaker_id)
+    );
 
     mgr.close().await.unwrap();
     let _ = std::fs::remove_dir_all(root);

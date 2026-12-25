@@ -2,10 +2,10 @@
 //! The shared directory stores body-free intent/results, never a replayable patch.
 use super::{active, ensure_mutable, invalid, parse, session_record};
 use crate::manager::{Managed, Manager, commands, now, safe};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use futures_util::FutureExt;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{VariablesChange, state::VariableWitness};
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{panic::AssertUnwindSafe, sync::atomic::Ordering};

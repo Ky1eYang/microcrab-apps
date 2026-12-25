@@ -21,7 +21,7 @@ import { getLocalProfileForProject } from "../../client/ssh-local-store";
 import type {
   AgentInfo,
   AppState,
-  ConversationHostFlavor,
+  BrowserHostFlavor,
   NativeHostCause,
   NativeHostReadiness,
   NativeHostState,
@@ -89,7 +89,7 @@ export class StoreHostController {
   private draftConversationOwner: string | null = null;
   private browserPreparation: {
     id: string;
-    flavor: ConversationHostFlavor;
+    flavor: BrowserHostFlavor;
     attempt: number;
     cycle: number;
     owner?: string;
@@ -97,7 +97,7 @@ export class StoreHostController {
   } | null = null;
   private browserPrepared: {
     id: string;
-    flavor: ConversationHostFlavor;
+    flavor: BrowserHostFlavor;
     cycle: number;
     owner: string;
   } | null = null;
@@ -192,11 +192,11 @@ export class StoreHostController {
     ++this.hostStateRevision;
   }
 
-  savedDraftFlavor(): ConversationHostFlavor {
+  savedDraftFlavor(): BrowserHostFlavor {
     return "browser_sandbox";
   }
 
-  draftFlavor(): ConversationHostFlavor | undefined {
+  draftFlavor(): BrowserHostFlavor | undefined {
     return this.deps.getState().draftWorkspace.kind === "browser_sandbox"
       ? "browser_sandbox"
       : undefined;
@@ -469,7 +469,8 @@ export class StoreHostController {
     const flavor = draft
       ? this.draftFlavor()
       : state.sessions.find((session) => session.id === id)?.hostFlavor;
-    if (!flavor) return Promise.reject(Error(t("browserHost.bindingChanged")));
+    if (flavor !== "browser_sandbox")
+      return Promise.reject(Error(t("browserHost.bindingChanged")));
     const pending = this.browserPreparation;
     const owner = state.authSession?.principal?.owner;
     if (draft && owner) {
@@ -526,7 +527,7 @@ export class StoreHostController {
   private async prepareBrowserConversation(
     id: string,
     draft: boolean,
-    flavor: ConversationHostFlavor,
+    flavor: BrowserHostFlavor,
   ) {
     const owner = this.deps.getState().authSession?.principal?.owner;
     if (!owner) throw Error(t("browserHost.authenticationRequired"));

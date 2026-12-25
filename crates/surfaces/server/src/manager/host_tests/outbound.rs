@@ -79,8 +79,7 @@ fn test_transport(socket: WebSocket) -> OutboundByteTransport {
                         bytes_tx.send(bytes.to_vec()).await.map_err(|_| ())?;
                     }
                     Ok(
-                        axum::extract::ws::Message::Ping(_)
-                        | axum::extract::ws::Message::Pong(_),
+                        axum::extract::ws::Message::Ping(_) | axum::extract::ws::Message::Pong(_),
                     ) => (),
                     _ => break,
                 }
@@ -201,18 +200,41 @@ async fn exact_relay_release_preserves_a_newer_outbound_offer() {
     let manager = Manager::new(config(root.path())).await.unwrap();
     let owner = Principal::for_test("owner");
     let (release, relay) = super::direct::attach_relay_fixture(&manager, "old-relay").await;
-    let offer = manager.start_outbound_host(&owner, connect()).await.unwrap();
-    let retired = manager.disconnect_direct_host(&owner, crate::manager::direct::Disconnect {
-        project_id: "a".into(), revoke: false, relay_release: Some(release),
-    }).await.unwrap();
+    let offer = manager
+        .start_outbound_host(&owner, connect())
+        .await
+        .unwrap();
+    let retired = manager
+        .disconnect_direct_host(
+            &owner,
+            crate::manager::direct::Disconnect {
+                project_id: "a".into(),
+                revoke: false,
+                relay_release: Some(release),
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(retired["disconnected"], true);
     let (mut socket, server) = socket(manager.clone(), &offer).await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), inspect_before_pair(&mut socket))
-        .await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        inspect_before_pair(&mut socket),
+    )
+    .await
+    .unwrap();
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
-        .await.unwrap().unwrap().unwrap();
-    let Message::Binary(bytes) = message else { panic!("expected Pair") };
-    assert!(matches!(decode_frame(&bytes).unwrap(), HostFrame::Pair { .. }));
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(bytes) = message else {
+        panic!("expected Pair")
+    };
+    assert!(matches!(
+        decode_frame(&bytes).unwrap(),
+        HostFrame::Pair { .. }
+    ));
     drop(socket);
     server.abort();
     relay.abort();
@@ -227,18 +249,44 @@ async fn credential_failure_does_not_skip_explicit_disconnect_or_fencing() {
     let manager = Manager::new(config).await.unwrap();
     let owner = Principal::for_test("owner");
     let (_, relay) = super::direct::attach_relay_fixture(&manager, "old-relay").await;
-    let offer = manager.start_outbound_host(&owner, connect()).await.unwrap();
+    let offer = manager
+        .start_outbound_host(&owner, connect())
+        .await
+        .unwrap();
     std::fs::write(path, b"{").unwrap();
-    let error = manager.disconnect_direct_host(&owner, crate::manager::direct::Disconnect {
-        project_id: "a".into(), revoke: false, relay_release: None,
-    }).await.unwrap_err();
+    let error = manager
+        .disconnect_direct_host(
+            &owner,
+            crate::manager::direct::Disconnect {
+                project_id: "a".into(),
+                revoke: false,
+                relay_release: None,
+            },
+        )
+        .await
+        .unwrap_err();
     assert_eq!(error.code, "host_credentials_unavailable");
-    assert!(!manager.routes.lock().await.get("a").is_some_and(|route| route.remote.is_connected()));
+    assert!(
+        !manager
+            .routes
+            .lock()
+            .await
+            .get("a")
+            .is_some_and(|route| route.remote.is_connected())
+    );
     let (mut socket, server) = socket(manager.clone(), &offer).await;
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
     assert!(!matches!(first, Some(Ok(Message::Binary(_)))));
-    assert_eq!(manager.finish_outbound_host(&owner, params(&offer)).await.unwrap_err().code,
-        "host_outbound_unavailable");
+    assert_eq!(
+        manager
+            .finish_outbound_host(&owner, params(&offer))
+            .await
+            .unwrap_err()
+            .code,
+        "host_outbound_unavailable"
+    );
     server.abort();
     relay.abort();
     manager.close().await.unwrap();

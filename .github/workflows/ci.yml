@@ -1,0 +1,117 @@
+name: CI (Linux)
+
+on:
+  push:
+    branches: ["main", "dev"]
+    paths:
+      - "crates/**"
+      - "microcrab-web/frontend/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    branches: ["main", "dev"]
+    paths:
+      - "crates/**"
+      - "microcrab-web/frontend/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+    inputs:
+      run_postgres:
+        description: "Run live PostgreSQL integration tests"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server-and-hosts-linux:
+    name: Server & Hosts (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite development libraries
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+      - name: Check formatting (microcrab-server)
+        run: cargo fmt -p microcrab-server -- --check
+      - name: Check single-backend storage feature matrix
+        run: |
+          cargo check --tests -p microcrab-server --no-default-features --features storage-file --lib --locked --offline
+          cargo check --tests -p microcrab-server --no-default-features --features storage-sqlite --lib --locked --offline
+          cargo check --tests -p microcrab-server --no-default-features --features storage-postgres --lib --locked --offline
+      - name: Run bootstrap and Host crate tests
+        run: |
+          cargo test -p microcrab-app-bootstrap -p microcrab-host-protocol -p microcrab-host-proxy -p microcrab-host-browser -p microcrab-host-ssh -p microcrab-host --all-features --locked --offline -- --test-threads=1
+      - name: Run Server storage test suite
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          cargo test -p microcrab-server --all-features --lib --locked --offline -- --test-threads=1 storage::
+
+  postgres-linux:
+    name: Live PostgreSQL (ubuntu-latest)
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.run_postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MICROCRAB_TEST_POSTGRES_URL: postgres://test:test@127.0.0.1:5432/test
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite development libraries
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+      - name: Run live PostgreSQL test suite
+        run: |
+          cargo test -p microcrab-server --all-features --lib --locked --offline -- --test-threads=1 --include-ignored postgres
+
+  web-frontend-linux:
+    name: Web Frontend (ubuntu-latest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: microcrab-web/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: microcrab-web/frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck, architecture & lint
+        run: |
+          npm run check
+          npm run check:tests
+          npm run check:arch
+          npm run lint

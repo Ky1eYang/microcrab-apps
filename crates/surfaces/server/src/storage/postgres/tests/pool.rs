@@ -1,6 +1,8 @@
 //! Cut only this fixture's own client socket. The server and other sessions
 //! receive no cancellation, termination, or configuration commands.
 use super::*;
+use crate::storage::domain::operations::OperationPhase;
+use crate::storage::domain::ports::{OwnerStorePort, ServerExtensionPort};
 use crate::storage::orchestrator::receipts::OwnerMutation;
 use std::io;
 use std::pin::Pin;

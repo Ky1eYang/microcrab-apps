@@ -15,15 +15,12 @@ async fn child_resources_are_parent_scoped_readonly_and_validate_query_limits() 
     let id = created["id"].as_str().unwrap();
     let owner = fixture.owner_of(&fixture.token);
     let parent = microcrab_creator::delegate::ParentLineageScope::new(&owner, id, id);
-    let child_scope = crate::manager::test_child_journals(
-        fixture.state.manager.storage.clone(),
-        &owner,
-        id,
-    )
-    .reserve(&parent)
-    .await
-    .unwrap()
-    .expect("reserved child in the configured store");
+    let child_scope =
+        crate::manager::test_child_journals(fixture.state.manager.storage.clone(), &owner, id)
+            .reserve(&parent)
+            .await
+            .unwrap()
+            .expect("reserved child in the configured store");
     let child = child_scope.child_session;
     let path = format!("/api/v1/sessions/{id}/children");
     let response = fixture.request("GET", &path, None).await;
@@ -145,7 +142,13 @@ async fn child_resources_are_parent_scoped_readonly_and_validate_query_limits() 
             && line.contains("HTTP API request completed")
             && line.contains(&prefix)
     }));
-    assert!(!diagnostics.contains(&owner), "raw child owner in diagnostics");
-    assert!(!diagnostics.contains(&fixture.token), "child credential in diagnostics");
+    assert!(
+        !diagnostics.contains(&owner),
+        "raw child owner in diagnostics"
+    );
+    assert!(
+        !diagnostics.contains(&fixture.token),
+        "child credential in diagnostics"
+    );
     fixture.state.manager.close().await.unwrap();
 }

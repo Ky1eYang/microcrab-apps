@@ -24,12 +24,7 @@ pub(in crate::manager) async fn record_fork(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    let graph_source = source_with_storage(
-        &manager.storage,
-        owner,
-        &record.id,
-        &record.id,
-    );
+    let graph_source = source_with_storage(&manager.storage, owner, &record.id, &record.id);
     let high_water = original.hub.display_high_water();
     let graph = graph_source
         .graph_at(Some(high_water))
@@ -55,12 +50,7 @@ pub(in crate::manager) async fn record_fork(
         }
     }
     let source_archive = source_with_storage(&manager.storage, owner, &record.id, &record.id);
-    let target_archive = source_with_storage(
-        &manager.storage,
-        owner,
-        target,
-        target,
-    );
+    let target_archive = source_with_storage(&manager.storage, owner, target, target);
     let target = target.to_owned();
     async {
         // Old Sessions with no display archive remain a truthful missing source.

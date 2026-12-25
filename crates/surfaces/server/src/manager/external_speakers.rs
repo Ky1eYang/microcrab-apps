@@ -97,11 +97,7 @@ fn invalid(reason: &'static str) -> WireError {
 }
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, WireError> {
     serde_json::from_value(params).map_err(|error| {
-        crate::wire_error::json_error(
-            "Speaker parameters must match the schema",
-            "params",
-            &error,
-        )
+        crate::wire_error::json_error("Speaker parameters must match the schema", "params", &error)
     })
 }
 fn encode(value: impl Serialize) -> Result<Value, WireError> {
@@ -120,7 +116,8 @@ impl Manager {
     /// read cache after an ambiguous replace. That cache is not authority. Block
     /// model/inbox/reply/key actions until this Manager reopens durable storage.
     fn mark_external_messaging_uncertain(&self, owner: &str) {
-        self.external_messaging.quarantine
+        self.external_messaging
+            .quarantine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(owner.to_owned());
@@ -128,7 +125,8 @@ impl Manager {
 
     fn ensure_external_messaging_available(&self, owner: &str) -> Result<(), WireError> {
         if self
-            .external_messaging.quarantine
+            .external_messaging
+            .quarantine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(owner)
@@ -160,7 +158,8 @@ impl Manager {
 
     pub(super) fn speaker_gate(&self, owner: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         let mut gates = self
-            .external_messaging.speaker_gates
+            .external_messaging
+            .speaker_gates
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);
@@ -206,7 +205,11 @@ impl Manager {
             .await
             .map_err(safe)
     }
-    pub(super) async fn synchronize_live_speakers(&self, owner: &str, toggled_project: Option<&str>) {
+    pub(super) async fn synchronize_live_speakers(
+        &self,
+        owner: &str,
+        toggled_project: Option<&str>,
+    ) {
         let slots: Vec<_> = self
             .registry
             .lock()
@@ -219,7 +222,10 @@ impl Manager {
             if let Some(managed) = active {
                 let record = managed.record.lock().await.clone();
                 if record.owner == owner
-                    && !managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+                    && !managed
+                        .flags
+                        .closing
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     let speaker = self.speaker_gate(owner).lock_owned().await;
                     let result = self
@@ -400,7 +406,9 @@ impl Manager {
         let mut unconfirmed: Vec<String> = Vec::new();
         for (project_id, _, _) in desired {
             if !config.enabled(Some(project_id))
-                && !enable_projects.iter().any(|confirmed| confirmed == project_id)
+                && !enable_projects
+                    .iter()
+                    .any(|confirmed| confirmed == project_id)
                 && !unconfirmed.contains(project_id)
             {
                 unconfirmed.push(project_id.clone());
@@ -423,11 +431,15 @@ impl Manager {
         let bytes = (next != before)
             .then(|| serde_json::to_vec(&next))
             .transpose()
-            .map_err(|_| WireError::new("serialization_error", "Cannot encode speaker configuration"))?;
-        Ok(Some(crate::storage::orchestrator::receipts::SpeakerUpdate {
-            expected_rev: revision,
-            bytes,
-        }))
+            .map_err(|_| {
+                WireError::new("serialization_error", "Cannot encode speaker configuration")
+            })?;
+        Ok(Some(
+            crate::storage::orchestrator::receipts::SpeakerUpdate {
+                expected_rev: revision,
+                bytes,
+            },
+        ))
     }
 
     /// Internal-only bearer lookup for Mode-A Teamwork dispatch. Never exposed to models or UI.
@@ -807,11 +819,24 @@ pub(super) async fn command(
             serde_json::json!({"identity":identity,"fingerprint":speaker.key.fingerprint(),"key":speaker.key.expose()}),
         );
     }
-    encode(snapshot(
+    let mut live = encode(snapshot(
         &config,
         revision,
         project.as_deref(),
         session,
         None,
-    )?)
+    )?)?;
+    // Deployment addresses are computed on authenticated live reads only. They must
+    // never enter configuration, mutation fingerprints or historical receipts.
+    if let (Some(id), Some(project)) = (session, project.as_deref())
+        && config.enabled(Some(project))
+        && let Some(endpoints) = manager.config.speaker_endpoints(id)
+        && let Some(record) = manager.directory.get(owner, id).await.map_err(safe)?
+        && record.project_id.as_deref() == Some(project)
+        && !manager.editable_project(owner, project).await?.provisional
+        && manager.external_root_eligible(&record).await?
+    {
+        live["a2a"] = encode(endpoints)?;
+    }
+    Ok(live)
 }

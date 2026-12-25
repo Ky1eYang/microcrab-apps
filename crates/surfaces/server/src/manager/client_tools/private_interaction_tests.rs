@@ -203,7 +203,10 @@ async fn detached_request_secret_admits_and_settles_on_bind() {
             SecretRequest {
                 invocation_id: call.invocation_id,
                 operation_id: uuid::Uuid::new_v4().to_string(),
-                values: std::collections::BTreeMap::from([("TOKEN".into(), "DETACHED_SECRET".into())]),
+                values: std::collections::BTreeMap::from([(
+                    "TOKEN".into(),
+                    "DETACHED_SECRET".into(),
+                )]),
             },
         )
         .await

@@ -585,7 +585,10 @@ impl Configuration {
                 }
                 for binding in layer.0.values() {
                     if let Binding::Set { key, witness } = binding {
-                        if witness.as_ref().is_some_and(|w| target_witnesses.contains(w)) {
+                        if witness
+                            .as_ref()
+                            .is_some_and(|w| target_witnesses.contains(w))
+                        {
                             return Err(inconsistent_witnesses());
                         }
                         if target_fingerprints.contains(&key.fingerprint()) {
@@ -607,7 +610,10 @@ impl Configuration {
                 }
                 for binding in local.speakers.0.values() {
                     if let Binding::Set { key, witness } = binding {
-                        if witness.as_ref().is_some_and(|w| target_witnesses.contains(w)) {
+                        if witness
+                            .as_ref()
+                            .is_some_and(|w| target_witnesses.contains(w))
+                        {
                             return Err(inconsistent_witnesses());
                         }
                         if target_fingerprints.contains(&key.fingerprint()) {

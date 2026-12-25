@@ -74,10 +74,7 @@ pub(super) async fn connect(url: &str) -> Result<Channel, WireError> {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn connect_with_connector<C>(
-    url: &str,
-    connector: C,
-) -> Result<Channel, WireError>
+pub(super) async fn connect_with_connector<C>(url: &str, connector: C) -> Result<Channel, WireError>
 where
     C: tower::Service<tonic::transport::Uri> + Send + 'static,
     C::Response: hyper::rt::Read + hyper::rt::Write + Send + Unpin,
@@ -85,10 +82,13 @@ where
     Box<dyn std::error::Error + Send + Sync>: From<C::Error> + Send,
 {
     let endpoint = endpoint_for(url)?;
-    tokio::time::timeout(Duration::from_secs(10), endpoint.connect_with_connector(connector))
-        .await
-        .map_err(|_| failure("gRPC host dial exceeded 10 seconds"))?
-        .map_err(|error| failure(format!("gRPC host connection failed: {error}")))
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        endpoint.connect_with_connector(connector),
+    )
+    .await
+    .map_err(|_| failure("gRPC host dial exceeded 10 seconds"))?
+    .map_err(|error| failure(format!("gRPC host connection failed: {error}")))
 }
 fn host_client(channel: Channel) -> HostBridgeClient<Channel> {
     HostBridgeClient::new(channel)

@@ -45,8 +45,8 @@ mod model_tests;
 mod naming;
 mod observation;
 mod permission_ask;
-mod presentation;
 pub(crate) mod preferences;
+mod presentation;
 mod prompt_defaults;
 pub(crate) mod prompt_history;
 pub(crate) mod providers;
@@ -60,7 +60,6 @@ mod statistics;
 #[cfg(test)]
 mod storage_fixture;
 pub(crate) mod teamwork;
-pub(crate) mod user_agents;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -70,22 +69,25 @@ mod tests;
 )]
 #[path = "../tests/support/typed_agent_fixture.rs"]
 mod typed_agent_fixture;
+pub(crate) mod user_agents;
 mod view;
+use crate::storage::domain::{Directory, SessionRecord};
 use crate::{
     auth::Principal,
     config::{Config, Storage},
 };
-pub(crate) use hub::{Reception, preview_delta_field, publication};
 #[cfg(test)]
 pub(crate) use hub::Hub;
-pub use hub::{Notification, ResyncReason, SessionRuntimeEvent, Subscription, SubscriptionReceiver};
-pub use model::image_hosting::{PreparedImageHostingRoute, ProviderImageHosting};
+pub use hub::{
+    Notification, ResyncReason, SessionRuntimeEvent, Subscription, SubscriptionReceiver,
+};
+pub(crate) use hub::{Reception, preview_delta_field, publication};
 use microcrab_creator::{Children, UsageLedger, audit::NativeAuditor};
 use microcrab_host_api::Host;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, Session};
-use microcrab_storage::{CreatorJournal};
-use crate::storage::domain::{Directory, SessionRecord};
+use microcrab_storage::CreatorJournal;
+pub use model::image_hosting::{PreparedImageHostingRoute, ProviderImageHosting};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -181,16 +183,14 @@ pub(crate) async fn open_app_storage(
             #[cfg(feature = "storage-postgres")]
             {
                 let pg = config.postgres.as_ref().ok_or_else(|| {
-                    Error::config(
-                        "postgres configuration is required when storage = \"postgres\"",
-                    )
+                    Error::config("postgres configuration is required when storage = \"postgres\"")
                 })?;
                 pg.validate().map_err(|e| {
                     Error::config_with_private("Invalid postgres configuration", e.to_string())
                 })?;
-                let url = pg
-                    .resolved_url()
-                    .map_err(|e| Error::config_with_private("Invalid postgres URL", e.to_string()))?;
+                let url = pg.resolved_url().map_err(|e| {
+                    Error::config_with_private("Invalid postgres URL", e.to_string())
+                })?;
                 crate::storage::app::AppStorage::open_postgres(
                     crate::storage::app::PostgresOpenOptions {
                         url,
@@ -488,10 +488,8 @@ impl Manager {
                     request_id: String,
                 }
                 let params = commands::parse::<Request>(command)?;
-                if !matches!(
-                    params.kind.as_str(),
-                    "permission" | "round_limit"
-                ) || params.request_id.len() > 128
+                if !matches!(params.kind.as_str(), "permission" | "round_limit")
+                    || params.request_id.len() > 128
                 {
                     return Err(WireError::new(
                         "invalid_params",
@@ -632,6 +630,28 @@ impl Manager {
     ) -> Result<Arc<Self>, Error> {
         let host = crate::host::startup_local_host(&config)?;
         Self::initialize_test(config, host, Some(client), true).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn with_test_storage(
+        config: Config,
+        client: Arc<dyn microcrab_session::Client>,
+        storage: crate::storage::app::AppStorage,
+    ) -> Result<Arc<Self>, Error> {
+        let host = crate::host::startup_local_host(&config)?;
+        let deployment = crate::deployment::DeploymentGuard::acquire_ownership(&config.data_dir)?;
+        let directory = Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        ));
+        Self::initialize_storage(
+            config,
+            host,
+            Some(client),
+            true,
+            storage,
+            directory,
+            Some(deployment),
+        )
+        .await
     }
     #[cfg(test)]
     async fn initialize_test(
@@ -814,7 +834,11 @@ impl Manager {
         &self,
         future: impl Future<Output = T> + Send + 'static,
     ) -> Result<oneshot::Receiver<T>, WireError> {
-        let mut tasks = self.shutdown.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        let mut tasks = self
+            .shutdown
+            .tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if self.shutdown.closed.load(Ordering::Acquire) {
             return Err(WireError::new("closed", "Server is shutting down"));
         }
@@ -876,7 +900,13 @@ impl Manager {
         let command = command.clone();
         self.track(async move {
             let _permit = permit;
-            Box::pin(commands::execute_with_sender(&manager, &principal, &command, sender_socket)).await
+            Box::pin(commands::execute_with_sender(
+                &manager,
+                &principal,
+                &command,
+                sender_socket,
+            ))
+            .await
         })?
         .await
         .map_err(|_| WireError::new("operation_failed", "Command owner failed"))?
@@ -907,7 +937,10 @@ impl Manager {
         }
         Ok(record)
     }
-    async fn check_retired_checkpoint(&self, id: &str) -> Result<Option<Box<microcrab_session::SessionState>>, WireError> {
+    async fn check_retired_checkpoint(
+        &self,
+        id: &str,
+    ) -> Result<Option<Box<microcrab_session::SessionState>>, WireError> {
         if let Some(point) = self.inspect_detached_head(id).await.map_err(safe)? {
             if point.cursor.session_id != id || point.checkpoint.session_id != id {
                 return Err(WireError::new(
@@ -927,25 +960,41 @@ impl Manager {
     ) -> Result<Arc<Managed>, WireError> {
         self.activate(record, restore, None, false).await
     }
-    async fn validate_delivery(&self, record: &SessionRecord, managed: &Managed) -> Result<(), WireError> {
+    async fn validate_delivery(
+        &self,
+        record: &SessionRecord,
+        managed: &Managed,
+    ) -> Result<(), WireError> {
         if record.archived || !self.record_allowed(record) {
             return Err(unavailable());
         }
         if !self.embedded {
             self.record_host(record).await?;
         }
-        if managed.flags.closing.load(Ordering::Acquire) || managed.flags.faulted.load(Ordering::Acquire) {
+        if managed.flags.closing.load(Ordering::Acquire)
+            || managed.flags.faulted.load(Ordering::Acquire)
+        {
             return Err(WireError::new("closed", "Session requires reopening"));
         }
         if managed.flags.suspended.load(Ordering::Acquire) {
-            return Err(WireError::new("host_detached", "Host detached before delivery"));
+            return Err(WireError::new(
+                "host_detached",
+                "Host detached before delivery",
+            ));
         }
         Ok(())
     }
     async fn activate_delivery(&self, record: SessionRecord) -> Result<Arc<Managed>, WireError> {
-        let result = self.activate_with_agent(
-            record.clone(), true, None, false, None, agent_init::Activation::Delivery,
-        ).await;
+        let result = self
+            .activate_with_agent(
+                record.clone(),
+                true,
+                None,
+                false,
+                None,
+                agent_init::Activation::Delivery,
+            )
+            .await;
         if let Err(mut error) = result {
             agent_init::mark_interrupted(self, &record.owner, &record.id, &mut error).await;
             return Err(error);
@@ -959,7 +1008,15 @@ impl Manager {
         fork_source: Option<fork::Source>,
         allow_blocked_init: bool,
     ) -> Result<Arc<Managed>, WireError> {
-        self.activate_with_agent(record, restore, fork_source, allow_blocked_init, None, agent_init::Activation::Ordinary).await
+        self.activate_with_agent(
+            record,
+            restore,
+            fork_source,
+            allow_blocked_init,
+            None,
+            agent_init::Activation::Ordinary,
+        )
+        .await
     }
     async fn activate_with_agent(
         &self,
@@ -1475,7 +1532,8 @@ impl Manager {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }
         let permit = self
-            .permits.control
+            .permits
+            .control
             .clone()
             .acquire_owned()
             .await
@@ -1489,15 +1547,28 @@ impl Manager {
         }
         // Read preparation belongs to the socket, not a detached task. Legacy
         // metadata migration, when required, retains its original owner task.
-        let mut record = self.directory.get(&principal.owner, id).await.map_err(safe)?.ok_or_else(unavailable)?;
+        let mut record = self
+            .directory
+            .get(&principal.owner, id)
+            .await
+            .map_err(safe)?
+            .ok_or_else(unavailable)?;
         if record.model_selection.is_none() {
-            let manager = self.self_ref.upgrade().ok_or_else(|| WireError::new("closed", "Manager unavailable"))?;
+            let manager = self
+                .self_ref
+                .upgrade()
+                .ok_or_else(|| WireError::new("closed", "Manager unavailable"))?;
             let owner = principal.owner.clone();
             let id = id.to_owned();
-            record = self.track(async move { manager.record(&owner, &id).await })?
-                .await.map_err(|_| WireError::new("operation_failed", "Subscription metadata owner failed"))??;
+            record = self
+                .track(async move { manager.record(&owner, &id).await })?
+                .await
+                .map_err(|_| {
+                    WireError::new("operation_failed", "Subscription metadata owner failed")
+                })??;
         }
-        self.inspect_subscription_with_lineage(&record, lineage).await
+        self.inspect_subscription_with_lineage(&record, lineage)
+            .await
     }
     /// Interactive requests that were outstanding when a client attached; the
     /// attach result carries them so the client needs no follow-up queries.
@@ -1521,11 +1592,17 @@ impl Manager {
         .await
     }
     async fn abort_activation(
-        &self, managed: &Arc<Managed>, active: &mut Option<Arc<Managed>>, cause: WireError,
+        &self,
+        managed: &Arc<Managed>,
+        active: &mut Option<Arc<Managed>>,
+        cause: WireError,
     ) -> WireError {
         managed.flags.faulted.store(true, Ordering::Release);
         // Never publish an uncommitted pre-CAS record revision into the Hub.
-        match self.close_managed_with_policy(managed, false, false, false).await {
+        match self
+            .close_managed_with_policy(managed, false, false, false)
+            .await
+        {
             Ok(()) => {
                 *active = None;
                 cause
@@ -1556,7 +1633,11 @@ impl Manager {
         let record = managed.record.lock().await.clone();
         self.cleanup_generation(&record, &managed.host).await
     }
-    async fn cleanup_generation(&self, record: &SessionRecord, retained: &Arc<dyn Host>) -> Result<u64, CleanupDetail> {
+    async fn cleanup_generation(
+        &self,
+        record: &SessionRecord,
+        retained: &Arc<dyn Host>,
+    ) -> Result<u64, CleanupDetail> {
         if self.embedded {
             return Ok(0);
         }
@@ -1604,7 +1685,8 @@ impl Manager {
             .await
     }
     async fn close_managed_for_delete(&self, managed: &Managed) -> Result<(), ManagedCleanup> {
-        self.close_managed_with_policy(managed, true, true, true).await
+        self.close_managed_with_policy(managed, true, true, true)
+            .await
     }
     async fn close_managed_with_policy(
         &self,
@@ -1780,7 +1862,8 @@ impl Manager {
         self.teamwork_broker.stop_all();
         let _shutdown = self.shutdown.gate.lock().await;
         if let Some(result) = self
-            .shutdown.result
+            .shutdown
+            .result
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
@@ -1790,7 +1873,11 @@ impl Manager {
                 .map_err(|error| Error::Lifecycle(error.into()));
         }
         let mut tasks = {
-            let mut accepted = self.shutdown.tasks.lock().unwrap_or_else(|error| error.into_inner());
+            let mut accepted = self
+                .shutdown
+                .tasks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             self.shutdown.closed.store(true, Ordering::Release);
             self.permits.session.close();
             self.permits.control.close();
@@ -1905,7 +1992,8 @@ impl Manager {
                 .take();
         }
         *self
-            .shutdown.result
+            .shutdown
+            .result
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(
             result

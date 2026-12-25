@@ -1,10 +1,10 @@
 //! One durable naming claim per session. Optional naming never changes the primary
 //! turn receipt, never overwrites a concurrent user edit and never retries on restart.
 use super::{Managed, now};
+use crate::storage::domain::{Directory, OperationRecord, RECORD_VERSION, SessionRecord};
 use async_trait::async_trait;
 use microcrab_creator::naming::{AutoNamingStore, maybe_rename};
 use microcrab_session::{Error, SessionInput};
-use crate::storage::domain::{Directory, OperationRecord, RECORD_VERSION, SessionRecord};
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
@@ -156,7 +156,8 @@ impl microcrab_session::Client for Admission {
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
         events: Option<tokio::sync::mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
-    ) -> Result<microcrab_generate_transport::ResponseOutcome, microcrab_generate_transport::Error> {
+    ) -> Result<microcrab_generate_transport::ResponseOutcome, microcrab_generate_transport::Error>
+    {
         let managed = self
             .managed
             .lock()
@@ -288,7 +289,10 @@ pub(super) async fn start_admitted(
     let mut slot = managed.naming.task.lock().await;
     if slot.is_some()
         || managed.naming.token.is_cancelled()
-        || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+        || managed
+            .flags
+            .closing
+            .load(std::sync::atomic::Ordering::Acquire)
     {
         return;
     }
@@ -362,7 +366,8 @@ impl AutoNamingStore for Store {
         };
         if self
             .managed
-            .flags.closing
+            .flags
+            .closing
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(false);
@@ -430,7 +435,11 @@ impl AutoNamingStore for Store {
                     _ = cancellation.cancelled() => return Err(Error::Cancelled),
                     gate = managed.commands.lock() => gate,
                 };
-                if managed.flags.closing.load(std::sync::atomic::Ordering::Acquire) {
+                if managed
+                    .flags
+                    .closing
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     return Err(Error::Closed);
                 }
                 let mut record = managed.record.lock().await;
@@ -648,7 +657,12 @@ pub(super) async fn load_child_title(
         .ok()
         .flatten()
         .and_then(|record| record.value)
-        .and_then(|value| value.get("title").and_then(|t| t.as_str()).map(str::to_owned))
+        .and_then(|value| {
+            value
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
 }
 
 #[cfg(test)]

@@ -238,7 +238,7 @@ export class ApiClient {
   async connectBrowserConversation(
     conversationId: string,
     owner: string,
-    flavor: import("./types").ConversationHostFlavor,
+    flavor: import("./types").BrowserHostFlavor,
     forceTakeover = false,
   ) {
     return this.browserHosts.connect(conversationId, owner, flavor, forceTakeover);

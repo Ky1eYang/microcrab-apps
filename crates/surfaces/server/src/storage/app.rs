@@ -5,8 +5,8 @@
 //! projections through it. No secondary database connection or side-channel file
 //! store is permitted for durable Session state.
 
-use crate::storage::domain::ir::StorageInstance;
-use microcrab_storage::ir::{StoreError, StoreResult};
+use crate::storage::domain::ports::StorageInstance;
+use microcrab_storage::ir::StoreResult;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -153,15 +153,5 @@ impl AppStorage {
 
     pub async fn drain(&self) -> StoreResult<()> {
         self.inner.drain().await
-    }
-
-    #[allow(dead_code)]
-    pub fn require_writable(&self) -> StoreResult<()> {
-        if self.read_only {
-            return Err(StoreError::DeniedScope(
-                "read-only storage authority cannot perform writes".into(),
-            ));
-        }
-        Ok(())
     }
 }

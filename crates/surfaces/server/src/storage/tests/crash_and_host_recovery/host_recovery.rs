@@ -9,8 +9,8 @@
 //! delivery to the old proxy. No Host dispatch takes place in a database transaction.
 
 use super::*;
-use crate::storage::orchestrator::execution::AppExecutionPins;
 use crate::storage::domain::execution::{ProjectBinding, ProjectGrant, SessionBinding};
+use crate::storage::orchestrator::execution::AppExecutionPins;
 use microcrab_host::test_support::{BridgeControl, EffectCounter};
 use microcrab_host_api::{FileMutation, Host, WritePrecondition, WriteRequest};
 use microcrab_host_protocol::{BindingScope, HostFrame, HostRequest, payload_digest};
@@ -47,9 +47,16 @@ fn project_binding(bridge: &BridgeControl) -> ProjectBinding {
 }
 
 fn assert_no_mutation(frame: &HostFrame) {
-    assert!(!matches!(frame, HostFrame::Request {
-        method: HostRequest::Mutate(_), ..
-    }), "recovery must only observe the original effect");
+    assert!(
+        !matches!(
+            frame,
+            HostFrame::Request {
+                method: HostRequest::Mutate(_),
+                ..
+            }
+        ),
+        "recovery must only observe the original effect"
+    );
 }
 
 async fn next_frame(receiver: &mut mpsc::Receiver<HostFrame>) -> HostFrame {
@@ -113,12 +120,15 @@ async fn lost_ack_is_observed_without_redispatch(
     let scope = {
         let store = open_store().await;
         let pins = AppExecutionPins::new(store.clone());
-        let grant = pins.pin_grant(ProjectGrant {
-            project_id: PROJECT.into(),
-            owner: "owner".into(),
-            backend_id: pins.backend_id().await.unwrap(),
-            binding_id: "bridge-b2-recovery".into(),
-        }).await.unwrap();
+        let grant = pins
+            .pin_grant(ProjectGrant {
+                project_id: PROJECT.into(),
+                owner: "owner".into(),
+                backend_id: pins.backend_id().await.unwrap(),
+                binding_id: "bridge-b2-recovery".into(),
+            })
+            .await
+            .unwrap();
         store.drain().await.unwrap();
         BindingScope::project(grant.backend_id, grant.binding_id, grant.project_id)
     };
@@ -168,7 +178,9 @@ async fn lost_ack_is_observed_without_redispatch(
             project,
             component_digest: None,
             discovery_digest: "e".repeat(64),
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut record = sample_op("owner", session_id, &operation_id);
         record.method = "host.mutate".into();
         record.payload_hash = digest.clone();
@@ -303,7 +315,16 @@ async fn lost_ack_is_observed_without_redispatch(
         );
     }
 
-    observe_and_settle(open_store, host_root, label, &mut bridge, scope, operation_id, false).await;
+    observe_and_settle(
+        open_store,
+        host_root,
+        label,
+        &mut bridge,
+        scope,
+        operation_id,
+        false,
+    )
+    .await;
 }
 
 async fn observe_and_settle(
@@ -334,7 +355,9 @@ async fn observe_and_settle(
             request_id,
             receipt: Some(receipt),
         } = tokio::time::timeout(std::time::Duration::from_secs(5), bridge.next_frame())
-            .await.expect("Host receipt observation timed out").unwrap()
+            .await
+            .expect("Host receipt observation timed out")
+            .unwrap()
         else {
             panic!("expected durable Host receipt after Bridge restart")
         };
@@ -391,8 +414,16 @@ async fn observe_and_settle(
         assert_eq!(settled.phase, OperationPhase::Succeeded, "{label}");
         assert_eq!(settled.binding.input_hash.to_hex(), digest);
         if retired {
-            store.backend().verify_purge_eligible(&owner, SID).await.unwrap();
-            store.backend().purge_retired_root(&owner, SID).await.unwrap();
+            store
+                .backend()
+                .verify_purge_eligible(&owner, SID)
+                .await
+                .unwrap();
+            store
+                .backend()
+                .purge_retired_root(&owner, SID)
+                .await
+                .unwrap();
         }
         assert_eq!(
             std::fs::read(host_root.join("host_effect.txt")).unwrap(),
@@ -403,6 +434,7 @@ async fn observe_and_settle(
     }
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn b2_real_native_host_lost_ack_observed_without_redispatch_file() {
     let temp = TempDir::new().unwrap();
@@ -447,38 +479,66 @@ async fn cold_restart(
         let root = std::path::PathBuf::from(root);
         let host_root = root.join("native-host");
         std::fs::create_dir(&host_root).unwrap();
-        lost_ack_is_observed_without_redispatch(async || open(&root).await, &host_root, label, true).await;
+        lost_ack_is_observed_without_redispatch(
+            async || open(&root).await,
+            &host_root,
+            label,
+            true,
+        )
+        .await;
         panic!("child must terminate at the lost-ACK boundary");
     }
 
     let root = TempDir::new().unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child.args(["--test-threads=1", "--exact", test_name]).env(CHILD_DIR, root.path());
+    child
+        .args(["--test-threads=1", "--exact", test_name])
+        .env(CHILD_DIR, root.path());
     if let Some(run) = pg_run {
         // Only this ignored PostgreSQL test inherits the existing test URL.
         // The run UUID identifies the schema reserved by its parent process.
-        child.arg("--include-ignored").env(CHILD_PG_RUN, run.simple().to_string());
+        child
+            .arg("--include-ignored")
+            .env(CHILD_PG_RUN, run.simple().to_string());
     } else {
-        child.env_remove("MICROCRAB_TEST_POSTGRES_URL").env_remove(CHILD_PG_RUN);
+        child
+            .env_remove("MICROCRAB_TEST_POSTGRES_URL")
+            .env_remove(CHILD_PG_RUN);
     }
     let status = child.status().unwrap();
-    assert_eq!(status.code(), Some(LOST_ACK_EXIT), "child must verify precisely one effect before exit");
+    assert_eq!(
+        status.code(),
+        Some(LOST_ACK_EXIT),
+        "child must verify precisely one effect before exit"
+    );
 
     let host_root = root.path().join("native-host");
     let open_store = async || open(root.path()).await;
     let (operation_id, scope, project) = {
         let store = open_store().await;
         let directory = AppDirectory::new(store.clone());
-        let [pending]: [OperationRecord; 1] = directory.list_operations("owner", SID)
-            .await.unwrap().try_into().unwrap();
+        let [pending]: [OperationRecord; 1] = directory
+            .list_operations("owner", SID)
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(pending.status, "unknown");
         assert_eq!(pending.owner, "owner");
         assert_eq!(pending.session_id, SID);
         assert!(pending.result.is_none());
         assert_eq!(pending.method, "host.mutate");
-        assert_eq!(pending.payload_hash, payload_digest(&HostRequest::Mutate(write_request())).unwrap());
+        assert_eq!(
+            pending.payload_hash,
+            payload_digest(&HostRequest::Mutate(write_request())).unwrap()
+        );
         let owner = OwnerScope::new("owner").unwrap();
-        let row = store.backend().get_operation(&owner, &pending.id).await.unwrap().unwrap();
+        let row = store
+            .backend()
+            .get_operation(&owner, &pending.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row.phase, OperationPhase::Uncertain);
         assert_eq!(row.binding.input_hash.to_hex(), pending.payload_hash);
         assert!(row.result.is_none());
@@ -488,36 +548,60 @@ async fn cold_restart(
         assert_eq!(bound.session_id, SID);
         assert_eq!(bound.project.project_id, PROJECT);
         assert_eq!(bound.project.owner, pending.owner);
-        let grant = pins.grant(&bound.project.project_id).await.unwrap().unwrap();
+        let grant = pins
+            .grant(&bound.project.project_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(grant.owner, pending.owner);
         assert_eq!(grant.project_id, bound.project.project_id);
         assert_eq!(grant.backend_id, pins.backend_id().await.unwrap());
         let scope = BindingScope::project(grant.backend_id, grant.binding_id, grant.project_id);
         // Retirement may hide a Session, but cannot remove an unresolved effect.
         assert_eq!(directory.remove("owner", SID, 1).await.unwrap(), 0);
-        assert!(matches!(store.backend().verify_purge_eligible(&owner, SID).await,
-            Err(StoreError::Pending(_))));
-        assert!(matches!(store.backend().purge_retired_root(&owner, SID).await,
-            Err(StoreError::Pending(_))));
+        assert!(matches!(
+            store.backend().verify_purge_eligible(&owner, SID).await,
+            Err(StoreError::Pending(_))
+        ));
+        assert!(matches!(
+            store.backend().purge_retired_root(&owner, SID).await,
+            Err(StoreError::Pending(_))
+        ));
         store.drain().await.unwrap();
         (pending.id, scope, bound.project)
     };
 
     let effects = EffectCounter::default();
-    let mut bridge = BridgeControl::open(&host_root, scope.clone(), effects.clone()).await.unwrap();
+    let mut bridge = BridgeControl::open(&host_root, scope.clone(), effects.clone())
+        .await
+        .unwrap();
     assert_eq!(project_binding(&bridge), project);
     let host = Arc::new(HostProxy::new(bridge.descriptor().clone()).unwrap());
     assert!(host.operations(100).is_empty());
     assert!(host.unresolved_operations().is_empty());
     let mut receiver = ready_with_scope(&host, 1, scope.clone(), &mut bridge).await;
-    observe_and_settle(open_store, &host_root, label, &mut bridge, scope, operation_id, true).await;
+    observe_and_settle(
+        open_store,
+        &host_root,
+        label,
+        &mut bridge,
+        scope,
+        operation_id,
+        true,
+    )
+    .await;
     while let Ok(frame) = receiver.try_recv() {
         assert_no_mutation(&frame);
     }
-    assert_eq!(effects.count(), 0, "the new process must never dispatch a mutation");
+    assert_eq!(
+        effects.count(),
+        0,
+        "the new process must never dispatch a mutation"
+    );
     bridge.shutdown().await;
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn b2_cold_restart_observes_native_host_file() {
     cold_restart("storage::tests::crash_and_host_recovery::host_recovery::b2_cold_restart_observes_native_host_file",

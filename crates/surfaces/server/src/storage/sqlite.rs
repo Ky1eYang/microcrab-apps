@@ -1,4 +1,4 @@
-//! Single-instance SQLite 30-table adapter implementing `crate::storage::domain::ir::StorageInstance`.
+//! Single-instance SQLite 30-table adapter implementing `crate::storage::domain::ports::StorageInstance`.
 //!
 //! Architecture invariants:
 //! - One bounded writer thread per canonical database path (`mpsc::sync_channel`).
@@ -18,17 +18,18 @@ mod tests;
 mod recovery;
 use super::content::{ContentAssembly, DEFAULT_CHUNK_BYTES, checked_chunk_count, prepare_content};
 use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
+use crate::storage::domain::directory::DirectoryPort;
+use crate::storage::sql::codecs::parse_session_state;
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
 use microcrab_storage::ir::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use tokio::sync::{RwLock, Semaphore};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::sync::{RwLock, Semaphore};
 
 const DEFAULT_WRITER_QUEUE_CAP: usize = 256;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,10 +70,14 @@ impl SqliteStorageInstance {
         let db_path = db_path.as_ref().to_path_buf();
         let namespace = namespace.into();
         if namespace.is_empty() || namespace.contains('\0') {
-            return Err(StoreError::InvalidInput("namespace must be non-empty".into()));
+            return Err(StoreError::InvalidInput(
+                "namespace must be non-empty".into(),
+            ));
         }
         if frame_cap == 0 {
-            return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame_cap must be positive".into(),
+            ));
         }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
@@ -116,7 +121,10 @@ impl SqliteStorageInstance {
         })
     }
 
-    pub fn open_default(db_path: impl AsRef<Path>, namespace: impl Into<String>) -> StoreResult<Self> {
+    pub fn open_default(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+    ) -> StoreResult<Self> {
         Self::open(db_path, namespace, DEFAULT_CHUNK_BYTES)
     }
 
@@ -129,10 +137,14 @@ impl SqliteStorageInstance {
         let db_path = db_path.as_ref().to_path_buf();
         let namespace = namespace.into();
         if frame_cap == 0 {
-            return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame_cap must be positive".into(),
+            ));
         }
         if !db_path.exists() {
-            return Err(StoreError::NotFound("sqlite database does not exist".into()));
+            return Err(StoreError::NotFound(
+                "sqlite database does not exist".into(),
+            ));
         }
         let mut conn = Connection::open_with_flags(
             &db_path,
@@ -218,14 +230,16 @@ impl SqliteStorageInstance {
                 let _ = resp_tx.send(result);
             }
         });
-        tx_chan.try_send(WriterCmd::Exec(task)).map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => {
-                StoreError::Unavailable("sqlite writer queue saturated".into())
-            }
-            mpsc::TrySendError::Disconnected(_) => {
-                StoreError::Unavailable("sqlite writer terminated".into())
-            }
-        })?;
+        tx_chan
+            .try_send(WriterCmd::Exec(task))
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => {
+                    StoreError::Unavailable("sqlite writer queue saturated".into())
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    StoreError::Unavailable("sqlite writer terminated".into())
+                }
+            })?;
         #[cfg(test)]
         on_sent();
         resp_rx
@@ -238,9 +252,11 @@ impl SqliteStorageInstance {
         T: Send + 'static,
         F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     {
-        let permit = tokio::time::timeout(DEFAULT_BUSY_TIMEOUT, self.readers.clone().acquire_owned())
-            .await.map_err(|_| StoreError::ExhaustedBudget("sqlite reader pool exhausted".into()))?
-            .map_err(|_| StoreError::Unavailable("sqlite readers closed".into()))?;
+        let permit =
+            tokio::time::timeout(DEFAULT_BUSY_TIMEOUT, self.readers.clone().acquire_owned())
+                .await
+                .map_err(|_| StoreError::ExhaustedBudget("sqlite reader pool exhausted".into()))?
+                .map_err(|_| StoreError::Unavailable("sqlite readers closed".into()))?;
         let admission = self.shutdown.clone().read_owned().await;
         if admission.is_some() {
             return Err(StoreError::Unavailable("sqlite instance drained".into()));
@@ -328,13 +344,19 @@ fn bootstrap_or_verify(
         let mut stmt = db.prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY type,name"
         ).map_err(map_sql_err)?;
-        stmt.query_map([], |r| r.get(0)).map_err(map_sql_err)?
-            .collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+        stmt.query_map([], |r| r.get(0))
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sql_err)
     }
     let reference = Connection::open_in_memory().map_err(map_sql_err)?;
-    reference.execute_batch(&render_ddl(Engine::Sqlite)).map_err(map_sql_err)?;
+    reference
+        .execute_batch(&render_ddl(Engine::Sqlite))
+        .map_err(map_sql_err)?;
     if definitions(conn)? != definitions(&reference)? {
-        return Err(StoreError::Unsupported("SQLite schema differs from storage dictionary".into()));
+        return Err(StoreError::Unsupported(
+            "SQLite schema differs from storage dictionary".into(),
+        ));
     }
 
     let meta: Option<(String, i64)> = conn
@@ -405,8 +427,6 @@ pub(crate) fn map_sql_err(err: rusqlite::Error) -> StoreError {
     }
 }
 
-pub(crate) use crate::storage::sql::codecs::decode_digest32 as blob_to_digest;
-
 pub(crate) fn ensure_owner_tx(
     tx: &Transaction<'_>,
     owner: &str,
@@ -438,8 +458,6 @@ pub(crate) fn require_live_session_tx(
         .map_err(map_sql_err)?;
     crate::storage::sql::rows::require_live_session_row(row, owner, session_id, allow_creating)
 }
-
-pub(crate) use crate::storage::sql::codecs::{parse_session_state, session_state_str};
 
 pub(crate) fn put_content_tx(
     tx: &Transaction<'_>,
@@ -520,14 +538,19 @@ pub(crate) fn read_content_conn(
         .map_err(map_sql_err)?;
     let mut rows = stmt
         .query(params![
-            domain.owner(), domain.scope_key(), digest.as_bytes().as_slice(),
+            domain.owner(),
+            domain.scope_key(),
+            digest.as_bytes().as_slice(),
             i64::try_from(frame_cap).unwrap_or(i64::MAX)
         ])
         .map_err(map_sql_err)?;
     let mut assembly = None;
     while let Some(row) = rows.next().map_err(map_sql_err)? {
         if assembly.is_none() {
-            let inline = row.get_ref(2).map_err(map_sql_err)?.as_blob_or_null()
+            let inline = row
+                .get_ref(2)
+                .map_err(map_sql_err)?
+                .as_blob_or_null()
                 .map_err(|e| StoreError::Corrupt(format!("invalid inline content: {e}")))?;
             assembly = Some(ContentAssembly::new(
                 row.get(0).map_err(map_sql_err)?,
@@ -537,12 +560,17 @@ pub(crate) fn read_content_conn(
             )?);
         }
         if let (Some(value), Some(ordinal)) = (&mut assembly, row.get(3).map_err(map_sql_err)?) {
-            let part = row.get_ref(4).map_err(map_sql_err)?.as_blob_or_null()
+            let part = row
+                .get_ref(4)
+                .map_err(map_sql_err)?
+                .as_blob_or_null()
                 .map_err(|e| StoreError::Corrupt(format!("invalid content chunk: {e}")))?;
             value.push(ordinal, part)?;
         }
     }
-    assembly.map(|value| value.finish(digest.as_bytes())).transpose()
+    assembly
+        .map(|value| value.finish(digest.as_bytes()))
+        .transpose()
 }
 
 #[async_trait]

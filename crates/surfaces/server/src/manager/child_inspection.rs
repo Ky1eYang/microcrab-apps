@@ -3,10 +3,10 @@
 mod tests;
 
 use super::{Manager, safe, unavailable, view};
+use crate::storage::domain::SessionRecord;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{Recover, context::ContentItem, runtime::execution::ExecutionSnapshot};
-use microcrab_storage::{history::RestorePoint};
-use crate::storage::domain::{SessionRecord};
+use microcrab_storage::history::RestorePoint;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -81,7 +81,9 @@ impl Manager {
                 }
                 Ok(logical)
             }
-            Err(error) => Err(super::safe(crate::storage::orchestrator::map_store_error(error))),
+            Err(error) => Err(super::safe(crate::storage::orchestrator::map_store_error(
+                error,
+            ))),
             // An absent child is an ordinary scoped miss. The request span
             // already records a safe owner prefix and the response code.
             Ok(None) => Err(super::unavailable()),
@@ -374,7 +376,11 @@ impl Manager {
         }
         false
     }
-    pub(super) async fn child_parent(&self, owner: &str, id: &str) -> Result<SessionRecord, WireError> {
+    pub(super) async fn child_parent(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<SessionRecord, WireError> {
         if !crate::config::valid_id(id) {
             return Err(unavailable());
         }
@@ -421,12 +427,17 @@ impl Manager {
         let record = self.child_parent(owner, &request.session_id).await?;
         let sessions = self.config.data_dir.join("sessions");
         let parent = sessions.join(&record.id);
-        let owner_scope = microcrab_storage::ir::OwnerScope::new(owner)
-            .map_err(|_| read_error())?;
+        let owner_scope =
+            microcrab_storage::ir::OwnerScope::new(owner).map_err(|_| read_error())?;
         let ids = self
             .storage
             .backend()
-            .list_children_page(&owner_scope, &record.id, request.cursor.as_deref(), page_limit + 1)
+            .list_children_page(
+                &owner_scope,
+                &record.id,
+                request.cursor.as_deref(),
+                page_limit + 1,
+            )
             .await
             .map_err(|_| read_error())?;
         let entries: Vec<(String, bool)> = ids
@@ -473,20 +484,25 @@ impl Manager {
                 .or_else(|| receipt.and_then(|r| r["subagent"].as_str()))
                 .unwrap_or(&id);
             let mut summary = json!({"id":id,"name":short_name(name),"status":binding.map(|binding| binding.status.as_str()).unwrap_or(if receipt.is_some(){"completed"}else{"unknown"}),"availability":availability,"controlling_session_id":record.id,"history_path":format!("/api/v1/sessions/{}/children/{id}", record.id)});
-            if let Some(title) = super::naming::load_child_title(self.configuration.as_ref(), &record.owner, &id).await {
+            if let Some(title) =
+                super::naming::load_child_title(self.configuration.as_ref(), &record.owner, &id)
+                    .await
+            {
                 summary["title"] = json!(title);
             }
             self.child_communication_metadata(&mut summary, &record.id, &id, name, point.as_ref())
                 .await?;
             let child_status = summary["status"].as_str().unwrap_or("unknown");
             let accepts = summary["accepts_user_input"].as_bool().unwrap_or(false);
-            let interaction = summary["interaction"]
-                .as_str()
-                .and_then(|v| match v {
-                    "persistent" => Some(microcrab_session::state::communication::SessionInteraction::Persistent),
-                    "return" => Some(microcrab_session::state::communication::SessionInteraction::Return),
-                    _ => None,
-                });
+            let interaction = summary["interaction"].as_str().and_then(|v| match v {
+                "persistent" => {
+                    Some(microcrab_session::state::communication::SessionInteraction::Persistent)
+                }
+                "return" => {
+                    Some(microcrab_session::state::communication::SessionInteraction::Return)
+                }
+                _ => None,
+            });
             summary["editable"] = json!(super::child_permissions::is_child_editable(
                 child_status,
                 interaction,
@@ -620,12 +636,8 @@ impl Manager {
                 None => json!({"high_water":0,"coverage":"missing"}),
             })
             .unwrap_or_else(|_| json!({"high_water":0,"coverage":"unavailable"}));
-        let audit_source = super::audit::source_with_storage(
-            &self.storage,
-            owner,
-            &record.id,
-            &request.child_id,
-        );
+        let audit_source =
+            super::audit::source_with_storage(&self.storage, owner, &record.id, &request.child_id);
         let mut handle = crate::storage::usage_bridge::usage_handle(
             &self.storage,
             owner.to_owned(),
@@ -634,7 +646,9 @@ impl Manager {
         );
         let usage = match microcrab_creator::usage::UsageLedger::read_snapshot(&mut handle).await {
             Ok(snapshot) if snapshot.total != Default::default() => {
-                serde_json::to_value(snapshot.total).ok().unwrap_or(Value::Null)
+                serde_json::to_value(snapshot.total)
+                    .ok()
+                    .unwrap_or(Value::Null)
             }
             Ok(_) => legacy_usage,
             Err(_) => return Err(read_error()),
@@ -778,21 +792,24 @@ impl Manager {
         {
             result.extend(communication.clone());
         }
-        if let Some(title) =
-            super::naming::load_child_title(self.configuration.as_ref(), &record.owner, &request.child_id)
-                .await
+        if let Some(title) = super::naming::load_child_title(
+            self.configuration.as_ref(),
+            &record.owner,
+            &request.child_id,
+        )
+        .await
         {
             result["title"] = json!(title);
         }
         let child_status = result["status"].as_str().unwrap_or("unknown").to_owned();
         let accepts = result["accepts_user_input"].as_bool().unwrap_or(false);
-        let interaction = result["interaction"]
-            .as_str()
-            .and_then(|v| match v {
-                "persistent" => Some(microcrab_session::state::communication::SessionInteraction::Persistent),
-                "return" => Some(microcrab_session::state::communication::SessionInteraction::Return),
-                _ => None,
-            });
+        let interaction = result["interaction"].as_str().and_then(|v| match v {
+            "persistent" => {
+                Some(microcrab_session::state::communication::SessionInteraction::Persistent)
+            }
+            "return" => Some(microcrab_session::state::communication::SessionInteraction::Return),
+            _ => None,
+        });
         result["editable"] = json!(super::child_permissions::is_child_editable(
             &child_status,
             interaction,

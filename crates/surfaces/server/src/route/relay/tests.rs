@@ -35,7 +35,11 @@ fn oversized_provider_request_has_no_upstream_status() {
 fn provider_status_detail_does_not_leak_upstream_text_to_relay() {
     let error = microcrab_generate_transport::Error::provider_status_with_detail(
         429,
-        microcrab_generate_transport::ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("private-upstream-detail Bearer sk-secret12345678901234567890")),
+        microcrab_generate_transport::ProviderStatusDetail::new(
+            Some("rate_limit_exceeded"),
+            Some("tokens"),
+            Some("private-upstream-detail Bearer sk-secret12345678901234567890"),
+        ),
     );
     let (failure, outcome, upstream) = provider_failure(error);
     assert_eq!(failure.0, StatusCode::BAD_GATEWAY);
@@ -644,8 +648,8 @@ async fn relay_reframes_large_fixed_length_json_and_native_sse() {
 #[test]
 fn chat_preserves_large_media_and_catalogs_across_former_local_caps() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use microcrab_protocol::{ImageSource, InputPart};
     use microcrab_generate_transport::ContentItem;
+    use microcrab_protocol::{ImageSource, InputPart};
 
     let data = vec![42; 8 * 1024 * 1024 + 1];
     let mut messages = vec![json!({"role":"user","content":"ordinary message"}); 256];

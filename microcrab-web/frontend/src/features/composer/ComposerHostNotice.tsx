@@ -9,6 +9,8 @@ type Host = ReturnType<typeof hostReadiness>;
 
 export function composerHostMessage(host: Host, catalogError?: string) {
   if (!host.projectId) {
+    if (host.hostFlavor === "android_sandbox")
+      return t("mobileHost.remoteNotice");
     if (host.matched && catalogError)
       return t("browserHost.unavailableNotice", { error: catalogError });
     return t("browserHost.loadingNotice");
@@ -52,7 +54,8 @@ export function ComposerHostNotice({ inDock = false }: { inDock?: boolean }) {
       a.host.status === b.host.status,
   );
   if (host.ready) return null;
-  const browserHost = !host.projectId;
+  const mobileHost = !host.projectId && host.hostFlavor === "android_sandbox";
+  const browserHost = !host.projectId && !mobileHost;
   const browserError = browserHost && host.matched && !!catalogError;
   return (
     <ExpandableNotice
@@ -70,7 +73,7 @@ export function ComposerHostNotice({ inDock = false }: { inDock?: boolean }) {
       data-host-state={host.status}
       text={composerHostMessage(host, catalogError)}
       action={
-        (!browserHost || browserError) && (
+        (!mobileHost && (!browserHost || browserError)) && (
           <button
             type="button"
             className="composer-offline-reconnect-btn"

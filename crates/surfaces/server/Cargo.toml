@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-server"
-version = "0.6.23"
+version = "0.7.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -22,6 +22,7 @@ oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest"] }
 jwt-simple = { version = "0.15.0", default-features = false, features = ["pure-rust"] }
 rsa = { version = "=0.9.10", optional = true, features = ["getrandom"] }
 url.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 getrandom = "0.4"
 rusqlite = { version = "0.32.1", optional = true }

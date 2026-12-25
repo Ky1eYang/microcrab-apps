@@ -1,13 +1,18 @@
 //! SQLite `DirectoryPort` and `ExecutionPinPort` implementations.
 
-use super::{
-    SqliteStorageInstance, blob_to_digest, ensure_owner_tx, map_sql_err, put_content_tx,
-    session_state_str,
+use super::{SqliteStorageInstance, ensure_owner_tx, map_sql_err, put_content_tx};
+use crate::storage::domain::directory::{
+    DirectoryPayload, DirectoryPort, OperationEntry, SessionDescriptor,
+};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerReceipt, RequestBinding, TargetKind,
 };
 use crate::storage::orchestrator::envelopes::encode_code;
-use crate::storage::sql::codecs::{phase_str, pin_kind_str, target_kind_str};
+use crate::storage::sql::codecs::{
+    decode_digest32, phase_str, pin_kind_str, session_state_str, target_kind_str,
+};
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
 use microcrab_storage::ir::*;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -71,26 +76,31 @@ fn load_session_row(conn: &Connection, sid: &str) -> StoreResult<Option<SessionD
     else {
         return Ok(None);
     };
-    Ok(Some(crate::storage::sql::rows::session_descriptor_from_row(
-        owner,
-        root_session,
-        session_id,
-        parent_session,
-        project_id,
-        agent,
-        &state_s,
-        rev,
-        archived != 0,
-        title,
-        pending_op,
-        settings,
-        creator,
-        created_ms,
-        updated_ms,
-    )?))
+    Ok(Some(
+        crate::storage::sql::rows::session_descriptor_from_row(
+            owner,
+            root_session,
+            session_id,
+            parent_session,
+            project_id,
+            agent,
+            &state_s,
+            rev,
+            archived != 0,
+            title,
+            pending_op,
+            settings,
+            creator,
+            created_ms,
+            updated_ms,
+        )?,
+    ))
 }
 
-pub(crate) fn load_op_row_pub(conn: &Connection, op_id: &str) -> StoreResult<Option<OperationEntry>> {
+pub(crate) fn load_op_row_pub(
+    conn: &Connection,
+    op_id: &str,
+) -> StoreResult<Option<OperationEntry>> {
     load_op_row(conn, op_id)
 }
 
@@ -812,7 +822,7 @@ impl ExecutionPinPort for SqliteStorageInstance {
                 kind,
                 binding,
                 scope,
-                digest: blob_to_digest(digest)?,
+                digest: decode_digest32(digest)?,
                 pin_bytes,
             }))
         })

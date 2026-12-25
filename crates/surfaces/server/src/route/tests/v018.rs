@@ -40,9 +40,21 @@ async fn client_catalog_epoch_and_closed_audit_use_versioned_http() {
         .await;
     assert_eq!(state.status(), StatusCode::OK);
     assert!(body(state).await.get("permission").is_none());
-    let current = fixture.request("GET", &format!("/api/v1/sessions/{id}/permission?view=current"), None).await;
+    let current = fixture
+        .request(
+            "GET",
+            &format!("/api/v1/sessions/{id}/permission?view=current"),
+            None,
+        )
+        .await;
     assert_eq!(current.status(), StatusCode::OK);
-    assert!(body(current).await["current"]["tools"].as_array().unwrap().iter().any(|row| row["name"] == "client_echo" && row["policy"]["action"] == "allow"));
+    assert!(
+        body(current).await["current"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "client_echo" && row["policy"]["action"] == "allow")
+    );
     async fn submit(
         fixture: &Fixture,
         id: &str,

@@ -28,15 +28,19 @@ interface SpeakerBindingsSnapshot {
 type SpeakerEnablement =
   | { enabled: true; disabled_reason?: never }
   | { enabled: false; disabled_reason: "project_disabled" | "no_project" };
-export type SpeakerSnapshot = SpeakerBindingsSnapshot & SpeakerEnablement;
+export type SpeakerSnapshot = SpeakerBindingsSnapshot &
+  SpeakerEnablement & {
+    a2a?: { card_url: string; rpc_url: string };
+  };
 export interface SpeakerKey {
   identity: string;
   fingerprint: string;
   key: string;
 }
-export type SpeakerOperationResponse = SpeakerSnapshot & {
-  operation_id: string;
-};
+export type SpeakerOperationResponse = SpeakerBindingsSnapshot &
+  SpeakerEnablement & {
+    operation_id: string;
+  };
 export type SpeakerOperationReceipt =
   | SpeakerOperationResponse
   | (SpeakerBindingsSnapshot & {
@@ -139,6 +143,24 @@ export function validateSpeakerSnapshot(
       "invalid_result",
       "external-speakers.enabled: invalid effective project status",
     );
+  if (value.a2a !== undefined) {
+    const addresses = value.a2a;
+    if (
+      scope.kind !== "session" ||
+      !value.enabled ||
+      !object(addresses) ||
+      typeof addresses.rpc_url !== "string" ||
+      !URL.canParse(addresses.rpc_url) ||
+      !/^https?:\/\//.test(addresses.rpc_url) ||
+      addresses.rpc_url !==
+        `${new URL(addresses.rpc_url).origin}/api/v1/a2a/sessions/${encodeURIComponent(scope.id)}` ||
+      addresses.card_url !== `${addresses.rpc_url}/.well-known/agent-card.json`
+    )
+      throw new CommandError(
+        "invalid_result",
+        "external-speakers.a2a: expected credential-free addresses for this session",
+      );
+  }
 }
 export function validateSpeakerOperation(
   value: unknown,
@@ -160,6 +182,11 @@ export function validateSpeakerOperation(
     { historical: true } | { historical: false; expectedEnabled?: boolean },
 ): asserts value is SpeakerOperationReceipt {
   validateSpeakerBindings(value);
+  if (Object.hasOwn(value, "a2a"))
+    throw new CommandError(
+      "invalid_result",
+      "external-speakers.a2a: addresses require a current settings read",
+    );
   if (value.operation_id !== operationId)
     throw new CommandError(
       "invalid_result",

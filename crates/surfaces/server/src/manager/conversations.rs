@@ -4,11 +4,11 @@
 use super::conversation_flavors::HostFlavor;
 use super::{Manager, bindings::Route, safe, unavailable};
 use crate::auth::Principal;
+use crate::storage::domain::execution::{ConversationBinding, ConversationGrant};
 use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
 use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
-use crate::storage::domain::execution::{ConversationBinding, ConversationGrant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -44,7 +44,7 @@ pub(crate) struct Attach {
 fn retired_chat_only_error() -> WireError {
     WireError::new(
         "unsupported_flavor",
-        "Chat Only is retired; projectless conversations use Browser Sandbox",
+        "Chat Only is retired; projectless conversations use Browser Sandbox or Android Sandbox",
     )
 }
 impl Manager {
@@ -96,7 +96,8 @@ impl Manager {
         {
             return Err(unavailable());
         }
-        if params.host_flavor.is_some_and(HostFlavor::is_retired) {
+        let requested = params.host_flavor.unwrap_or(HostFlavor::BrowserSandbox);
+        if requested.is_retired() {
             return Err(retired_chat_only_error());
         }
         let pinned = self
@@ -108,10 +109,18 @@ impl Manager {
         if existing.is_some() && pinned.is_none() {
             return Err(WireError::new(
                 "binding_mismatch",
-                "Conversation execution identity lacks positive browser evidence",
+                "Conversation execution identity lacks positive flavor evidence",
             ));
         }
-        let flavor = HostFlavor::BrowserSandbox;
+        if let Some(existing_flavor) = pinned
+            && params.host_flavor.is_some_and(|r| r != existing_flavor)
+        {
+            return Err(WireError::new(
+                "binding_mismatch",
+                "Conversation execution flavor is immutable",
+            ));
+        }
+        let flavor = pinned.unwrap_or(requested);
         // Flavor is committed before the Core grant or any runtime preparation.
         // A crash in between is resumed with the sidecar's exact binding identity.
         let flavors = self.conversation_flavors.clone();
@@ -175,7 +184,7 @@ impl Manager {
         {
             return Err(WireError::new(
                 "invalid_host",
-                "Invalid browser Host lease or workspace",
+                "Invalid conversation Host lease or workspace",
             ));
         }
         let identity = self.identity_gate.lock().await;
@@ -191,7 +200,7 @@ impl Manager {
         {
             return Err(WireError::new(
                 "binding_mismatch",
-                "Browser or workspace differs from the Conversation grant",
+                "Host or workspace differs from the Conversation grant",
             ));
         }
         if params.host_flavor.is_some_and(HostFlavor::is_retired)
@@ -220,7 +229,7 @@ impl Manager {
         let scope =
             BindingScope::conversation(grant.backend_id, grant.binding_id, grant.conversation_id);
         let candidate = HostProxy::new(params.descriptor.clone())
-            .map_err(|_| WireError::new("invalid_host", "Invalid browser Host descriptor"))?;
+            .map_err(|_| WireError::new("invalid_host", "Invalid conversation Host descriptor"))?;
         candidate
             .set_scope(scope.clone())
             .map_err(|_| unavailable())?;
@@ -262,7 +271,7 @@ impl Manager {
             .map_err(|_| {
                 WireError::new(
                     "workspace_in_use",
-                    "Browser workspace belongs to another Conversation",
+                    "Conversation workspace belongs to another Conversation",
                 )
             })?;
         self.pins.pin_conversation(binding).await.map_err(|_| {
@@ -311,7 +320,7 @@ impl Manager {
                 if generation <= old.generation {
                     return Err(WireError::new(
                         "route_replaced",
-                        "Stale browser attachment generation",
+                        "Stale conversation Host attachment generation",
                     ));
                 }
                 let readiness = old.remote.readiness();
@@ -398,7 +407,7 @@ impl Manager {
                         params.descriptor.bridge_instance_id,
                     )
                     .map_err(|_| {
-                        WireError::new("host_detached", "Browser Host attachment failed")
+                        WireError::new("host_detached", "Conversation Host attachment failed")
                     })?;
                 routes.insert(
                     params.conversation_id.clone(),
@@ -426,7 +435,7 @@ impl Manager {
                         if !idle {
                             return Err(WireError::new(
                                 "host_takeover_busy",
-                                "Browser execution is active",
+                                "Conversation Host execution is active",
                             ));
                         }
                         managed.session.with_inbox_snapshot(|inbox| {
@@ -459,7 +468,9 @@ impl Manager {
         let route = routes
             .get_mut(&params.conversation_id)
             .filter(|route| route.socket == socket && route.generation == generation)
-            .ok_or_else(|| WireError::new("route_replaced", "Browser attachment replaced"))?;
+            .ok_or_else(|| {
+                WireError::new("route_replaced", "Conversation Host attachment replaced")
+            })?;
         let mut readiness = remote.readiness();
         readiness["host_flavor"] = json!(flavor);
         route.ready = readiness["ready"] == true;
@@ -489,7 +500,7 @@ impl Manager {
         if !super::bindings::is_reply(&frame) {
             return Err(WireError::new(
                 "invalid_host_frame",
-                "Expected browser Host reply",
+                "Expected conversation Host reply",
             ));
         }
         let routes = self.conversation_routes.lock().await;
@@ -504,7 +515,7 @@ impl Manager {
         route
             .remote
             .receive(generation, frame)
-            .map_err(|_| WireError::new("invalid_host_frame", "Browser Host reply rejected"))
+            .map_err(|_| WireError::new("invalid_host_frame", "Conversation Host reply rejected"))
     }
     pub(crate) async fn detach_conversation_socket(&self, socket: &str, id: Option<&str>) {
         let detached: Vec<_> = {
@@ -563,7 +574,7 @@ impl Manager {
         }
         let message = readiness.as_ref()
             .and_then(|state| state["cause"]["message"].as_str())
-            .unwrap_or("The exact Conversation browser workspace has no ready route. Inspect its connection and operation receipts, then explicitly retry; actions are never replayed");
+            .unwrap_or("The exact Conversation workspace has no ready route. Inspect its connection and operation receipts, then explicitly retry; actions are never replayed");
         let mut error = WireError::new("host_detached", message);
         error.details = Some(Box::new(
             json!({"conversation_id":id,"readiness":readiness}),

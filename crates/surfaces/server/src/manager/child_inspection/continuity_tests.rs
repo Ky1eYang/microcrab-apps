@@ -33,8 +33,8 @@ async fn child_display(manager: &Manager, child: &str, lineage: &Value) -> Value
 
 #[tokio::test]
 async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_partial_settlement() {
-    use microcrab_protocol::{Response, ToolCall, ToolDefinition};
     use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
+    use microcrab_protocol::{Response, ToolCall, ToolDefinition};
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
@@ -178,7 +178,14 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
             .unwrap();
     }
     recorder.flush().await.unwrap();
-    assert!(source.graph_at(None).await.unwrap().unwrap().selection_known);
+    assert!(
+        source
+            .graph_at(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .selection_known
+    );
     let graph = child_display(&manager, &id, &lineage).await;
     assert_eq!(graph["history_lineage"], lineage);
     assert!(
@@ -230,9 +237,13 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
         "owner",
         &id,
         microcrab_storage::ir::Digest32::from_hex(&first_cursor.checkpoint_id).unwrap(),
-    ).await.unwrap();
-    assert_eq!(serde_json::to_value(&first_node.checkpoint.recover).unwrap(),
-        serde_json::from_slice::<Value>(&first_bytes).unwrap());
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&first_node.checkpoint.recover).unwrap(),
+        serde_json::from_slice::<Value>(&first_bytes).unwrap()
+    );
     manager.child_journals.lock().unwrap().clear();
     let fallback = manager
         .inspect_child("owner", detail("parent", &id))

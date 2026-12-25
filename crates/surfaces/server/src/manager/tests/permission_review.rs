@@ -57,7 +57,11 @@ async fn contract(storage: &str) {
         .await
         .unwrap_err();
         assert_eq!(err.code, "invalid_request");
-        assert!(err.message.contains("functional_decision"), "got: {}", err.message);
+        assert!(
+            err.message.contains("functional_decision"),
+            "got: {}",
+            err.message
+        );
     }
 
     let saved = commands::execute(

@@ -137,7 +137,10 @@ impl Auth {
                 let status = response.status();
                 let headers = response.headers().clone();
                 if status.is_server_error() {
-                    tracing::warn!(status = status.as_u16(), "OAuth token endpoint returned server error");
+                    tracing::warn!(
+                        status = status.as_u16(),
+                        "OAuth token endpoint returned server error"
+                    );
                     return Err(AuthError::UnavailableReason(
                         "identity provider token endpoint returned a server error",
                     ));

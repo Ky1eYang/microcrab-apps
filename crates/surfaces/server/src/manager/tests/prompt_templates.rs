@@ -28,7 +28,10 @@ async fn create(manager: &Manager, extra: Value) -> String {
 async fn omit_creator_prompts(config: &Config, mut record: SessionRecord) {
     let revision = record.revision;
     record.revision += 1;
-    record.prompt_config.take().expect("resolved creator prompts");
+    record
+        .prompt_config
+        .take()
+        .expect("resolved creator prompts");
     // SessionRecord omits absent prompts. Only creator metadata changes, leaving
     // the selected Journal checkpoint as the original runtime witness.
     let bytes = serde_json::to_vec(
@@ -257,13 +260,29 @@ async fn prompt_defaults_sparse_inheritance_empty_reset_and_literal_bytes() {
 #[tokio::test]
 async fn creation_snapshot_preserves_sparse_prompt_inputs_across_interruption() {
     let (original, _root) = manager(model(), "file").await;
-    save(&original, "settings.set", 0, json!({
-        "system_template":"FIRST {{ client_prompt }}", "compact_template":"",
-        "client_prompt":"inherited"
-    })).await;
-    let id = create(&original, json!({"client_prompt":"", "rename_template":"NAME {{ user_input }}"})).await;
-    let snapshot = original.configuration.get("owner", "session_effective", &id)
-        .await.unwrap().unwrap().value.unwrap();
+    save(
+        &original,
+        "settings.set",
+        0,
+        json!({
+            "system_template":"FIRST {{ client_prompt }}", "compact_template":"",
+            "client_prompt":"inherited"
+        }),
+    )
+    .await;
+    let id = create(
+        &original,
+        json!({"client_prompt":"", "rename_template":"NAME {{ user_input }}"}),
+    )
+    .await;
+    let snapshot = original
+        .configuration
+        .get("owner", "session_effective", &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .unwrap();
     assert_eq!(snapshot["system_template"], "FIRST {{ client_prompt }}");
     assert_eq!(snapshot["client_prompt"], "");
     assert_eq!(snapshot["compact_template"], "");
@@ -273,20 +292,40 @@ async fn creation_snapshot_preserves_sparse_prompt_inputs_across_interruption() 
 
     // Simulate a stop between the effective settings CAS and directory creation.
     let operation = uuid::Uuid::new_v4().to_string();
-    let pending = microcrab_storage::history::content_hash(&json!(["owner", operation])).unwrap()[..32].to_owned();
-    original.configuration.compare_exchange("owner", "session_effective", &pending, 0, Some(snapshot))
-        .await.unwrap();
+    let pending = microcrab_storage::history::content_hash(&json!(["owner", operation])).unwrap()
+        [..32]
+        .to_owned();
+    original
+        .configuration
+        .compare_exchange("owner", "session_effective", &pending, 0, Some(snapshot))
+        .await
+        .unwrap();
     let config = original.config.clone();
     original.close().await.unwrap();
     let reopened = Manager::with_client(config, model()).await.unwrap();
-    save(&reopened, "settings.set", 1, json!({
-        "system_template":"LATER", "client_prompt":"later", "auto_compact_template":"LATER AUTO"
-    })).await;
-    let resumed = create(&reopened, json!({
-        "operation_id":operation, "client_prompt":"", "rename_template":"NAME {{ user_input }}"
-    })).await;
+    save(
+        &reopened,
+        "settings.set",
+        1,
+        json!({
+            "system_template":"LATER", "client_prompt":"later", "auto_compact_template":"LATER AUTO"
+        }),
+    )
+    .await;
+    let resumed = create(
+        &reopened,
+        json!({
+            "operation_id":operation, "client_prompt":"", "rename_template":"NAME {{ user_input }}"
+        }),
+    )
+    .await;
     assert_eq!(resumed, pending);
-    let frozen = reopened.record("owner", &resumed).await.unwrap().prompt_config.unwrap();
+    let frozen = reopened
+        .record("owner", &resumed)
+        .await
+        .unwrap()
+        .prompt_config
+        .unwrap();
     assert_eq!(frozen.system_template, "FIRST {{ client_prompt }}");
     assert_eq!(frozen.client_prompt, "");
     assert_eq!(frozen.rename_template, "NAME {{ user_input }}");
@@ -392,7 +431,14 @@ async fn prompt_settings_follow_selected_history_with_legacy_creator_metadata() 
     drop(original);
     omit_creator_prompts(&config, resolved).await;
     let restored = Manager::with_client(config, model).await.unwrap();
-    assert!(restored.record("owner", &id).await.unwrap().prompt_config.is_none());
+    assert!(
+        restored
+            .record("owner", &id)
+            .await
+            .unwrap()
+            .prompt_config
+            .is_none()
+    );
     for active in [false, true] {
         if active {
             restored
@@ -632,7 +678,10 @@ async fn agent_prompt_overrides_and_provenance_survive_settings_fork_and_restart
     .await
     .unwrap();
     assert_eq!(active_settings["prompt_provenance"]["compact"], "session");
-    assert_eq!(active_settings["prompt_provenance"]["auto_compact"], "agent");
+    assert_eq!(
+        active_settings["prompt_provenance"]["auto_compact"],
+        "agent"
+    );
     assert_eq!(active_settings["prompt_provenance"]["rename"], "default");
     assert_eq!(
         active_settings["prompt_provenance"]["action_review"],
@@ -663,10 +712,7 @@ async fn agent_prompt_overrides_and_provenance_survive_settings_fork_and_restart
     )
     .await
     .unwrap();
-    assert_eq!(
-        dormant_fork["prompt_provenance"]["action_review"],
-        "agent"
-    );
+    assert_eq!(dormant_fork["prompt_provenance"]["action_review"], "agent");
     let reopened = restarted
         .active(restarted.record("owner", &id).await.unwrap(), true)
         .await

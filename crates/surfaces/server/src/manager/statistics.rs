@@ -2,21 +2,19 @@
 //! verified audit evidence remain the respective authorities. No stream-delta IO.
 use super::Managed;
 use crate::config::Config;
+use crate::storage::domain::{OperationRecord, SessionRecord};
 use microcrab_auditor::{
     AuditBody, Auditor, AuditorError, BoxFuture, HookContext, Injection, Moment,
 };
 use microcrab_creator::audit::{AuditAttempt, AuditQuery, query_attempt_metadata};
+use microcrab_generate_transport::Content;
 use microcrab_protocol::Usage;
 use microcrab_session::{Error, context::ContextMeasurement};
-use microcrab_storage::{ModelSelection};
-use crate::storage::domain::{OperationRecord, SessionRecord};
-use microcrab_generate_transport::Content;
+use microcrab_storage::ModelSelection;
 use serde_json::{Value, json};
-use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 #[cfg(test)]
 mod forwarding_tests;
@@ -124,7 +122,8 @@ impl PublicationWitness {
                         value["statistics"]["activity"]["execution"] = execution;
                     }
                     value["inbox"] = serde_json::to_value(inbox)?;
-                    value["session"]["status"] = json!(super::view::runtime_status(managed, inbox.active));
+                    value["session"]["status"] =
+                        json!(super::view::runtime_status(managed, inbox.active));
                     let value = super::view::complete_snapshot(value);
                     Ok(Some(managed.hub.replace(value)))
                 } else {
@@ -155,8 +154,9 @@ impl<'a> FingerprintAuditor<'a> {
         content: &Content,
         selection: &ModelSelection,
     ) -> Result<Self, microcrab_generate_transport::Error> {
-        let measurement = ContextMeasurement::for_content(content)
-            .map_err(|_| microcrab_generate_transport::Error::protocol("context measurement failed"))?;
+        let measurement = ContextMeasurement::for_content(content).map_err(|_| {
+            microcrab_generate_transport::Error::protocol("context measurement failed")
+        })?;
         Ok(Self {
             inner,
             fingerprint: measurement.fingerprint,

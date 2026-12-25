@@ -4,7 +4,19 @@
 //! mutating memory. Durable backends persist `content_ops` and `deltas` before calling `apply`.
 
 use super::AppWalDelta;
-use crate::storage::domain::ir::*;
+use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
+use crate::storage::domain::configuration::ConfigurationEntry;
+use crate::storage::domain::dialogue_reply::DialogueReplyEntry;
+use crate::storage::domain::directory::{DirectoryPayload, OperationEntry, SessionDescriptor};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind};
+use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
+};
+use crate::storage::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use crate::storage::domain::teamwork::TeamworkEntry;
 use crate::storage::orchestrator::dashboard::{
     decide_dashboard_row_insert, is_dashboard_event_expired, validate_and_dedup_dashboard_rows,
 };
@@ -26,8 +38,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// Compact O(1) Server-domain delta record serialized in `File` WAL frames.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerDelta {
-    PurgeSession { owner: String, sid: String },
-    OwnerBytes { owner: String, bytes: u64 },
+    PurgeSession {
+        owner: String,
+        sid: String,
+    },
+    OwnerBytes {
+        owner: String,
+        bytes: u64,
+    },
     Session(SessionDescriptor),
     Operation(OperationEntry),
     OperationRemoved(String),
@@ -145,8 +163,7 @@ impl ServerStateKernel {
                     op.result = None;
                     op.settled_commit = None;
                 }
-                self.pins
-                    .retain(|_, p| p.owner != owner || p.scope != sid);
+                self.pins.retain(|_, p| p.owner != owner || p.scope != sid);
                 self.library_mounts.retain(|k| !k.starts_with(&mount));
                 self.dialogue_replies.retain(|k, _| !k.starts_with(&prefix));
                 self.client_catalogs.retain(|k, _| !k.starts_with(&prefix));
@@ -275,9 +292,9 @@ impl ServerStateKernel {
             SessionStateKind::Ready => Ok(s),
             SessionStateKind::Creating if allow_creating => Ok(s),
             SessionStateKind::Creating => Err(StoreError::Pending("session creating".into())),
-            SessionStateKind::Retiring | SessionStateKind::Retired => {
-                Err(StoreError::SessionRetired("session retiring or retired".into()))
-            }
+            SessionStateKind::Retiring | SessionStateKind::Retired => Err(
+                StoreError::SessionRetired("session retiring or retired".into()),
+            ),
         }
     }
 
@@ -393,9 +410,9 @@ impl ServerStateKernel {
         session_id: &str,
     ) -> StoreResult<Option<SessionDescriptor>> {
         match self.sessions.get(session_id) {
-            Some(s) if s.scope.owner != owner.owner => {
-                Err(StoreError::DeniedScope("cross-owner session read denied".into()))
-            }
+            Some(s) if s.scope.owner != owner.owner => Err(StoreError::DeniedScope(
+                "cross-owner session read denied".into(),
+            )),
             other => Ok(other.cloned()),
         }
     }
@@ -408,7 +425,11 @@ impl ServerStateKernel {
             .collect()
     }
 
-    pub fn list_descendants(&self, owner: &OwnerScope, root_session: &str) -> Vec<SessionDescriptor> {
+    pub fn list_descendants(
+        &self,
+        owner: &OwnerScope,
+        root_session: &str,
+    ) -> Vec<SessionDescriptor> {
         self.sessions
             .values()
             .filter(|s| s.scope.owner == owner.owner && s.scope.root_session == root_session)
@@ -979,7 +1000,11 @@ impl ServerStateKernel {
         self.relay_keys.get(k).cloned()
     }
 
-    pub fn list_relay_keys(&self, owner: &OwnerScope, limit: usize) -> StoreResult<Vec<RelayKeyRow>> {
+    pub fn list_relay_keys(
+        &self,
+        owner: &OwnerScope,
+        limit: usize,
+    ) -> StoreResult<Vec<RelayKeyRow>> {
         let out: Vec<_> = self
             .relay_keys
             .values()
@@ -1143,14 +1168,20 @@ impl ServerStateKernel {
         })
     }
 
-    pub fn list_client_catalogs(&self, owner: &OwnerScope, session_id: &str) -> Vec<ClientCatalogRow> {
+    pub fn list_client_catalogs(
+        &self,
+        owner: &OwnerScope,
+        session_id: &str,
+    ) -> Vec<ClientCatalogRow> {
         let mut out: Vec<_> = self
             .client_catalogs
             .values()
             .filter(|r| r.owner == owner.owner && r.session_id == session_id)
             .cloned()
             .collect();
-        out.sort_unstable_by(|a, b| (a.epoch, a.digest.as_bytes()).cmp(&(b.epoch, b.digest.as_bytes())));
+        out.sort_unstable_by(|a, b| {
+            (a.epoch, a.digest.as_bytes()).cmp(&(b.epoch, b.digest.as_bytes()))
+        });
         out
     }
 
@@ -1221,7 +1252,9 @@ impl ServerStateKernel {
             .filter(|r| r.owner == owner.owner && r.session_id == session_id)
             .cloned()
             .collect();
-        out.sort_unstable_by(|a, b| (a.created_ms, &a.invocation).cmp(&(b.created_ms, &b.invocation)));
+        out.sort_unstable_by(|a, b| {
+            (a.created_ms, &a.invocation).cmp(&(b.created_ms, &b.invocation))
+        });
         out
     }
 
@@ -1310,41 +1343,23 @@ impl ServerStateKernel {
         ids
     }
 
-    pub fn list_configurations(&self, owner: &OwnerScope, kind: &str) -> Vec<RawConfigurationRow> {
+    pub fn list_configurations(&self, owner: &OwnerScope, kind: &str) -> Vec<ConfigurationEntry> {
         let mut out: Vec<_> = self
             .configuration
             .values()
             .filter(|c| c.owner == owner.owner && c.kind == kind)
-            .map(|c| RawConfigurationRow {
-                owner: c.owner.clone(),
-                kind: c.kind.clone(),
-                target: c.target.clone(),
-                rev: c.rev,
-                deleted: c.deleted,
-                value_bytes: c.value_bytes.clone(),
-            })
+            .cloned()
             .collect();
         out.sort_unstable_by(|a, b| a.target.cmp(&b.target));
         out
     }
 
-    pub fn list_teamworks(&self, owner: &OwnerScope) -> Vec<RawTeamworkRow> {
+    pub fn list_teamworks(&self, owner: &OwnerScope) -> Vec<TeamworkEntry> {
         let mut out: Vec<_> = self
             .teamworks
             .values()
             .filter(|t| t.owner == owner.owner)
-            .map(|t| RawTeamworkRow {
-                owner: t.owner.clone(),
-                team_id: t.team_id.clone(),
-                team_session: t.team_session_id.clone(),
-                project_id: t.project_id.clone(),
-                rev: t.rev,
-                name: t.name.clone(),
-                description: t.description.clone(),
-                members_bytes: t.members_bytes.clone(),
-                created_ms: t.created_ms,
-                updated_ms: t.updated_ms,
-            })
+            .cloned()
             .collect();
         out.sort_unstable_by(|a, b| a.team_id.cmp(&b.team_id));
         out
@@ -1375,36 +1390,30 @@ impl ServerStateKernel {
         })
     }
 
-    pub fn list_library_objects(&self, owner: &OwnerScope) -> Vec<RawLibraryObjectRow> {
+    pub fn list_library_objects(&self, owner: &OwnerScope) -> Vec<LibraryObjectEntry> {
         let mut out: Vec<_> = self
             .library_objects
             .values()
             .filter(|o| o.owner == owner.owner)
-            .map(|o| RawLibraryObjectRow {
-                owner: o.owner.clone(),
-                object_id: o.object_id.clone(),
-                revision: o.revision.clone(),
-                digest: o.digest,
-                title: o.title.clone(),
-                media_type: o.media_type.clone(),
-                logical_bytes: o.logical_bytes,
-                metadata_bytes: o.metadata_bytes.clone(),
-                created_ms: o.created_ms,
-                updated_ms: o.updated_ms,
-            })
+            .cloned()
             .collect();
         out.sort_unstable_by(|a, b| a.object_id.cmp(&b.object_id));
         out
     }
 
-    pub fn list_library_mounts(&self, owner: &OwnerScope) -> Vec<RawLibraryMountRow> {
+    pub fn list_library_mounts(&self, owner: &OwnerScope) -> Vec<LibraryMountEntry> {
         let mut out = Vec::new();
         for key in &self.library_mounts {
             let parts: Vec<&str> = key.split('\0').collect();
             if parts.len() == 4 && parts[0] == owner.owner {
-                out.push(RawLibraryMountRow {
+                let target_kind = match parts[1] {
+                    "session" => MountTargetKind::Session,
+                    "project" => MountTargetKind::Project,
+                    _ => continue,
+                };
+                out.push(LibraryMountEntry {
                     owner: parts[0].to_owned(),
-                    target_kind: parts[1].to_owned(),
+                    target_kind,
                     target_id: parts[2].to_owned(),
                     object_id: parts[3].to_owned(),
                 });
@@ -1413,18 +1422,16 @@ impl ServerStateKernel {
         out
     }
 
-    pub fn list_pins_by_kind(&self, owner: &OwnerScope, kind: ExecutionPinKind) -> Vec<RawPinRow> {
+    pub fn list_pins_by_kind(
+        &self,
+        owner: &OwnerScope,
+        kind: ExecutionPinKind,
+    ) -> Vec<ExecutionPinEntry> {
         let mut out: Vec<_> = self
             .pins
             .values()
             .filter(|p| p.owner == owner.owner && p.kind == kind)
-            .map(|p| RawPinRow {
-                owner: p.owner.clone(),
-                kind: p.kind,
-                binding: p.binding.clone(),
-                digest: p.digest,
-                value_bytes: p.pin_bytes.clone(),
-            })
+            .cloned()
             .collect();
         out.sort_unstable_by(|a, b| a.binding.cmp(&b.binding));
         out
@@ -1490,10 +1497,7 @@ impl ServerStateKernel {
         let mut content_ops = Vec::new();
         let settings_digest = settings.digest();
         push_directory_payload_ops(&mut content_ops, &domain, &settings);
-        let creator = self
-            .sessions
-            .get(&scope.session_id)
-            .and_then(|s| s.creator);
+        let creator = self.sessions.get(&scope.session_id).and_then(|s| s.creator);
         let desc = SessionDescriptor {
             scope,
             agent,
@@ -1560,13 +1564,7 @@ impl ServerStateKernel {
             let Some(cur) = self.operations.get(&binding.op_id) else {
                 return Err(StoreError::NotFound("operation not found".into()));
             };
-            check_replacement(
-                cur,
-                &binding,
-                expected_rev,
-                next_rev,
-                created_ms,
-            )?;
+            check_replacement(cur, &binding, expected_rev, next_rev, created_ms)?;
         }
         let mut content_ops = Vec::new();
         let result_digest = match (&binding.session_id, &result) {
@@ -1635,7 +1633,9 @@ impl ServerStateKernel {
             .as_deref()
             .ok_or_else(|| StoreError::InvalidInput("child session requires parent".into()))?;
         if scope.root_session == scope.session_id || parent == scope.session_id {
-            return Err(StoreError::InvalidInput("invalid child session scope".into()));
+            return Err(StoreError::InvalidInput(
+                "invalid child session scope".into(),
+            ));
         }
         self.check_live(&scope.owner, parent, true)?;
         let parent_row = self
@@ -1671,19 +1671,21 @@ impl ServerStateKernel {
                 bytes: 0,
             }));
         }
-        deltas.push(AppWalDelta::Server(ServerDelta::Session(SessionDescriptor {
-            scope,
-            agent: None,
-            state: SessionStateKind::Creating,
-            rev: 0,
-            archived: false,
-            title: String::new(),
-            pending_op: None,
-            settings: None,
-            creator: None,
-            created_ms: now_ms,
-            updated_ms: now_ms,
-        })));
+        deltas.push(AppWalDelta::Server(ServerDelta::Session(
+            SessionDescriptor {
+                scope,
+                agent: None,
+                state: SessionStateKind::Creating,
+                rev: 0,
+                archived: false,
+                title: String::new(),
+                pending_op: None,
+                settings: None,
+                creator: None,
+                created_ms: now_ms,
+                updated_ms: now_ms,
+            },
+        )));
         Ok(PreparedCommit {
             value: (),
             replayed: false,
@@ -1733,13 +1735,8 @@ impl ServerStateKernel {
             .count() as u64;
         let used = self.owners.get(&entry.owner).copied().unwrap_or(0);
         let new_bytes = bytes.map_or(entry.logical_bytes, |b| b.len() as u64);
-        let projected = check_library_create_quota(
-            count,
-            max_user_entries,
-            used,
-            new_bytes,
-            max_user_bytes,
-        )?;
+        let projected =
+            check_library_create_quota(count, max_user_entries, used, new_bytes, max_user_bytes)?;
         let mut content_ops = Vec::new();
         bind_library_ops(&mut entry, bytes, &mut content_ops)?;
         let mut deltas = vec![
@@ -1750,16 +1747,14 @@ impl ServerStateKernel {
             AppWalDelta::Server(ServerDelta::LibraryObject(entry.clone())),
         ];
         if let Some(sid) = session_mount {
-            deltas.push(AppWalDelta::Server(ServerDelta::LibraryMountAdded(format!(
-                "{}\0session\0{sid}\0{}",
-                entry.owner, entry.object_id
-            ))));
+            deltas.push(AppWalDelta::Server(ServerDelta::LibraryMountAdded(
+                format!("{}\0session\0{sid}\0{}", entry.owner, entry.object_id),
+            )));
         }
         if let Some(pid) = project_mount {
-            deltas.push(AppWalDelta::Server(ServerDelta::LibraryMountAdded(format!(
-                "{}\0project\0{pid}\0{}",
-                entry.owner, entry.object_id
-            ))));
+            deltas.push(AppWalDelta::Server(ServerDelta::LibraryMountAdded(
+                format!("{}\0project\0{pid}\0{}", entry.owner, entry.object_id),
+            )));
         }
         Ok(PreparedCommit {
             value: entry,
@@ -1793,12 +1788,8 @@ impl ServerStateKernel {
         }
         let used = self.owners.get(&entry.owner).copied().unwrap_or(0);
         let new_bytes = bytes.map_or(entry.logical_bytes, |b| b.len() as u64);
-        let projected = project_library_cas_quota(
-            used,
-            cur.logical_bytes,
-            new_bytes,
-            quota_limit_bytes,
-        )?;
+        let projected =
+            project_library_cas_quota(used, cur.logical_bytes, new_bytes, quota_limit_bytes)?;
         let mut content_ops = Vec::new();
         bind_library_ops(&mut entry, bytes, &mut content_ops)?;
         Ok(PreparedCommit {
@@ -1998,11 +1989,10 @@ impl ServerStateKernel {
             }
             OwnerMutation::LibraryDelete { object_id } => {
                 let k = format!("{}\0{object_id}", binding.owner);
-                let cur = self
-                    .library_objects
-                    .get(&k)
-                    .cloned()
-                    .ok_or_else(|| StoreError::NotFound("library reference not found".into()))?;
+                let cur =
+                    self.library_objects.get(&k).cloned().ok_or_else(|| {
+                        StoreError::NotFound("library reference not found".into())
+                    })?;
                 let used = self.owners.get(&binding.owner).copied().unwrap_or(0);
                 let next_bytes = project_library_delete_bytes(used, cur.logical_bytes);
                 deltas.push(AppWalDelta::Server(ServerDelta::OwnerBytes {
@@ -2127,18 +2117,20 @@ impl ServerStateKernel {
                 }
             }
         };
-        deltas.push(AppWalDelta::Server(ServerDelta::Operation(OperationEntry {
-            binding,
-            phase: OperationPhase::Succeeded,
-            rev: 1,
-            result: None,
-            result_expired: false,
-            error_code: None,
-            settled_commit: None,
-            owner_receipt: Some(receipt.clone()),
-            created_ms: now_ms,
-            updated_ms: now_ms,
-        })));
+        deltas.push(AppWalDelta::Server(ServerDelta::Operation(
+            OperationEntry {
+                binding,
+                phase: OperationPhase::Succeeded,
+                rev: 1,
+                result: None,
+                result_expired: false,
+                error_code: None,
+                settled_commit: None,
+                owner_receipt: Some(receipt.clone()),
+                created_ms: now_ms,
+                updated_ms: now_ms,
+            },
+        )));
         row_writes.rows_inserted += 1;
         Ok(PreparedCommit {
             value: receipt,

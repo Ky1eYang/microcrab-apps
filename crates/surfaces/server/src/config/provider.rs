@@ -5,11 +5,7 @@ mod discovery;
 use microcrab_generate_transport::{AuthMode, Protocol};
 use microcrab_session::DecisionProtocol;
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::Path,
-};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 pub(crate) fn discover_models(
     provider: Provider,
@@ -190,8 +186,8 @@ pub(super) fn resolve(
     let selected = provider_entries
         .get(&name)
         .ok_or_else(|| ConfigError::new("provider_catalog", "provider_not_found"))?;
-    let selected_protocol =
-        protocol(selected).ok_or_else(|| ConfigError::new("provider_catalog", "unsupported_protocol"))?;
+    let selected_protocol = protocol(selected)
+        .ok_or_else(|| ConfigError::new("provider_catalog", "unsupported_protocol"))?;
     if selected_protocol.is_decision() {
         return Err(ConfigError::with_cause(
             "provider_catalog",
@@ -229,8 +225,11 @@ pub(super) fn resolve(
                 "google_media_requires_google_protocol",
             ));
         }
-        let resolved_endpoint =
-            endpoint_for_protocol(entry.protocol, entry.endpoint.clone(), entry.base_url.clone())?;
+        let resolved_endpoint = endpoint_for_protocol(
+            entry.protocol,
+            entry.endpoint.clone(),
+            entry.base_url.clone(),
+        )?;
         let api_key = entry
             .api_key
             .as_deref()
@@ -537,8 +536,7 @@ fn endpoint_for_protocol(
             let cross_family = match protocol {
                 ProviderProtocol::Generate(Protocol::Google) => known_suffix.is_some(),
                 ProviderProtocol::Generate(_) => {
-                    google_method
-                        || matches!(known_suffix, Some("/decisions" | "/systemone"))
+                    google_method || matches!(known_suffix, Some("/decisions" | "/systemone"))
                 }
                 ProviderProtocol::Decision(DecisionProtocol::SystemOne) => {
                     google_method
@@ -547,9 +545,7 @@ fn endpoint_for_protocol(
                             Some("/chat/completions" | "/responses" | "/messages" | "/decisions")
                         )
                 }
-                ProviderProtocol::Decision(
-                    DecisionProtocol::Openai | DecisionProtocol::Google,
-                ) => {
+                ProviderProtocol::Decision(DecisionProtocol::Openai | DecisionProtocol::Google) => {
                     google_method
                         || matches!(
                             known_suffix,
@@ -571,9 +567,9 @@ fn endpoint_for_protocol(
                 // Google resolves /models/{model}:action at request time.
                 ProviderProtocol::Generate(Protocol::Google) => return Ok(url.into()),
                 ProviderProtocol::Decision(DecisionProtocol::SystemOne) => "/systemone",
-                ProviderProtocol::Decision(
-                    DecisionProtocol::Openai | DecisionProtocol::Google,
-                ) => "/decisions",
+                ProviderProtocol::Decision(DecisionProtocol::Openai | DecisionProtocol::Google) => {
+                    "/decisions"
+                }
             };
             // A known endpoint is a suffix, never a base to append another suffix to.
             let path = format!(

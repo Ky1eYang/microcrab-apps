@@ -1,8 +1,8 @@
 use super::{CAPACITY, Counters, DimensionMetrics, Event, RETENTION_MS};
 use crate::config::Config;
+use crate::storage::app::AppStorage;
 use crate::storage::orchestrator::dashboard::AppDashboardStore;
 use crate::storage::orchestrator::map_store_error;
-use crate::storage::app::AppStorage;
 use microcrab_session::Error;
 use microcrab_storage::ir::{ContentDomain, StreamKey, StreamKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -166,7 +166,9 @@ async fn write_relay(
     let mut rows = Vec::with_capacity(events.len());
     for ev in events {
         if ev.source != super::Source::Relay {
-            return Err(Error::audit("Session metrics require a durable Usage stream"));
+            return Err(Error::audit(
+                "Session metrics require a durable Usage stream",
+            ));
         }
         let origin = ev
             .request_id
@@ -208,7 +210,9 @@ async fn project_stream(
     let dash_owner = super::owner_key(&key.owner);
     let mut expected = head.dashboard_through;
     if expected.is_some_and(|through| through > head.seq) {
-        return Err(Error::audit("Dashboard usage watermark exceeds the stream head"));
+        return Err(Error::audit(
+            "Dashboard usage watermark exceeds the stream head",
+        ));
     }
     while expected.unwrap_or(0) < head.seq {
         let after = expected.unwrap_or(0);
@@ -327,7 +331,9 @@ impl Dashboard {
         let store = AppDashboardStore::new(storage);
         let now_ms = super::super::now();
         let observed_since_ms = store.activation_since_ms(now_ms).await?;
-        store.prune(projection_cutoff(now_ms, observed_since_ms)).await?;
+        store
+            .prune(projection_cutoff(now_ms, observed_since_ms))
+            .await?;
         let rt = tokio::runtime::Handle::current();
         let (commands, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         let pending = Arc::new(Mutex::new(Backlog::default()));

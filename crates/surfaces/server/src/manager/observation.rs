@@ -33,15 +33,16 @@ impl Auditor for ObservedAuditor {
             match event {
                 Moment::RequestPrepared => {
                     self.hub.register_control_call(call_id);
-                    self.hub.publish(super::SessionRuntimeEvent::ControlModel(json!({
-                        "phase": "started",
-                        "kind": "decision",
-                        "backend": decision.backend,
-                        "model": decision.model,
-                        "question_ids": decision.question_ids,
-                        "call_id": call_id,
-                        "operation_id": operation,
-                    })));
+                    self.hub
+                        .publish(super::SessionRuntimeEvent::ControlModel(json!({
+                            "phase": "started",
+                            "kind": "decision",
+                            "backend": decision.backend,
+                            "model": decision.model,
+                            "question_ids": decision.question_ids,
+                            "call_id": call_id,
+                            "operation_id": operation,
+                        })));
                 }
                 Moment::RoundCompleted => {
                     self.hub.clear_control_call(call_id);
@@ -50,17 +51,18 @@ impl Auditor for ObservedAuditor {
                         Some(microcrab_auditor::AuditOutcome::Cancelled) => "cancelled",
                         _ => "failed",
                     };
-                    self.hub.publish(super::SessionRuntimeEvent::ControlModel(json!({
-                        "phase": terminal_phase,
-                        "kind": "decision",
-                        "backend": decision.backend,
-                        "model": decision.model,
-                        "question_ids": decision.question_ids,
-                        "call_id": call_id,
-                        "operation_id": operation,
-                        "outcome": body.outcome,
-                        "elapsed_ms": body.elapsed_ms,
-                    })));
+                    self.hub
+                        .publish(super::SessionRuntimeEvent::ControlModel(json!({
+                            "phase": terminal_phase,
+                            "kind": "decision",
+                            "backend": decision.backend,
+                            "model": decision.model,
+                            "question_ids": decision.question_ids,
+                            "call_id": call_id,
+                            "operation_id": operation,
+                            "outcome": body.outcome,
+                            "elapsed_ms": body.elapsed_ms,
+                        })));
                 }
                 _ => {}
             }
@@ -274,7 +276,9 @@ mod tests {
         auditor.flush().await.unwrap();
         let selector: AuditQuery =
             serde_json::from_value(json!({"epoch":0,"turn":1,"round":1})).unwrap();
-        let result = microcrab_creator::audit::query(source, &selector).await.unwrap();
+        let result = microcrab_creator::audit::query(source, &selector)
+            .await
+            .unwrap();
         assert_eq!(result.status, AuditStatus::Available);
         assert_eq!(result.attempts.len(), 1);
         native.close().await.unwrap();

@@ -27,11 +27,11 @@ use axum::{
 };
 use futures_util::StreamExt;
 use microcrab_auditor::{EmptyVariableView, NoopAuditor};
-use microcrab_protocol::Usage;
 use microcrab_generate_transport::{
     Client, Content, ModelEvent, OpenAiCompatibleRequestOptions, OpenAiResponseRequestOptions,
     TransportClient, TransportConfig,
 };
+use microcrab_protocol::Usage;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -312,11 +312,11 @@ fn build_client(
         )
     })?;
     let client = match client {
-        TransportClient::OpenAiCompatible(inner) => TransportClient::OpenAiCompatible(
-            inner.with_request_options(options).map_err(|_| {
-                Failure::bad("Unsupported reasoning_effort for OpenAI-compatible route")
-            })?,
-        ),
+        TransportClient::OpenAiCompatible(inner) => {
+            TransportClient::OpenAiCompatible(inner.with_request_options(options).map_err(
+                |_| Failure::bad("Unsupported reasoning_effort for OpenAI-compatible route"),
+            )?)
+        }
         TransportClient::OpenAiResponses(inner) => TransportClient::OpenAiResponses(
             inner
                 .with_request_options(OpenAiResponseRequestOptions {
@@ -327,9 +327,9 @@ fn build_client(
                     Failure::bad("Unsupported reasoning_effort for OpenAI Responses route")
                 })?,
         ),
-        TransportClient::Google(inner) => {
-            TransportClient::Google(inner.with_function_response_media(google_function_response_media))
-        }
+        TransportClient::Google(inner) => TransportClient::Google(
+            inner.with_function_response_media(google_function_response_media),
+        ),
         TransportClient::Anthropic(inner) => TransportClient::Anthropic(inner),
     };
     Ok(Box::new(client))

@@ -1,13 +1,18 @@
 //! PostgreSQL `DirectoryPort` and `ExecutionPinPort` implementations.
 
-use super::{
-    PostgresStorageInstance, bytes_to_digest, ensure_owner_pg, map_pg_err, put_content_pg,
-    session_state_str,
+use super::{PostgresStorageInstance, ensure_owner_pg, map_pg_err, put_content_pg};
+use crate::storage::domain::directory::{
+    DirectoryPayload, DirectoryPort, OperationEntry, SessionDescriptor,
+};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerReceipt, RequestBinding, TargetKind,
 };
 use crate::storage::orchestrator::envelopes::encode_code;
-use crate::storage::sql::codecs::{phase_str, pin_kind_str, target_kind_str};
+use crate::storage::sql::codecs::{
+    decode_digest32, phase_str, pin_kind_str, session_state_str, target_kind_str,
+};
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
 use microcrab_storage::ir::*;
 use tokio_postgres::GenericClient;
 
@@ -24,7 +29,10 @@ pub(super) async fn put_directory_payload_pg(
     put_content_pg(tx, domain, &payload.manifest, frame_cap, writes).await
 }
 
-async fn load_session_row<C: GenericClient>(c: &C, sid: &str) -> StoreResult<Option<SessionDescriptor>> {
+async fn load_session_row<C: GenericClient>(
+    c: &C,
+    sid: &str,
+) -> StoreResult<Option<SessionDescriptor>> {
     let row = c
         .query_opt(
             "SELECT owner, sid, root, parent, project, agent, state, rev, archived, title, pending, settings, creator, created, updated FROM sessions WHERE sid = $1",
@@ -35,23 +43,25 @@ async fn load_session_row<C: GenericClient>(c: &C, sid: &str) -> StoreResult<Opt
     let Some(r) = row else {
         return Ok(None);
     };
-    Ok(Some(crate::storage::sql::rows::session_descriptor_from_row(
-        r.get(0),
-        r.get(2),
-        r.get(1),
-        r.get(3),
-        r.get(4),
-        r.get(5),
-        &r.get::<_, String>(6),
-        r.get(7),
-        r.get(8),
-        r.get(9),
-        r.get(10),
-        r.get(11),
-        r.get(12),
-        r.get(13),
-        r.get(14),
-    )?))
+    Ok(Some(
+        crate::storage::sql::rows::session_descriptor_from_row(
+            r.get(0),
+            r.get(2),
+            r.get(1),
+            r.get(3),
+            r.get(4),
+            r.get(5),
+            &r.get::<_, String>(6),
+            r.get(7),
+            r.get(8),
+            r.get(9),
+            r.get(10),
+            r.get(11),
+            r.get(12),
+            r.get(13),
+            r.get(14),
+        )?,
+    ))
 }
 
 const OP_SELECT: &str = "SELECT owner, sid, op, subject, method, input, phase, rev, result, error_code, created, updated, settled_commit, target_kind, owner_receipt FROM operations";
@@ -210,11 +220,19 @@ impl DirectoryPort for PostgresStorageInstance {
             session_id: scope.session_id.clone(),
         };
         let settings = match settings_bytes {
-            Some(b) => Some(put_content_pg(&tx, &domain, &b, self.frame_cap(), &mut writes).await?.digest),
+            Some(b) => Some(
+                put_content_pg(&tx, &domain, &b, self.frame_cap(), &mut writes)
+                    .await?
+                    .digest,
+            ),
             None => None,
         };
         let creator = match creator_bytes {
-            Some(b) => Some(put_content_pg(&tx, &domain, &b, self.frame_cap(), &mut writes).await?.digest),
+            Some(b) => Some(
+                put_content_pg(&tx, &domain, &b, self.frame_cap(), &mut writes)
+                    .await?
+                    .digest,
+            ),
             None => None,
         };
         if settings.is_some() || creator.is_some() {
@@ -251,7 +269,9 @@ impl DirectoryPort for PostgresStorageInstance {
             return Ok(None);
         };
         if s.scope.owner != owner.owner {
-            return Err(StoreError::DeniedScope("cross-owner session read denied".into()));
+            return Err(StoreError::DeniedScope(
+                "cross-owner session read denied".into(),
+            ));
         }
         Ok(Some(s))
     }
@@ -327,7 +347,9 @@ impl DirectoryPort for PostgresStorageInstance {
         now_ms: u64,
     ) -> StoreResult<CommitOutcome<(SessionDescriptor, OperationEntry)>> {
         if !phase.is_terminal() {
-            return Err(StoreError::InvalidInput("settlement requires terminal phase".into()));
+            return Err(StoreError::InvalidInput(
+                "settlement requires terminal phase".into(),
+            ));
         }
         self.ensure_writable()?;
         let mut client = self.acquire().await?;
@@ -338,7 +360,9 @@ impl DirectoryPort for PostgresStorageInstance {
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("operation {op_id} not found")))?;
         if op.binding.owner != owner.owner {
-            return Err(StoreError::DeniedScope("cross-owner settlement denied".into()));
+            return Err(StoreError::DeniedScope(
+                "cross-owner settlement denied".into(),
+            ));
         }
         let sid = op.binding.session_id.clone().unwrap_or_default();
         if op.phase.is_terminal() {
@@ -377,7 +401,9 @@ impl DirectoryPort for PostgresStorageInstance {
             sess.state,
             SessionStateKind::Retiring | SessionStateKind::Retired
         ) {
-            return Err(StoreError::Conflict("session is retiring or retired".into()));
+            return Err(StoreError::Conflict(
+                "session is retiring or retired".into(),
+            ));
         }
         if let Some(jrev) = expected_journal_rev {
             let actual: Option<i64> = tx
@@ -401,10 +427,14 @@ impl DirectoryPort for PostgresStorageInstance {
                 .await
                 .map_err(map_pg_err)?;
             let Some(r) = row else {
-                return Err(StoreError::Conflict("missing journal commit witness".into()));
+                return Err(StoreError::Conflict(
+                    "missing journal commit witness".into(),
+                ));
             };
             if r.get::<_, Option<String>>(0).as_deref() != Some(op_id) {
-                return Err(StoreError::Conflict("witness belongs to different op".into()));
+                return Err(StoreError::Conflict(
+                    "witness belongs to different op".into(),
+                ));
             }
         }
 
@@ -414,11 +444,19 @@ impl DirectoryPort for PostgresStorageInstance {
             session_id: sid.clone(),
         };
         let settings = match settings {
-            Some(b) => Some(put_directory_payload_pg(&tx, &domain, &b, self.frame_cap(), &mut writes).await?.digest),
+            Some(b) => Some(
+                put_directory_payload_pg(&tx, &domain, &b, self.frame_cap(), &mut writes)
+                    .await?
+                    .digest,
+            ),
             None => sess.settings,
         };
         let result = match result {
-            Some(b) => Some(put_directory_payload_pg(&tx, &domain, &b, self.frame_cap(), &mut writes).await?.digest),
+            Some(b) => Some(
+                put_directory_payload_pg(&tx, &domain, &b, self.frame_cap(), &mut writes)
+                    .await?
+                    .digest,
+            ),
             None => None,
         };
         let s_opt: Option<&[u8]> = settings.as_ref().map(|d| d.as_bytes().as_slice());
@@ -442,7 +480,9 @@ impl DirectoryPort for PostgresStorageInstance {
             .await
             .map_err(map_pg_err)?;
         if s_upd != 1 || o_upd != 1 {
-            return Err(StoreError::Conflict("concurrent settlement conflict".into()));
+            return Err(StoreError::Conflict(
+                "concurrent settlement conflict".into(),
+            ));
         }
         writes.rows_updated += 2;
         if let Some(cid) = &settled_commit {
@@ -485,7 +525,9 @@ impl DirectoryPort for PostgresStorageInstance {
             return Err(StoreError::DeniedScope("cross-owner expiry denied".into()));
         }
         if !op.phase.is_terminal() {
-            return Err(StoreError::Conflict("cannot expire non-terminal operation".into()));
+            return Err(StoreError::Conflict(
+                "cannot expire non-terminal operation".into(),
+            ));
         }
         if op.result_expired {
             return Ok(CommitOutcome {
@@ -528,8 +570,8 @@ impl DirectoryPort for PostgresStorageInstance {
             return Err(StoreError::InvalidInput("invalid owner operation".into()));
         }
         self.ensure_writable()?;
-        let receipt_bytes = serde_json::to_vec(&receipt)
-            .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        let receipt_bytes =
+            serde_json::to_vec(&receipt).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         let mut client = self.acquire().await?;
         let tx = client.transaction().await.map_err(map_pg_err)?;
         self.check_writer_epoch(&tx).await?;
@@ -598,7 +640,9 @@ impl DirectoryPort for PostgresStorageInstance {
             .await?
             .ok_or_else(|| StoreError::NotFound("session not found".into()))?;
         if sess.scope.owner != owner.owner {
-            return Err(StoreError::DeniedScope("cross-owner lifecycle denied".into()));
+            return Err(StoreError::DeniedScope(
+                "cross-owner lifecycle denied".into(),
+            ));
         }
         if sess.rev != expected_rev {
             return Err(StoreError::Conflict("stale session rev".into()));
@@ -709,7 +753,7 @@ impl ExecutionPinPort for PostgresStorageInstance {
             kind,
             binding: binding.to_owned(),
             scope: r.get(0),
-            digest: bytes_to_digest(r.get(1))?,
+            digest: decode_digest32(r.get(1))?,
             pin_bytes: r.get(2),
         }))
     }

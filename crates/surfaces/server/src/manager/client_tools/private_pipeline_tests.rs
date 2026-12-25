@@ -171,12 +171,7 @@ async fn secret_to_plugin_echo_masks_public_calls_context_recovery_and_decoded_r
         .unwrap();
     assert!(participant.can_interact);
     assert!(participant.lease_id.is_none());
-    let app_storage = crate::storage::app::AppStorage::open_sqlite(
-        root.path().join("pipeline_test.sqlite"),
-        "pipeline-test",
-        1024 * 1024,
-    )
-    .unwrap();
+    let app_storage = crate::storage::app::AppStorage::open_memory("pipeline-test", 1024 * 1024);
     let _ = app_storage
         .backend()
         .upsert_directory_session(
@@ -200,7 +195,9 @@ async fn secret_to_plugin_echo_masks_public_calls_context_recovery_and_decoded_r
             0,
         )
         .await;
-    let (journal, _) = CreatorJournal::open(app_storage.runtime_port(), "owner", session_id, false).await.unwrap();
+    let (journal, _) = CreatorJournal::open(app_storage.runtime_port(), "owner", session_id, false)
+        .await
+        .unwrap();
     let model = Arc::new(PipelineModel::default());
     let runtime = Runtime::new(
         bridge.registrations().await,
@@ -396,10 +393,32 @@ async fn secret_to_plugin_echo_masks_public_calls_context_recovery_and_decoded_r
     );
     let public = bridge.snapshot().await;
     assert_no_private(&serde_json::to_value(&public).unwrap());
-    let db_bytes = std::fs::read(root.path().join("client_tools_test.sqlite")).unwrap();
-    let db_text = String::from_utf8_lossy(&db_bytes);
-    for needle in ["PRIVATE_SECRET_SENTINEL", "PRIVATE_ECHO_SENTINEL"] {
-        assert!(!db_text.contains(needle));
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let db_bytes = std::fs::read(root.path().join("client_tools_test.sqlite")).unwrap();
+        let db_text = String::from_utf8_lossy(&db_bytes);
+        for needle in ["PRIVATE_SECRET_SENTINEL", "PRIVATE_ECHO_SENTINEL"] {
+            assert!(!db_text.contains(needle));
+        }
+    }
+    #[cfg(all(not(feature = "storage-sqlite"), feature = "storage-file"))]
+    {
+        fn scan_dir(dir: &std::path::Path, out: &mut Vec<u8>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan_dir(&path, out);
+                } else {
+                    out.extend_from_slice(&std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut persisted = Vec::new();
+        scan_dir(root.path(), &mut persisted);
+        let text = String::from_utf8_lossy(&persisted);
+        for needle in ["PRIVATE_SECRET_SENTINEL", "PRIVATE_ECHO_SENTINEL"] {
+            assert!(!text.contains(needle));
+        }
     }
     let point = {
         let b = microcrab_storage::history::RuntimeJournalBackend::new(

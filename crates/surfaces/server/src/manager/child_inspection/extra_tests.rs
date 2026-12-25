@@ -98,7 +98,10 @@ async fn linked_parent_to_foreign_sibling_cannot_disclose_children() {
     let id = "abcdef0123456789".to_owned();
     register_child(&manager, "intruder", "foreign", &id).await;
     std::fs::create_dir_all(directory.join("subsessions").join(&id)).unwrap();
-    let page = manager.inspect_children("owner", list("parent")).await.unwrap();
+    let page = manager
+        .inspect_children("owner", list("parent"))
+        .await
+        .unwrap();
     assert_eq!(page["children"], json!([]));
     assert!(
         manager
@@ -126,8 +129,20 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
     let (id, _child) = reserve(&manager, &directory).await;
     let child_journal = journal(&manager, &id, recover("durable child body")).await;
     child_journal.close().await.unwrap();
-    let mut usage = microcrab_storage::usage::UsageStreamHandle::new(manager.storage.runtime_port(), "owner", id.clone(), "usage.jsonl");
-    usage.append_with_metrics("fixture", br#"{"input_tokens":17,"output_tokens":3,"samples":1}"#, None).await.unwrap();
+    let mut usage = microcrab_storage::usage::UsageStreamHandle::new(
+        manager.storage.runtime_port(),
+        "owner",
+        id.clone(),
+        "usage.jsonl",
+    );
+    usage
+        .append_with_metrics(
+            "fixture",
+            br#"{"input_tokens":17,"output_tokens":3,"samples":1}"#,
+            None,
+        )
+        .await
+        .unwrap();
     let mut checkpoint = recover("work");
     checkpoint.context.items.push(ContentItem::Assistant {
         provider_metadata: None,
@@ -236,7 +251,8 @@ async fn typed_delegate_binding_preserves_status_and_ledger_usage_without_receip
 }
 
 #[tokio::test]
-async fn selected_child_communication_correspondent_authorizes_without_context_receipt_and_rejects_unlinked() {
+async fn selected_child_communication_correspondent_authorizes_without_context_receipt_and_rejects_unlinked()
+ {
     use microcrab_session::state::communication::CommunicationState;
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
@@ -299,7 +315,10 @@ async fn selected_child_communication_correspondent_authorizes_without_context_r
         .inspect_selected_child("owner", detail("parent", &id))
         .await
         .unwrap();
-    assert_eq!(result["messages"][0]["text"], "compacted or subordinate child body");
+    assert_eq!(
+        result["messages"][0]["text"],
+        "compacted or subordinate child body"
+    );
     assert_eq!(result["interaction"], "persistent");
 
     // Rolling back to a checkpoint without the correspondent must still fail closed.

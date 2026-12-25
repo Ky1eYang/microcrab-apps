@@ -18,7 +18,10 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/models/metadata/refresh",
         commands::MODEL_METADATA_REFRESH,
     ),
-    Endpoint::get("/api/v1/host/ssh/config-hosts", commands::HOST_SSH_CONFIG_HOSTS),
+    Endpoint::get(
+        "/api/v1/host/ssh/config-hosts",
+        commands::HOST_SSH_CONFIG_HOSTS,
+    ),
     Endpoint::post("/api/v1/host/ssh/keygen", commands::HOST_SSH_KEYGEN),
     Endpoint::delete(
         "/api/v1/host/ssh/known-hosts",

@@ -372,8 +372,10 @@ async fn oversized_state_does_not_break_canonical_subscription_or_full_reads() {
     assert_eq!(snapshot["state"]["large_value"], large);
     assert_eq!(snapshot["session"]["id"], id);
     assert!(snapshot["messages"].is_array());
-    assert!(serde_json::to_vec(&snapshot).unwrap().len()
-        > microcrab_protocol::application::MAX_FRAME_BYTES);
+    assert!(
+        serde_json::to_vec(&snapshot).unwrap().len()
+            > microcrab_protocol::application::MAX_FRAME_BYTES
+    );
     assert_eq!(
         active.session.state_view().unwrap()["large_value"]
             .as_str()
@@ -381,6 +383,9 @@ async fn oversized_state_does_not_break_canonical_subscription_or_full_reads() {
             .len(),
         large.len()
     );
-    assert_eq!(active.hub.subscribe().snapshot["state"]["large_value"], large);
+    assert_eq!(
+        active.hub.subscribe().snapshot["state"]["large_value"],
+        large
+    );
     manager.close().await.unwrap();
 }

@@ -55,12 +55,15 @@ async fn replay(manager: &Manager, id: &str) -> (String, Value, Vec<u64>) {
     let mut selection = None;
     loop {
         let page = super::super::display::query_cached(
-                manager, "owner", id,
-                serde_json::from_value(json!({"after":cursor,"high_water":high,"limit":2})).unwrap(),
-                &mut selection, None,
-            )
-            .await
-            .unwrap();
+            manager,
+            "owner",
+            id,
+            serde_json::from_value(json!({"after":cursor,"high_water":high,"limit":2})).unwrap(),
+            &mut selection,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(page["coverage"], "available", "{page}");
         high = Some(page["high_water"].as_u64().unwrap());
         for row in page["records"].as_array().unwrap() {
@@ -106,12 +109,8 @@ async fn durable_replay(storage: Storage) {
         let id = managed.record.lock().await.id.clone();
         let mut live = managed.hub.subscribe().receiver;
         submit(&manager, &managed, "First input").await;
-        let native_source = super::super::display::source_with_storage(
-            &manager.storage,
-            "owner",
-            &id,
-            &id,
-        );
+        let native_source =
+            super::super::display::source_with_storage(&manager.storage, "owner", &id, &id);
         let native_graph = native_source.graph().await.unwrap().unwrap();
         let mut cursor = native_graph.selected_head.as_ref();
         let mut chronology = Vec::new();
@@ -303,22 +302,35 @@ async fn durable_replay(storage: Storage) {
         assert_eq!(fork_thought, thought);
         assert!(inherited_binding_times.is_empty());
         let fork_view = manager.subscribe(&owner, &fork_id).await.unwrap().snapshot;
-        let assistant = fork_view["messages"].as_array().unwrap().iter()
-            .find(|message| message["role"] == "assistant").unwrap();
+        let assistant = fork_view["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
         let mut cursor = Value::Null;
         let mut inherited_body = String::new();
         loop {
-            let window = manager.display_blocks(&owner, &fork_id, json!({
-                "history_lineage":fork_view["history_view"]["lineage"],
-                "message_ids":[assistant["id"]], "cursor":cursor,
-            })).await.unwrap();
+            let window = manager
+                .display_blocks(
+                    &owner,
+                    &fork_id,
+                    json!({
+                        "history_lineage":fork_view["history_view"]["lineage"],
+                        "message_ids":[assistant["id"]], "cursor":cursor,
+                    }),
+                )
+                .await
+                .unwrap();
             assert_eq!(window["coverage"], "available", "{window}");
             for block in window["blocks"].as_array().unwrap() {
                 assert_eq!(block["message_id"], assistant["id"]);
                 inherited_body.push_str(block["text"].as_str().unwrap());
             }
             cursor = window["next_cursor"].clone();
-            if cursor.is_null() { break; }
+            if cursor.is_null() {
+                break;
+            }
         }
         assert_eq!(inherited_body, thought);
         let fork_page = super::super::display::query(
@@ -340,7 +352,8 @@ async fn durable_replay(storage: Storage) {
             .find(|row| row["event"]["phase"] == "display_fork_remap")
             .unwrap();
         let context = managed.session.context_snapshot().unwrap();
-        let target_messages = super::super::view::messages(context.items.to_vec(), context.epoch, &fork_id);
+        let target_messages =
+            super::super::view::messages(context.items.to_vec(), context.epoch, &fork_id);
         let mappings = remap["event"]["mappings"].as_array().unwrap();
         assert!(!mappings.is_empty());
         for mapping in mappings {
@@ -419,11 +432,21 @@ async fn durable_replay(storage: Storage) {
         for id in [&id, &fork_id] {
             let attached = restarted.subscribe(&owner, id).await.unwrap();
             let message = attached.snapshot["messages"][1]["id"].as_str().unwrap();
-            let display = restarted.display_blocks(&owner, id, json!({
-                "history_lineage": attached.snapshot["history_view"]["lineage"],
-                "message_ids": [message],
-            })).await.unwrap();
-            assert_eq!(display["messages"][message]["response_completed_at_ms"], completed);
+            let display = restarted
+                .display_blocks(
+                    &owner,
+                    id,
+                    json!({
+                        "history_lineage": attached.snapshot["history_view"]["lineage"],
+                        "message_ids": [message],
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                display["messages"][message]["response_completed_at_ms"],
+                completed
+            );
         }
         assert!(restarted.registry.lock().unwrap().is_empty());
         assert_eq!(a.wire.requests.lock().unwrap().len(), 2);

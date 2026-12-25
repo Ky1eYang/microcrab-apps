@@ -4,6 +4,9 @@
 mod pressure;
 
 use super::*;
+use crate::storage::domain::operations::{
+    OperationPhase, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
+};
 use tempfile::TempDir;
 
 async fn admit_ready(store: &SqliteStorageInstance, owner: &str, sid: &str, op_id: &str) {
@@ -120,7 +123,12 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
         assert!(s.is_durable().await);
         admit_ready(&s, "alice", "s1", "op-init").await;
 
-        let commit = |cid: &str, rev: u64, sel: Option<Digest32>, node: Digest32, data: &[u8], redo: RedoUpdate| {
+        let commit = |cid: &str,
+                      rev: u64,
+                      sel: Option<Digest32>,
+                      node: Digest32,
+                      data: &[u8],
+                      redo: RedoUpdate| {
             HistoryCommit {
                 segments: Vec::new(),
                 owner: "alice".into(),
@@ -154,22 +162,45 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
         s.commit_history(commit("c1", 0, None, node_a, &payload_a, RedoUpdate::Keep))
             .await
             .expect("c1");
-        s.commit_history(commit("c2", 1, Some(node_a), node_b, &payload_b, RedoUpdate::Push(node_a)))
-            .await
-            .expect("c2");
-        let mut c3 = commit("c3", 2, Some(node_b), node_a, &payload_a, RedoUpdate::Push(node_b));
+        s.commit_history(commit(
+            "c2",
+            1,
+            Some(node_a),
+            node_b,
+            &payload_b,
+            RedoUpdate::Push(node_a),
+        ))
+        .await
+        .expect("c2");
+        let mut c3 = commit(
+            "c3",
+            2,
+            Some(node_b),
+            node_a,
+            &payload_a,
+            RedoUpdate::Push(node_b),
+        );
         c3.node.parent_node = None;
         s.commit_history(c3).await.expect("c3");
 
         // Stale ABA write must conflict.
         assert!(
-            s.commit_history(commit("cStale", 1, Some(node_a), Digest32::of_bytes(b"x"), b"x", RedoUpdate::Keep))
-                .await
-                .is_err()
+            s.commit_history(commit(
+                "cStale",
+                1,
+                Some(node_a),
+                Digest32::of_bytes(b"x"),
+                b"x",
+                RedoUpdate::Keep
+            ))
+            .await
+            .is_err()
         );
 
         // O(1) inbox across 200 items + single consume.
-        s.init_agent(&owner, "s1", "coding".into()).await.expect("init inbox");
+        s.init_agent(&owner, "s1", "coding".into())
+            .await
+            .expect("init inbox");
         let mut rev = 0;
         for i in 1..=200u64 {
             let out = s
@@ -188,7 +219,10 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
             assert_eq!(out.writes.rows_inserted, if i == 1 { 2 } else { 1 });
             rev = out.value.0.rev;
         }
-        let consumed = s.consume_message(&owner, "s1", "m-50", rev).await.expect("consume");
+        let consumed = s
+            .consume_message(&owner, "s1", "m-50", rev)
+            .await
+            .expect("consume");
         assert_eq!(consumed.writes.rows_updated, 2);
         assert_eq!(consumed.writes.rows_inserted, 0);
         assert_eq!(consumed.writes.rows_deleted, 0);
@@ -226,7 +260,10 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
             session_id: "s1".into(),
         };
         let cref = s.put_bytes(&d, &big).await.expect("big put");
-        assert_eq!(s.chunk_count(&d, cref.value.digest).await.expect("cc"), Some(4));
+        assert_eq!(
+            s.chunk_count(&d, cref.value.digest).await.expect("cc"),
+            Some(4)
+        );
         let hit = s.put_bytes(&d, &big).await.expect("big hit");
         assert!(hit.replayed && hit.writes.is_zero_business_write());
 
@@ -242,10 +279,18 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
     );
     let queued = s2.list_queued(&owner, "s1").await.expect("queued");
     assert_eq!(queued.len(), 199);
-    let m50 = s2.get_message(&owner, "s1", "m-50").await.expect("m50").expect("present");
+    let m50 = s2
+        .get_message(&owner, "s1", "m-50")
+        .await
+        .expect("m50")
+        .expect("present");
     assert_eq!(m50.status, InboxStatus::Consumed);
     assert!(m50.carrier.is_none());
-    let op = s2.get_operation(&owner, "owner-op-1").await.expect("op").expect("exists");
+    let op = s2
+        .get_operation(&owner, "owner-op-1")
+        .await
+        .expect("op")
+        .expect("exists");
     assert!(op.binding.session_id.is_none());
     s2.drain().await.expect("drain 2");
 }

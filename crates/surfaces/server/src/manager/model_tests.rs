@@ -70,41 +70,46 @@ where
 }
 fn config(root: &std::path::Path, a: &ProviderMock, b: &ProviderMock) -> Config {
     let path = root.join("server.json");
-    std::fs::write(&path, serde_json::to_vec(&json!({
-        "data_dir": root.join(".data"),
-        "default_provider": "a",
-        "providers": {
-            "a": {
-                "protocol": "openai-compatible",
-                "endpoint": a.endpoint,
-                "model": "model-a",
-                "api_key": "test-a",
-                "models": {
-                    "model-a": {"variants": ["low", "high"]}
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "data_dir": root.join(".data"),
+            "default_provider": "a",
+            "providers": {
+                "a": {
+                    "protocol": "openai-compatible",
+                    "endpoint": a.endpoint,
+                    "model": "model-a",
+                    "api_key": "test-a",
+                    "models": {
+                        "model-a": {"variants": ["low", "high"]}
+                    }
+                },
+                "b": {
+                    "protocol": "openai-compatible",
+                    "endpoint": b.endpoint,
+                    "model": "model-b",
+                    "api_key": "test-b",
+                    "models": {
+                        "model-b": {"variants": ["low", "high"]}
+                    }
                 }
             },
-            "b": {
-                "protocol": "openai-compatible",
-                "endpoint": b.endpoint,
-                "model": "model-b",
-                "api_key": "test-b",
-                "models": {
-                    "model-b": {"variants": ["low", "high"]}
-                }
+            "auto_rename": false,
+            "auth": {
+                "issuer": "http://127.0.0.1:9900",
+                "authorization_endpoint": "http://127.0.0.1:9900/authorize",
+                "token_endpoint": "http://127.0.0.1:9900/token",
+                "jwks_uri": "http://127.0.0.1:9900/jwks",
+                "client_id": "test",
+                "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
+                "allowed_origins": ["http://127.0.0.1:4096"],
+                "jwt_secret": "test-key-at-least-thirty-two-characters"
             }
-        },
-        "auto_rename": false,
-        "auth": {
-            "issuer": "http://127.0.0.1:9900",
-            "authorization_endpoint": "http://127.0.0.1:9900/authorize",
-            "token_endpoint": "http://127.0.0.1:9900/token",
-            "jwks_uri": "http://127.0.0.1:9900/jwks",
-            "client_id": "test",
-            "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
-            "allowed_origins": ["http://127.0.0.1:4096"],
-            "jwt_secret": "test-key-at-least-thirty-two-characters"
-        }
-    })).unwrap()).unwrap();
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let config = Config::read(path).unwrap();
     crate::project::seed_test_projects(
         &config.data_dir,
@@ -623,8 +628,15 @@ async fn legacy_selection_migrates_once_and_missing_configured_route_does_not_re
         .await
         .unwrap();
     let owner = crate::auth::Principal::for_test("owner");
-    for method in [commands::STATE_GET, commands::STATE_METADATA, commands::STATE_INSPECTION] {
-        manager.command(&owner, &command(method, Some(&id), json!({}))).await.unwrap();
+    for method in [
+        commands::STATE_GET,
+        commands::STATE_METADATA,
+        commands::STATE_INSPECTION,
+    ] {
+        manager
+            .command(&owner, &command(method, Some(&id), json!({})))
+            .await
+            .unwrap();
     }
     let unchanged = manager.directory.get("owner", &id).await.unwrap().unwrap();
     assert_eq!(unchanged.revision, revision + 1);

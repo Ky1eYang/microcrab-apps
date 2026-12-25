@@ -3,8 +3,8 @@
 mod variables;
 use super::{Managed, Manager, safe};
 use crate::config::settings::{OWNER_LIMIT_FIELDS, SettingsOverrides, limits, projected_limits};
-use microcrab_protocol::application::{Command, WireError};
 use crate::storage::domain::{SessionRecord, configuration::ConfigurationRecord};
+use microcrab_protocol::application::{Command, WireError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -188,7 +188,6 @@ impl Manager {
             .map_err(invalid)?;
         Ok((result, sources))
     }
-
 }
 const PROMPT_KEYS: &[&str] = &[
     "system_template",
@@ -347,13 +346,17 @@ pub(super) async fn command(
             // Legacy callers lack a stable retry key, but still replace the whole
             // set under the same transaction and owner fence as keyed requests.
             let requested = op_id.as_ref().map(|_| {
-                ref_ids.iter().cloned().collect::<std::collections::BTreeSet<_>>()
+                ref_ids
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
             });
             let op_id = op_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let mutation = crate::storage::orchestrator::receipts::OwnerMutation::ProjectReferencesSet {
-                project_id: project.clone(),
-                ref_ids,
-            };
+            let mutation =
+                crate::storage::orchestrator::receipts::OwnerMutation::ProjectReferencesSet {
+                    project_id: project.clone(),
+                    ref_ids,
+                };
             let wire_error = |e| match e {
                 microcrab_storage::ir::StoreError::Conflict(_) => WireError::new(
                     "conflict",
@@ -363,7 +366,9 @@ pub(super) async fn command(
                     crate::storage::orchestrator::map_store_error(other),
                 ),
             };
-            let binding = mutation.canonical_binding(&op_id, owner).map_err(wire_error)?;
+            let binding = mutation
+                .canonical_binding(&op_id, owner)
+                .map_err(wire_error)?;
             let outcome = manager
                 .storage
                 .backend()
@@ -386,8 +391,8 @@ pub(super) async fn command(
         if let Some((op_id, replayed, requested)) = acknowledgement {
             // The immutable receipt proves the write. The returned view is a
             // fresh read and may already include another replacement.
-            let matches = requested.len() == ref_ids.len()
-                && ref_ids.iter().all(|id| requested.contains(id));
+            let matches =
+                requested.len() == ref_ids.len() && ref_ids.iter().all(|id| requested.contains(id));
             view["operation_id"] = json!(op_id);
             view["replayed"] = json!(replayed);
             view["application"] = json!(if matches { "applied" } else { "superseded" });
@@ -434,7 +439,11 @@ pub(super) async fn command(
     let write = method.ends_with(".set");
     let (project_id, write, op_id) = if write {
         let p: Write = parse(command.params.clone())?;
-        (p.project_id, Some((p.expected_revision, p.overrides)), p.operation_id)
+        (
+            p.project_id,
+            Some((p.expected_revision, p.overrides)),
+            p.operation_id,
+        )
     } else {
         let p: Read = parse(command.params.clone())?;
         (p.project_id, None, None)
@@ -504,7 +513,9 @@ pub(super) async fn command(
                     .backend()
                     .get_operation(&scope, op_id)
                     .await
-                    .map_err(|e| configuration_error(crate::storage::orchestrator::map_store_error(e)))?
+                    .map_err(|e| {
+                        configuration_error(crate::storage::orchestrator::map_store_error(e))
+                    })?
                     .is_some()
             } else {
                 false
@@ -622,13 +633,14 @@ pub(super) async fn command(
                 .get(owner, kind, target)
                 .await
                 .map_err(configuration_error)?;
-            let stored = rec.unwrap_or(crate::storage::domain::configuration::ConfigurationRecord {
-                owner: owner.to_owned(),
-                kind: kind.to_owned(),
-                target: target.to_owned(),
-                revision: receipt.committed_rev,
-                value: Some(json!(next)),
-            });
+            let stored =
+                rec.unwrap_or(crate::storage::domain::configuration::ConfigurationRecord {
+                    owner: owner.to_owned(),
+                    kind: kind.to_owned(),
+                    target: target.to_owned(),
+                    revision: receipt.committed_rev,
+                    value: Some(json!(next)),
+                });
             (stored, replayed, receipt.committed_rev)
         } else {
             let saved = manager
@@ -657,9 +669,8 @@ pub(super) async fn command(
                     application = "applied";
                 } else {
                     application = "deferred";
-                    reason = Some(
-                        "Committed settings were not yet applied to an active runtime".into(),
-                    );
+                    reason =
+                        Some("Committed settings were not yet applied to an active runtime".into());
                 }
             } else if let Some(managed) = applying.as_ref() {
                 match apply(manager, managed, &candidate, &effective).await {
@@ -697,7 +708,10 @@ pub(super) async fn command(
                     }
                     Err(failure) => {
                         if failure.live_changed
-                            || managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
+                            || managed
+                                .flags
+                                .faulted
+                                .load(std::sync::atomic::Ordering::Acquire)
                         {
                             return Err(quarantine(
                                 managed,
@@ -773,7 +787,11 @@ pub(super) async fn command(
             .unwrap_or(0);
         if let Some(managed) = active(manager, id).await {
             prompt_provenance = Some(managed.session.prompt_provenance().clone());
-            if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire) {
+            if managed
+                .flags
+                .faulted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 application = "deferred";
                 reason=Some("Session is quarantined after a configuration or persistence failure. These are current observations, not an applied acknowledgement. Close and reopen explicitly, inspect current and desired settings, and submit a new revisioned edit; do not replay the previous mutation.".into());
             }
@@ -782,7 +800,8 @@ pub(super) async fn command(
             actual["mode"] = json!(managed.session.state().selected_mode);
             actual["auto_naming"] = json!(
                 managed
-                    .naming.auto
+                    .naming
+                    .auto
                     .load(std::sync::atomic::Ordering::Acquire)
             );
             let live_record = managed.record.lock().await;
@@ -813,9 +832,7 @@ pub(super) async fn command(
                 .await
                 .map_err(configuration_error)?
                 .and_then(|r| r.value)
-                .and_then(|v| {
-                    serde_json::from_value::<microcrab_session::PromptProvenance>(v).ok()
-                })
+                .and_then(|v| serde_json::from_value::<microcrab_session::PromptProvenance>(v).ok())
                 .or_else(|| {
                     record.as_ref().map(|rec| {
                         rec.prompt_config
@@ -850,8 +867,14 @@ impl From<WireError> for ApplyFailure {
     }
 }
 fn ensure_mutable(managed: &Managed) -> Result<(), WireError> {
-    if managed.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
-        || managed.flags.closing.load(std::sync::atomic::Ordering::Acquire)
+    if managed
+        .flags
+        .faulted
+        .load(std::sync::atomic::Ordering::Acquire)
+        || managed
+            .flags
+            .closing
+            .load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(WireError::new(
             "settings_reconciliation_required",
@@ -867,7 +890,8 @@ async fn quarantine(
     cause: WireError,
 ) -> WireError {
     managed
-        .flags.faulted
+        .flags
+        .faulted
         .store(true, std::sync::atomic::Ordering::Release);
     managed
         .session
@@ -925,8 +949,15 @@ async fn apply(
             .validate_mode(mode)
             .map_err(configuration_error)?;
     }
-    let roles = super::model::model_roles(manager, &current.owner, &managed.routing, settings, managed.hub.clone())
-        .await.map_err(configuration_error)?;
+    let roles = super::model::model_roles(
+        manager,
+        &current.owner,
+        &managed.routing,
+        settings,
+        managed.hub.clone(),
+    )
+    .await
+    .map_err(configuration_error)?;
     let before = managed.session.state().limits;
     let mut desired_limits =
         limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;

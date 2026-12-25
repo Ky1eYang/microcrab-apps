@@ -1,9 +1,9 @@
 //! Audit inspection must not activate a Session or mutate legacy metadata.
 #![cfg(feature = "storage-file")]
 use super::*;
+use crate::storage::domain::SessionRecord;
 use crate::{config::Config, manager::Manager};
 use microcrab_creator::audit::{AuditStatus, EffectiveRequest, Recorder, RecorderOptions};
-use crate::storage::domain::SessionRecord;
 use serde_json::json;
 
 async fn fixture(root: &std::path::Path) -> Arc<Manager> {
@@ -64,7 +64,9 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
     };
     manager.directory.create(record).await.unwrap();
     let source = source_with_storage(&manager.storage, "owner", id, id);
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let identity = recorder
         .effective(EffectiveRequest {
             call_id: "request-1".into(),
@@ -109,15 +111,25 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
         "not_found"
     );
     let child_id = "0123456789abcdef".to_owned();
-    manager.storage.backend().ensure_child_session(microcrab_storage::ir::SessionScope {
-        owner: "owner".into(),
-        root_session: id.into(),
-        session_id: child_id.clone(),
-        parent_session: Some(id.into()),
-        project_id: Some("project".into()),
-    }, 1).await.unwrap();
+    manager
+        .storage
+        .backend()
+        .ensure_child_session(
+            microcrab_storage::ir::SessionScope {
+                owner: "owner".into(),
+                root_session: id.into(),
+                session_id: child_id.clone(),
+                parent_session: Some(id.into()),
+                project_id: Some("project".into()),
+            },
+            1,
+        )
+        .await
+        .unwrap();
     let child_source = source_with_storage(&manager.storage, "owner", id, &child_id);
-    let mut child_recorder = Recorder::open(child_source, RecorderOptions::default()).await.unwrap();
+    let mut child_recorder = Recorder::open(child_source, RecorderOptions::default())
+        .await
+        .unwrap();
     let child_identity = child_recorder
         .effective(EffectiveRequest {
             call_id: "child-request".into(),
@@ -176,9 +188,7 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
 #[tokio::test]
 async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_rollback() {
     use microcrab_session::{Limits, Recover, SessionState, context::Context};
-    use microcrab_storage::history::{
-        CreatorEnvelope, RestoreTarget, Travel,
-    };
+    use microcrab_storage::history::{CreatorEnvelope, RestoreTarget, Travel};
     fn checkpoint(label: &str, request_head: Option<String>) -> CreatorEnvelope {
         let limits = Limits::default();
         let context = Context::new(label.into(), vec![], limits.max_context_bytes).unwrap();
@@ -265,7 +275,9 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         .commit(None, checkpoint("root", None))
         .await
         .unwrap();
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let first = effective(&mut recorder, "main-first", &a.checkpoint_id, None, false).await;
     let b = journal
         .commit(
@@ -318,7 +330,10 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         .await
         .unwrap();
     let sibling = journal
-        .commit(Some(returned_to_a), checkpoint("sibling", Some(first.clone())))
+        .commit(
+            Some(returned_to_a),
+            checkpoint("sibling", Some(first.clone())),
+        )
         .await
         .unwrap();
     effective(
@@ -349,7 +364,11 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         .await
         .unwrap();
     // The writer remains open: inspection must neither contend for it nor publish HEAD.
-    let audit_before = source.read_events_page(0, 1024).await.unwrap().unwrap_or_default();
+    let audit_before = source
+        .read_events_page(0, 1024)
+        .await
+        .unwrap()
+        .unwrap_or_default();
     assert_eq!(restored_d.checkpoint_id, d.checkpoint_id);
     let manifest_before = journal.restore(RestoreTarget::Head).await.unwrap().cursor;
     assert_eq!(manifest_before, restored_d);
@@ -400,7 +419,14 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         vec![retained.as_str()]
     );
     assert_eq!(rolled_back.stages.len(), 1);
-    assert_eq!(source.read_events_page(0, 1024).await.unwrap().unwrap_or_default(), audit_before);
+    assert_eq!(
+        source
+            .read_events_page(0, 1024)
+            .await
+            .unwrap()
+            .unwrap_or_default(),
+        audit_before
+    );
     assert!(manager.registry.lock().unwrap().is_empty());
     assert!(
         microcrab_storage::inspect_request_heads(
@@ -415,10 +441,22 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
     );
     // Corrupting a retained parent must reject the query, never yield a partial branch.
     use microcrab_storage::ir::{Digest32, OwnerScope};
-    let parent = manager.storage.backend().get_node(
-        &OwnerScope::new("owner").unwrap(), id, Digest32::from_hex(&a.checkpoint_id).unwrap(),
-    ).await.unwrap().unwrap();
-    let parent_path = manager.config.data_dir.join("storage").join("contents")
+    let parent = manager
+        .storage
+        .backend()
+        .get_node(
+            &OwnerScope::new("owner").unwrap(),
+            id,
+            Digest32::from_hex(&a.checkpoint_id).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let parent_path = manager
+        .config
+        .data_dir
+        .join("storage")
+        .join("contents")
         .join(Digest32::of_bytes(b"owner").to_hex())
         .join(Digest32::of_bytes(id.as_bytes()).to_hex())
         .join(parent.payload.to_hex());

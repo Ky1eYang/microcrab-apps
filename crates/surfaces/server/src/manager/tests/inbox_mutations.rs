@@ -341,7 +341,10 @@ async fn delayed_publication_rebinds_current_inbox_without_dropping_state() {
         .unwrap()
         .unwrap();
     assert_eq!(published["inbox"], serde_json::to_value(current).unwrap());
-    assert_eq!(published["state"]["padding"].as_str().unwrap().len(), frame - 128 * 1024);
+    assert_eq!(
+        published["state"]["padding"].as_str().unwrap().len(),
+        frame - 128 * 1024
+    );
     assert!(serde_json::to_vec(&published).unwrap().len() > frame);
     manager.close().await.unwrap();
 }

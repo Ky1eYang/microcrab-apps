@@ -156,20 +156,26 @@ impl Write for BodyWriter {
 
 /// Return the largest UTF-8 prefix that fits inside a JSON string after escaping.
 pub(super) fn json_string_prefix(text: &str, budget: usize) -> usize {
+    json_string_measure(text, budget).0
+}
+
+/// Size excludes surrounding quotes and only counts whole escaped code points.
+pub(super) fn json_string_measure(text: &str, budget: usize) -> (usize, usize) {
     let mut encoded = 0;
     let mut prefix = 0;
     for (offset, ch) in text.char_indices() {
-        encoded += match ch {
+        let width = match ch {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
             '\u{00}'..='\u{1f}' => 6,
             _ => ch.len_utf8(),
         };
-        if encoded > budget {
+        if width > budget - encoded {
             break;
         }
+        encoded += width;
         prefix = offset + ch.len_utf8();
     }
-    prefix
+    (prefix, encoded)
 }
 
 #[cfg(test)]

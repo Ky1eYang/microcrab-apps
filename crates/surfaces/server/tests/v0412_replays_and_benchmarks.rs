@@ -462,7 +462,9 @@ async fn replay_1_live_bridge_4096_incident_reconcile_cleanup_restart_and_irreco
     let bad_conn = connect_bridge(bad_ws.path(), 1).await;
     drop(bad_conn);
     std::fs::write(
-        bad_ws.path().join(".microcrab/host-bridge/receipts/active.log"),
+        bad_ws
+            .path()
+            .join(".microcrab/host-bridge/receipts/active.log"),
         b"CORRUPT-LOG-HEADER-IRRECONCILABLE",
     )
     .unwrap();
@@ -571,7 +573,11 @@ impl SessionPermission for ReplayInteraction {
         _: &PolicySnapshot,
         _: &PermissionRequest,
     ) -> Result<Decision, PermissionError> {
-        Ok(Decision::new(Action::Ask, "delegated to declarative policy", "adapter"))
+        Ok(Decision::new(
+            Action::Ask,
+            "delegated to declarative policy",
+            "adapter",
+        ))
     }
     async fn ask(&self, request: &PermissionRequest) -> Result<AskReply, PermissionError> {
         let (tx, rx) = oneshot::channel();
@@ -609,11 +615,19 @@ impl Client for SequenceClient {
 }
 
 #[tokio::test]
-async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edits_and_deny_reason() {
+async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edits_and_deny_reason()
+{
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
     let coding_bytes = std::fs::read(coding_wasm_path()).expect("read coding.component.wasm");
-    let coding = WasmAgent::load_selected(&coding_bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
+    let coding = WasmAgent::load_selected(
+        &coding_bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "build",
+    )
+    .unwrap();
     let coding_info = coding.agents()[0].clone();
     let shell_tool = if cfg!(windows) { "pwsh" } else { "bash" };
 
@@ -649,9 +663,14 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     assert_eq!(find_action(plan_mode, "apply_patch"), Some(Action::Deny));
 
     let interaction = ReplayInteraction::new();
-    let mut registrations: Vec<_> = coding.tools().into_iter().map(ToolRegistration::Wasm).collect();
+    let mut registrations: Vec<_> = coding
+        .tools()
+        .into_iter()
+        .map(ToolRegistration::Wasm)
+        .collect();
     registrations.push(ToolRegistration::Builtin(BuiltinTool::Delegate));
-    let runtime = Runtime::new(registrations, interaction.clone()).unwrap()
+    let runtime = Runtime::new(registrations, interaction.clone())
+        .unwrap()
         .with_agent_binding(coding.lifecycle())
         .unwrap();
     let parent_ctrl = runtime.permission_controller();
@@ -992,7 +1011,11 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
     assert!(!grant_a.revoked);
     let c_snap = child_a_ctrl.snapshot().unwrap();
     let (_, updated_grants) = child_a_ctrl
-        .replace_child_policy(c_snap.revision, vec![], std::slice::from_ref(&grant_a.grant_id))
+        .replace_child_policy(
+            c_snap.revision,
+            vec![],
+            std::slice::from_ref(&grant_a.grant_id),
+        )
         .unwrap();
     let revoked_grant = updated_grants
         .into_iter()
@@ -1097,18 +1120,19 @@ async fn replay_3_bridge_process_and_policy_latencies_with_revision_fencing() {
     let approval_start = Instant::now();
     let ctrl = PermissionController::new(ReplayInteraction::new());
     let snap = ctrl.snapshot().unwrap();
-    let (applied, _) = ctrl.replace_child_policy(
-        snap.revision,
-        vec![Permission {
-            agent: None,
-            mode: None,
-            tool: Some(Matcher::Exact("write".into())),
-            args: vec![],
-            action: Action::Allow,
-        }],
-        &[],
-    )
-    .unwrap();
+    let (applied, _) = ctrl
+        .replace_child_policy(
+            snap.revision,
+            vec![Permission {
+                agent: None,
+                mode: None,
+                tool: Some(Matcher::Exact("write".into())),
+                args: vec![],
+                action: Action::Allow,
+            }],
+            &[],
+        )
+        .unwrap();
     let server_policy_update_us = approval_start.elapsed().as_micros() as u64;
 
     assert_eq!(applied.revision, snap.revision + 1);
@@ -1133,10 +1157,10 @@ async fn replay_3_bridge_process_and_policy_latencies_with_revision_fencing() {
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn file_directory_create_list_and_reopen_at_50_and_4200_records() {
-    use microcrab_server::storage::{
-        orchestrator::directory::AppDirectory, app::AppStorage, content::DEFAULT_CHUNK_BYTES,
-    };
     use microcrab_server::storage::domain::{Directory as _, SessionRecord};
+    use microcrab_server::storage::{
+        app::AppStorage, content::DEFAULT_CHUNK_BYTES, orchestrator::directory::AppDirectory,
+    };
 
     let ws = tempfile::tempdir().unwrap();
     let make_record = |id: String, ts: u64| SessionRecord {
@@ -1162,7 +1186,8 @@ async fn file_directory_create_list_and_reopen_at_50_and_4200_records() {
 
     for size in [50, 4_200] {
         let root = ws.path().join(format!("dir-{size}"));
-        let open = || AppStorage::open_file(&root, "directory-replay", DEFAULT_CHUNK_BYTES).unwrap();
+        let open =
+            || AppStorage::open_file(&root, "directory-replay", DEFAULT_CHUNK_BYTES).unwrap();
         let store = open();
         let directory = AppDirectory::new(store.clone());
         for i in 0..size {

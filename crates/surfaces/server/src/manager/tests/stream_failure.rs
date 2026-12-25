@@ -1,6 +1,8 @@
 //! Failed previews are durable display facts, never an admitted model response.
 use super::*;
-use microcrab_generate_transport::{IdleTimeout, ModelObservation, ModelObserver, ObservationState};
+use microcrab_generate_transport::{
+    IdleTimeout, ModelObservation, ModelObserver, ObservationState,
+};
 use serde_json::json;
 
 const PARTIAL_TEXT: &str = "This visible answer remains incomplete.";

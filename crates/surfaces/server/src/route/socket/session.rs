@@ -5,7 +5,8 @@
 //! then close, when the Session is not owned or unavailable). Closing releases
 //! the subscription and detaches every client-tool lease this socket bound.
 use super::{
-    Rejected, ServerFrame, SessionMethod, SessionQuery, command_completed, command_span, decode_value,
+    Rejected, ServerFrame, SessionMethod, SessionQuery, command_completed, command_span,
+    decode_value,
     display::{self, Forward, PreviewCredit},
     fragment::FragmentDecoder,
     params,
@@ -61,17 +62,22 @@ pub(super) async fn connection(
     );
     let subscribe_started = std::time::Instant::now();
     let opening = async {
-        let subscription = state.manager.subscribe_with_lineage(
-            &principal,
-            &session_id,
-            query.history_lineage.as_deref(),
-        ).await?;
-        let pending = state.manager.pending_requests(&principal, &session_id).await;
+        let subscription = state
+            .manager
+            .subscribe_with_lineage(&principal, &session_id, query.history_lineage.as_deref())
+            .await?;
+        let pending = state
+            .manager
+            .pending_requests(&principal, &session_id)
+            .await;
         Ok::<_, WireError>((subscription, pending))
     };
     tokio::pin!(opening);
     let progress_period = Duration::from_secs(5);
-    let mut progress = tokio::time::interval_at(tokio::time::Instant::now() + progress_period, progress_period);
+    let mut progress = tokio::time::interval_at(
+        tokio::time::Instant::now() + progress_period,
+        progress_period,
+    );
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = loop {
         tokio::select! {

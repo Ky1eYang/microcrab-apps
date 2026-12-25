@@ -166,20 +166,47 @@ pub(in crate::manager) async fn assert_first_input_travel(
     restored: &Managed,
     selected_context: serde_json::Value,
 ) {
-    Box::pin(restored.session.submit("First destination input")).await.unwrap();
+    Box::pin(restored.session.submit("First destination input"))
+        .await
+        .unwrap();
     let after = restored.session.context_snapshot().unwrap();
-    let (index, input) = after.items.iter().enumerate().rev().find(|(_, item)| {
-        matches!(item, microcrab_session::context::ContentItem::User { source: None, .. })
-    }).unwrap();
-    let before = restored.journal.prepare_undo_input_from_context(
-        restored.journal.cursor().await.unwrap(), &after, index, input,
-    ).await.unwrap();
+    let (index, input) = after
+        .items
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, item)| {
+            matches!(
+                item,
+                microcrab_session::context::ContentItem::User { source: None, .. }
+            )
+        })
+        .unwrap();
+    let before = restored
+        .journal
+        .prepare_undo_input_from_context(
+            restored.journal.cursor().await.unwrap(),
+            &after,
+            index,
+            input,
+        )
+        .await
+        .unwrap();
     Box::pin(restored.session.recover(before)).await.unwrap();
-    assert_eq!(serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(), selected_context);
-    let redo = restored.journal.prepare_travel(microcrab_storage::Travel::Redo).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(),
+        selected_context
+    );
+    let redo = restored
+        .journal
+        .prepare_travel(microcrab_storage::Travel::Redo)
+        .await
+        .unwrap();
     Box::pin(restored.session.recover(redo)).await.unwrap();
-    assert_eq!(serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(),
-        serde_json::to_value(after).unwrap());
+    assert_eq!(
+        serde_json::to_value(restored.session.context_snapshot().unwrap()).unwrap(),
+        serde_json::to_value(after).unwrap()
+    );
 }
 
 #[cfg(feature = "storage-file")]

@@ -18,7 +18,6 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
-
 const MAX_SETTLED: usize = 128;
 #[derive(Clone, Serialize)]
 struct Request {

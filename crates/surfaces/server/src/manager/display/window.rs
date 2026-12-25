@@ -47,7 +47,11 @@ impl Drop for Checkout<'_> {
 }
 
 impl Cache {
-    fn take(&self, scope: DisplayScope, source: &DisplayArchive) -> Result<Checkout<'_>, WireError> {
+    fn take(
+        &self,
+        scope: DisplayScope,
+        source: &DisplayArchive,
+    ) -> Result<Checkout<'_>, WireError> {
         let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let mut evicted = None;
         let index = if let Some((_, entry)) = entries.iter_mut().find(|(key, _)| key == &scope) {
@@ -239,9 +243,16 @@ impl Manager {
         let cache = self.display_windows.clone();
         let ((mut result, inherited), _permit) = {
             let archive = &archive;
-            let high = archive.revision().await.map_err(super::super::safe)?.unwrap_or(0);
+            let high = archive
+                .revision()
+                .await
+                .map_err(super::super::safe)?
+                .unwrap_or(0);
             let res = if high == 0 {
-                Ok((json!({"history_lineage": request.history_lineage, "coverage":"available", "blocks": [], "next_cursor": null}), None))
+                Ok((
+                    json!({"history_lineage": request.history_lineage, "coverage":"available", "blocks": [], "next_cursor": null}),
+                    None,
+                ))
             } else {
                 let mut lease = cache.take(scope, archive)?;
                 let mut index = lease.index.take().ok_or_else(busy)?;
@@ -252,12 +263,24 @@ impl Manager {
                 let target = high.min(indexed.saturating_add(INDEX_STEP));
                 if let Err(reason) = index.refresh_at(archive, target).await {
                     tracing::debug!(cause = %microcrab_protocol::diagnostic::sanitize(&reason, 256), "Display block index unavailable");
-                    return Err(super::error("The selected display block index could not be read"));
+                    return Err(super::error(
+                        "The selected display block index could not be read",
+                    ));
                 }
                 let result = if target < high {
-                    Ok((json!({"history_lineage": request.history_lineage, "coverage":"preparing", "blocks": [], "next_cursor": null}), None))
+                    Ok((
+                        json!({"history_lineage": request.history_lineage, "coverage":"preparing", "blocks": [], "next_cursor": null}),
+                        None,
+                    ))
                 } else {
-                    project(archive, &index, &request, selected_attempt.as_deref(), failure.as_ref().map(|(id, high)| (id.as_str(), *high))).await
+                    project(
+                        archive,
+                        &index,
+                        &request,
+                        selected_attempt.as_deref(),
+                        failure.as_ref().map(|(id, high)| (id.as_str(), *high)),
+                    )
+                    .await
                 };
                 lease.publish(index);
                 result
@@ -268,7 +291,12 @@ impl Manager {
             self.read_inherited_display(owner, archive, inherited, &mut result)
                 .await?;
         }
-        let current_record = self.directory.get(owner, id).await.map_err(super::super::safe)?.ok_or_else(unavailable)?;
+        let current_record = self
+            .directory
+            .get(owner, id)
+            .await
+            .map_err(super::super::safe)?
+            .ok_or_else(unavailable)?;
         if !self.project_visible(&current_record).await
             || current_record.project_id != record.project_id
             || current_record.project_root != record.project_root
@@ -393,10 +421,7 @@ impl Manager {
             .inspect_detached_cursor(id)
             .await
             .map_err(super::super::safe)?;
-        Ok((
-            detached_lineage(&self.instance, cursor.as_ref()),
-            None,
-        ))
+        Ok((detached_lineage(&self.instance, cursor.as_ref()), None))
     }
 }
 
@@ -508,7 +533,9 @@ async fn project(
             let previous_end = end;
             let record_end = (record_index + 128).min(count) - 1;
             let first = offsets[record_index].0;
-            let upper = offsets[record_end].0.min(first.saturating_add(127.min(BODY_READS - reads - 1)));
+            let upper = offsets[record_end]
+                .0
+                .min(first.saturating_add(127.min(BODY_READS - reads - 1)));
             let page = archive
                 .query(first - 1, Some(upper), 128)
                 .await

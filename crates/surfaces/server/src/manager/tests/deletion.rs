@@ -351,14 +351,8 @@ async fn queued_attachment_revalidates_after_delete_or_archive() {
             _ = std::future::ready(()) => {}
         }
         let waiting_owners = Arc::strong_count(&gate);
-        let upload = manager.upload_attachment(
-            &principal,
-            &id,
-            "image/png",
-            stage,
-            permit,
-            || true,
-        );
+        let upload =
+            manager.upload_attachment(&principal, &id, "image/png", stage, permit, || true);
         tokio::pin!(upload);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -420,14 +414,7 @@ async fn disconnected_attachment_waiter_keeps_storage_lifecycle_fence() {
         assert!(tasks.is_empty(), "fixture activation must be settled");
     }
     let gate = manager.journal_open_gate(&id);
-    let upload = manager.upload_attachment(
-        &principal,
-        &id,
-        "image/png",
-        stage,
-        permit,
-        || true,
-    );
+    let upload = manager.upload_attachment(&principal, &id, "image/png", stage, permit, || true);
     let mut upload = Box::pin(upload);
     // On this current-thread runtime, observe tracked ownership in the same poll
     // that installs it, before the spawned filesystem effect can run.
@@ -696,10 +683,20 @@ async fn cleanup_failure_snapshot_survives_later_successful_reconciliation() {
 
     host.unresolved.store(false, Ordering::Release);
     let principal = crate::auth::Principal::for_test("owner");
-    let close = |revision| command("session.close", Some(id), serde_json::json!({"expected_revision":revision}));
-    let stale = commands::execute(&manager, &principal, &close(record.revision + 1)).await.unwrap_err();
+    let close = |revision| {
+        command(
+            "session.close",
+            Some(id),
+            serde_json::json!({"expected_revision":revision}),
+        )
+    };
+    let stale = commands::execute(&manager, &principal, &close(record.revision + 1))
+        .await
+        .unwrap_err();
     assert_eq!(stale.code, "revision_conflict");
-    let closed = commands::execute(&manager, &principal, &close(record.revision)).await.unwrap();
+    let closed = commands::execute(&manager, &principal, &close(record.revision))
+        .await
+        .unwrap();
     assert_eq!(closed["closed"], true);
     assert!(
         managed
@@ -1317,7 +1314,11 @@ async fn force_delete_bypasses_revision_conflict_and_preserves_owner_boundary() 
     let wrong_owner = Box::pin(commands::execute(
         &manager,
         &other,
-        &command("session.delete", Some(&id), serde_json::json!({"force": true})),
+        &command(
+            "session.delete",
+            Some(&id),
+            serde_json::json!({"force": true}),
+        ),
     ))
     .await
     .unwrap_err();
@@ -1393,14 +1394,25 @@ async fn force_delete_session_and_project_do_not_deadlock_on_stuck_journal_gate(
         commands::execute(
             &manager,
             &owner,
-            &command("session.delete", Some(&first), serde_json::json!({"force": true})),
+            &command(
+                "session.delete",
+                Some(&first),
+                serde_json::json!({"force": true}),
+            ),
         ),
     )
     .await
     .expect("force delete session must not deadlock on journal_open_gate")
     .unwrap();
     assert_eq!(ack["deleted"], true);
-    assert!(manager.directory.get("owner", &first).await.unwrap().is_none());
+    assert!(
+        manager
+            .directory
+            .get("owner", &first)
+            .await
+            .unwrap()
+            .is_none()
+    );
     drop(stuck_first);
 
     let stuck_second = manager.journal_open_gate(&second).lock_owned().await;
@@ -1409,14 +1421,25 @@ async fn force_delete_session_and_project_do_not_deadlock_on_stuck_journal_gate(
         commands::execute(
             &manager,
             &owner,
-            &command("project.delete", None, serde_json::json!({"project_id": "project", "force": true})),
+            &command(
+                "project.delete",
+                None,
+                serde_json::json!({"project_id": "project", "force": true}),
+            ),
         ),
     )
     .await
     .expect("force delete project must not deadlock on stuck session")
     .unwrap();
     assert_eq!(project_ack["deleted"], true);
-    assert!(manager.directory.get("owner", &second).await.unwrap().is_none());
+    assert!(
+        manager
+            .directory
+            .get("owner", &second)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         !manager
             .projects
@@ -1429,7 +1452,9 @@ async fn force_delete_session_and_project_do_not_deadlock_on_stuck_journal_gate(
     assert!(super::super::deletion::cleanup_settled(&manager, &first).await);
     let second_outcome = super::super::deletion::cleanup_outcome(&manager, &second).await;
     assert!(
-        second_outcome.as_ref().is_some_and(|s| s.state == "deleted"),
+        second_outcome
+            .as_ref()
+            .is_some_and(|s| s.state == "deleted"),
         "second cleanup_outcome: {:?}",
         second_outcome.map(|s| (s.state, s.failure))
     );

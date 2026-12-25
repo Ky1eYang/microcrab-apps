@@ -9,7 +9,7 @@ mod consumption;
 pub(in crate::storage::tests) mod file_probe;
 
 use super::{
-    RuntimeJournalBackend, AppStorage, CAP,
+    AppStorage, CAP, RuntimeJournalBackend,
     round4_review::create,
     sample_envelope,
     write_probe::{Fixture, WriteProbe},
@@ -110,10 +110,9 @@ async fn history_node(s: &AppStorage, cursor: &JournalCursor) -> HistoryNodeEntr
 }
 
 async fn reopen(s: &AppStorage, sid: &str) -> (CreatorJournal, Recover) {
-    let (journal, recover) = CreatorJournal::open(s.runtime_port(), "owner", sid, true,
-    )
-    .await
-    .unwrap();
+    let (journal, recover) = CreatorJournal::open(s.runtime_port(), "owner", sid, true)
+        .await
+        .unwrap();
     (journal, recover.unwrap())
 }
 

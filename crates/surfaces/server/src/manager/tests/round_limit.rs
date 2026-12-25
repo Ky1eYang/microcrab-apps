@@ -444,14 +444,15 @@ async fn recovered_round_defaults_upgrade_only_the_runtime_and_keep_custom_caps(
         manager.close().await.unwrap();
         drop(managed);
         drop(manager);
-        let (storage, journal, _) =
-            storage_fixture::reopen_journal(&config, "owner", &id).await;
+        let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
         journal.commit(historical).await.unwrap();
         let cursor = journal.cursor().await.unwrap();
         let original_bytes =
             storage_fixture::stored_node(&storage, "owner", &id, &cursor.checkpoint_id).await;
         storage_fixture::close_journal(storage, journal).await;
-        let manager = Manager::with_client(config.clone(), model.clone()).await.unwrap();
+        let manager = Manager::with_client(config.clone(), model.clone())
+            .await
+            .unwrap();
         let managed = manager
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
@@ -465,7 +466,8 @@ async fn recovered_round_defaults_upgrade_only_the_runtime_and_keep_custom_caps(
             }
         );
         assert_eq!(
-            storage_fixture::stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id).await,
+            storage_fixture::stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id)
+                .await,
             original_bytes
         );
         let untouched = managed

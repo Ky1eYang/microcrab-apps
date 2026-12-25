@@ -73,12 +73,19 @@ fn assert_review_wire(
         let sys = messages[0]["content"].as_str().unwrap();
         assert!(sys.contains("microcrab-decision-generated/v1"));
         assert_eq!(messages[1]["role"], "user");
-        let payload: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        let payload: Value =
+            serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
         assert_eq!(payload["input"]["operation_kind"], "tool");
         assert_eq!(payload["input"]["tool_name"], "sleep");
         assert_eq!(payload["input"]["tool_arguments"], json!({"time_ms": 1}));
         assert_eq!(payload["input"]["latest_direct_user_text"], *input);
-        assert_eq!(payload.to_string().matches("private conversation seed").count(), 1);
+        assert_eq!(
+            payload
+                .to_string()
+                .matches("private conversation seed")
+                .count(),
+            1
+        );
         assert!(!payload.to_string().contains("sleep-call-"));
         assert!(!payload.to_string().contains("future_grant"));
         let question = &payload["questions"]["action_review"];
@@ -327,7 +334,12 @@ async fn action_review_prefers_functional_decision_over_generate_and_main() {
     )
     .await
     .unwrap();
-    submit(&manager, &managed, "private conversation seed third-provider").await;
+    submit(
+        &manager,
+        &managed,
+        "private conversation seed third-provider",
+    )
+    .await;
     assert_review_wire(&a, "model-a", "Bearer test-a", None, &[]);
     assert_review_wire(&f, "model-f", "Bearer test-f", Some("low"), &[]);
     assert_review_wire(
@@ -356,61 +368,60 @@ async fn m8_action_review_runs_through_native_decision_protocols_without_generat
         let endpoint = format!("http://{}{}", listener.local_addr().unwrap(), path);
         let reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let reqs_clone = reqs.clone();
-        let router = Router::new()
-            .route(
-                path,
-                post(
-                    move |headers: HeaderMap, Json(body): Json<Value>| {
-                        let reqs = reqs_clone.clone();
-                        let fail = fail.clone();
-                        async move {
-                            assert_eq!(
-                                headers.get(expected_key_header).and_then(|v| v.to_str().ok()),
-                                Some(expected_key_value)
-                            );
-                            reqs.lock().unwrap().push(body);
-                            if fail.load(Ordering::Acquire) {
-                                return (
-                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                    Json(json!({"error": {"message": "native decision down"}})),
-                                );
+        let router = Router::new().route(
+            path,
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let reqs = reqs_clone.clone();
+                let fail = fail.clone();
+                async move {
+                    assert_eq!(
+                        headers
+                            .get(expected_key_header)
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected_key_value)
+                    );
+                    reqs.lock().unwrap().push(body);
+                    if fail.load(Ordering::Acquire) {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": {"message": "native decision down"}})),
+                        );
+                    }
+                    let body_json = match path {
+                        "/v1/decisions" => json!({
+                            "model": model_id,
+                            "answers": [{
+                                "name": "action_review",
+                                "type": "choice",
+                                "choice": "allow_once",
+                                "confidence": 0.96
+                            }]
+                        }),
+                        "/v1beta/decisions" => json!({
+                            "model": model_id,
+                            "answers": {
+                                "action_review": {
+                                    "type": "choice",
+                                    "choice": "allow_once",
+                                    "confidence": 0.96
+                                }
                             }
-                            let body_json = match path {
-                                "/v1/decisions" => json!({
-                                    "model": model_id,
-                                    "answers": [{
-                                        "name": "action_review",
-                                        "type": "choice",
-                                        "choice": "allow_once",
-                                        "confidence": 0.96
-                                    }]
-                                }),
-                                "/v1beta/decisions" => json!({
-                                    "model": model_id,
-                                    "answers": {
-                                        "action_review": {
-                                            "type": "choice",
-                                            "choice": "allow_once",
-                                            "confidence": 0.96
-                                        }
-                                    }
-                                }),
-                                _ => json!({
-                                    "model": model_id,
-                                    "results": {
-                                        "action_review": {
-                                            "type": "choice",
-                                            "selected": "allow_once",
-                                            "confidence": 0.96
-                                        }
-                                    }
-                                }),
-                            };
-                            (axum::http::StatusCode::OK, Json(body_json))
-                        }
-                    },
-                ),
-            );
+                        }),
+                        _ => json!({
+                            "model": model_id,
+                            "results": {
+                                "action_review": {
+                                    "type": "choice",
+                                    "selected": "allow_once",
+                                    "confidence": 0.96
+                                }
+                            }
+                        }),
+                    };
+                    (axum::http::StatusCode::OK, Json(body_json))
+                }
+            }),
+        );
         let worker = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
@@ -420,12 +431,30 @@ async fn m8_action_review_runs_through_native_decision_protocols_without_generat
     let root = tempfile::tempdir().unwrap();
     let main_gen = review_provider().await;
     let fail = Arc::new(AtomicBool::new(false));
-    let (sys_ep, sys_reqs, _sys_w) =
-        native_decision_mock("/v1/systemone", "jev-1.14", "authorization", "Bearer key-sys", fail.clone()).await;
-    let (oai_ep, oai_reqs, _oai_w) =
-        native_decision_mock("/v1/decisions", "oai-dec", "authorization", "Bearer key-oai", fail.clone()).await;
-    let (goo_ep, goo_reqs, _goo_w) =
-        native_decision_mock("/v1beta/decisions", "g-dec", "x-goog-api-key", "key-goo", fail.clone()).await;
+    let (sys_ep, sys_reqs, _sys_w) = native_decision_mock(
+        "/v1/systemone",
+        "jev-1.14",
+        "authorization",
+        "Bearer key-sys",
+        fail.clone(),
+    )
+    .await;
+    let (oai_ep, oai_reqs, _oai_w) = native_decision_mock(
+        "/v1/decisions",
+        "oai-dec",
+        "authorization",
+        "Bearer key-oai",
+        fail.clone(),
+    )
+    .await;
+    let (goo_ep, goo_reqs, _goo_w) = native_decision_mock(
+        "/v1beta/decisions",
+        "g-dec",
+        "x-goog-api-key",
+        "key-goo",
+        fail.clone(),
+    )
+    .await;
 
     let cfg_path = root.path().join("server.json");
     std::fs::write(
@@ -526,8 +555,17 @@ async fn m8_action_review_runs_through_native_decision_protocols_without_generat
         )
         .await
         .unwrap();
-        submit(&manager, &managed, &format!("private conversation seed {prov}")).await;
-        assert_eq!(reqs.lock().unwrap().len(), 1, "expected 1 native review hit for {prov}");
+        submit(
+            &manager,
+            &managed,
+            &format!("private conversation seed {prov}"),
+        )
+        .await;
+        assert_eq!(
+            reqs.lock().unwrap().len(),
+            1,
+            "expected 1 native review hit for {prov}"
+        );
         let epoch = managed.session.state().epoch_id;
         let audit = commands::execute(
             &manager,

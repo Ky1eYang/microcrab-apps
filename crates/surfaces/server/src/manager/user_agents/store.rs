@@ -169,7 +169,10 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error>
     Ok(())
 }
 
-pub(crate) fn read_manifest_blocking(config: &Config, owner: &str) -> Result<OwnerAgentManifest, Error> {
+pub(crate) fn read_manifest_blocking(
+    config: &Config,
+    owner: &str,
+) -> Result<OwnerAgentManifest, Error> {
     let path = owner_manifest_path(config, owner);
     if !path.is_file() {
         return Ok(OwnerAgentManifest::default());
@@ -205,7 +208,8 @@ pub(crate) fn scan_shared_root_blocking(config: &Config) -> Vec<SharedRootAgent>
     let mut seen_paths = BTreeSet::<PathBuf>::new();
 
     for configured in config.configured_agents() {
-        let canonical = fs::canonicalize(&configured.path).unwrap_or_else(|_| configured.path.clone());
+        let canonical =
+            fs::canonicalize(&configured.path).unwrap_or_else(|_| configured.path.clone());
         seen_paths.insert(canonical.clone());
         let filename = configured
             .path

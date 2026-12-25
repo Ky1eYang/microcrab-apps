@@ -1,11 +1,9 @@
 //! PostgreSQL `InboxPort` and `StreamPort` implementations.
 
-use super::{
-    PostgresStorageInstance, bytes_to_digest, map_pg_err, put_content_pg, require_live_session_pg,
-};
+use super::{PostgresStorageInstance, map_pg_err, put_content_pg, require_live_session_pg};
+use crate::storage::domain::dialogue_reply::{DialogueReplyEntry, DialogueReplyPort};
+use crate::storage::sql::codecs::{decode_digest32, display_link_kind_str, stream_kind_str};
 use async_trait::async_trait;
-use crate::storage::domain::ir::*;
-use crate::storage::sql::codecs::{display_link_kind_str, stream_kind_str};
 use microcrab_storage::ir::*;
 use tokio_postgres::GenericClient;
 
@@ -95,9 +93,9 @@ async fn load_stream_head<C: GenericClient>(
     Ok(Some(StreamHeadEntry {
         key: key.clone(),
         seq: r.get::<_, i64>(0) as u64,
-        chain: chain.map(bytes_to_digest).transpose()?,
+        chain: chain.map(decode_digest32).transpose()?,
         checkpoint_seq: r.get::<_, Option<i64>>(2).map(|v| v as u64),
-        checkpoint: cp.map(bytes_to_digest).transpose()?,
+        checkpoint: cp.map(decode_digest32).transpose()?,
         dashboard_through: r.get::<_, Option<i64>>(4).map(|v| v as u64),
     }))
 }
@@ -372,7 +370,9 @@ impl InboxPort for PostgresStorageInstance {
         limit: Option<usize>,
     ) -> StoreResult<Vec<InboxMessageEntry>> {
         let client = self.acquire().await?;
-        let limit = limit.and_then(|n| i64::try_from(n).ok()).unwrap_or(i64::MAX);
+        let limit = limit
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(i64::MAX);
         let rows = client
             .query(
                 "SELECT message_op, ordinal, receipt_seq, input, status, carrier, dialogue \
@@ -388,7 +388,11 @@ impl InboxPort for PostgresStorageInstance {
             let status = match status_s.as_str() {
                 "queued" => InboxStatus::Queued,
                 "consumed" => InboxStatus::Consumed,
-                other => return Err(StoreError::Corrupt(format!("unknown inbox status: {other}"))),
+                other => {
+                    return Err(StoreError::Corrupt(format!(
+                        "unknown inbox status: {other}"
+                    )));
+                }
             };
             let carrier: Option<Vec<u8>> = r.get(5);
             out.push(InboxMessageEntry {
@@ -398,15 +402,14 @@ impl InboxPort for PostgresStorageInstance {
                 message_op: r.get(0),
                 ordinal: r.get::<_, i64>(1) as u64,
                 receipt_seq: r.get::<_, i64>(2) as u64,
-                input_hash: bytes_to_digest(r.get(3))?,
+                input_hash: decode_digest32(r.get(3))?,
                 status,
-                carrier: carrier.map(bytes_to_digest).transpose()?,
+                carrier: carrier.map(decode_digest32).transpose()?,
                 dialogue_bytes: r.get(6),
             });
         }
         Ok(out)
     }
-
 
     async fn apply_inbox_batch(
         &self,
@@ -425,7 +428,9 @@ impl InboxPort for PostgresStorageInstance {
                 || !seen_ops.insert(row.message_op.as_str())
                 || !seen_ords.insert(row.ordinal)
             {
-                return Err(StoreError::InvalidInput("invalid inbox batch receipt".into()));
+                return Err(StoreError::InvalidInput(
+                    "invalid inbox batch receipt".into(),
+                ));
             }
         }
         self.ensure_writable()?;
@@ -480,7 +485,9 @@ impl InboxPort for PostgresStorageInstance {
             }
         };
         if batch.next_ordinal < prior_high_water {
-            return Err(StoreError::Conflict("communication ordinal cannot regress".into()));
+            return Err(StoreError::Conflict(
+                "communication ordinal cannot regress".into(),
+            ));
         }
         let db_count: usize = if batch.complete {
             tx.query_one(
@@ -621,9 +628,10 @@ impl InboxPort for PostgresStorageInstance {
                                 "queued inbox message requires carrier payload".into(),
                             )
                         })?;
-                        let digest = put_content_pg(&tx, &domain, bytes, self.frame_cap(), &mut writes)
-                            .await?
-                            .digest;
+                        let digest =
+                            put_content_pg(&tx, &domain, bytes, self.frame_cap(), &mut writes)
+                                .await?
+                                .digest;
                         ("queued", Some(digest.as_bytes().to_vec()))
                     }
                     InboxStatus::Consumed => ("consumed", None),
@@ -659,7 +667,6 @@ impl InboxPort for PostgresStorageInstance {
         super::commit_write_pg(tx).await?;
         Ok(())
     }
-
 }
 
 #[async_trait]
@@ -816,10 +823,10 @@ impl PostgresStorageInstance {
                         seq: r.get::<_, i64>(0) as u64,
                         origin,
                         input_hash,
-                        body: bytes_to_digest(r.get(2))?,
+                        body: decode_digest32(r.get(2))?,
                         event_kind: ek,
-                        prev_hash: ph.map(bytes_to_digest).transpose()?,
-                        record_hash: rh.map(bytes_to_digest).transpose()?,
+                        prev_hash: ph.map(decode_digest32).transpose()?,
+                        record_hash: rh.map(decode_digest32).transpose()?,
                         epoch: None,
                         turn_no: None,
                         round_no: None,
@@ -1038,11 +1045,11 @@ impl StreamPort for PostgresStorageInstance {
                 key: key.clone(),
                 seq: r.get::<_, i64>(0) as u64,
                 origin: r.get(1),
-                input_hash: bytes_to_digest(r.get(2))?,
-                body: bytes_to_digest(r.get(3))?,
+                input_hash: decode_digest32(r.get(2))?,
+                body: decode_digest32(r.get(3))?,
                 event_kind: r.get(4),
-                prev_hash: ph.map(bytes_to_digest).transpose()?,
-                record_hash: rh.map(bytes_to_digest).transpose()?,
+                prev_hash: ph.map(decode_digest32).transpose()?,
+                record_hash: rh.map(decode_digest32).transpose()?,
                 epoch: None,
                 turn_no: None,
                 round_no: None,
@@ -1077,11 +1084,9 @@ impl StreamPort for PostgresStorageInstance {
         let mut head = load_stream_head(&tx, key, true)
             .await?
             .ok_or_else(|| StoreError::NotFound("usage stream absent".into()))?;
-        if let Some(replay) = head.check_usage_checkpoint(
-            expected_checkpoint_seq,
-            new_checkpoint_seq,
-            summary_bytes,
-        )? {
+        if let Some(replay) =
+            head.check_usage_checkpoint(expected_checkpoint_seq, new_checkpoint_seq, summary_bytes)?
+        {
             return Ok(replay);
         }
         let mut writes = WriteCounts::zero();
@@ -1191,7 +1196,6 @@ impl StreamPort for PostgresStorageInstance {
         .await
     }
 
-
     async fn list_display_blocks(
         &self,
         owner: &OwnerScope,
@@ -1225,7 +1229,6 @@ impl StreamPort for PostgresStorageInstance {
             .collect())
     }
 
-
     async fn list_display_links(
         &self,
         owner: &OwnerScope,
@@ -1246,7 +1249,11 @@ impl StreamPort for PostgresStorageInstance {
                 "checkpoint" => DisplayLinkKind::Checkpoint,
                 "attempt_parent" => DisplayLinkKind::AttemptParent,
                 "selection_intent" => DisplayLinkKind::SelectionIntent,
-                other => return Err(StoreError::Corrupt(format!("unknown display link kind: {other}"))),
+                other => {
+                    return Err(StoreError::Corrupt(format!(
+                        "unknown display link kind: {other}"
+                    )));
+                }
             };
             out.push(DisplayLinkEntry {
                 owner: owner.owner.clone(),
@@ -1259,5 +1266,4 @@ impl StreamPort for PostgresStorageInstance {
         }
         Ok(out)
     }
-
 }

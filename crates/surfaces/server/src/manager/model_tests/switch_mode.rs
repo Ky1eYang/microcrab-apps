@@ -8,7 +8,9 @@ use microcrab_session::{
     Journal,
     context::ContentItem,
     runtime::{
-        execution::{ExecutionCapabilities, ExecutionController, ExecutionStatus, OutputAvailability},
+        execution::{
+            ExecutionCapabilities, ExecutionController, ExecutionStatus, OutputAvailability,
+        },
         tool::{Tool, ToolContext, ToolOutput},
     },
 };
@@ -511,7 +513,8 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     assert_eq!(forked["configured_mode"], "a");
     let fork_id = forked["id"].as_str().unwrap();
     let fork_record = manager.record("owner", fork_id).await.unwrap();
-    let destination = crate::manager::agent_init::open_with_test_executor(&manager, &fork_record).await;
+    let destination =
+        crate::manager::agent_init::open_with_test_executor(&manager, &fork_record).await;
     assert_eq!(
         destination.session.context_snapshot().unwrap().tools,
         old.context.tools

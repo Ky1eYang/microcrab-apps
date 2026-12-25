@@ -4,12 +4,15 @@ mod store;
 mod tests;
 
 use super::{Manager, now, safe};
+use crate::storage::domain::library::{LibrarySource, LocalBlobOrigin};
 use crate::{auth::Principal, config::Agent};
-use microcrab_agent_types::{AgentInfo, catalog::{AgentIdentity, StaticCatalog}};
+use microcrab_agent_types::{
+    AgentInfo,
+    catalog::{AgentIdentity, StaticCatalog},
+};
 use microcrab_host_api::{FsApi, Host, HostAPI, HostInfo, NetApi, OsFamily, ProcessApi, ShellApi};
 use microcrab_protocol::application::WireError;
 use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits, WasmProbeReport};
-use crate::storage::domain::library::{LibrarySource, LocalBlobOrigin};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -331,7 +334,9 @@ impl Manager {
                 }
                 if let Some(digest) = &item.sha256 {
                     // Reserve the digest even when this registration is not eligible for creation.
-                    if !seen.insert(digest.as_str()) || (!restore && manifest.disabled_shared.contains(digest)) {
+                    if !seen.insert(digest.as_str())
+                        || (!restore && manifest.disabled_shared.contains(digest))
+                    {
                         continue;
                     }
                 }
@@ -384,7 +389,10 @@ impl Manager {
         if let Some(d) = digest
             && !valid_sha256_hex(d)
         {
-            return Err(WireError::new("invalid_params", "Invalid WASM SHA-256 digest"));
+            return Err(WireError::new(
+                "invalid_params",
+                "Invalid WASM SHA-256 digest",
+            ));
         }
         let host = resolve_probe_host(self, &principal.owner, project_id).await;
         let items = build_user_agent_views(self, &principal.owner, Some(host), digest).await?;
@@ -443,129 +451,139 @@ impl Manager {
         let owner_for_task = owner.clone();
         let name_for_task = clean_name.clone();
 
-        let (deduplicated, charged_bytes, entry, probe_report) = tokio::task::spawn_blocking(move || -> Result<(bool, u64, UserAgentItemView, WasmProbeReport), WireError> {
-            let shared = store::scan_shared_root_blocking(&config);
-            let mut manifest = store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
-            manifest.version = store::USER_AGENT_MANIFEST_VERSION;
+        let (deduplicated, charged_bytes, entry, probe_report) = tokio::task::spawn_blocking(
+            move || -> Result<(bool, u64, UserAgentItemView, WasmProbeReport), WireError> {
+                let shared = store::scan_shared_root_blocking(&config);
+                let mut manifest =
+                    store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
+                manifest.version = store::USER_AGENT_MANIFEST_VERSION;
 
-            let matching_root = shared
-                .iter()
-                .find(|item| !item.missing && item.sha256.as_deref() == Some(sha_for_task.as_str()));
+                let matching_root = shared.iter().find(|item| {
+                    !item.missing && item.sha256.as_deref() == Some(sha_for_task.as_str())
+                });
 
-            let mut remove_personal_duplicate = false;
-            let (dedup, charged, returned_filename, shared_root_filename, configured_name) =
-                if let Some(root_item) = matching_root {
-                    manifest.disabled_shared.remove(&sha_for_task);
-                    let display_name = name_for_task.clone();
-                    if let Some(existing) = manifest
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.sha256 == sha_for_task)
-                    {
-                        if existing.storage_kind == store::PersonalStorageKind::Personal {
-                            remove_personal_duplicate = true;
+                let mut remove_personal_duplicate = false;
+                let (dedup, charged, returned_filename, shared_root_filename, configured_name) =
+                    if let Some(root_item) = matching_root {
+                        manifest.disabled_shared.remove(&sha_for_task);
+                        let display_name = name_for_task.clone();
+                        if let Some(existing) = manifest
+                            .entries
+                            .iter_mut()
+                            .find(|e| e.sha256 == sha_for_task)
+                        {
+                            if existing.storage_kind == store::PersonalStorageKind::Personal {
+                                remove_personal_duplicate = true;
+                            }
+                            existing.filename = name_for_task;
+                            existing.enabled = true;
+                            existing.storage_kind = store::PersonalStorageKind::SharedRootRef;
+                            existing.shared_root_filename = Some(root_item.filename.clone());
+                            existing.bytes = byte_len;
+                        } else {
+                            manifest.entries.push(store::PersonalAgentEntry {
+                                sha256: sha_for_task.clone(),
+                                filename: name_for_task,
+                                bytes: byte_len,
+                                enabled: true,
+                                storage_kind: store::PersonalStorageKind::SharedRootRef,
+                                shared_root_filename: Some(root_item.filename.clone()),
+                                added_at_ms: now(),
+                            });
                         }
-                        existing.filename = name_for_task;
-                        existing.enabled = true;
-                        existing.storage_kind = store::PersonalStorageKind::SharedRootRef;
-                        existing.shared_root_filename = Some(root_item.filename.clone());
-                        existing.bytes = byte_len;
+                        (
+                            true,
+                            0u64,
+                            display_name,
+                            Some(root_item.filename.clone()),
+                            root_item.name.clone(),
+                        )
                     } else {
-                        manifest.entries.push(store::PersonalAgentEntry {
-                            sha256: sha_for_task.clone(),
-                            filename: name_for_task,
-                            bytes: byte_len,
-                            enabled: true,
-                            storage_kind: store::PersonalStorageKind::SharedRootRef,
-                            shared_root_filename: Some(root_item.filename.clone()),
-                            added_at_ms: now(),
+                        let display_name = name_for_task.clone();
+                        let existing_personal_bytes: u64 = manifest
+                            .entries
+                            .iter()
+                            .filter(|e| e.storage_kind == store::PersonalStorageKind::Personal)
+                            .map(|e| e.bytes)
+                            .sum();
+                        let already_stored = manifest.entries.iter().any(|e| {
+                            e.sha256 == sha_for_task
+                                && e.storage_kind == store::PersonalStorageKind::Personal
+                                && owner_wasm_path(&config, &owner_for_task, &sha_for_task)
+                                    .is_file()
                         });
-                    }
-                    (
-                        true,
-                        0u64,
-                        display_name,
-                        Some(root_item.filename.clone()),
-                        root_item.name.clone(),
-                    )
-                } else {
-                    let display_name = name_for_task.clone();
-                    let existing_personal_bytes: u64 = manifest
-                        .entries
-                        .iter()
-                        .filter(|e| e.storage_kind == store::PersonalStorageKind::Personal)
-                        .map(|e| e.bytes)
-                        .sum();
-                    let already_stored = manifest.entries.iter().any(|e| {
-                        e.sha256 == sha_for_task
-                            && e.storage_kind == store::PersonalStorageKind::Personal
-                            && owner_wasm_path(&config, &owner_for_task, &sha_for_task).is_file()
-                    });
-                    let additional_bytes = if already_stored { 0 } else { byte_len };
-                    let total_after = lib_quota
-                        .used_bytes
-                        .saturating_add(existing_personal_bytes)
-                        .saturating_add(additional_bytes);
-                    if total_after > base_limits.max_user_bytes {
-                        let mut wire = WireError::new(
-                            "user_storage_quota_exceeded",
-                            "Shared Personal Library storage byte quota exceeded",
-                        );
-                        wire.details = Some(Box::new(json!({
-                            "reason": "library_storage_bytes",
-                            "used_bytes": total_after,
-                            "quota_bytes": base_limits.max_user_bytes,
-                        })));
-                        return Err(wire);
-                    }
-                    let wasm_dest = owner_wasm_path(&config, &owner_for_task, &sha_for_task);
-                    if !already_stored {
-                        store::write_atomic_bytes(&wasm_dest, &bytes_for_write).map_err(safe)?;
-                    }
-                    if let Some(existing) = manifest
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.sha256 == sha_for_task)
-                    {
-                        existing.filename = name_for_task;
-                        existing.enabled = true;
-                        existing.storage_kind = store::PersonalStorageKind::Personal;
-                        existing.shared_root_filename = None;
-                        existing.bytes = byte_len;
-                    } else {
-                        manifest.entries.push(store::PersonalAgentEntry {
-                            sha256: sha_for_task.clone(),
-                            filename: name_for_task,
-                            bytes: byte_len,
-                            enabled: true,
-                            storage_kind: store::PersonalStorageKind::Personal,
-                            shared_root_filename: None,
-                            added_at_ms: now(),
-                        });
-                    }
-                    (false, byte_len, display_name, None, None)
-                };
+                        let additional_bytes = if already_stored { 0 } else { byte_len };
+                        let total_after = lib_quota
+                            .used_bytes
+                            .saturating_add(existing_personal_bytes)
+                            .saturating_add(additional_bytes);
+                        if total_after > base_limits.max_user_bytes {
+                            let mut wire = WireError::new(
+                                "user_storage_quota_exceeded",
+                                "Shared Personal Library storage byte quota exceeded",
+                            );
+                            wire.details = Some(Box::new(json!({
+                                "reason": "library_storage_bytes",
+                                "used_bytes": total_after,
+                                "quota_bytes": base_limits.max_user_bytes,
+                            })));
+                            return Err(wire);
+                        }
+                        let wasm_dest = owner_wasm_path(&config, &owner_for_task, &sha_for_task);
+                        if !already_stored {
+                            store::write_atomic_bytes(&wasm_dest, &bytes_for_write)
+                                .map_err(safe)?;
+                        }
+                        if let Some(existing) = manifest
+                            .entries
+                            .iter_mut()
+                            .find(|e| e.sha256 == sha_for_task)
+                        {
+                            existing.filename = name_for_task;
+                            existing.enabled = true;
+                            existing.storage_kind = store::PersonalStorageKind::Personal;
+                            existing.shared_root_filename = None;
+                            existing.bytes = byte_len;
+                        } else {
+                            manifest.entries.push(store::PersonalAgentEntry {
+                                sha256: sha_for_task.clone(),
+                                filename: name_for_task,
+                                bytes: byte_len,
+                                enabled: true,
+                                storage_kind: store::PersonalStorageKind::Personal,
+                                shared_root_filename: None,
+                                added_at_ms: now(),
+                            });
+                        }
+                        (false, byte_len, display_name, None, None)
+                    };
 
-            store::write_manifest_blocking(&config, &owner_for_task, &manifest).map_err(safe)?;
-            if remove_personal_duplicate {
-                let _ = std::fs::remove_file(owner_wasm_path(&config, &owner_for_task, &sha_for_task));
-            }
-            let probe = probe_bytes_sync(&bytes_for_write, host);
-            let entry = UserAgentItemView {
-                sha256: sha_for_task,
-                filename: returned_filename,
-                source: if dedup { "shared_root_ref" } else { "personal" },
-                enabled: true,
-                restore_only: matching_root.is_some_and(|root| root.restore_only),
-                bytes: byte_len,
-                charged_bytes: charged,
-                shared_root_filename,
-                configured_name,
-                missing: false,
-                probe: to_probe_view(probe.clone()),
-            };
-            Ok((dedup, charged, entry, probe))
-        })
+                store::write_manifest_blocking(&config, &owner_for_task, &manifest)
+                    .map_err(safe)?;
+                if remove_personal_duplicate {
+                    let _ = std::fs::remove_file(owner_wasm_path(
+                        &config,
+                        &owner_for_task,
+                        &sha_for_task,
+                    ));
+                }
+                let probe = probe_bytes_sync(&bytes_for_write, host);
+                let entry = UserAgentItemView {
+                    sha256: sha_for_task,
+                    filename: returned_filename,
+                    source: if dedup { "shared_root_ref" } else { "personal" },
+                    enabled: true,
+                    restore_only: matching_root.is_some_and(|root| root.restore_only),
+                    bytes: byte_len,
+                    charged_bytes: charged,
+                    shared_root_filename,
+                    configured_name,
+                    missing: false,
+                    probe: to_probe_view(probe.clone()),
+                };
+                Ok((dedup, charged, entry, probe))
+            },
+        )
         .await
         .map_err(|_| WireError::new("operation_failed", "Agent WASM writer worker failed"))??;
 
@@ -586,7 +604,10 @@ impl Manager {
         enabled: bool,
     ) -> Result<Value, WireError> {
         if !valid_sha256_hex(digest) {
-            return Err(WireError::new("invalid_params", "Invalid WASM SHA-256 digest"));
+            return Err(WireError::new(
+                "invalid_params",
+                "Invalid WASM SHA-256 digest",
+            ));
         }
         let owner = principal.owner.clone();
         let owner_lock = self.user_agents.lock_for(&owner);
@@ -596,7 +617,8 @@ impl Manager {
         let owner_for_task = owner.clone();
         tokio::task::spawn_blocking(move || -> Result<(), WireError> {
             let shared = store::scan_shared_root_blocking(&config);
-            let mut manifest = store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
+            let mut manifest =
+                store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
             manifest.version = store::USER_AGENT_MANIFEST_VERSION;
             let in_shared = shared
                 .iter()
@@ -641,7 +663,10 @@ impl Manager {
         digest: &str,
     ) -> Result<Value, WireError> {
         if !valid_sha256_hex(digest) {
-            return Err(WireError::new("invalid_params", "Invalid WASM SHA-256 digest"));
+            return Err(WireError::new(
+                "invalid_params",
+                "Invalid WASM SHA-256 digest",
+            ));
         }
         let owner = principal.owner.clone();
         let owner_lock = self.user_agents.lock_for(&owner);
@@ -650,7 +675,8 @@ impl Manager {
         let digest_owned = digest.to_owned();
         let owner_for_task = owner.clone();
         tokio::task::spawn_blocking(move || -> Result<(), WireError> {
-            let mut manifest = store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
+            let mut manifest =
+                store::read_manifest_blocking(&config, &owner_for_task).map_err(safe)?;
             let Some(pos) = manifest
                 .entries
                 .iter()

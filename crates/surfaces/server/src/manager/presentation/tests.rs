@@ -154,8 +154,7 @@ fn typed_results_bind_generic_presentation_only_to_exact_native_rows() {
 fn selected_history_requires_a_certified_result_and_exact_call_slot() {
     let known = Presentations::default();
     known.observe(&reference_call(), &row());
-    let call =
-        json!({"id":"call","name":"reference","execution_id":7,"arguments":{"value":"raw"}});
+    let call = json!({"id":"call","name":"reference","execution_id":7,"arguments":{"value":"raw"}});
     let result = json!({"role":"tool","call_id":"call","execution_id":7,"execution_session_id":"session","execution_call_source_id":"selected","execution_call_index":1,"position":{"epoch":2,"turn":3,"round":4},"text":"raw result"});
     let mut messages = [
         json!({"role":"assistant","canonical_source_id":"selected","tool_calls":[call.clone(),call.clone()]}),

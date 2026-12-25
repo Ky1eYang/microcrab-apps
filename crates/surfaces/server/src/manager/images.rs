@@ -109,7 +109,8 @@ impl Manager {
             return Err(WireError::new("unauthenticated", "Authentication expired"));
         }
         let permit = self
-            .permits.control
+            .permits
+            .control
             .clone()
             .acquire_owned()
             .await

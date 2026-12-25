@@ -1,7 +1,7 @@
 //! `relay_keys` authority adapter over `AppStorage` (replaces separate SQLite/File stores).
 
 use crate::storage::app::AppStorage;
-use crate::storage::domain::ir::RelayKeyRow;
+use crate::storage::domain::server_rows::RelayKeyRow;
 use microcrab_storage::ir::{Digest32, OwnerScope, StoreResult};
 
 #[derive(Clone)]
@@ -64,12 +64,7 @@ impl AppRelayKeyStore {
             .await
     }
 
-    pub async fn delete(
-        &self,
-        owner: &str,
-        key_id: &str,
-        expected_rev: u64,
-    ) -> StoreResult<()> {
+    pub async fn delete(&self, owner: &str, key_id: &str, expected_rev: u64) -> StoreResult<()> {
         let scope = OwnerScope::new(owner)?;
         self.storage
             .backend()

@@ -3,8 +3,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::storage::orchestrator::relay_keys::AppRelayKeyStore;
 use crate::storage::app::AppStorage;
+use crate::storage::orchestrator::relay_keys::AppRelayKeyStore;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use microcrab_session::Error;
 use microcrab_storage::ModelSelection;
@@ -228,20 +228,27 @@ impl RelayKeys {
     }
 
     #[cfg(test)]
-    async fn open_at(storage: crate::config::Storage, data_dir: std::path::PathBuf) -> Result<Self, KeyError> {
+    async fn open_at(
+        storage: crate::config::Storage,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Self, KeyError> {
         let app_storage = match storage {
             #[cfg(feature = "storage-file")]
             crate::config::Storage::File => {
-                AppStorage::open_file(&data_dir, "relay-test", 1024 * 1024)
+                AppStorage::open_file(&data_dir, "relay-test", 1024 * 1024).map_err(map_key_err)?
             }
             #[cfg(feature = "storage-sqlite")]
             crate::config::Storage::Sqlite => {
                 AppStorage::open_sqlite(data_dir.join("storage.sqlite"), "relay-test", 1024 * 1024)
+                    .map_err(map_key_err)?
             }
             #[allow(unreachable_patterns)]
-            _ => return Err(KeyError::Storage("storage backend not compiled for test".into())),
-        }
-        .map_err(map_key_err)?;
+            _ => {
+                return Err(KeyError::Storage(
+                    "storage backend not compiled for test".into(),
+                ));
+            }
+        };
         Ok(Self::open_with_storage(app_storage))
     }
 

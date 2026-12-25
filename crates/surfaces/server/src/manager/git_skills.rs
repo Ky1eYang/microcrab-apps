@@ -1,6 +1,7 @@
 //! Remote public Git repository Skills discovery (GitHub & Gitee),
 //! probe-filter-pin to immutable commit hash, and whole-file memory cache.
 use super::{Manager, safe};
+use crate::storage::domain::configuration::Configuration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use microcrab_host_api::markdown::{
@@ -14,7 +15,6 @@ use microcrab_session::{
     ReferenceNodeKind, ReferencePayload, ReferenceProjection,
     state::reference::detect_mime_from_bytes,
 };
-use crate::storage::domain::configuration::Configuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -237,11 +237,7 @@ pub(crate) fn parse_git_skill_repo_input(
             (Some(br), normalize_subpath(&sub)?)
         } else if segs.len() == 2 {
             (
-                input
-                    .branch
-                    .as_deref()
-                    .map(validate_branch)
-                    .transpose()?,
+                input.branch.as_deref().map(validate_branch).transpose()?,
                 input
                     .root_path
                     .as_deref()
@@ -285,11 +281,7 @@ pub(crate) fn parse_git_skill_repo_input(
             .ok_or_else(|| WireError::new("invalid_params", "Repository name is required"))?,
         "repo",
     )?;
-    let branch = input
-        .branch
-        .as_deref()
-        .map(validate_branch)
-        .transpose()?;
+    let branch = input.branch.as_deref().map(validate_branch).transpose()?;
     let root_path = input
         .root_path
         .as_deref()
@@ -337,7 +329,10 @@ fn validate_branch(raw: &str) -> Result<String, WireError> {
 fn normalize_subpath(raw: &str) -> Result<String, WireError> {
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.contains('\0') || trimmed.contains("..") {
-        return Err(WireError::new("invalid_params", "Invalid repository subpath"));
+        return Err(WireError::new(
+            "invalid_params",
+            "Invalid repository subpath",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -388,7 +383,9 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, Referenc
         .await
         .map_err(|e| ReferenceError::unavailable(format!("failed reading remote Git body: {e}")))?;
     if bytes.len() > MAX_FILE_BYTES * 4 {
-        return Err(ReferenceError::limit("remote Git API response exceeded budget"));
+        return Err(ReferenceError::limit(
+            "remote Git API response exceeded budget",
+        ));
     }
     serde_json::from_slice(&bytes)
         .map_err(|e| ReferenceError::failed(format!("invalid remote Git JSON response: {e}")))
@@ -422,9 +419,7 @@ async fn probe_repo(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .ok_or_else(|| {
-                    ReferenceError::failed(
-                        "remote repository metadata missing `default_branch`",
-                    )
+                    ReferenceError::failed("remote repository metadata missing `default_branch`")
                 })?
         }
     };
@@ -440,7 +435,10 @@ async fn probe_repo(
                 .ok_or_else(|| ReferenceError::failed("GitHub commit probe missing `sha`"))?
         }
         GitProvider::Gitee => {
-            let url = format!("{base}/repos/{}/{}/branches/{branch}", spec.owner, spec.repo);
+            let url = format!(
+                "{base}/repos/{}/{}/branches/{branch}",
+                spec.owner, spec.repo
+            );
             let json = get_json(&client, &url).await?;
             json.pointer("/commit/sha")
                 .and_then(Value::as_str)
@@ -455,7 +453,12 @@ async fn probe_repo(
         spec.owner, spec.repo
     );
     let tree_entries = match get_json(&client, &tree_url).await {
-        Ok(json) if !json.get("truncated").and_then(Value::as_bool).unwrap_or(false) => {
+        Ok(json)
+            if !json
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false) =>
+        {
             let mut items = Vec::new();
             if let Some(arr) = json.get("tree").and_then(Value::as_array) {
                 for row in arr {
@@ -563,8 +566,18 @@ async fn probe_repo(
             return Err(ReferenceError::failed("SKILL.md must be UTF-8 text"));
         };
         let manifest_digest = format!("{:x}", Sha256::digest(manifest_text.as_bytes()));
-        let doc = parse_markdown(&manifest_identity("skills", spec.provider, &spec.owner, &spec.repo, &commit_hash, &manifest_entry.path), manifest_text)
-            .map_err(|e| ReferenceError::failed(e.to_string()))?;
+        let doc = parse_markdown(
+            &manifest_identity(
+                "skills",
+                spec.provider,
+                &spec.owner,
+                &spec.repo,
+                &commit_hash,
+                &manifest_entry.path,
+            ),
+            manifest_text,
+        )
+        .map_err(|e| ReferenceError::failed(e.to_string()))?;
         let name = doc
             .metadata
             .name
@@ -583,9 +596,12 @@ async fn probe_repo(
     }
 
     Ok(GitSkillRepoConfig {
-        id: repo_id
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("gskill_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])),
+        id: repo_id.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "gskill_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..16]
+            )
+        }),
         provider: spec.provider,
         owner: spec.owner.clone(),
         repo: spec.repo.clone(),
@@ -680,15 +696,16 @@ async fn fetch_and_cache_git_file(
         let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         base64::engine::general_purpose::STANDARD
             .decode(compact.as_bytes())
-            .map_err(|e| ReferenceError::failed(format!("invalid base64 content from Git API: {e}")))?
+            .map_err(|e| {
+                ReferenceError::failed(format!("invalid base64 content from Git API: {e}"))
+            })?
     } else if let Some(download_url) = json.get("download_url").and_then(Value::as_str) {
         let parsed = reqwest::Url::parse(download_url)
             .map_err(|e| ReferenceError::failed(format!("invalid download_url: {e}")))?;
-        let resp = client
-            .get(parsed)
-            .send()
-            .await
-            .map_err(|e| ReferenceError::unavailable(format!("raw Git file fetch failed: {e}")))?;
+        let resp =
+            client.get(parsed).send().await.map_err(|e| {
+                ReferenceError::unavailable(format!("raw Git file fetch failed: {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(ReferenceError::unavailable(format!(
                 "raw Git file fetch returned HTTP {}",
@@ -717,8 +734,9 @@ async fn fetch_and_cache_git_file(
         || media_type == "application/json"
         || is_markdown_path(file_path)
     {
-        let text = String::from_utf8(bytes)
-            .map_err(|_| ReferenceError::failed(format!("file `{file_path}` is not valid UTF-8")))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ReferenceError::failed(format!("file `{file_path}` is not valid UTF-8"))
+        })?;
         let sections = if is_markdown_path(file_path) {
             let ident = manifest_identity(kind, provider, owner, repo, commit_hash, file_path);
             parse_markdown(&ident, &text)
@@ -900,19 +918,20 @@ impl GitSkillsReference {
                 skill.skill_dir
             );
             let skill_dir_id = stable_reference_id("gsd", &skill_scope);
-            let manifest_file_id = stable_reference_id(
-                "gsf",
-                &format!("{skill_scope}:{}", skill.manifest_path),
-            );
+            let manifest_file_id =
+                stable_reference_id("gsf", &format!("{skill_scope}:{}", skill.manifest_path));
 
             let mut dir_children: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             let mut resource_summary = Vec::new();
-            dir_children.entry(skill_dir_id.clone()).or_default().push(json!({
-                "id": manifest_file_id,
-                "node_kind": "file",
-                "name": "SKILL.md",
-                "path": skill.manifest_path,
-            }));
+            dir_children
+                .entry(skill_dir_id.clone())
+                .or_default()
+                .push(json!({
+                    "id": manifest_file_id,
+                    "node_kind": "file",
+                    "name": "SKILL.md",
+                    "path": skill.manifest_path,
+                }));
             next.entries.push(ReferenceEntry {
                 id: manifest_file_id.clone(),
                 node_kind: ReferenceNodeKind::File,
@@ -994,12 +1013,15 @@ impl GitSkillsReference {
                     stable_reference_id("gsd", &format!("{skill_scope}:{accum}"))
                 };
                 let fname = segs.last().copied().unwrap_or(&res.relative_path);
-                dir_children.entry(parent_id.clone()).or_default().push(json!({
-                    "id": fid,
-                    "node_kind": "file",
-                    "name": fname,
-                    "path": res.path,
-                }));
+                dir_children
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(json!({
+                        "id": fid,
+                        "node_kind": "file",
+                        "name": fname,
+                        "path": res.path,
+                    }));
                 next.entries.push(ReferenceEntry {
                     id: fid.clone(),
                     node_kind: ReferenceNodeKind::File,
@@ -1071,8 +1093,26 @@ impl GitSkillsReference {
             );
 
             let rev = DocumentRevision::new(skill.manifest_digest.clone());
-            let exact_row = format_git_skill_row(repo, skill, &skill_dir_id, &manifest_file_id, &doc, &rev, &resource_summary, false);
-            let short_row = format_git_skill_row(repo, skill, &skill_dir_id, &manifest_file_id, &doc, &rev, &resource_summary, true);
+            let exact_row = format_git_skill_row(
+                repo,
+                skill,
+                &skill_dir_id,
+                &manifest_file_id,
+                &doc,
+                &rev,
+                &resource_summary,
+                false,
+            );
+            let short_row = format_git_skill_row(
+                repo,
+                skill,
+                &skill_dir_id,
+                &manifest_file_id,
+                &doc,
+                &rev,
+                &resource_summary,
+                true,
+            );
             next.projection_rows.push((exact_row, short_row));
         }
     }
@@ -1221,10 +1261,18 @@ impl Reference for GitSkillsReference {
         }
         Ok(ReferenceProjection {
             exact: Some(Value::Array(
-                guard.projection_rows.iter().map(|(e, _)| e.clone()).collect(),
+                guard
+                    .projection_rows
+                    .iter()
+                    .map(|(e, _)| e.clone())
+                    .collect(),
             )),
             short_model: Some(Value::Array(
-                guard.projection_rows.iter().map(|(_, s)| s.clone()).collect(),
+                guard
+                    .projection_rows
+                    .iter()
+                    .map(|(_, s)| s.clone())
+                    .collect(),
             )),
         })
     }
@@ -1345,7 +1393,10 @@ async fn load_stored(
     storage: &dyn Configuration,
     owner: &str,
 ) -> Result<(u64, StoredGitSkillRepos), WireError> {
-    let row = storage.get(owner, CONFIG_KIND, CONFIG_TARGET).await.map_err(safe)?;
+    let row = storage
+        .get(owner, CONFIG_KIND, CONFIG_TARGET)
+        .await
+        .map_err(safe)?;
     let revision = row.as_ref().map_or(0, |r| r.revision);
     let doc: StoredGitSkillRepos = row
         .and_then(|r| r.value)
@@ -1367,13 +1418,21 @@ async fn save_stored(
     expected_revision: u64,
     doc: &StoredGitSkillRepos,
 ) -> Result<(), WireError> {
-    let value = serde_json::to_value(doc).map_err(|e| WireError::new("invalid_params", e.to_string()))?;
+    let value =
+        serde_json::to_value(doc).map_err(|e| WireError::new("invalid_params", e.to_string()))?;
     storage
-        .compare_exchange(owner, CONFIG_KIND, CONFIG_TARGET, expected_revision, Some(value))
+        .compare_exchange(
+            owner,
+            CONFIG_KIND,
+            CONFIG_TARGET,
+            expected_revision,
+            Some(value),
+        )
         .await
         .map_err(|error| match &error {
             Error::Protocol(reason)
-                if reason.public_reason() == Some("configuration revision conflict; reload before saving") =>
+                if reason.public_reason()
+                    == Some("configuration revision conflict; reload before saving") =>
             {
                 WireError::new("revision_conflict", error.diagnostic_reason())
             }
@@ -1433,7 +1492,10 @@ impl Manager {
     ) -> Result<GitSkillRepoConfig, WireError> {
         let (revision, mut doc) = load_stored(self.configuration.as_ref(), owner).await?;
         let Some(index) = doc.repos.iter().position(|r| r.id == repo_id) else {
-            return Err(WireError::new("not_found", "Git skill repository not found"));
+            return Err(WireError::new(
+                "not_found",
+                "Git skill repository not found",
+            ));
         };
         let current = &doc.repos[index];
         let spec = ParsedGitRepoSpec {

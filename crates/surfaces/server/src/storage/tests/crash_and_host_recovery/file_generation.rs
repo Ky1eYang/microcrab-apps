@@ -2,6 +2,7 @@
 #![cfg(feature = "storage-file")]
 
 use super::*;
+use crate::storage::domain::directory::DirectoryPort;
 use crate::storage::file::{CompactFault, FileStorageInstance, inject_compact_exit};
 use std::path::Path;
 

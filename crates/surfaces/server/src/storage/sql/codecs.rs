@@ -1,8 +1,8 @@
 //! Canonical SQL text/binary codecs shared by SQLite and PostgreSQL.
 
-use crate::storage::domain::ir::{
-    ExecutionPinKind, MountTargetKind, OperationPhase, TargetKind,
-};
+use crate::storage::domain::execution::ExecutionPinKind;
+use crate::storage::domain::library::MountTargetKind;
+use crate::storage::domain::operations::{OperationPhase, TargetKind};
 use microcrab_storage::ir::{
     Digest32, DisplayLinkKind, EvidenceSourceKind, HistoryNodeKind, InboxStatus, SessionStateKind,
     StoreError, StoreResult, StreamKind,
@@ -44,7 +44,9 @@ pub(crate) fn parse_inbox_status(s: &str) -> StoreResult<InboxStatus> {
     match s {
         "queued" => Ok(InboxStatus::Queued),
         "consumed" => Ok(InboxStatus::Consumed),
-        other => Err(StoreError::Corrupt(format!("unknown inbox status: {other}"))),
+        other => Err(StoreError::Corrupt(format!(
+            "unknown inbox status: {other}"
+        ))),
     }
 }
 
@@ -63,7 +65,9 @@ pub(crate) fn parse_session_state(s: &str) -> StoreResult<SessionStateKind> {
         "ready" => Ok(SessionStateKind::Ready),
         "retiring" => Ok(SessionStateKind::Retiring),
         "retired" => Ok(SessionStateKind::Retired),
-        other => Err(StoreError::Corrupt(format!("unknown session state: {other}"))),
+        other => Err(StoreError::Corrupt(format!(
+            "unknown session state: {other}"
+        ))),
     }
 }
 
@@ -105,7 +109,9 @@ pub(crate) fn parse_phase(s: &str) -> StoreResult<OperationPhase> {
         "uncertain" => Ok(OperationPhase::Uncertain),
         "succeeded" => Ok(OperationPhase::Succeeded),
         "failed" => Ok(OperationPhase::Failed),
-        other => Err(StoreError::Corrupt(format!("unknown operation phase: {other}"))),
+        other => Err(StoreError::Corrupt(format!(
+            "unknown operation phase: {other}"
+        ))),
     }
 }
 
@@ -127,6 +133,16 @@ pub(crate) fn mount_target_str(k: MountTargetKind) -> &'static str {
     match k {
         MountTargetKind::Session => "session",
         MountTargetKind::Project => "project",
+    }
+}
+
+pub(crate) fn parse_mount_target_kind(s: &str) -> StoreResult<MountTargetKind> {
+    match s {
+        "session" => Ok(MountTargetKind::Session),
+        "project" => Ok(MountTargetKind::Project),
+        other => Err(StoreError::Corrupt(format!(
+            "unknown library mount target_kind: {other}"
+        ))),
     }
 }
 

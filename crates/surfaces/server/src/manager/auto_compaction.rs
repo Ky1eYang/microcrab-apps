@@ -1,8 +1,8 @@
 //! Explicit owner-admitted compaction retry. Durable operation intent fences HTTP
 //! replay; this command sends no main request and never renews Turn allowances.
 use super::{Manager, commands, now, safe};
-use microcrab_protocol::application::{Command, WireError};
 use crate::storage::domain::{OperationRecord, RECORD_VERSION, SessionRecord};
+use microcrab_protocol::application::{Command, WireError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;

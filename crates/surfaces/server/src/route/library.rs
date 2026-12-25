@@ -9,6 +9,9 @@ use super::{
     provenance,
 };
 use crate::Application;
+use crate::storage::domain::library::{
+    CreateLibraryObject, LocalBlobOrigin, ShortcutTarget, UpdateLibraryObject,
+};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -20,9 +23,6 @@ use axum::{
 use base64::Engine as _;
 use futures_util::StreamExt;
 use microcrab_session::state::reference::canonical_mime;
-use crate::storage::domain::library::{
-    CreateLibraryObject, LocalBlobOrigin, ShortcutTarget, UpdateLibraryObject,
-};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -566,7 +566,13 @@ async fn mount_session(
         .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_session_with_op(&principal, &ref_id, &session_id, true, query.operation_id.as_deref())
+        .library_mount_session_with_op(
+            &principal,
+            &ref_id,
+            &session_id,
+            true,
+            query.operation_id.as_deref(),
+        )
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -585,7 +591,13 @@ async fn unmount_session(
         .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_session_with_op(&principal, &ref_id, &session_id, false, query.operation_id.as_deref())
+        .library_mount_session_with_op(
+            &principal,
+            &ref_id,
+            &session_id,
+            false,
+            query.operation_id.as_deref(),
+        )
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -604,7 +616,13 @@ async fn mount_project(
         .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_project_with_op(&principal, &ref_id, &project_id, true, query.operation_id.as_deref())
+        .library_mount_project_with_op(
+            &principal,
+            &ref_id,
+            &project_id,
+            true,
+            query.operation_id.as_deref(),
+        )
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;
@@ -623,7 +641,13 @@ async fn unmount_project(
         .map_err(|e| Error::query(e).into_response())?;
     let updated = state
         .manager
-        .library_mount_project_with_op(&principal, &ref_id, &project_id, false, query.operation_id.as_deref())
+        .library_mount_project_with_op(
+            &principal,
+            &ref_id,
+            &project_id,
+            false,
+            query.operation_id.as_deref(),
+        )
         .await
         .map_err(|e| Error::from(e).into_response())?;
     check_completion_auth(&state.auth, &principal, true)?;

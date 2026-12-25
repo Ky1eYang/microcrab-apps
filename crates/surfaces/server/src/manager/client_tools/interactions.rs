@@ -1,5 +1,5 @@
 //! Private interaction writes. Plaintext never enters durable records or events.
-use super::{*, super::store::ClientToolWalEntry};
+use super::{super::store::ClientToolWalEntry, *};
 use std::collections::BTreeSet;
 
 impl ClientTools {

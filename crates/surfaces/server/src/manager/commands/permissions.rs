@@ -1,11 +1,13 @@
 //! Session permission projection and persistent override updates.
-use super::params::{Permission, invalid, parse, serialization};
 use super::super::{Managed, Manager, now, safe, unavailable};
+use super::params::{Permission, invalid, parse, serialization};
 use microcrab_protocol::application::{Command, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
-pub(in crate::manager) fn permission_validation(error: microcrab_permission::ValidationError) -> WireError {
+pub(in crate::manager) fn permission_validation(
+    error: microcrab_permission::ValidationError,
+) -> WireError {
     // String-backed errors may cross embedding boundaries. Publish only closed
     // validator causes and validated rule locations, never arbitrary text.
     let (location, cause) = error
@@ -104,7 +106,9 @@ fn permission_error(error: microcrab_session::policy::PermissionError) -> WireEr
             "permission_denied",
             format!("Permission denied by controller {controller} revision {revision}: {reason}"),
         ),
-        PermissionError::SettledDenied { reason, .. } => WireError::new("permission_denied", reason.as_str()),
+        PermissionError::SettledDenied { reason, .. } => {
+            WireError::new("permission_denied", reason.as_str())
+        }
         PermissionError::AlreadyDispatched => WireError::new(
             "operation_conflict",
             "Invocation admission was already dispatched; mutation replay is forbidden",
@@ -129,45 +133,97 @@ pub(crate) struct PermissionQuery {
     pub(super) view: Option<PermissionProjection>,
 }
 
-pub(super) async fn current_permissions(manager: &Manager, owner: &str, id: &str) -> Result<Value, WireError> {
+pub(super) async fn current_permissions(
+    manager: &Manager,
+    owner: &str,
+    id: &str,
+) -> Result<Value, WireError> {
     if !crate::config::valid_id(id) {
         return Err(unavailable());
     }
     let gate = manager.journal_open_gate(id);
-    let _lifecycle = gate.try_lock().map_err(|_| WireError::new("busy", "Session is changing"))?;
-    let record = manager.directory.get(owner, id).await.map_err(safe)?.ok_or_else(unavailable)?;
+    let _lifecycle = gate
+        .try_lock()
+        .map_err(|_| WireError::new("busy", "Session is changing"))?;
+    let record = manager
+        .directory
+        .get(owner, id)
+        .await
+        .map_err(safe)?
+        .ok_or_else(unavailable)?;
     if !manager.project_visible(&record).await {
         return Err(unavailable());
     }
-    let runtime_unavailable = || WireError::new("permission_unavailable", "Current Runtime permissions are unavailable");
-    let slot = manager.registry.lock().unwrap_or_else(|error| error.into_inner()).get(id).cloned().ok_or_else(runtime_unavailable)?;
-    let live = slot.active.try_lock().map_err(|_| WireError::new("busy", "Session Runtime is changing"))?;
-    let managed = live.as_ref().ok_or_else(runtime_unavailable)?;
-    let command = managed.commands.try_lock().map_err(|_| WireError::new("busy", "Session Runtime is changing"))?;
-    let unavailable_now = || {
-        managed.flags.closing.load(Ordering::Acquire) || managed.flags.suspended.load(Ordering::Acquire) || managed.flags.faulted.load(Ordering::Acquire)
-            || slot.pending_suspension.lock().unwrap_or_else(|error| error.into_inner()).is_some()
+    let runtime_unavailable = || {
+        WireError::new(
+            "permission_unavailable",
+            "Current Runtime permissions are unavailable",
+        )
     };
-    if unavailable_now() { return Err(runtime_unavailable()); }
-    let result = permission_list(managed, microcrab_session::policy::PermissionListView::Current)?;
-    if unavailable_now() { return Err(runtime_unavailable()); }
+    let slot = manager
+        .registry
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(id)
+        .cloned()
+        .ok_or_else(runtime_unavailable)?;
+    let live = slot
+        .active
+        .try_lock()
+        .map_err(|_| WireError::new("busy", "Session Runtime is changing"))?;
+    let managed = live.as_ref().ok_or_else(runtime_unavailable)?;
+    let command = managed
+        .commands
+        .try_lock()
+        .map_err(|_| WireError::new("busy", "Session Runtime is changing"))?;
+    let unavailable_now = || {
+        managed.flags.closing.load(Ordering::Acquire)
+            || managed.flags.suspended.load(Ordering::Acquire)
+            || managed.flags.faulted.load(Ordering::Acquire)
+            || slot
+                .pending_suspension
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_some()
+    };
+    if unavailable_now() {
+        return Err(runtime_unavailable());
+    }
+    let result = permission_list(
+        managed,
+        microcrab_session::policy::PermissionListView::Current,
+    )?;
+    if unavailable_now() {
+        return Err(runtime_unavailable());
+    }
     drop(command);
     Ok(result)
 }
 
-fn permission_list(managed: &Managed, view: microcrab_session::policy::PermissionListView) -> Result<Value, WireError> {
+fn permission_list(
+    managed: &Managed,
+    view: microcrab_session::policy::PermissionListView,
+) -> Result<Value, WireError> {
     use microcrab_session::policy::PermissionListError;
-    let list = managed.session.permission_list(view).map_err(|error| match error {
-        PermissionListError::Busy => WireError::new("busy", error.to_string()),
-        PermissionListError::Unavailable => WireError::new("permission_unavailable", error.to_string()),
-        PermissionListError::Budget => WireError::new("limit_exceeded", error.to_string()),
-        PermissionListError::Policy(error) => permission_error(error),
-    })?;
+    let list = managed
+        .session
+        .permission_list(view)
+        .map_err(|error| match error {
+            PermissionListError::Busy => WireError::new("busy", error.to_string()),
+            PermissionListError::Unavailable => {
+                WireError::new("permission_unavailable", error.to_string())
+            }
+            PermissionListError::Budget => WireError::new("limit_exceeded", error.to_string()),
+            PermissionListError::Policy(error) => permission_error(error),
+        })?;
     serde_json::to_value(list).map_err(|_| serialization())
 }
 
 pub(in crate::manager) fn permission_projection(managed: &Managed) -> Result<Value, WireError> {
-    permission_list(managed, microcrab_session::policy::PermissionListView::Management)
+    permission_list(
+        managed,
+        microcrab_session::policy::PermissionListView::Management,
+    )
 }
 
 /// Only stored overrides exist before Resolve. Never invent a live policy witness.
@@ -180,7 +236,10 @@ pub(super) async fn pending(
     let _gate = manager.journal_open_gate(id).lock_owned().await;
     let mut record = manager.record(owner, id).await?;
     if record.archived || record.pending_resolution.is_none() {
-        return Err(WireError::new("revision_conflict", "Session activation changed; refresh permissions"));
+        return Err(WireError::new(
+            "revision_conflict",
+            "Session activation changed; refresh permissions",
+        ));
     }
     let mut config = microcrab_permission::PermissionConfig {
         agent: record.agent.clone().unwrap_or_default(),
@@ -192,7 +251,10 @@ pub(super) async fn pending(
     if command.method == super::PERMISSION_SET {
         let params: Permission = parse(command)?;
         if params.expected_revision != record.revision {
-            return Err(WireError::new("revision_conflict", "Permission revision changed"));
+            return Err(WireError::new(
+                "revision_conflict",
+                "Permission revision changed",
+            ));
         }
         config.overrides = params.overrides;
         config.review = params.review;
@@ -200,14 +262,22 @@ pub(super) async fn pending(
         let revision = record.revision;
         record.permissions = config.overrides.clone();
         record.review = config.review;
-        record.revision = revision.checked_add(1).ok_or_else(|| invalid("Session revision exhausted"))?;
+        record.revision = revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("Session revision exhausted"))?;
         record.updated_at_ms = now().max(record.updated_at_ms);
-        record = manager.directory.replace(owner, revision, record).await.map_err(safe)?;
+        record = manager
+            .directory
+            .replace(owner, revision, record)
+            .await
+            .map_err(safe)?;
     }
     let interrupted = super::super::assembly::resolution::interrupted(manager, &record).await?;
-    Ok(serde_json::json!({"view":"management", "revision":record.revision, "config":config,
+    Ok(
+        serde_json::json!({"view":"management", "revision":record.revision, "config":config,
         "current":null, "tool_inventory":{"agent":record.agent, "modes":[]},
-        "agent_initialization_deferred":!interrupted, "agent_init_retry_required":interrupted}))
+        "agent_initialization_deferred":!interrupted, "agent_init_retry_required":interrupted}),
+    )
 }
 
 pub(in crate::manager) async fn permission(

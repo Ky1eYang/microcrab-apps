@@ -1,6 +1,8 @@
 //! Tool policy commands retain durable settings and isolate incompatible records.
 use super::*;
-use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
+use crate::storage::domain::{
+    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
+};
 use serde_json::json;
 
 /// Advance native policy after a durable replace, before the command can publish
@@ -93,9 +95,9 @@ async fn review_setting_is_rebased_after_native_policy_advances_during_persisten
     drop(bootstrap);
     let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(RebaseDirectory {
-        inner: Arc::new(
-            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
-        ),
+        inner: Arc::new(crate::storage::orchestrator::directory::AppDirectory::new(
+            storage.clone(),
+        )),
         advance: std::sync::Mutex::new(None),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
@@ -263,14 +265,19 @@ async fn session_list_keeps_healthy_records_and_reports_owner_scoped_unavailable
     drop(manager);
     let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let mut seeded = Vec::new();
-    for (owner, sid) in [("owner", "legacy-policy"), ("other-owner", "other-owner-legacy")] {
+    for (owner, sid) in [
+        ("owner", "legacy-policy"),
+        ("other-owner", "other-owner-legacy"),
+    ] {
         let mut legacy = record.clone();
         legacy.owner = owner.into();
         legacy.id = sid.into();
         let mut settings = serde_json::to_value(&legacy).unwrap();
         settings["permissions"] = json!([{"capability":"file.read","action":"allow"}]);
         let bytes = serde_json::to_vec(
-            &crate::storage::orchestrator::envelopes::SettingsEnvelope::Inline { record: &settings },
+            &crate::storage::orchestrator::envelopes::SettingsEnvelope::Inline {
+                record: &settings,
+            },
         )
         .unwrap();
         write_legacy_session(&storage, &legacy, None, bytes.clone()).await;

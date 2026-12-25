@@ -111,6 +111,15 @@ export function hostReadiness(
     : state.draftWorkspace.kind === "browser_sandbox"
       ? "browser_sandbox"
       : undefined;
+  if (!projectId && hostFlavor === "android_sandbox") {
+    return {
+      projectId,
+      hostFlavor,
+      matched: false,
+      status: "mobile_host_remote",
+      ready: false,
+    };
+  }
   const conversationId =
     !projectId &&
     (state.sessionId || (hostFlavor ? connection?.conversationId : undefined));

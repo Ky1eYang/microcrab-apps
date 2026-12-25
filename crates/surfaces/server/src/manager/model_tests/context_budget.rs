@@ -50,8 +50,7 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
         drop(managed);
         drop(manager);
 
-        let (storage, journal, _) =
-            storage_fixture::reopen_journal(&config, "owner", &id).await;
+        let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
         journal
             .prepare_model_route(route.clone(), Some(route_witness))
             .await;
@@ -67,8 +66,8 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
             .unwrap();
-        let checkpoint = serde_json::to_value(managed.journal.head_recover().await.unwrap().unwrap())
-            .unwrap();
+        let checkpoint =
+            serde_json::to_value(managed.journal.head_recover().await.unwrap().unwrap()).unwrap();
         assert_eq!(checkpoint["context"]["max_bytes"], LEGACY_CONTEXT_BYTES);
         assert_eq!(
             checkpoint["state"]["limits"]["max_context_bytes"],
@@ -84,10 +83,14 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
         let admission = manager
             .command(
                 &owner,
-                &command(method, Some(&id), json!({
-                    "operation_id":submitted_id,
-                    "input":microcrab_session::SessionInput::text(text.as_str()),
-                })),
+                &command(
+                    method,
+                    Some(&id),
+                    json!({
+                        "operation_id":submitted_id,
+                        "input":microcrab_session::SessionInput::text(text.as_str()),
+                    }),
+                ),
             )
             .await
             .unwrap();
@@ -98,7 +101,10 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
             join_turn_worker(&managed).await;
         } else {
             assert_eq!(admission["status"], "completed");
-            assert_eq!(admission["result"], json!({"admitted":true,"storage":"session_memory"}));
+            assert_eq!(
+                admission["result"],
+                json!({"admitted":true,"storage":"session_memory"})
+            );
         }
 
         let snapshot = wait_retry(&managed).await;
@@ -121,7 +127,9 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
             assert_eq!(failure.method, "turn.inbox");
         }
         let result = failure.result.unwrap();
-        let required = result["error"]["details"]["required_bytes"].as_u64().unwrap();
+        let required = result["error"]["details"]["required_bytes"]
+            .as_u64()
+            .unwrap();
         assert!(required > REQUEST_CAP);
         let error = json!({
             "code":"request_too_large",
@@ -149,7 +157,9 @@ async fn provider_request_byte_limit_preserves_failure_receipt_and_pinned_retry(
         let head = serde_json::to_value(head).unwrap();
         let chosen = selection("b", "model-b", Some("high"));
         let revision = managed.record.lock().await.revision;
-        let pending = select(&manager, &managed, revision, chosen.clone()).await.unwrap();
+        let pending = select(&manager, &managed, revision, chosen.clone())
+            .await
+            .unwrap();
         assert_eq!(pending["session"]["model_selection"], json!(chosen));
         assert_eq!(pending["session"]["applied_model_selection"], json!(route));
         assert_eq!(pending["session"]["turn_model_selection"], json!(route));
@@ -295,7 +305,11 @@ async fn raw_body_provider() -> ProviderMock {
     let worker = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    ProviderMock { endpoint, wire, worker }
+    ProviderMock {
+        endpoint,
+        wire,
+        worker,
+    }
 }
 
 async fn parallel_provider_tool(calls: usize, controlled: bool) -> ProviderMock {

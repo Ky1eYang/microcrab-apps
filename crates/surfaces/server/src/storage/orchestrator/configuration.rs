@@ -2,9 +2,13 @@
 
 use super::map_store_error;
 use crate::storage::app::AppStorage;
+use crate::storage::domain::configuration::{
+    Configuration, ConfigurationEntry, ConfigurationRecord,
+};
+use crate::storage::domain::operations::{OwnerReceipt, RequestBinding, TargetKind};
+use crate::storage::orchestrator::receipts::{OwnerMutation, observe_owner_operation};
 use async_trait::async_trait;
 use microcrab_session::Error;
-use crate::storage::domain::configuration::{Configuration, ConfigurationRecord};
 use microcrab_storage::ir::{OwnerScope, StoreError};
 use serde_json::Value;
 
@@ -28,13 +32,13 @@ impl AppConfiguration {
         expected_revision: u64,
         value: Option<Value>,
         now_ms: u64,
-    ) -> Result<(crate::storage::domain::ir::OwnerReceipt, bool), Error> {
+    ) -> Result<(OwnerReceipt, bool), Error> {
         let _ = validate_key(owner, kind, target)?;
         let (deleted, encoded) = match &value {
             Some(v) => (false, Some(serde_json::to_vec(v)?)),
             None => (true, None),
         };
-        let mutation = crate::storage::orchestrator::receipts::OwnerMutation::ConfigurationCas {
+        let mutation = OwnerMutation::ConfigurationCas {
             kind: kind.to_owned(),
             target: target.to_owned(),
             expected_rev: expected_revision,
@@ -59,34 +63,38 @@ impl AppConfiguration {
         &self,
         owner: &str,
         op_id: &str,
-        expected: &crate::storage::domain::ir::RequestBinding,
-    ) -> Result<Option<crate::storage::domain::ir::OwnerReceipt>, Error> {
-        expected.validate().map_err(map_store_error)?;
-        if expected.owner != owner
-            || expected.op_id != op_id
-            || expected.target_kind != crate::storage::domain::ir::TargetKind::Configuration
-        {
-            return Err(map_store_error(StoreError::InvalidInput(
-                "configuration observe_operation binding mismatch".into(),
-            )));
-        }
-        let scope = OwnerScope::new(owner).map_err(map_store_error)?;
-        let Some(entry) = self
-            .storage
-            .backend()
-            .get_operation(&scope, op_id)
-            .await
-            .map_err(map_store_error)?
-        else {
-            return Ok(None);
-        };
-        if entry.binding != *expected {
-            return Err(map_store_error(StoreError::Conflict(
-                "owner operation id bound to different request".into(),
-            )));
-        }
-        Ok(entry.owner_receipt)
+        expected: &RequestBinding,
+    ) -> Result<Option<OwnerReceipt>, Error> {
+        observe_owner_operation(
+            &self.storage,
+            owner,
+            op_id,
+            TargetKind::Configuration,
+            "configuration",
+            expected,
+        )
+        .await
+        .map_err(map_store_error)
     }
+}
+
+fn decode_record(entry: ConfigurationEntry) -> Result<ConfigurationRecord, Error> {
+    let value = match (entry.deleted, entry.value_bytes) {
+        (true, _) => None,
+        (false, Some(bytes)) => Some(serde_json::from_slice::<Value>(&bytes)?),
+        (false, None) => {
+            return Err(Error::audit(
+                "configuration row is active without encoded value",
+            ));
+        }
+    };
+    Ok(ConfigurationRecord {
+        owner: entry.owner,
+        kind: entry.kind,
+        target: entry.target,
+        revision: entry.rev,
+        value,
+    })
 }
 
 fn validate_key(owner: &str, kind: &str, target: &str) -> Result<OwnerScope, Error> {
@@ -123,25 +131,7 @@ impl Configuration for AppConfiguration {
             .get_configuration(&scope, kind, target)
             .await
             .map_err(map_store_error)?;
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let value = match (entry.deleted, entry.value_bytes) {
-            (true, _) => None,
-            (false, Some(bytes)) => Some(serde_json::from_slice::<Value>(&bytes)?),
-            (false, None) => {
-                return Err(Error::audit(
-                    "configuration row is active without encoded value",
-                ));
-            }
-        };
-        Ok(Some(ConfigurationRecord {
-            owner: entry.owner,
-            kind: entry.kind,
-            target: entry.target,
-            revision: entry.rev,
-            value,
-        }))
+        entry.map(decode_record).transpose()
     }
 
     async fn list(&self, owner: &str, kind: &str) -> Result<Vec<ConfigurationRecord>, Error> {
@@ -152,26 +142,7 @@ impl Configuration for AppConfiguration {
             .list_configurations(&scope, kind)
             .await
             .map_err(map_store_error)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let value = match (row.deleted, row.value_bytes) {
-                (true, _) => None,
-                (false, Some(bytes)) => Some(serde_json::from_slice::<Value>(&bytes)?),
-                (false, None) => {
-                    return Err(Error::audit(
-                        "configuration row is active without encoded value",
-                    ));
-                }
-            };
-            out.push(ConfigurationRecord {
-                owner: row.owner,
-                kind: row.kind,
-                target: row.target,
-                revision: row.rev,
-                value,
-            });
-        }
-        Ok(out)
+        rows.into_iter().map(decode_record).collect()
     }
 
     async fn compare_exchange(

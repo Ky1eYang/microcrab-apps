@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 pub(super) fn library_payload(data: Option<Vec<u8>>, length: u64) -> StoreResult<Vec<u8>> {
     let data = data.ok_or_else(|| StoreError::Corrupt("library content missing".into()))?;
     if data.len() as u64 != length {
-        return Err(StoreError::Corrupt("library content length mismatch".into()));
+        return Err(StoreError::Corrupt(
+            "library content length mismatch".into(),
+        ));
     }
     Ok(data)
 }
@@ -26,7 +28,10 @@ pub struct PreparedContent<'a> {
 }
 
 /// Split `bytes` into an inline manifest (`len <= frame_cap`) or contiguous chunks.
-pub fn prepare_content<'a>(bytes: &'a [u8], frame_cap: usize) -> Result<PreparedContent<'a>, String> {
+pub fn prepare_content<'a>(
+    bytes: &'a [u8],
+    frame_cap: usize,
+) -> Result<PreparedContent<'a>, String> {
     if frame_cap == 0 {
         return Err("content frame_cap must be positive".into());
     }
@@ -54,13 +59,19 @@ pub fn prepare_content<'a>(bytes: &'a [u8], frame_cap: usize) -> Result<Prepared
 /// Validate the layout before using any untrusted manifest value as a size.
 pub(crate) fn checked_chunk_count(length: i64, count: i64, frame_cap: usize) -> StoreResult<u64> {
     if frame_cap == 0 {
-        return Err(StoreError::InvalidInput("frame_cap must be positive".into()));
+        return Err(StoreError::InvalidInput(
+            "frame_cap must be positive".into(),
+        ));
     }
     let length = usize::try_from(length)
         .ok()
         .filter(|&len| len <= isize::MAX as usize)
         .ok_or_else(|| StoreError::Corrupt("unrepresentable content length".into()))?;
-    let expected = if length <= frame_cap { 0 } else { length.div_ceil(frame_cap) };
+    let expected = if length <= frame_cap {
+        0
+    } else {
+        length.div_ceil(frame_cap)
+    };
     if usize::try_from(count).ok() != Some(expected) {
         return Err(StoreError::Corrupt(format!(
             "noncanonical chunk count: expected {expected}, got {count}"
@@ -96,7 +107,11 @@ impl ContentAssembly {
         };
         match (count, inline) {
             (0, Some(bytes)) if bytes.len() == this.length => this.extend(bytes)?,
-            (0, _) => return Err(StoreError::Corrupt("missing or invalid inline bytes".into())),
+            (0, _) => {
+                return Err(StoreError::Corrupt(
+                    "missing or invalid inline bytes".into(),
+                ));
+            }
             (_, Some(_)) => return Err(StoreError::Corrupt("mixed content representation".into())),
             (_, None) => {}
         }
@@ -113,13 +128,16 @@ impl ContentAssembly {
 
     pub(crate) fn push(&mut self, ordinal: i64, part: Option<&[u8]>) -> StoreResult<()> {
         if ordinal != self.next || self.next >= self.count {
-            return Err(StoreError::Corrupt(format!("unexpected content chunk ordinal {ordinal}")));
+            return Err(StoreError::Corrupt(format!(
+                "unexpected content chunk ordinal {ordinal}"
+            )));
         }
         let part = part.ok_or_else(|| StoreError::Corrupt("missing or oversized chunk".into()))?;
         let required = self.frame_cap.min(self.length - self.bytes.len());
         if part.len() != required {
             return Err(StoreError::Corrupt(format!(
-                "chunk {ordinal} length mismatch: expected {required}, got {}", part.len()
+                "chunk {ordinal} length mismatch: expected {required}, got {}",
+                part.len()
             )));
         }
         self.extend(part)?;
@@ -148,10 +166,13 @@ pub fn verify_and_reassemble(
     expected_chunk_count: i64,
 ) -> Result<Vec<u8>, String> {
     let width = chunks.first().map_or(usize::MAX, |(_, part)| part.len());
-    let mut assembly = ContentAssembly::new(expected_length, expected_chunk_count, inline_bytes, width)
-        .map_err(|e| e.to_string())?;
+    let mut assembly =
+        ContentAssembly::new(expected_length, expected_chunk_count, inline_bytes, width)
+            .map_err(|e| e.to_string())?;
     for (ordinal, part) in chunks {
-        assembly.push(*ordinal, Some(part)).map_err(|e| e.to_string())?;
+        assembly
+            .push(*ordinal, Some(part))
+            .map_err(|e| e.to_string())?;
     }
     assembly.finish(expected_digest).map_err(|e| e.to_string())
 }

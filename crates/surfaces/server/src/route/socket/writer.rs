@@ -2,7 +2,6 @@
 //! lanes. The writer emits each logical delivery in order and re-checks
 //! authentication and network progress for every physical frame.
 use super::{DeliveryEvidence, HOST_TEXT_FRAME_BYTES, ServerFrame, fragment::FrameEncoder};
-use tracing::Instrument;
 use crate::{Application, auth::Principal};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, stream::SplitSink};
@@ -13,6 +12,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 pub(crate) enum Delivery {
     Frame(ServerFrame),

@@ -171,7 +171,10 @@ fn browser_sessions_cross_4096_and_4mib() {
     let auth = Auth::new(config.clone()).unwrap();
     auth.load_browser_sessions(data.path()).unwrap();
     let tokens: Vec<_> = (0..16)
-        .map(|i| auth.issue(format!("user-{i}"), format!("User {i}")).unwrap())
+        .map(|i| {
+            auth.issue(format!("user-{i}"), format!("User {i}"))
+                .unwrap()
+        })
         .collect();
     for token in &tokens {
         let p = auth.authenticate(&headers(token)).unwrap();
@@ -325,7 +328,9 @@ async fn logout_requires_origin_and_invalidates_the_session_probe() {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = microcrab_generate_transport::http::client_builder().build().unwrap();
+    let client = microcrab_generate_transport::http::client_builder()
+        .build()
+        .unwrap();
     let cookie = format!("{SESSION_COOKIE}={token}");
     let url = format!("http://{address}/api/auth/logout");
     let rejected = client
@@ -386,7 +391,9 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
         .await
         .unwrap();
     assert_eq!(bundled_login.status(), StatusCode::TEMPORARY_REDIRECT);
-    let bundled_cookie = bundled_login.headers()[header::SET_COOKIE].to_str().unwrap();
+    let bundled_cookie = bundled_login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap();
     assert!(bundled_cookie.contains("SameSite=Lax; Secure"));
     assert!(!bundled_cookie.contains("Partitioned"));
 
@@ -418,7 +425,9 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
         .await
         .unwrap();
     assert_eq!(allowed_login.status(), StatusCode::TEMPORARY_REDIRECT);
-    let login_cookie = allowed_login.headers()[header::SET_COOKIE].to_str().unwrap();
+    let login_cookie = allowed_login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap();
     assert!(login_cookie.contains("SameSite=Lax; Secure"));
     let loc = url::Url::parse(allowed_login.headers()[header::LOCATION].to_str().unwrap()).unwrap();
     let state = loc
@@ -437,7 +446,9 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
         .clone()
         .oneshot(
             axum::http::Request::builder()
-                .uri(format!("/api/auth/callback?error=access_denied&state={state}"))
+                .uri(format!(
+                    "/api/auth/callback?error=access_denied&state={state}"
+                ))
                 .header(header::COOKIE, format!("{LOGIN_COOKIE}={binding}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -462,7 +473,9 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
         .await
         .unwrap();
     assert_eq!(session_probe.status(), StatusCode::OK);
-    let session_cookie = session_probe.headers()[header::SET_COOKIE].to_str().unwrap();
+    let session_cookie = session_probe.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap();
     assert!(session_cookie.contains("SameSite=None; Secure"));
     assert!(!session_cookie.contains("Partitioned"));
 }

@@ -1,7 +1,7 @@
 //! Fixed-fan-out version changes. Only the initial seed and cold replay need
 //! all entry bodies. Snapshot validation and observer reads are outside timing.
-use crate::storage::tests::idempotency_and_owners::round4_review::open;
 use super::{AppStorage, Digest32, Fixture, Journal, OwnerScope, Q, WriteProbe, create, signature};
+use crate::storage::tests::idempotency_and_owners::round4_review::open;
 use microcrab_session::runtime::journal::{
     FileVersions,
     file_versions_types::{Authority, Entry, FileVersionHeader},

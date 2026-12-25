@@ -270,7 +270,10 @@ export function sessionView(session: NativeSession): SessionView {
     title: session.title,
     projectID: session.project_id,
     hostFlavor:
-      session.host_flavor === "browser_sandbox" ? "browser_sandbox" : undefined,
+      session.host_flavor === "browser_sandbox" ||
+      session.host_flavor === "android_sandbox"
+        ? session.host_flavor
+        : undefined,
     status: session.status === "running" ? "busy" : session.status,
     awaitingInteraction: session.awaiting_interaction === true,
     agent: session.agent ?? undefined,

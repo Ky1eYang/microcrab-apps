@@ -4,9 +4,9 @@
 #[path = "decision_tests.rs"]
 mod tests;
 use super::model::{bounded, invalid};
-use crate::storage::orchestrator::map_store_error;
 use crate::storage::app::AppStorage;
-use crate::storage::domain::ir::InteractionReceiptRow;
+use crate::storage::domain::client_tools::InteractionReceiptRow;
+use crate::storage::orchestrator::map_store_error;
 use microcrab_session::Error;
 use microcrab_storage::ir::{Digest32, OwnerScope};
 use serde_json::Value;
@@ -59,7 +59,10 @@ impl DecisionStore {
             }
             bounded(&value, 16 * 1024)?;
             if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
-                by_session.entry(sid.to_owned()).or_default().push(key.clone());
+                by_session
+                    .entry(sid.to_owned())
+                    .or_default()
+                    .push(key.clone());
             }
             receipts.insert(key, value);
         }

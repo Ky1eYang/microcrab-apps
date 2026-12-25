@@ -2,12 +2,11 @@
 
 use super::map_store_error;
 use crate::storage::app::AppStorage;
-use microcrab_session::Error;
 use crate::storage::domain::execution::{
-    ConversationBinding, ConversationGrant, ConversationSessionBinding, ProjectBinding,
-    ProjectGrant, SessionBinding, SessionComponent,
+    ConversationBinding, ConversationGrant, ConversationSessionBinding, ExecutionPinEntry,
+    ExecutionPinKind, ProjectBinding, ProjectGrant, SessionBinding, SessionComponent,
 };
-use crate::storage::domain::ir::{ExecutionPinEntry, ExecutionPinKind};
+use microcrab_session::Error;
 use microcrab_storage::ir::{Digest32, OwnerScope, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -120,7 +119,7 @@ impl AppExecutionPins {
             .map_err(map_store_error)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(serde_json::from_slice::<ConversationGrant>(&row.value_bytes)?);
+            out.push(serde_json::from_slice::<ConversationGrant>(&row.pin_bytes)?);
         }
         Ok(out)
     }

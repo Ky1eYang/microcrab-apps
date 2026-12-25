@@ -82,8 +82,10 @@ for (const colorScheme of ["light", "dark"] as const) {
         await expect(page.getByTestId("home-project-picker")).toBeVisible();
         await expect(
           page.getByRole("button", { name: "仅聊天", exact: true }),
-        ).toBeVisible();
-        await expect(page.locator('[data-host-flavor="browser_sandbox"]')).toBeVisible();
+        ).toHaveCount(0);
+        const sandbox = page.locator('[data-host-flavor="browser_sandbox"]');
+        await expect(sandbox).toBeVisible();
+        await expect(sandbox).toHaveAccessibleName("沙盒");
         await page.screenshot({
           path: testInfo.outputPath(`home-picker-${colorScheme}-${width}.png`),
         });

@@ -2,7 +2,7 @@
 
 use super::map_store_error;
 use crate::storage::app::AppStorage;
-use crate::storage::domain::ir::DashboardEventRow;
+use crate::storage::domain::server_rows::DashboardEventRow;
 use microcrab_session::Error;
 use microcrab_storage::ir::{Digest32, OwnerScope, StoreError, StoreResult, StreamKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,19 +309,6 @@ impl AppDashboardStore {
         self.storage
             .backend()
             .prune_dashboard_events(cutoff_ms)
-            .await
-            .map_err(map_store_error)
-    }
-
-    pub async fn advance_usage_watermark(
-        &self,
-        key: &StreamKey,
-        expected: Option<u64>,
-        through: u64,
-    ) -> Result<u64, Error> {
-        self.storage
-            .backend()
-            .advance_dashboard_through(key, expected, through)
             .await
             .map_err(map_store_error)
     }

@@ -66,8 +66,8 @@ impl ClientTools {
         let _io = self.io_gate.lock().await;
         let record = {
             let state = self.state.lock().await;
-            let requires_connected_client =
-                entry.interaction.is_none() || (!entry.reclaimable && state.participants.is_empty());
+            let requires_connected_client = entry.interaction.is_none()
+                || (!entry.reclaimable && state.participants.is_empty());
             if state.lease.is_none() && requires_connected_client {
                 return Err(invalid("client tool executor unavailable"));
             }

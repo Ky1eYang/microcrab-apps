@@ -5,7 +5,13 @@ use super::*;
 fn failure_receipts_retain_safe_categories_without_private_provider_details() {
     let private = "private-provider-body-secret";
     let failures = [
-        (Error::ProviderStatus { status: 503, detail: None }, "provider_status"),
+        (
+            Error::ProviderStatus {
+                status: 503,
+                detail: None,
+            },
+            "provider_status",
+        ),
         (Error::Transport, "transport"),
         (Error::ProviderTimeout, "provider_timeout"),
         (
@@ -51,11 +57,19 @@ fn provider_status_projects_sanitized_details_and_status_only_fallback() {
     });
     assert_eq!(status_only.code, "provider_status");
     assert_eq!(status_only.message, "provider HTTP status 502");
-    assert_eq!(*status_only.details.unwrap(), serde_json::json!({ "provider_status": 502 }));
+    assert_eq!(
+        *status_only.details.unwrap(),
+        serde_json::json!({ "provider_status": 502 })
+    );
 
     let detailed = safe(Error::ProviderStatus {
         status: 429,
-        detail: ProviderStatusDetail::new(Some("rate_limit_exceeded"), Some("tokens"), Some("Quota exceeded with Bearer sk-secret12345678901234567890")).map(Box::new),
+        detail: ProviderStatusDetail::new(
+            Some("rate_limit_exceeded"),
+            Some("tokens"),
+            Some("Quota exceeded with Bearer sk-secret12345678901234567890"),
+        )
+        .map(Box::new),
     });
     assert_eq!(detailed.code, "provider_status");
     assert_eq!(detailed.message, "provider HTTP status 429");
@@ -69,7 +83,8 @@ fn provider_status_projects_sanitized_details_and_status_only_fallback() {
 
     let empty_fields = safe(Error::ProviderStatus {
         status: 502,
-        detail: ProviderStatusDetail::new(Some("   \x1b[31m  "), Some("\n\t"), Some(" \r\n ")).map(Box::new),
+        detail: ProviderStatusDetail::new(Some("   \x1b[31m  "), Some("\n\t"), Some(" \r\n "))
+            .map(Box::new),
     });
     assert_eq!(
         *empty_fields.details.unwrap(),
@@ -79,9 +94,11 @@ fn provider_status_projects_sanitized_details_and_status_only_fallback() {
 
 #[test]
 fn authored_protocol_cause_survives_transport_session_and_wire() {
-    let transport =
-        microcrab_generate_transport::validate_request_rewrite("private malformed authored body", "{}")
-            .unwrap_err();
+    let transport = microcrab_generate_transport::validate_request_rewrite(
+        "private malformed authored body",
+        "{}",
+    )
+    .unwrap_err();
     assert!(matches!(
         &transport,
         microcrab_generate_transport::Error::Protocol(_)
@@ -103,13 +120,14 @@ fn authored_protocol_cause_survives_transport_session_and_wire() {
 #[test]
 fn nested_provider_protocol_cause_publishes_only_the_safe_reason() {
     let private = "private-call-id provider-body /private/storage";
-    let transport =
-        microcrab_generate_transport::Error::Provider(microcrab_generate_transport::ProviderError::protocol(
+    let transport = microcrab_generate_transport::Error::Provider(
+        microcrab_generate_transport::ProviderError::protocol(
             microcrab_generate_transport::ProtocolError::with_private_reason(
                 "invalid tool arguments JSON",
                 format!("invalid tool arguments JSON for call {private}"),
             ),
-        ));
+        ),
+    );
     let session = Error::from(transport);
     assert!(matches!(&session, Error::Provider(_)));
     let wire = safe(session);
@@ -132,19 +150,21 @@ fn nested_provider_protocol_cause_publishes_only_the_safe_reason() {
 
 #[test]
 fn empty_completion_wire_retains_closed_facts_without_fabricating_an_answer() {
-    use microcrab_generate_transport::{EmptyCompletionFacts, EmptyCompletionFinish, ProviderError};
+    use microcrab_generate_transport::{
+        EmptyCompletionFacts, EmptyCompletionFinish, ProviderError,
+    };
     for (finish, expected) in [
         (EmptyCompletionFinish::Stop, "stop"),
         (EmptyCompletionFinish::Length, "length"),
         (EmptyCompletionFinish::Unknown, "unknown"),
     ] {
         for reasoning_present in [false, true] {
-            let transport = microcrab_generate_transport::Error::Provider(ProviderError::empty_completion(
-                EmptyCompletionFacts {
+            let transport = microcrab_generate_transport::Error::Provider(
+                ProviderError::empty_completion(EmptyCompletionFacts {
                     reasoning_present,
                     finish,
-                },
-            ));
+                }),
+            );
             let wire = safe(Error::from(transport));
             assert_eq!(wire.code, "provider");
             let details = wire.details.unwrap();

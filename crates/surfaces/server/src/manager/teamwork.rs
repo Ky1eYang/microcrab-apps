@@ -51,7 +51,9 @@ pub(in crate::manager) fn generate_teamwork_id() -> String {
     format!("tw_{}", &raw[..16])
 }
 
-pub(in crate::manager) fn validate_opt_in_list(list: &[String]) -> Result<(), microcrab_protocol::application::WireError> {
+pub(in crate::manager) fn validate_opt_in_list(
+    list: &[String],
+) -> Result<(), microcrab_protocol::application::WireError> {
     for id in list {
         if id.is_empty() || id.len() > 256 || id.contains('\0') {
             return Err(microcrab_protocol::application::WireError::new(
@@ -63,11 +65,10 @@ pub(in crate::manager) fn validate_opt_in_list(list: &[String]) -> Result<(), mi
     Ok(())
 }
 
-pub(in crate::manager) fn check_member_shape(record: &TeamworkRecord) -> Result<(), microcrab_protocol::application::WireError> {
+pub(in crate::manager) fn check_member_shape(
+    record: &TeamworkRecord,
+) -> Result<(), microcrab_protocol::application::WireError> {
     record.validate().map_err(|err| {
-        microcrab_protocol::application::WireError::new(
-            "invalid_params",
-            err.diagnostic_reason(),
-        )
+        microcrab_protocol::application::WireError::new("invalid_params", err.diagnostic_reason())
     })
 }

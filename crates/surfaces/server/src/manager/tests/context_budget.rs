@@ -60,8 +60,7 @@ async fn context_budget_migration_requires_both_legacy_defaults_and_preserves_no
         manager.close().await.unwrap();
         drop(managed);
         drop(manager);
-        let (storage, journal, _) =
-            storage_fixture::reopen_journal(&config, "owner", &id).await;
+        let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
         microcrab_session::Journal::commit(&journal, historical)
             .await
             .unwrap();
@@ -69,7 +68,9 @@ async fn context_budget_migration_requires_both_legacy_defaults_and_preserves_no
         let historical_bytes =
             storage_fixture::stored_node(&storage, "owner", &id, &cursor.checkpoint_id).await;
         storage_fixture::close_journal(storage, journal).await;
-        let manager = Manager::with_client(config.clone(), model.clone()).await.unwrap();
+        let manager = Manager::with_client(config.clone(), model.clone())
+            .await
+            .unwrap();
         let managed = manager
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
@@ -96,7 +97,8 @@ async fn context_budget_migration_requires_both_legacy_defaults_and_preserves_no
             if migrate { CURRENT } else { context_budget }
         );
         assert_eq!(
-            storage_fixture::stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id).await,
+            storage_fixture::stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id)
+                .await,
             historical_bytes
         );
         let untouched = managed

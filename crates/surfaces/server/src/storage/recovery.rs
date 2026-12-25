@@ -19,5 +19,9 @@ pub struct ProjectionRevision {
 
 #[async_trait]
 pub trait RecoveryPort: Send + Sync {
-    async fn projection_revision(&self, owner: &OwnerScope, sid: &str) -> StoreResult<Option<ProjectionRevision>>;
+    async fn projection_revision(
+        &self,
+        owner: &OwnerScope,
+        sid: &str,
+    ) -> StoreResult<Option<ProjectionRevision>>;
 }

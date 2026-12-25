@@ -13,7 +13,8 @@ const PLAN: &str = "design.md";
 const EXISTING: &str = "existing.md";
 const NON_MARKDOWN: &str = "ordinary.txt";
 const EXISTING_BODY: &str = "# Pre-existing file\n\nDo not overwrite.\n";
-const AUTHOR_FIELDS: &str = "title: \"Review steps\"\ndescription: \"Inspect the fixture.\"\nversion: v1\n";
+const AUTHOR_FIELDS: &str =
+    "title: \"Review steps\"\ndescription: \"Inspect the fixture.\"\nversion: v1\n";
 const BODY: &str = "# Review steps\n\nInspect the fixture.\n\n- First draft\n";
 const EDITED: &str = "# Review steps\n\nInspect the fixture.\n\n- Revised draft\n";
 
@@ -243,7 +244,10 @@ async fn zig_plan_markdown_candidate_enforces_session_cas_and_ask() {
                 assert_eq!(result["failure"]["code"], "conflict", "{call}: {result}");
             }
             Step::VersionedWrite => {
-                assert!(result.to_string().contains("additionalProperties"), "{call}: {result}");
+                assert!(
+                    result.to_string().contains("additionalProperties"),
+                    "{call}: {result}"
+                );
             }
             Step::NonMarkdown | Step::Patch => {
                 // Runtime policy (including a denied Ask) is not a guest failure.

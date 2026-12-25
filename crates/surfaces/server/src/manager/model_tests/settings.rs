@@ -1,7 +1,8 @@
 //! Settings inheritance must configure the next admitted provider route.
 use super::*;
 use crate::manager::dashboard::{
-    DimensionMetrics, Event as DashboardEvent, Filter as DashboardFilter, Outcome as DashboardOutcome,
+    DimensionMetrics, Event as DashboardEvent, Filter as DashboardFilter,
+    Outcome as DashboardOutcome,
 };
 use crate::manager::{host_shell_fixture, typed_agent_fixture};
 
@@ -33,10 +34,11 @@ async fn assert_usage_routes(
         .await
         .unwrap();
     assert_eq!(events.len(), expected.len());
-    let rows = crate::storage::orchestrator::dashboard::AppDashboardStore::new(manager.storage.clone())
-        .read(&microcrab_host_protocol::sha256(b"owner"), 0, 100)
-        .await
-        .unwrap();
+    let rows =
+        crate::storage::orchestrator::dashboard::AppDashboardStore::new(manager.storage.clone())
+            .read(&microcrab_host_protocol::sha256(b"owner"), 0, 100)
+            .await
+            .unwrap();
     let rows: Vec<_> = rows
         .iter()
         .filter(|r| r.session_ref.as_deref() == Some(id))
@@ -327,7 +329,10 @@ pub(super) async fn create_mode(manager: &Arc<Manager>) -> Arc<Managed> {
     .await
     .unwrap();
     assert_eq!(created["agent_initialization_deferred"], true);
-    let record = manager.record("owner", created["id"].as_str().unwrap()).await.unwrap();
+    let record = manager
+        .record("owner", created["id"].as_str().unwrap())
+        .await
+        .unwrap();
     crate::manager::agent_init::open_with_test_executor(manager, &record).await
 }
 
@@ -529,30 +534,60 @@ async fn functional_role_uses_only_authorized_saved_target_and_resets_to_main() 
     let a = provider(10).await;
     let b = provider(10).await;
     let manager = Manager::with_host(config(root.path(), &a, &b), Arc::new(crate::noop::NoopHost))
-        .await.unwrap();
+        .await
+        .unwrap();
     let managed = Box::pin(create(&manager)).await;
     let id = managed.record.lock().await.id.clone();
     let helper = selection("b", "model-b", Some("high"));
     let invalid = selection("unregistered", "model-b", None);
-    assert!(save(&manager, &id, 0, json!({"delegate_generate":invalid})).await.is_err());
-    let saved = save(&manager, &id, 0, json!({"functional_generate":helper,"delegate_generate":helper})).await.unwrap();
+    assert!(
+        save(&manager, &id, 0, json!({"delegate_generate":invalid}))
+            .await
+            .is_err()
+    );
+    let saved = save(
+        &manager,
+        &id,
+        0,
+        json!({"functional_generate":helper,"delegate_generate":helper}),
+    )
+    .await
+    .unwrap();
     assert_eq!(saved["effective"]["functional_generate"], json!(helper));
-    let generate = || managed.session.generate(microcrab_session::ControlGenerateRequest {
-        system: None, prompt: "helper".into(), max_output_tokens: Some(64), timeout_ms: Some(5000)
-    }, Default::default());
+    let generate = || {
+        managed.session.generate(
+            microcrab_session::ControlGenerateRequest {
+                system: None,
+                prompt: "helper".into(),
+                max_output_tokens: Some(64),
+                timeout_ms: Some(5000),
+            },
+            Default::default(),
+        )
+    };
     generate().await.unwrap();
     assert_eq!(b.wire.requests.lock().unwrap()[0].1["model"], "model-b");
     assert!(a.wire.requests.lock().unwrap().is_empty());
-    let cleared = save(&manager, &id, 1, json!({"functional_generate":null})).await.unwrap();
-    assert_eq!(cleared["overrides"].get("functional_generate"), Some(&Value::Null));
+    let cleared = save(&manager, &id, 1, json!({"functional_generate":null}))
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared["overrides"].get("functional_generate"),
+        Some(&Value::Null)
+    );
     assert!(cleared["overrides"].get("delegate_generate").is_none());
     generate().await.unwrap();
     assert_eq!(a.wire.requests.lock().unwrap()[0].1["model"], "model-a");
     managed.ledger.flush().await.unwrap();
-    assert_usage_routes(&manager, &id, &[
-        ("b", DashboardOutcome::Accepted),
-        ("a", DashboardOutcome::Accepted),
-    ]).await;
+    assert_usage_routes(
+        &manager,
+        &id,
+        &[
+            ("b", DashboardOutcome::Accepted),
+            ("a", DashboardOutcome::Accepted),
+        ],
+    )
+    .await;
     manager.close().await.unwrap();
 }
 
@@ -1443,8 +1478,16 @@ async fn m8_server_native_decision_slot_gating_output_caps_no_fallback_and_recov
     let rev = managed.record.lock().await.revision;
 
     // model.select and Generate/Delegate settings slots reject native Decision.
-    assert!(select(&manager, &managed, rev, jev_sel.clone()).await.is_err());
-    for field in ["model_selection", "functional_generate", "delegate_generate"] {
+    assert!(
+        select(&manager, &managed, rev, jev_sel.clone())
+            .await
+            .is_err()
+    );
+    for field in [
+        "model_selection",
+        "functional_generate",
+        "delegate_generate",
+    ] {
         let err = save(&manager, &id, 0, json!({ field: jev_sel }))
             .await
             .unwrap_err();
@@ -1549,7 +1592,12 @@ async fn m8_server_native_decision_slot_gating_output_caps_no_fallback_and_recov
     // f returned non-JSON "Wire answer" once -> single attempt fails parse cleanly and sent max_tokens=2048.
     let _ = recovered;
     assert_eq!(f.wire.requests.lock().unwrap().len(), 2);
-    assert!(f.wire.requests.lock().unwrap()[1].1["max_tokens"].as_u64().unwrap() <= 2048);
+    assert!(
+        f.wire.requests.lock().unwrap()[1].1["max_tokens"]
+            .as_u64()
+            .unwrap()
+            <= 2048
+    );
 
     managed.ledger.flush().await.unwrap();
     let rows = assert_usage_routes(
@@ -1574,7 +1622,11 @@ async fn m8_server_native_decision_slot_gating_output_caps_no_fallback_and_recov
         assert_eq!(counters.total_tokens, None);
     }
     assert!(rows[1].protocol.is_some() && rows[3].protocol.is_some());
-    assert!(!serde_json::to_string(&rows).unwrap().contains("synthetic-systemone-500"));
+    assert!(
+        !serde_json::to_string(&rows)
+            .unwrap()
+            .contains("synthetic-systemone-500")
+    );
 
     // Clear assertion for relay exclusion and Google Decision discovery with non-generateContent entries covered cleanly.
     let relay_list = super::super::providers::relay_candidates(&manager, "owner", None)

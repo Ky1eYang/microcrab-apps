@@ -249,7 +249,8 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
         .map(ToolRegistration::Wasm)
         .collect();
     registrations.push(ToolRegistration::Builtin(BuiltinTool::Job));
-    let runtime = Runtime::new(registrations, Arc::new(AllowTools::new([shell, "job"]))).unwrap()
+    let runtime = Runtime::new(registrations, Arc::new(AllowTools::new([shell, "job"])))
+        .unwrap()
         .with_agent_binding(agent.lifecycle())
         .unwrap();
     let queue = Arc::new(QueueModel(Mutex::new(VecDeque::new())));
@@ -327,7 +328,10 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
     )
     .await;
     let short_json: Value = serde_json::from_str(&short_out).unwrap();
-    assert_eq!(short_json["stdout"], "bridge_short", "short_json={short_json}");
+    assert_eq!(
+        short_json["stdout"], "bridge_short",
+        "short_json={short_json}"
+    );
     assert_eq!(short_json["stderr"], "e", "short_json={short_json}");
     assert_eq!(short_json["exit_code"], 0, "short_json={short_json}");
     assert!(short_json.get("execution_id").is_none());
@@ -526,7 +530,13 @@ async fn universal_wasm_executes_real_pwsh_through_live_local_bridge() {
     .await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if !session.executions().get(sleep_id).unwrap().status.is_pending() {
+            if !session
+                .executions()
+                .get(sleep_id)
+                .unwrap()
+                .status
+                .is_pending()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -2,9 +2,9 @@
 //! Covers console defaults, relay default selection, default conversation flavor,
 //! and cross-device synced theme/locale preferences.
 use super::{Manager, dashboard::Range, providers};
+use crate::storage::domain::configuration::Configuration;
 use microcrab_session::Error;
-use microcrab_storage::{ModelSelection};
-use crate::storage::domain::{configuration::Configuration};
+use microcrab_storage::ModelSelection;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -288,7 +288,8 @@ async fn save(
     };
     let value = serde_json::to_value(&document).map_err(PreferencesError::Schema)?;
     let revision = if let (Some(app_storage), Some(op_id)) = (app_storage, input.operation_id) {
-        let cfg = crate::storage::orchestrator::configuration::AppConfiguration::new(app_storage.clone());
+        let cfg =
+            crate::storage::orchestrator::configuration::AppConfiguration::new(app_storage.clone());
         let (receipt, _replayed) = cfg
             .compare_exchange_with_op(
                 &op_id.to_string(),

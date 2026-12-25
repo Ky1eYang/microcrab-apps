@@ -1,10 +1,10 @@
 //! Application-owned durable model catalog. Transport fetches public data; this
 //! owner publishes only snapshots whose atomic private-cache write succeeded.
 use crate::config::{Config, ModelMetadataSettings};
-use microcrab_session::Error;
 use microcrab_generate_transport::model_metadata::{
     MetadataSnapshot, ModelMatch, ModelMetadataManager, OpenRouterModelManager,
 };
+use microcrab_session::Error;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,

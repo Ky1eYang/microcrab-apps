@@ -1,7 +1,7 @@
 use super::{CAPACITY, Counters, DAY_MS, Event, RETENTION_MS, Source, store::Snapshot};
 use microcrab_creator::usage::ReportedCacheUsage;
-use microcrab_session::Error;
 use microcrab_generate_transport::model_metadata::{MetadataSnapshot, ModelMetadata, ModelPricing};
+use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -485,7 +485,9 @@ impl super::super::Manager {
                 crate::storage::domain::directory::SessionEntry::Available { record } => {
                     active += usize::from(!record.archived)
                 }
-                crate::storage::domain::directory::SessionEntry::Unavailable { .. } => unavailable += 1,
+                crate::storage::domain::directory::SessionEntry::Unavailable { .. } => {
+                    unavailable += 1
+                }
             }
         }
         result["kpi"]["total_sessions"] = json!(sessions.len());

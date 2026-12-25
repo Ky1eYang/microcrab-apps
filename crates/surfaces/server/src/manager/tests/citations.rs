@@ -60,9 +60,10 @@ async fn citation_timeout_cancels_host_operation_without_cancelling_embedding_to
         operation: std::sync::Mutex::new(None),
     });
     seed.close().await.unwrap();
-    let manager = Manager::initialize_test(config, host.clone(), Some(Arc::new(CitationModel)), true)
-        .await
-        .unwrap();
+    let manager =
+        Manager::initialize_test(config, host.clone(), Some(Arc::new(CitationModel)), true)
+            .await
+            .unwrap();
     let created = commands::create(&manager, "owner", &command("session.create", None, serde_json::json!({"project_id":"project", "operation_id":uuid::Uuid::new_v4().to_string()}))).await.unwrap();
     let id = created["id"].as_str().unwrap();
     let managed = manager

@@ -13,9 +13,10 @@ pub(super) async fn reopen_journal(
     id: &str,
 ) -> (AppStorage, CreatorJournal, Recover) {
     let storage = open_app_storage(config).await.unwrap();
-    let (journal, recover) = CreatorJournal::open(storage.runtime_port(), owner, id.to_owned(), true)
-        .await
-        .unwrap();
+    let (journal, recover) =
+        CreatorJournal::open(storage.runtime_port(), owner, id.to_owned(), true)
+            .await
+            .unwrap();
     (storage, journal, recover.expect("restored Journal head"))
 }
 

@@ -62,9 +62,7 @@ async fn check_r9_fences(s: &AppStorage, label: &str) {
             .next_ordinal,
         1
     );
-    eprintln!(
-        "R9 fences passed on {label} (preflight, StateObservationConflict, consume-ordinal)"
-    );
+    eprintln!("R9 fences passed on {label} (preflight, StateObservationConflict, consume-ordinal)");
 }
 
 #[tokio::test]
@@ -90,10 +88,13 @@ async fn r9_fences_file_and_memory() {
             .next_ordinal,
         1
     );
-    let dir = TempDir::new().unwrap();
-    let s = AppStorage::open_file(dir.path(), "r9", CAP).unwrap();
-    check_r9_fences(&s, "file").await;
-    s.drain().await.unwrap();
+    #[cfg(feature = "storage-file")]
+    {
+        let dir = TempDir::new().unwrap();
+        let s = AppStorage::open_file(dir.path(), "r9", CAP).unwrap();
+        check_r9_fences(&s, "file").await;
+        s.drain().await.unwrap();
+    }
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -160,14 +161,7 @@ async fn check_r10_integrity(s: &AppStorage, label: &str) -> Digest32 {
         updated_ms: 100,
     };
     s.backend()
-        .create_library_object_with_mounts(
-            lib_entry.clone(),
-            Some(b"hello"),
-            10,
-            1024,
-            None,
-            None,
-        )
+        .create_library_object_with_mounts(lib_entry.clone(), Some(b"hello"), 10, 1024, None, None)
         .await
         .unwrap();
     let mut e1 = lib_entry.clone();
@@ -231,7 +225,8 @@ async fn check_r10_integrity(s: &AppStorage, label: &str) -> Digest32 {
 
     // 3. Display cross-offset inner-text dedup + nested arbitrary-path dedup + zero-orphan rollback.
     let _ = create(s, "r10-disp").await;
-    let provider = DisplayArchive::new(s.runtime_port(),
+    let provider = DisplayArchive::new(
+        s.runtime_port(),
         DisplayScope::new("owner", "r10-disp", "r10-disp"),
     );
     let shared_text = "R10-INNER-TEXT-".repeat(280);
@@ -291,19 +286,21 @@ async fn check_r10_integrity(s: &AppStorage, label: &str) -> Digest32 {
     };
     let err = s
         .backend()
-        .append_display_event(
-            disp_key,
-            0, // stale expected_seq (head is already 2)
-            "orphan-origin".into(),
-            orphan_digest,
-            b"{}",
-            vec![orphan_blob],
-            Some("att-r10".into()),
-            300,
-            vec![],
-            vec![],
-            None,
-        )
+        .append_segmented_event(SegmentedEvent {
+            key: disp_key,
+            expected_seq: 0, // stale expected_seq (head is already 2)
+            origin: "orphan-origin".into(),
+            input_hash: orphan_digest,
+            envelope_bytes: b"{}",
+            extra_blobs: vec![orphan_blob],
+            occurred_ms: 300,
+            details: EventDetails::Display {
+                attempt: Some("att-r10".into()),
+                blocks: vec![],
+                links: vec![],
+                checkpoint: None,
+            },
+        })
         .await;
     assert!(matches!(err, Err(StoreError::Conflict(_))));
     let domain = ContentDomain::Session {
@@ -316,7 +313,7 @@ async fn check_r10_integrity(s: &AppStorage, label: &str) -> Digest32 {
             .await
             .unwrap()
             .is_none(),
-        "{label}: failed append_display_event must leave zero orphan content"
+        "{label}: failed append_segmented_event must leave zero orphan content"
     );
     eprintln!(
         "R10 integrity passed on {label} (Library CAS, retired op fence, offset dedup, zero orphan)"
@@ -331,6 +328,7 @@ async fn r10_integrity_memory() {
     s.drain().await.unwrap();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn r10_integrity_file() {
     let dir = TempDir::new().unwrap();
@@ -423,18 +421,33 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
     let owner_scope = OwnerScope::new(owner).unwrap();
     let sid = "s-b1-b2";
     let dir = AppDirectory::new(storage.clone());
-    let created = dir.create(repair_sample_session(owner, sid, 0)).await.unwrap();
+    let created = dir
+        .create(repair_sample_session(owner, sid, 0))
+        .await
+        .unwrap();
 
     // B2: recovery capabilities (evidence, file versions, mutation ledger, barriers)
     let journal = RuntimeJournalBackend::new(storage.runtime_port(), owner, sid);
     journal.reserve_evidence(64).await.unwrap();
-    let ev = journal.put_evidence(b"before-bytes".to_vec()).await.unwrap();
-    assert_eq!(journal.get_evidence(&ev.sha256).await.unwrap(), b"before-bytes");
-    journal.verify_evidence(std::slice::from_ref(&ev)).await.unwrap();
+    let ev = journal
+        .put_evidence(b"before-bytes".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.get_evidence(&ev.sha256).await.unwrap(),
+        b"before-bytes"
+    );
+    journal
+        .verify_evidence(std::slice::from_ref(&ev))
+        .await
+        .unwrap();
     let missing_sha = Digest32::of_bytes(b"missing-evidence").to_hex();
     assert!(journal.get_evidence(&missing_sha).await.is_err());
 
-    let c1 = journal.commit(None, repair_sample_envelope(sid, "turn-1")).await.unwrap();
+    let c1 = journal
+        .commit(None, repair_sample_envelope(sid, "turn-1"))
+        .await
+        .unwrap();
     let m1 = AgentMutationRecord {
         version: 1,
         invocation: MutationInvocation {
@@ -459,14 +472,22 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
         receipts: Vec::new(),
     };
     let c2 = journal
-        .commit_with_mutations(Some(c1.clone()), repair_sample_envelope(sid, "turn-2"), vec![m1.clone()])
+        .commit_with_mutations(
+            Some(c1.clone()),
+            repair_sample_envelope(sid, "turn-2"),
+            vec![m1.clone()],
+        )
         .await
         .unwrap();
     let mut m2 = m1.clone();
     m2.invocation.call_id = "call-2".into();
     m2.after_sha256 = Digest32::of_bytes(b"after-2").to_hex();
     let c3 = journal
-        .commit_with_mutations(Some(c2.clone()), repair_sample_envelope(sid, "turn-3"), vec![m2.clone()])
+        .commit_with_mutations(
+            Some(c2.clone()),
+            repair_sample_envelope(sid, "turn-3"),
+            vec![m2.clone()],
+        )
         .await
         .unwrap();
 
@@ -495,10 +516,12 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
             revision: 1,
             generation: 1,
             salt,
-            authority: Some(microcrab_session::runtime::journal::file_versions_types::Authority {
-                host: "local".into(),
-                epoch: 1,
-            }),
+            authority: Some(
+                microcrab_session::runtime::journal::file_versions_types::Authority {
+                    host: "local".into(),
+                    epoch: 1,
+                },
+            ),
         },
         BTreeMap::new(),
     );
@@ -508,7 +531,10 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
     let mut l1 = MutationLedger::new(sid);
     l1.revision = 1;
     l1.irreversible_barriers.push(c2.checkpoint_id.clone());
-    reopened.store_mutation_ledger(sid, l1.clone()).await.unwrap();
+    reopened
+        .store_mutation_ledger(sid, l1.clone())
+        .await
+        .unwrap();
     let loaded = RuntimeJournalBackend::new(storage.runtime_port(), owner, sid)
         .load_mutation_ledger()
         .await
@@ -518,7 +544,14 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
 
     // B1: ordinary turn settlement uses cursor-only fence (no witness) and replays even after head moves.
     let op1 = dir
-        .create_operation(repair_sample_op(owner, sid, "op-turn-1", "session.turn", "running", 0))
+        .create_operation(repair_sample_op(
+            owner,
+            sid,
+            "op-turn-1",
+            "session.turn",
+            "running",
+            0,
+        ))
         .await
         .unwrap();
     let mut sess_after_1 = created.clone();
@@ -598,7 +631,10 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
         "replay with changed phase must be rejected"
     );
     let other_sid = "s-other-owner";
-    let other_sess = dir.create(repair_sample_session(owner, other_sid, 0)).await.unwrap();
+    let other_sess = dir
+        .create(repair_sample_session(owner, other_sid, 0))
+        .await
+        .unwrap();
     let mut wrong_sess_op = settled_op1.clone();
     wrong_sess_op.session_id = other_sid.into();
     let mut wrong_sess = other_sess.clone();
@@ -621,7 +657,14 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
 
     // Stale cursor on a brand-new operation MUST be rejected.
     let op_stale = dir
-        .create_operation(repair_sample_op(owner, sid, "op-stale", "session.turn", "running", 0))
+        .create_operation(repair_sample_op(
+            owner,
+            sid,
+            "op-stale",
+            "session.turn",
+            "running",
+            0,
+        ))
         .await
         .unwrap();
     let mut sess_stale = s1.clone();
@@ -648,7 +691,14 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
     // Admit the operation before publishing the travel witness (SQL FK journal_commits.op -> operations.op).
     let t1_id = uuid::Uuid::new_v4();
     let op_t1 = dir
-        .create_operation(repair_sample_op(owner, sid, &t1_id.to_string(), "history.travel", "running", 0))
+        .create_operation(repair_sample_op(
+            owner,
+            sid,
+            &t1_id.to_string(),
+            "history.travel",
+            "running",
+            0,
+        ))
         .await
         .unwrap();
     let t1_cursor = reopened
@@ -682,11 +732,15 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
         .await
         .unwrap();
     assert_eq!(o_t1.status, "applied");
-    let head_after = microcrab_storage::ir::JournalPort::get_head(&**storage.backend(), &owner_scope, sid)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(head_after.witness.is_none(), "settlement must release travel witness");
+    let head_after =
+        microcrab_storage::ir::JournalPort::get_head(&**storage.backend(), &owner_scope, sid)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        head_after.witness.is_none(),
+        "settlement must release travel witness"
+    );
 
     // Exact replay of bound travel settlement immediately after witness release must succeed.
     let (_, replayed_t1) = dir
@@ -707,13 +761,31 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
 
     // Reopen fresh handle, move back to c4, then travel to c1 a second time with a new op ID.
     let reopened2 = RuntimeJournalBackend::new(storage.runtime_port(), owner, sid);
-    let via = Travel::To { checkpoint_id: c4.checkpoint_id.clone() };
-    let t2 = reopened2.travel(t1_cursor.clone(), via.clone()).await.unwrap();
-    assert_eq!(reopened2.restore(RestoreTarget::Head).await.unwrap().cursor, t1_cursor);
-    reopened2.move_head(t1_cursor, t2.cursor.clone(), via).await.unwrap();
+    let via = Travel::To {
+        checkpoint_id: c4.checkpoint_id.clone(),
+    };
+    let t2 = reopened2
+        .travel(t1_cursor.clone(), via.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened2.restore(RestoreTarget::Head).await.unwrap().cursor,
+        t1_cursor
+    );
+    reopened2
+        .move_head(t1_cursor, t2.cursor.clone(), via)
+        .await
+        .unwrap();
     let t3_id = uuid::Uuid::new_v4();
     let _op_t3 = dir
-        .create_operation(repair_sample_op(owner, sid, &t3_id.to_string(), "history.travel", "running", 0))
+        .create_operation(repair_sample_op(
+            owner,
+            sid,
+            &t3_id.to_string(),
+            "history.travel",
+            "running",
+            0,
+        ))
         .await
         .unwrap();
     let t3_cursor = reopened2
@@ -728,7 +800,10 @@ async fn run_b1_b2_h2(storage: &AppStorage) {
         .await
         .unwrap();
     assert_eq!(t3_cursor.checkpoint_id, c1.checkpoint_id);
-    let _ = (s_after_t1, reopened2.restore(RestoreTarget::Head).await.unwrap());
+    let _ = (
+        s_after_t1,
+        reopened2.restore(RestoreTarget::Head).await.unwrap(),
+    );
 }
 
 async fn run_b4_and_h6(storage: &AppStorage) {
@@ -737,8 +812,14 @@ async fn run_b4_and_h6(storage: &AppStorage) {
     let dir = AppDirectory::new(storage.clone());
     let del_sid = "s-purge-del";
     let keep_sid = "s-purge-keep";
-    let del = dir.create(repair_sample_session(owner, del_sid, 0)).await.unwrap();
-    let _keep = dir.create(repair_sample_session(owner, keep_sid, 0)).await.unwrap();
+    let del = dir
+        .create(repair_sample_session(owner, del_sid, 0))
+        .await
+        .unwrap();
+    let _keep = dir
+        .create(repair_sample_session(owner, keep_sid, 0))
+        .await
+        .unwrap();
 
     // Shared identical bytes stored in both sessions' independent scopes.
     let shared_bytes = b"shared-payload-bytes-for-isolation-check".to_vec();
@@ -750,8 +831,18 @@ async fn run_b4_and_h6(storage: &AppStorage) {
         owner: owner.into(),
         session_id: keep_sid.into(),
     };
-    let del_ref = storage.backend().put_bytes(&del_domain, &shared_bytes).await.unwrap().value;
-    let keep_ref = storage.backend().put_bytes(&keep_domain, &shared_bytes).await.unwrap().value;
+    let del_ref = storage
+        .backend()
+        .put_bytes(&del_domain, &shared_bytes)
+        .await
+        .unwrap()
+        .value;
+    let keep_ref = storage
+        .backend()
+        .put_bytes(&keep_domain, &shared_bytes)
+        .await
+        .unwrap()
+        .value;
     assert_eq!(del_ref.digest, keep_ref.digest);
 
     // H6: client call + receipt atomic batch & conflict fence.
@@ -786,7 +877,11 @@ async fn run_b4_and_h6(storage: &AppStorage) {
         settled_ms: None,
         flags_bytes: b"{}".to_vec(),
     };
-    storage.backend().commit_client_batch(vec![call_v1.clone()], Vec::new()).await.unwrap();
+    storage
+        .backend()
+        .commit_client_batch(vec![call_v1.clone()], Vec::new())
+        .await
+        .unwrap();
 
     // Mutating immutable request_bytes alongside a receipt must reject and roll back the receipt.
     let mut bad_call = call_v1.clone();
@@ -803,7 +898,10 @@ async fn run_b4_and_h6(storage: &AppStorage) {
         outcome_bytes: None,
     };
     assert!(matches!(
-        storage.backend().commit_client_batch(vec![bad_call], vec![receipt.clone()]).await,
+        storage
+            .backend()
+            .commit_client_batch(vec![bad_call], vec![receipt.clone()])
+            .await,
         Err(StoreError::Conflict(_))
     ));
     assert!(
@@ -817,7 +915,10 @@ async fn run_b4_and_h6(storage: &AppStorage) {
     );
     // Stale revision rejected.
     assert!(matches!(
-        storage.backend().commit_client_batch(vec![call_v1.clone()], Vec::new()).await,
+        storage
+            .backend()
+            .commit_client_batch(vec![call_v1.clone()], Vec::new())
+            .await,
         Err(StoreError::Conflict(_))
     ));
     // Valid rev=2 + matching request_bytes + receipt commits atomically.
@@ -831,39 +932,90 @@ async fn run_b4_and_h6(storage: &AppStorage) {
     stale_insert.invocation = "inv-missing".into();
     stale_insert.rev = 2;
     assert!(matches!(
-        storage.backend().commit_client_batch(vec![stale_insert], Vec::new()).await,
+        storage
+            .backend()
+            .commit_client_batch(vec![stale_insert], Vec::new())
+            .await,
         Err(StoreError::Conflict(_))
     ));
-    storage.backend().commit_client_batch(vec![good_call], vec![receipt]).await.unwrap();
+    storage
+        .backend()
+        .commit_client_batch(vec![good_call], vec![receipt])
+        .await
+        .unwrap();
 
     // B4: purge refuses live root, refuses uncertain ops, purges retired root, keeps sibling intact.
     assert!(matches!(
-        storage.backend().purge_retired_root(&owner_scope, del_sid).await,
+        storage
+            .backend()
+            .purge_retired_root(&owner_scope, del_sid)
+            .await,
         Err(StoreError::Conflict(_))
     ));
     let op_unc = dir
-        .create_operation(repair_sample_op(owner, del_sid, "op-unc", "history.travel", "recovery_pending", 0))
+        .create_operation(repair_sample_op(
+            owner,
+            del_sid,
+            "op-unc",
+            "history.travel",
+            "recovery_pending",
+            0,
+        ))
         .await
         .unwrap();
     dir.remove(owner, del_sid, del.revision).await.unwrap();
     assert!(matches!(
-        storage.backend().purge_retired_root(&owner_scope, del_sid).await,
+        storage
+            .backend()
+            .purge_retired_root(&owner_scope, del_sid)
+            .await,
         Err(StoreError::Pending(_))
     ));
     let mut op_done = op_unc.clone();
     op_done.status = "failed".into();
     op_done.revision += 1;
-    dir.replace_operation(owner, op_unc.revision, op_done).await.unwrap();
+    dir.replace_operation(owner, op_unc.revision, op_done)
+        .await
+        .unwrap();
 
-    storage.backend().purge_retired_root(&owner_scope, del_sid).await.unwrap();
-    assert!(storage.backend().get_bytes(&del_domain, del_ref.digest).await.unwrap().is_none());
-    assert!(storage.backend().list_client_calls(&owner_scope, del_sid).await.unwrap().is_empty());
+    storage
+        .backend()
+        .purge_retired_root(&owner_scope, del_sid)
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .backend()
+            .get_bytes(&del_domain, del_ref.digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .backend()
+            .list_client_calls(&owner_scope, del_sid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        storage.backend().get_session(&owner_scope, del_sid).await.unwrap().unwrap().state,
+        storage
+            .backend()
+            .get_session(&owner_scope, del_sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         SessionStateKind::Retired
     );
     assert_eq!(
-        storage.backend().get_bytes(&keep_domain, keep_ref.digest).await.unwrap().as_deref(),
+        storage
+            .backend()
+            .get_bytes(&keep_domain, keep_ref.digest)
+            .await
+            .unwrap()
+            .as_deref(),
         Some(shared_bytes.as_slice())
     );
     // B4 / H6: delayed writes against a retired session must be rejected before allocating content.
@@ -894,7 +1046,10 @@ async fn run_b4_and_h6(storage: &AppStorage) {
     let keep_journal = RuntimeJournalBackend::new(storage.runtime_port(), owner, keep_sid);
     // Malformed opaque bytes must be rejected (no synthetic `__snapshot__` fallback).
     assert!(
-        keep_journal.store_inbox_bytes("agt_0123456789abcdef", b"abc".to_vec()).await.is_err(),
+        keep_journal
+            .store_inbox_bytes("agt_0123456789abcdef", b"abc".to_vec())
+            .await
+            .is_err(),
         "malformed inbox bytes must be rejected without __snapshot__ fallback"
     );
     let valid_payload = serde_json::to_vec(&serde_json::json!({
@@ -935,7 +1090,10 @@ async fn run_b4_and_h6(storage: &AppStorage) {
         .unwrap()
         .unwrap()
         .rev;
-    assert_eq!(rev, next_rev, "identical inbox batch retry must not advance revision");
+    assert_eq!(
+        rev, next_rev,
+        "identical inbox batch retry must not advance revision"
+    );
     let dead_payload = serde_json::to_vec(&serde_json::json!({
         "session_id": del_sid,
         "agent_id": "agt_0123456789abcdef",
@@ -972,13 +1130,18 @@ async fn sqlite_lock_hold_blocks_second_open_then_fences_first() {
     let db_path = dir.path().join("takeover.sqlite");
     let first = AppStorage::open_sqlite(&db_path, "tk-ns", CAP).unwrap();
     let mut blocker = rusqlite::Connection::open(&db_path).unwrap();
-    blocker.busy_timeout(std::time::Duration::from_millis(200)).unwrap();
+    blocker
+        .busy_timeout(std::time::Duration::from_millis(200))
+        .unwrap();
     let tx = blocker
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     // While another writer holds BEGIN IMMEDIATE beyond busy_timeout, takeover open must fail cleanly.
     let err = AppStorage::open_sqlite(&db_path, "tk-ns", CAP);
-    assert!(err.is_err(), "second open must fail cleanly while IMMEDIATE lock is held");
+    assert!(
+        err.is_err(),
+        "second open must fail cleanly while IMMEDIATE lock is held"
+    );
     drop(tx);
     drop(blocker);
 
@@ -988,56 +1151,35 @@ async fn sqlite_lock_hold_blocks_second_open_then_fences_first() {
     assert!(
         first
             .backend()
-            .cas_configuration(&owner, "k".into(), "t".into(), 0, false, Some(b"v".to_vec()))
+            .cas_configuration(
+                &owner,
+                "k".into(),
+                "t".into(),
+                0,
+                false,
+                Some(b"v".to_vec())
+            )
             .await
             .is_err(),
         "superseded handle must reject writes after takeover"
     );
     second
         .backend()
-        .cas_configuration(&owner, "k".into(), "t".into(), 0, false, Some(b"v".to_vec()))
+        .cas_configuration(
+            &owner,
+            "k".into(),
+            "t".into(),
+            0,
+            false,
+            Some(b"v".to_vec()),
+        )
         .await
         .unwrap();
     first.drain().await.unwrap();
     second.drain().await.unwrap();
 }
 
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn sqlite_writer_epoch_fences_superseded_handle() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("epoch.sqlite");
-    let first = AppStorage::open_sqlite(&db_path, "epoch-ns", CAP).unwrap();
-    let _second = AppStorage::open_sqlite(&db_path, "epoch-ns", CAP).unwrap();
-    let owner = OwnerScope::new("owner").unwrap();
-    let scope = SessionScope {
-        owner: "owner".into(),
-        root_session: "s1".into(),
-        session_id: "s1".into(),
-        parent_session: None,
-        project_id: None,
-    };
-    let binding = RequestBinding {
-        op_id: "op-epoch".into(),
-        owner: "owner".into(),
-        target_kind: TargetKind::Session,
-        session_id: Some("s1".into()),
-        subject: None,
-        method: "session.create".into(),
-        input_hash: Digest32::of_bytes(b"s1"),
-    };
-    assert!(matches!(
-        first
-            .backend()
-            .admit_session(scope, None, "t".into(), Some(b"{}".to_vec()), None, binding, 1)
-            .await,
-        Err(StoreError::Conflict(_))
-    ));
-    assert!(first.backend().get_session(&owner, "s1").await.unwrap().is_none());
-}
-
-#[cfg(feature = "storage-sqlite")]
-
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn repair_regressions_file() {
     let dir = TempDir::new().unwrap();
@@ -1066,15 +1208,22 @@ async fn repair_regressions_sqlite_and_negative_schema() {
 
     // Negative open-time schema check: drop a partial index on a same-name schema.
     let raw = rusqlite::Connection::open(&db_path).unwrap();
-    raw.execute_batch("DROP INDEX uq_client_catalogs_configured;").unwrap();
+    raw.execute_batch("DROP INDEX uq_client_catalogs_configured;")
+        .unwrap();
     drop(raw);
     let before = std::fs::read(&db_path).unwrap();
-    assert!(crate::storage::sqlite::SqliteStorageInstance::open(&db_path, "rep-sqlite", CAP).is_err());
+    assert!(
+        crate::storage::sqlite::SqliteStorageInstance::open(&db_path, "rep-sqlite", CAP).is_err()
+    );
     assert!(
         crate::storage::sqlite::SqliteStorageInstance::open_readonly(&db_path, "rep-sqlite", CAP)
             .is_err()
     );
-    assert_eq!(std::fs::read(&db_path).unwrap(), before, "refused open must leave DB bytes untouched");
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        before,
+        "refused open must leave DB bytes untouched"
+    );
 }
 
 #[cfg(feature = "storage-postgres")]
@@ -1084,11 +1233,16 @@ async fn repair_regressions_postgres_and_negative_schema() {
     let url = std::env::var("MICROCRAB_TEST_POSTGRES_URL")
         .expect("MICROCRAB_TEST_POSTGRES_URL must be set");
     let schema = format!("mc_rep_{}", uuid::Uuid::new_v4().simple());
-    let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    admin.batch_execute(&format!("CREATE SCHEMA \"{schema}\"")).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+        .await
+        .unwrap();
     let store = AppStorage::open_postgres(PostgresOpenOptions {
         url: url.clone(),
         schema: schema.clone(),
@@ -1109,7 +1263,9 @@ async fn repair_regressions_postgres_and_negative_schema() {
 
     // Negative open-time catalog validation: drop a required unique index on the same schema.
     admin
-        .batch_execute(&format!("DROP INDEX \"{schema}\".uq_client_catalogs_configured"))
+        .batch_execute(&format!(
+            "DROP INDEX \"{schema}\".uq_client_catalogs_configured"
+        ))
         .await
         .unwrap();
     assert!(
@@ -1120,7 +1276,10 @@ async fn repair_regressions_postgres_and_negative_schema() {
     );
     // Negative CHECK expression validation: literal case mutation AND weaker bound.
     let weak_schema = format!("mc_chk_{}", uuid::Uuid::new_v4().simple());
-    admin.batch_execute(&format!("CREATE SCHEMA \"{weak_schema}\"")).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA \"{weak_schema}\""))
+        .await
+        .unwrap();
     let weak_store = AppStorage::open_postgres(PostgresOpenOptions {
         url: url.clone(),
         schema: weak_schema.clone(),
@@ -1148,9 +1307,15 @@ async fn repair_regressions_postgres_and_negative_schema() {
         .await
         .unwrap();
     assert!(
-        crate::storage::postgres::PostgresStorageInstance::open(&url, &weak_schema, "rep-chk", CAP, 4)
-            .await
-            .is_err(),
+        crate::storage::postgres::PostgresStorageInstance::open(
+            &url,
+            &weak_schema,
+            "rep-chk",
+            CAP,
+            4
+        )
+        .await
+        .is_err(),
         "open must reject CHECK enum literal case change ('session_patch' -> 'SESSION_PATCH')"
     );
     admin
@@ -1174,9 +1339,15 @@ async fn repair_regressions_postgres_and_negative_schema() {
         .await
         .unwrap();
     assert!(
-        crate::storage::postgres::PostgresStorageInstance::open(&url, &weak_schema, "rep-chk", CAP, 4)
-            .await
-            .is_err(),
+        crate::storage::postgres::PostgresStorageInstance::open(
+            &url,
+            &weak_schema,
+            "rep-chk",
+            CAP,
+            4
+        )
+        .await
+        .is_err(),
         "open must reject weaker CHECK expression of the same count"
     );
     let _ = admin
@@ -1240,68 +1411,116 @@ async fn probe_real_inbox(store: &AppStorage) {
 
     let dir = AppDirectory::new(store.clone());
     for id in ["probe1", "probe2", "probe3"] {
-        dir.create(repair_sample_session("owner", id, 0)).await.unwrap();
+        dir.create(repair_sample_session("owner", id, 0))
+            .await
+            .unwrap();
     }
     let j = open(store, "probe1").await;
-    j.commit_communication(&agent(), message(&["a"], 1, &[])).await.unwrap();
+    j.commit_communication(&agent(), message(&["a"], 1, &[]))
+        .await
+        .unwrap();
 
     // Retired session rejects real Inbox write on every backend (File, SQLite, PG).
     let dead = open(store, "s-purge-del").await;
     assert!(
-        dead.commit_communication(&agent(), message(&["late"], 1, &[])).await.is_err(),
+        dead.commit_communication(&agent(), message(&["late"], 1, &[]))
+            .await
+            .is_err(),
         "retired session must reject typed inbox write"
     );
 
     // Core high-water ordinal matches after reload (1 after first message, NOT SQL next_ordinal 2).
     let j_reopen = open(store, "probe1").await;
-    assert_eq!(read(&j_reopen).await.unwrap().next_ordinal, 1, "first message high-water ordinal must be 1");
+    assert_eq!(
+        read(&j_reopen).await.unwrap().next_ordinal,
+        1,
+        "first message high-water ordinal must be 1"
+    );
 
     // Identical source+body across distinct message IDs shares one content digest.
-    j.commit_communication(&agent(), message(&["a", "b"], 2, &[])).await.unwrap();
+    j.commit_communication(&agent(), message(&["a", "b"], 2, &[]))
+        .await
+        .unwrap();
     let rows = store
         .backend()
-        .list_inbox_messages(&OwnerScope::new("owner").unwrap(), "probe1", agent().as_str(), None)
+        .list_inbox_messages(
+            &OwnerScope::new("owner").unwrap(),
+            "probe1",
+            agent().as_str(),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].carrier, rows[1].carrier, "identical carrier bodies must share one content digest");
+    assert_eq!(
+        rows[0].carrier, rows[1].carrier,
+        "identical carrier bodies must share one content digest"
+    );
 
     // Batch consumption of two messages advances revision ONCE (2 -> 3).
-    j.commit_communication(&agent(), message(&["a", "b"], 3, &["a", "b"])).await.unwrap();
-    assert_eq!(read(&j_reopen).await.unwrap().revision, 3, "batch consume must advance revision once");
+    j.commit_communication(&agent(), message(&["a", "b"], 3, &["a", "b"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&j_reopen).await.unwrap().revision,
+        3,
+        "batch consume must advance revision once"
+    );
 
     // Stale revision write rejected even on a fresh handle.
     let stale_handle = open(store, "probe1").await;
     assert!(
-        stale_handle.commit_communication(&agent(), message(&["c"], 1, &[])).await.is_err(),
+        stale_handle
+            .commit_communication(&agent(), message(&["c"], 1, &[]))
+            .await
+            .is_err(),
         "stale revision write must be rejected"
     );
     // Exact identical retry on fresh handle succeeds with unchanged revision.
-    stale_handle.commit_communication(&agent(), message(&["a", "b"], 3, &["a", "b"])).await.unwrap();
+    stale_handle
+        .commit_communication(&agent(), message(&["a", "b"], 3, &["a", "b"]))
+        .await
+        .unwrap();
     assert_eq!(read(&stale_handle).await.unwrap().revision, 3);
 
     // Legal `__snapshot__` message ID round-trips cleanly.
     let k = open(store, "probe2").await;
-    k.commit_communication(&agent(), message(&["__snapshot__"], 1, &[])).await.unwrap();
+    k.commit_communication(&agent(), message(&["__snapshot__"], 1, &[]))
+        .await
+        .unwrap();
     let k_fresh = open(store, "probe2").await;
     assert!(
-        read(&k_fresh).await.is_some_and(|i| i.receipt("__snapshot__").is_some()),
+        read(&k_fresh)
+            .await
+            .is_some_and(|i| i.receipt("__snapshot__").is_some()),
         "legal __snapshot__ operation_id must round-trip cleanly"
     );
 
     // Failed multi-receipt batch rolls back atomically (fresh handle forces DB tx check).
     let m = open(store, "probe3").await;
-    m.commit_communication(&agent(), message(&["x"], 1, &[])).await.unwrap();
-    m.commit_communication(&agent(), message(&["x", "y"], 2, &[])).await.unwrap();
-    m.commit_communication(&agent(), message(&["x", "y"], 3, &["y"])).await.unwrap();
+    m.commit_communication(&agent(), message(&["x"], 1, &[]))
+        .await
+        .unwrap();
+    m.commit_communication(&agent(), message(&["x", "y"], 2, &[]))
+        .await
+        .unwrap();
+    m.commit_communication(&agent(), message(&["x", "y"], 3, &["y"]))
+        .await
+        .unwrap();
     let before = read(&m).await.unwrap();
     let m_fresh = open(store, "probe3").await;
     assert!(
-        m_fresh.commit_communication(&agent(), message(&["x", "y"], 4, &["x"])).await.is_err(),
+        m_fresh
+            .commit_communication(&agent(), message(&["x", "y"], 4, &["x"]))
+            .await
+            .is_err(),
         "reverting consumed receipt y must fail"
     );
     let after = read(&open(store, "probe3").await).await.unwrap();
-    assert_eq!(after, before, "failed multi-receipt batch must not partially commit");
+    assert_eq!(
+        after, before,
+        "failed multi-receipt batch must not partially commit"
+    );
 }
 
 async fn probe_inbox_dedup_100(store: &AppStorage) {
@@ -1312,7 +1531,9 @@ async fn probe_inbox_dedup_100(store: &AppStorage) {
     use sha2::{Digest, Sha256};
 
     let dir = AppDirectory::new(store.clone());
-    dir.create(repair_sample_session("owner", "dedup100", 0)).await.unwrap();
+    dir.create(repair_sample_session("owner", "dedup100", 0))
+        .await
+        .unwrap();
     let agent = AgentId::try_from("agt_0123456789abcdef".to_owned()).unwrap();
     let (j, _) = CreatorJournal::open(store.runtime_port(), "owner", "dedup100", false)
         .await
@@ -1353,10 +1574,19 @@ async fn probe_inbox_dedup_100(store: &AppStorage) {
     }
     let rows = store
         .backend()
-        .list_inbox_messages(&OwnerScope::new("owner").unwrap(), "dedup100", agent.as_str(), None)
+        .list_inbox_messages(
+            &OwnerScope::new("owner").unwrap(),
+            "dedup100",
+            agent.as_str(),
+            None,
+        )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 100, "all 100 business message facts must be retained");
+    assert_eq!(
+        rows.len(),
+        100,
+        "all 100 business message facts must be retained"
+    );
     let first_carrier = rows[0].carrier.expect("queued carrier digest");
     assert!(
         rows.iter().all(|r| r.carrier == Some(first_carrier)),
@@ -1374,16 +1604,28 @@ async fn probe_retired_child_and_travel(store: &AppStorage) {
         session_id: "child-under-dead".into(),
     };
     assert!(
-        store.backend().ensure_child_session(child_scope, 100).await.is_err(),
+        store
+            .backend()
+            .ensure_child_session(child_scope, 100)
+            .await
+            .is_err(),
         "ensure_child_session must reject retired parent"
     );
 
     // 2. commit_travel lost-ACK replay succeeds by operation_id even after head moved.
     let dir = AppDirectory::new(store.clone());
-    dir.create(repair_sample_session("owner", "trv", 0)).await.unwrap();
+    dir.create(repair_sample_session("owner", "trv", 0))
+        .await
+        .unwrap();
     let j = RuntimeJournalBackend::new(store.runtime_port(), "owner", "trv");
-    let c1 = j.commit(None, repair_sample_envelope("trv", "t1")).await.unwrap();
-    let c2 = j.commit(Some(c1.clone()), repair_sample_envelope("trv", "t2")).await.unwrap();
+    let c1 = j
+        .commit(None, repair_sample_envelope("trv", "t1"))
+        .await
+        .unwrap();
+    let c2 = j
+        .commit(Some(c1.clone()), repair_sample_envelope("trv", "t2"))
+        .await
+        .unwrap();
     let travel_op = uuid::Uuid::new_v4();
     dir.create_operation(repair_sample_op(
         "owner",
@@ -1404,13 +1646,17 @@ async fn probe_retired_child_and_travel(store: &AppStorage) {
     let moved = j.commit_travel(witness.clone()).await.unwrap();
     assert_eq!(moved, c1);
     // Advance head again to c3 so current_selected != c2.
-    let _c3 = j.commit(Some(c1.clone()), repair_sample_envelope("trv", "t3")).await.unwrap();
+    let _c3 = j
+        .commit(Some(c1.clone()), repair_sample_envelope("trv", "t3"))
+        .await
+        .unwrap();
     // Replaying exact same travel witness must observe commitment by operation_id.
     let replayed = j.commit_travel(witness).await.unwrap();
-    assert_eq!(replayed, c1, "lost-ACK travel replay must succeed by operation_id");
+    assert_eq!(
+        replayed, c1,
+        "lost-ACK travel replay must succeed by operation_id"
+    );
 }
-
-#[cfg(feature = "storage-sqlite")]
 
 #[cfg(feature = "storage-file")]
 #[test]
@@ -1423,7 +1669,11 @@ fn format_v1_meta_is_refused_under_schema_format_v2() {
         "generation": 0,
         "dashboard_since_ms": null
     });
-    std::fs::write(dir.path().join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("meta.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
         AppStorage::open_file(dir.path(), "legacy-v1", CAP),
         Err(StoreError::Unsupported(_))

@@ -1,7 +1,7 @@
 //! Isolated, injected Apps storage for audit and statistics tests.
-use crate::storage::{orchestrator::directory::AppDirectory, app::AppStorage};
-use microcrab_storage::{audit::AuditHandle};
-use crate::storage::domain::{Directory};
+use crate::storage::domain::Directory;
+use crate::storage::{app::AppStorage, orchestrator::directory::AppDirectory};
+use microcrab_storage::audit::AuditHandle;
 use std::path::Path;
 
 pub(in crate::manager) async fn store(root: &Path, sid: &str) -> AppStorage {
@@ -11,8 +11,12 @@ pub(in crate::manager) async fn store(root: &Path, sid: &str) -> AppStorage {
         "project_id": null, "project_root": ".", "agent": null, "mode": null,
         "permissions": [], "review": false, "revision": 0, "archived": false,
         "created_at_ms": 10, "updated_at_ms": 10
-    })).unwrap();
-    AppDirectory::new(storage.clone()).create(record).await.unwrap();
+    }))
+    .unwrap();
+    AppDirectory::new(storage.clone())
+        .create(record)
+        .await
+        .unwrap();
     storage
 }
 

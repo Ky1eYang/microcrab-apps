@@ -8,6 +8,7 @@ pub use types::{
 
 use async_trait::async_trait;
 use microcrab_session::Error;
+use microcrab_storage::ir::Digest32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,6 +17,35 @@ pub use staged::StagedLibraryImage;
 mod staged;
 
 pub const RECORD_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryObjectEntry {
+    pub owner: String,
+    pub object_id: String,
+    pub revision: String,
+    pub digest: Option<Digest32>,
+    pub title: String,
+    pub media_type: String,
+    pub logical_bytes: u64,
+    pub metadata_bytes: Vec<u8>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountTargetKind {
+    Session,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryMountEntry {
+    pub owner: String,
+    pub target_kind: MountTargetKind,
+    pub target_id: String,
+    pub object_id: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryLimits {
@@ -32,12 +62,6 @@ impl Default for LibraryLimits {
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LibraryMountInfo {
-    pub session_ids: Vec<String>,
-    pub project_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

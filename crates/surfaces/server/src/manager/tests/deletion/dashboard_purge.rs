@@ -112,7 +112,8 @@ async fn check_purge(storage: &str) {
         .dashboard_summary(OWNER, &filter, &filter.window().unwrap())
         .await
         .unwrap();
-    let mut usage = crate::storage::usage_bridge::usage_handle(&manager.storage, OWNER, root, "usage.jsonl");
+    let mut usage =
+        crate::storage::usage_bridge::usage_handle(&manager.storage, OWNER, root, "usage.jsonl");
     usage
         .append_with_metrics("live-root", BODY, dimensions(root, now()))
         .await

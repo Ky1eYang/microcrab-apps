@@ -1,8 +1,8 @@
 use super::*;
 use crate::manager::model;
+use crate::storage::domain::Directory;
 use microcrab_creator::UsageLedger;
 use microcrab_creator::audit::{EffectiveRequest, Recorder, RecorderOptions};
-use crate::storage::domain::Directory;
 
 #[tokio::test]
 async fn sqlite_statistics_requery_committed_sequence_and_replay_detached_consumption() {
@@ -21,7 +21,9 @@ async fn sqlite_statistics_requery_committed_sequence_and_replay_detached_consum
     dir.create(create_rec).await.unwrap();
     let statistics = Statistics::new(&config, app_storage.clone(), "owner", "root");
     let source = statistics.audit_source();
-    let mut recorder = Recorder::open(source, RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source, RecorderOptions::default())
+        .await
+        .unwrap();
     let head = recorder
         .effective(EffectiveRequest {
             call_id: "call".into(),
@@ -52,31 +54,34 @@ async fn sqlite_statistics_requery_committed_sequence_and_replay_detached_consum
         committed.attempt.as_ref().unwrap().usage.as_ref().unwrap()["output_tokens"],
         0
     );
-    let main = UsageLedger::open(
-        microcrab_storage::usage::UsageStreamHandle::new(
-            app_storage.runtime_port(),
-            "owner",
-            "root",
-            "usage.jsonl",
-        ),
-    )
+    let main = UsageLedger::open(microcrab_storage::usage::UsageStreamHandle::new(
+        app_storage.runtime_port(),
+        "owner",
+        "root",
+        "usage.jsonl",
+    ))
     .await
     .unwrap();
-    app_storage.backend().ensure_child_session(microcrab_storage::ir::SessionScope {
-        owner: record.owner.clone(),
-        root_session: record.id.clone(),
-        session_id: "child".into(),
-        parent_session: Some(record.id.clone()),
-        project_id: record.project_id.clone(),
-    }, 11).await.unwrap();
-    let child = UsageLedger::open(
-        microcrab_storage::usage::UsageStreamHandle::new(
-            app_storage.runtime_port(),
-            "owner",
-            "child",
-            "usage.jsonl",
-        ),
-    )
+    app_storage
+        .backend()
+        .ensure_child_session(
+            microcrab_storage::ir::SessionScope {
+                owner: record.owner.clone(),
+                root_session: record.id.clone(),
+                session_id: "child".into(),
+                parent_session: Some(record.id.clone()),
+                project_id: record.project_id.clone(),
+            },
+            11,
+        )
+        .await
+        .unwrap();
+    let child = UsageLedger::open(microcrab_storage::usage::UsageStreamHandle::new(
+        app_storage.runtime_port(),
+        "owner",
+        "child",
+        "usage.jsonl",
+    ))
     .await
     .unwrap();
     main.publish(Usage {

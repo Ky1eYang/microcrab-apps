@@ -10,7 +10,12 @@ pub(super) fn resolve_fixture(root: &std::path::Path) -> Config {
     configured_guest(root, "restricted", false, true)
 }
 
-pub(super) fn configured_guest(root: &std::path::Path, mode: &str, effects: bool, probe: bool) -> Config {
+pub(super) fn configured_guest(
+    root: &std::path::Path,
+    mode: &str,
+    effects: bool,
+    probe: bool,
+) -> Config {
     let mut configuration = config(root);
     configuration.storage = crate::config::Storage::File;
     let catalog = r#"[{"name":"init-shell","modes":[{"name":"execute","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"allow"}]},{"name":"restricted","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"deny"}]},{"name":"ask","role":"both","permissions":[{"tool":{"kind":"exact","value":"echo"},"args":[],"action":"ask"}]}],"variables":{},"tools":[{"name":"echo","description":"fixture","parameters":{"type":"object"}}]}]"#;
@@ -47,7 +52,8 @@ pub(super) struct ObservedHost {
 }
 impl ObservedHost {
     async fn launched(&self) {
-        self.launches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.launches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let detach = self.detach_on_launch.lock().unwrap().take();
         if let Some(tools) = detach {
             tools.detach("executor").await.unwrap();
@@ -199,7 +205,10 @@ pub(super) fn host(root: &std::path::Path) -> Arc<ObservedHost> {
         launches: std::sync::atomic::AtomicUsize::new(0),
     })
 }
-pub(super) async fn admit(manager: &Arc<Manager>, mode: &str) -> crate::storage::domain::SessionRecord {
+pub(super) async fn admit(
+    manager: &Arc<Manager>,
+    mode: &str,
+) -> crate::storage::domain::SessionRecord {
     admit_component(manager, "owner", mode, None).await.unwrap()
 }
 
@@ -215,13 +224,18 @@ pub(super) async fn admit_component(
             "project_id":"a", "agent":"init-shell", "mode":mode, "component":component,
             "operation_id":uuid::Uuid::new_v4().to_string()
         }
-    })).unwrap();
+    }))
+    .unwrap();
     let admitted = commands::create(manager, owner, &create).await?;
     let id = admitted["id"].as_str().unwrap();
     assert_eq!(admitted["agent_initialization_deferred"], true);
     assert!(!manager.registry.lock().unwrap().contains_key(id));
-    let permissions = commands::execute(manager, &Principal::for_test(owner),
-        &command(commands::PERMISSION_GET, id, json!({}))).await?;
+    let permissions = commands::execute(
+        manager,
+        &Principal::for_test(owner),
+        &command(commands::PERMISSION_GET, id, json!({})),
+    )
+    .await?;
     assert!(permissions["current"].is_null());
     let revision = permissions["revision"].as_u64().unwrap();
     // An explicit tool denial does not apply to the registered creation callback.
@@ -239,7 +253,14 @@ pub(super) async fn admit_component(
     .unwrap();
     let record = manager.record(owner, id).await?;
     assert!(record.pending_resolution.is_some() && record.prompt_config.is_none());
-    assert!(manager.configuration.get(owner, "session_initial_resolve", id).await.unwrap().is_none());
+    assert!(
+        manager
+            .configuration
+            .get(owner, "session_initial_resolve", id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     Ok(record)
 }
 pub(super) async fn live(manager: &Arc<Manager>, id: &str) -> Arc<Managed> {
@@ -255,7 +276,13 @@ pub(super) async fn bind(manager: &Arc<Manager>, managed: &Arc<Managed>) -> Stri
     bind_id(manager, &id).await
 }
 pub(super) async fn bind_id(manager: &Arc<Manager>, id: &str) -> String {
-    let digest = manager.client_tools(id).await.unwrap().snapshot().await.catalog_digest;
+    let digest = manager
+        .client_tools(id)
+        .await
+        .unwrap()
+        .snapshot()
+        .await
+        .catalog_digest;
     manager
         .client_tool_command(
             &Principal::for_test("owner"),

@@ -1,10 +1,10 @@
 //! Fork one idle materialized conversation into a new creator identity and root.
 //! Source admission stays locked through capture; durable receipts precede effects.
 use super::{Manager, commands, now, safe, unavailable, view};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::Journal;
-use microcrab_storage::{ModelSelection};
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
+use microcrab_storage::ModelSelection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -54,9 +54,13 @@ async fn replay(
     }
     let operation = commands::reconcile(manager, operation).await?;
     if operation.status == "failed" {
-        let error = operation.result.and_then(|mut result| result.get_mut("error").map(Value::take))
+        let error = operation
+            .result
+            .and_then(|mut result| result.get_mut("error").map(Value::take))
             .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_else(|| WireError::new("operation_failed", "Fork failure receipt unavailable"));
+            .unwrap_or_else(|| {
+                WireError::new("operation_failed", "Fork failure receipt unavailable")
+            });
         return Err(error);
     }
     if operation.status != "completed" {
@@ -235,8 +239,15 @@ pub(super) async fn execute(
     // No destination runtime exists until its own executor admits Resolve.
     // Hold the writer gate from before directory visibility through the receipt.
     let pending = if source.component.is_some() {
-        Some(source.session.prepare_fork(selected_mode.as_deref()).await.map_err(safe)?
-            .into_pending_agent_fork(&id).map_err(safe)?)
+        Some(
+            source
+                .session
+                .prepare_fork(selected_mode.as_deref())
+                .await
+                .map_err(safe)?
+                .into_pending_agent_fork(&id)
+                .map_err(safe)?,
+        )
     } else {
         None
     };
@@ -245,10 +256,22 @@ pub(super) async fn execute(
     } else {
         None
     };
-    let snapshot = pending.is_none().then(|| source.session.context_snapshot()).transpose().map_err(safe)?;
-    let context = pending.as_ref().map(|point| &point.context).or(snapshot.as_ref()).ok_or_else(busy)?;
+    let snapshot = pending
+        .is_none()
+        .then(|| source.session.context_snapshot())
+        .transpose()
+        .map_err(safe)?;
+    let context = pending
+        .as_ref()
+        .map(|point| &point.context)
+        .or(snapshot.as_ref())
+        .ok_or_else(busy)?;
     super::external_speakers::admission::check_retired(&context.tools)?;
-    let catalog = source.client_tools.fork_catalog(&context.tools).await.map_err(safe)?;
+    let catalog = source
+        .client_tools
+        .fork_catalog(&context.tools)
+        .await
+        .map_err(safe)?;
     let timestamp = now();
     let mut destination = source_record.clone();
     destination.id = id.clone();
@@ -281,7 +304,11 @@ pub(super) async fn execute(
         .await
         .map_err(safe)?;
     let result = async {
-        let context = pending.as_ref().map(|point| &point.context).or(snapshot.as_ref()).ok_or_else(busy)?;
+        let context = pending
+            .as_ref()
+            .map(|point| &point.context)
+            .or(snapshot.as_ref())
+            .ok_or_else(busy)?;
         if manager.embedded {
             let mut pin = manager
                 .pins
@@ -329,10 +356,9 @@ pub(super) async fn execute(
             .register(catalog, context.epoch)
             .await
             .map_err(safe)?;
-        let display_error =
-            super::display::fork::record_fork(manager, owner, source, &id, context)
-                .await
-                .err();
+        let display_error = super::display::fork::record_fork(manager, owner, source, &id, context)
+            .await
+            .err();
         manager
             .personal_library
             .copy_session_mounts(owner, source_id, &id)
@@ -396,18 +422,30 @@ pub(super) async fn execute(
                 .map_err(safe)?;
         }
         if let Some(point) = pending {
-            let mut value = view::session(manager, &destination, &manager.config.provider.model, "idle");
+            let mut value = view::session(
+                manager,
+                &destination,
+                &manager.config.provider.model,
+                "idle",
+            );
             value["mode"] = json!(point.state.selected_mode);
             value["component"] = json!(source.component);
-            view::communication_identity(&mut value, point.state.communication.as_ref().map(|c| &c.identity));
+            view::communication_identity(
+                &mut value,
+                point.state.communication.as_ref().map(|c| &c.identity),
+            );
             view::project_deferred(&mut value);
             if let Some(error) = display_error {
                 value["display"] = json!({"coverage":"unavailable","error":error});
             }
             let directory = manager.config.data_dir.join("sessions").join(&id);
-            let (journal, _) = super::assembly::open_session_journal(manager, &destination, &directory, false)
-                .await.map_err(safe)?;
-            journal.prepare_model_route(source.routing.selection(), Some(source.routing.witness())).await;
+            let (journal, _) =
+                super::assembly::open_session_journal(manager, &destination, &directory, false)
+                    .await
+                    .map_err(safe)?;
+            journal
+                .prepare_model_route(source.routing.selection(), Some(source.routing.witness()))
+                .await;
             let saved = journal.commit(point).await;
             let closed = journal.close().await;
             saved.map_err(safe)?;
@@ -458,7 +496,8 @@ pub(super) async fn execute(
             manager
                 .directory
                 .replace_operation(owner, 0, operation)
-                .await.map_err(safe)?;
+                .await
+                .map_err(safe)?;
             Err(error)
         }
     }

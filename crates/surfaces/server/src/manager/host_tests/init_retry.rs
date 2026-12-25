@@ -1,5 +1,6 @@
 //! Server-level retry authorization, durable deduplication and cold failure inspection.
 use super::*;
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use microcrab_protocol::application::Command;
 use microcrab_session::{
     Journal,
@@ -8,7 +9,6 @@ use microcrab_session::{
         journal::{AgentInitRecord, AgentInitStatus},
     },
 };
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde_json::{Value, json};
 #[path = "init_retry_fixture.rs"]
 mod fixture;
@@ -39,12 +39,25 @@ async fn cancelled_reference_load_requires_executor_again_before_first_attempt()
     assert!(super::super::agent_init::deferred(&managed));
     assert!(managed.session.state().agent_init.is_empty());
     managed.client_tools.detach("executor").await.unwrap();
-    let retry = command(commands::SESSION_RETRY_AGENT_INIT, &record.id,
-        json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_revision":record.revision}));
-    assert_eq!(commands::execute(&manager, &owner, &retry).await.unwrap_err().code,
-        "agent_init_deferred");
-    assert_eq!(commands::execute(&manager, &owner, &open).await.unwrap_err().code,
-        "executor_required");
+    let retry = command(
+        commands::SESSION_RETRY_AGENT_INIT,
+        &record.id,
+        json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_revision":record.revision}),
+    );
+    assert_eq!(
+        commands::execute(&manager, &owner, &retry)
+            .await
+            .unwrap_err()
+            .code,
+        "agent_init_deferred"
+    );
+    assert_eq!(
+        commands::execute(&manager, &owner, &open)
+            .await
+            .unwrap_err()
+            .code,
+        "executor_required"
+    );
     assert_eq!(host.launches.load(Ordering::SeqCst), 0);
     fixture::bind(&manager, &managed).await;
     commands::execute(&manager, &owner, &open).await.unwrap();
@@ -56,15 +69,28 @@ async fn cancelled_reference_load_requires_executor_again_before_first_attempt()
 async fn save_unopened_fork(root: &std::path::Path, config: Config) -> (String, serde_json::Value) {
     use crate::manager::tests::fork::fork_model;
     let initial_host = fixture::host(root);
-    let manager = Box::pin(Manager::initialize_test(config, initial_host.clone(),
-        Some(fork_model()), true)).await.unwrap();
+    let manager = Box::pin(Manager::initialize_test(
+        config,
+        initial_host.clone(),
+        Some(fork_model()),
+        true,
+    ))
+    .await
+    .unwrap();
     let source_id = fixture::admit(&manager, "execute").await.id;
     let owner = Principal::for_test("owner");
     fixture::bind_id(&manager, &source_id).await;
-    Box::pin(commands::execute(&manager, &owner, &command(commands::SESSION_OPEN, &source_id, json!({}))))
-        .await.unwrap();
+    Box::pin(commands::execute(
+        &manager,
+        &owner,
+        &command(commands::SESSION_OPEN, &source_id, json!({})),
+    ))
+    .await
+    .unwrap();
     let source = fixture::live(&manager, &source_id).await;
-    Box::pin(source.session.submit("Selected source input")).await.unwrap();
+    Box::pin(source.session.submit("Selected source input"))
+        .await
+        .unwrap();
     manager.refresh(&source).await.unwrap();
     let selected = serde_json::to_value(source.session.context_snapshot().unwrap()).unwrap();
     let revision = source.record.lock().await.revision;
@@ -104,42 +130,73 @@ async fn cold_fork_waits_for_binding_then_starts_once_without_retry_impl() {
     let id = id.as_str();
     let owner = Principal::for_test("owner");
     let host = fixture::host(root.path());
-    let reopened = Box::pin(Manager::initialize_test(config.clone(), host.clone(), Some(fork_model()), true))
-        .await.unwrap();
-    let snapshot = Box::pin(reopened.subscribe(&owner, id)).await.unwrap().snapshot;
+    let reopened = Box::pin(Manager::initialize_test(
+        config.clone(),
+        host.clone(),
+        Some(fork_model()),
+        true,
+    ))
+    .await
+    .unwrap();
+    let snapshot = Box::pin(reopened.subscribe(&owner, id))
+        .await
+        .unwrap()
+        .snapshot;
     assert_eq!(snapshot["session"]["agent_initialization_deferred"], true);
     assert_eq!(snapshot["session"]["agent_init_retry_required"], false);
     let open = command(commands::SESSION_OPEN, id, json!({}));
-    let error = Box::pin(commands::execute(&reopened, &owner, &open)).await.unwrap_err();
+    let error = Box::pin(commands::execute(&reopened, &owner, &open))
+        .await
+        .unwrap_err();
     assert_eq!(error.code, "executor_required");
-    let pending = Box::pin(reopened.inspect_detached_head(id)).await.unwrap().unwrap().checkpoint.recover;
+    let pending = Box::pin(reopened.inspect_detached_head(id))
+        .await
+        .unwrap()
+        .unwrap()
+        .checkpoint
+        .recover;
     assert!(pending.state.unstarted_agent_fork());
     assert_eq!(serde_json::to_value(&pending.context).unwrap(), selected);
     assert_eq!(host.launches.load(Ordering::SeqCst), 0);
     reopened.suspend_project("a").await;
     fixture::bind_id(&reopened, id).await;
-    Box::pin(commands::execute(&reopened, &owner, &open)).await.unwrap();
+    Box::pin(commands::execute(&reopened, &owner, &open))
+        .await
+        .unwrap();
     let managed = fixture::live(&reopened, id).await;
     assert!(!managed.flags.suspended.load(Ordering::Acquire));
     let head = Box::pin(reopened.inspect_detached_head(id))
-        .await.unwrap().unwrap();
-    assert_eq!(head.checkpoint.navigation_boundary,
-        Some(microcrab_session::NavigationBoundary::EpochInitial));
-    Box::pin(commands::execute(&reopened, &owner, &open)).await.unwrap();
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        head.checkpoint.navigation_boundary,
+        Some(microcrab_session::NavigationBoundary::EpochInitial)
+    );
+    Box::pin(commands::execute(&reopened, &owner, &open))
+        .await
+        .unwrap();
     let state = managed.session.state();
     assert!(!state.agent_initialization_pending);
     assert_eq!(state.agent_init.len(), 1);
     assert_eq!(state.agent_init[0].attempt, 1);
     assert!(matches!(state.agent_init[0].status, AgentInitStatus::Ready));
-    assert_eq!(serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(), selected);
+    assert_eq!(
+        serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(),
+        selected
+    );
     Box::pin(assert_first_input_travel(&managed, selected)).await;
     assert_eq!(host.launches.load(Ordering::SeqCst), 1);
     reopened.close().await.unwrap();
     drop(managed);
     drop(reopened);
-    let settled = Box::pin(Manager::with_host(config, host.clone())).await.unwrap();
+    let settled = Box::pin(Manager::with_host(config, host.clone()))
+        .await
+        .unwrap();
     fixture::bind_id(&settled, id).await;
-    Box::pin(commands::execute(&settled, &owner, &open)).await.unwrap();
+    Box::pin(commands::execute(&settled, &owner, &open))
+        .await
+        .unwrap();
     assert_eq!(host.launches.load(Ordering::SeqCst), 1);
     settled.close().await.unwrap();
 }
@@ -255,7 +312,16 @@ async fn cold_failure(pending_empty: bool) {
         .unwrap();
     let pending = fixture::admit(&manager, "execute").await;
     fixture::bind_id(&manager, &pending.id).await;
-    let managed = Box::pin(manager.activate_with_agent(pending, true, None, true, None, super::super::agent_init::Activation::Open)).await.unwrap();
+    let managed = Box::pin(manager.activate_with_agent(
+        pending,
+        true,
+        None,
+        true,
+        None,
+        super::super::agent_init::Activation::Open,
+    ))
+    .await
+    .unwrap();
     let record = managed.record.lock().await.clone();
     let mut checkpoint = managed.session.checkpoint().await.unwrap();
     manager.close().await.unwrap();
@@ -336,7 +402,10 @@ async fn cold_failure(pending_empty: bool) {
     assert!(!reopened.registry.lock().unwrap().contains_key(&record.id));
     for (params, code) in [
         (json!({"set":{"must_not_commit":true}}), "closed"),
-        (json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected":inspection["witness"],"change":{"set":{"must_not_commit":true}}}), "invalid_params"),
+        (
+            json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected":inspection["witness"],"change":{"set":{"must_not_commit":true}}}),
+            "invalid_params",
+        ),
     ] {
         let error = commands::execute(
             &reopened,
@@ -356,9 +425,18 @@ async fn cold_failure(pending_empty: bool) {
             &record.id,
             json!({"operation_id":operation_id,"expected_revision":revision}),
         );
-        let denied = commands::execute(&reopened, &owner, &retry).await.unwrap_err();
+        let denied = commands::execute(&reopened, &owner, &retry)
+            .await
+            .unwrap_err();
         assert_eq!(denied.code, "executor_required");
-        assert!(reopened.directory.get_operation("owner", &operation_id).await.unwrap().is_none());
+        assert!(
+            reopened
+                .directory
+                .get_operation("owner", &operation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         fixture::bind_id(&reopened, &record.id).await;
         commands::execute(&reopened, &owner, &retry).await.unwrap();
         let active = fixture::live(&reopened, &record.id).await;

@@ -1,10 +1,10 @@
 //! Session-owned manual compaction. HTTP admits once; receipt settlement survives
 //! requester disconnects and publishes success only after durable summary install.
 use super::{Managed, Manager, commands, now, safe, view};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION, directory::OperationSettlement};
 use futures_util::FutureExt;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::Error;
-use crate::storage::domain::{OperationRecord, RECORD_VERSION, directory::OperationSettlement};
 use serde_json::{Value, json};
 use std::{
     panic::AssertUnwindSafe,

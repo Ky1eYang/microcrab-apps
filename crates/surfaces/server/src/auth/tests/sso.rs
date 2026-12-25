@@ -554,7 +554,10 @@ fn post_logout_target_requires_exact_allowed_origin() {
         assert!(config.validate().is_ok());
     }
     for (target, expected) in [
-        ("https://evil.example/login", "post_logout_origin_not_allowed"),
+        (
+            "https://evil.example/login",
+            "post_logout_origin_not_allowed",
+        ),
         (
             "https://crab.example.evil.example/login",
             "post_logout_origin_not_allowed",

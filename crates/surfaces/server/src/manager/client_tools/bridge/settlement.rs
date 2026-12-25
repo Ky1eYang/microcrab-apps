@@ -29,104 +29,101 @@ impl ClientTools {
             ));
         }
         let _io = self.io_gate.lock().await;
-        let (index, new_responder, status) = {
-            let state = self.state.lock().await;
-            let index = state
-                .calls_by_id
-                .get(&request.invocation_id)
-                .copied()
-                .ok_or_else(|| invalid("unknown client tool invocation"))?;
-            let call = state
-                .durable
-                .calls
-                .get(index)
-                .ok_or_else(|| invalid("unknown client tool invocation"))?;
-            let participant_interaction = state.participants.contains_key(socket_id)
-                && request.lease_id.is_empty()
-                && state
+        let (index, new_responder, status) =
+            {
+                let state = self.state.lock().await;
+                let index = state
+                    .calls_by_id
+                    .get(&request.invocation_id)
+                    .copied()
+                    .ok_or_else(|| invalid("unknown client tool invocation"))?;
+                let call = state
+                    .durable
+                    .calls
+                    .get(index)
+                    .ok_or_else(|| invalid("unknown client tool invocation"))?;
+                let participant_interaction = state.participants.contains_key(socket_id)
+                    && request.lease_id.is_empty()
+                    && state
+                        .durable
+                        .catalogs
+                        .iter()
+                        .filter(|catalog| catalog.digest == call.catalog_digest)
+                        .flat_map(|catalog| &catalog.definitions)
+                        .find(|entry| entry.definition.name == call.tool)
+                        .is_some_and(|entry| entry.interaction.is_some())
+                    && (!state.writers.contains_key(&request.invocation_id)
+                        || state.implicit_buffers.contains(&request.invocation_id));
+                if !participant_interaction
+                    && !state.lease.as_ref().is_some_and(|lease| {
+                        lease.socket == socket_id && lease.id == request.lease_id
+                    })
+                {
+                    return Err(invalid("stale client tool executor lease"));
+                }
+                if state
+                    .cancellations
+                    .get(&request.invocation_id)
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    return Err(Error::Cancelled);
+                }
+                let current = &state.durable.calls[index];
+                if state.durable.secret_operations.iter().any(|row| {
+                    row.invocation_id == request.invocation_id && row.status == "committing"
+                }) {
+                    return Err(invalid(
+                        "secret interaction is claimed; observe its operation",
+                    ));
+                }
+                let secret = state
                     .durable
                     .catalogs
                     .iter()
-                    .filter(|catalog| catalog.digest == call.catalog_digest)
+                    .filter(|catalog| catalog.digest == current.catalog_digest)
                     .flat_map(|catalog| &catalog.definitions)
-                    .find(|entry| entry.definition.name == call.tool)
-                    .is_some_and(|entry| entry.interaction.is_some())
-                && (!state.writers.contains_key(&request.invocation_id)
-                    || state.implicit_buffers.contains(&request.invocation_id));
-            if !participant_interaction
-                && !state
-                    .lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.socket == socket_id && lease.id == request.lease_id)
-            {
-                return Err(invalid("stale client tool executor lease"));
-            }
-            if state
-                .cancellations
-                .get(&request.invocation_id)
-                .is_some_and(|token| token.is_cancelled())
-            {
-                return Err(Error::Cancelled);
-            }
-            let current = &state.durable.calls[index];
-            if state
-                .durable
-                .secret_operations
-                .iter()
-                .any(|row| row.invocation_id == request.invocation_id && row.status == "committing")
-            {
-                return Err(invalid(
-                    "secret interaction is claimed; observe its operation",
-                ));
-            }
-            let secret = state
-                .durable
-                .catalogs
-                .iter()
-                .filter(|catalog| catalog.digest == current.catalog_digest)
-                .flat_map(|catalog| &catalog.definitions)
-                .find(|entry| entry.definition.name == current.tool)
-                .and_then(|entry| entry.interaction.as_ref())
-                .is_some_and(|interaction| interaction.secret_writes.is_some());
-            if secret
-                && request.error.is_none()
-                && request.result.as_ref() != Some(&serde_json::json!({"status":"declined"}))
-            {
-                return Err(invalid(
-                    "private secret interaction accepts only decline through generic result",
-                ));
-            }
-            if state.writers.contains_key(&request.invocation_id)
-                && !state.implicit_buffers.contains(&request.invocation_id)
-            {
-                return Err(invalid(
-                    "buffered producer must finish through typed output protocol",
-                ));
-            }
-            if !current.status.unsettled() {
-                if participant_interaction {
-                    return Ok(current.clone());
-                }
-                if matches!(current.status, CallStatus::Completed | CallStatus::Failed)
-                    && current.result == request.result
-                    && current.error == request.error
+                    .find(|entry| entry.definition.name == current.tool)
+                    .and_then(|entry| entry.interaction.as_ref())
+                    .is_some_and(|interaction| interaction.secret_writes.is_some());
+                if secret
+                    && request.error.is_none()
+                    && request.result.as_ref() != Some(&serde_json::json!({"status":"declined"}))
                 {
-                    return Ok(current.clone());
+                    return Err(invalid(
+                        "private secret interaction accepts only decline through generic result",
+                    ));
                 }
-                return Err(invalid("client tool invocation already settled"));
-            }
-            let status = if request.error.is_some() {
-                CallStatus::Failed
-            } else {
-                CallStatus::Completed
+                if state.writers.contains_key(&request.invocation_id)
+                    && !state.implicit_buffers.contains(&request.invocation_id)
+                {
+                    return Err(invalid(
+                        "buffered producer must finish through typed output protocol",
+                    ));
+                }
+                if !current.status.unsettled() {
+                    if participant_interaction {
+                        return Ok(current.clone());
+                    }
+                    if matches!(current.status, CallStatus::Completed | CallStatus::Failed)
+                        && current.result == request.result
+                        && current.error == request.error
+                    {
+                        return Ok(current.clone());
+                    }
+                    return Err(invalid("client tool invocation already settled"));
+                }
+                let status = if request.error.is_some() {
+                    CallStatus::Failed
+                } else {
+                    CallStatus::Completed
+                };
+                let new_responder = if current.interaction || participant_interaction || secret {
+                    Some(socket_id.into())
+                } else {
+                    current.responder_socket.clone()
+                };
+                (index, new_responder, status)
             };
-            let new_responder = if current.interaction || participant_interaction || secret {
-                Some(socket_id.into())
-            } else {
-                current.responder_socket.clone()
-            };
-            (index, new_responder, status)
-        };
         self.commit_finish(
             index,
             Some(new_responder),
@@ -149,80 +146,78 @@ impl ClientTools {
         }
         bounded(&request.timeout_result, MAX_JSON_BYTES)?;
         let _io = self.io_gate.lock().await;
-        let (index, updated) = {
-            let state = self.state.lock().await;
-            if !state.participants.contains_key(socket_id) {
-                return Err(invalid("a bound owner participant is required"));
-            }
-            let index = state
-                .calls_by_id
-                .get(&request.invocation_id)
-                .copied()
-                .ok_or_else(|| invalid("unknown client tool invocation"))?;
-            let call = &state.durable.calls[index];
-            if call.blocking_mode.is_none()
-                || (state.writers.contains_key(&request.invocation_id)
-                    && !state.implicit_buffers.contains(&request.invocation_id))
+        let (index, updated) =
             {
-                return Err(invalid("client tool is not a human interaction"));
-            }
-            let private_write = state
-                .durable
-                .catalogs
-                .iter()
-                .filter(|catalog| catalog.digest == call.catalog_digest)
-                .flat_map(|catalog| &catalog.definitions)
-                .find(|entry| entry.definition.name == call.tool)
-                .and_then(|entry| entry.interaction.as_ref())
-                .is_some_and(|interaction| interaction.secret_writes.is_some());
-            if private_write && request.timeout_result.is_some() {
-                return Err(invalid(
-                    "private interactions cannot prepare a supplied result",
-                ));
-            }
-            if state
-                .durable
-                .secret_operations
-                .iter()
-                .any(|row| row.invocation_id == request.invocation_id && row.status == "committing")
-            {
-                return Err(invalid("private interaction already claimed"));
-            }
-            if call.prepared {
-                if call.timeout_result != request.timeout_result {
+                let state = self.state.lock().await;
+                if !state.participants.contains_key(socket_id) {
+                    return Err(invalid("a bound owner participant is required"));
+                }
+                let index = state
+                    .calls_by_id
+                    .get(&request.invocation_id)
+                    .copied()
+                    .ok_or_else(|| invalid("unknown client tool invocation"))?;
+                let call = &state.durable.calls[index];
+                if call.blocking_mode.is_none()
+                    || (state.writers.contains_key(&request.invocation_id)
+                        && !state.implicit_buffers.contains(&request.invocation_id))
+                {
+                    return Err(invalid("client tool is not a human interaction"));
+                }
+                let private_write = state
+                    .durable
+                    .catalogs
+                    .iter()
+                    .filter(|catalog| catalog.digest == call.catalog_digest)
+                    .flat_map(|catalog| &catalog.definitions)
+                    .find(|entry| entry.definition.name == call.tool)
+                    .and_then(|entry| entry.interaction.as_ref())
+                    .is_some_and(|interaction| interaction.secret_writes.is_some());
+                if private_write && request.timeout_result.is_some() {
                     return Err(invalid(
-                        "client interaction already prepared with different fallback",
+                        "private interactions cannot prepare a supplied result",
                     ));
                 }
-                let need_expire = call.status.unsettled()
-                    && call.blocking_mode == Some(InteractionMode::Blocking)
-                    && call.deadline_ms <= now_ms();
-                if need_expire {
-                    drop(state);
-                    self.expire_locked(index).await?;
-                    return Ok(self.state.lock().await.durable.calls[index].clone());
+                if state.durable.secret_operations.iter().any(|row| {
+                    row.invocation_id == request.invocation_id && row.status == "committing"
+                }) {
+                    return Err(invalid("private interaction already claimed"));
                 }
-                return Ok(call.clone());
-            }
-            if !call.status.unsettled() {
-                return Err(invalid("client tool invocation already settled"));
-            }
-            let mut updated = call.clone();
-            updated.prepared = true;
-            updated.timeout_result = request
-                .timeout_result
-                .as_ref()
-                .map(|value| {
-                    state
-                        .redactions
-                        .get(&request.invocation_id)
-                        .cloned()
-                        .unwrap_or_default()
-                        .try_redact_value(value)
-                })
-                .transpose()?;
-            (index, updated)
-        };
+                if call.prepared {
+                    if call.timeout_result != request.timeout_result {
+                        return Err(invalid(
+                            "client interaction already prepared with different fallback",
+                        ));
+                    }
+                    let need_expire = call.status.unsettled()
+                        && call.blocking_mode == Some(InteractionMode::Blocking)
+                        && call.deadline_ms <= now_ms();
+                    if need_expire {
+                        drop(state);
+                        self.expire_locked(index).await?;
+                        return Ok(self.state.lock().await.durable.calls[index].clone());
+                    }
+                    return Ok(call.clone());
+                }
+                if !call.status.unsettled() {
+                    return Err(invalid("client tool invocation already settled"));
+                }
+                let mut updated = call.clone();
+                updated.prepared = true;
+                updated.timeout_result = request
+                    .timeout_result
+                    .as_ref()
+                    .map(|value| {
+                        state
+                            .redactions
+                            .get(&request.invocation_id)
+                            .cloned()
+                            .unwrap_or_default()
+                            .try_redact_value(value)
+                    })
+                    .transpose()?;
+                (index, updated)
+            };
         self.store
             .commit_entry_async(ClientToolWalEntry::Calls(vec![updated.clone()]))
             .await?;
@@ -885,7 +880,12 @@ impl ClientTools {
     }
 }
 
-pub(super) fn finish(call: &mut CallRecord, status: CallStatus, result: Option<Value>, error: Option<String>) {
+pub(super) fn finish(
+    call: &mut CallRecord,
+    status: CallStatus,
+    result: Option<Value>,
+    error: Option<String>,
+) {
     call.status = status;
     call.result = result;
     call.error = error;

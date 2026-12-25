@@ -2,10 +2,10 @@
 //! manual overlays and admitted clients remain immutable across catalog edits.
 use super::{Manager, safe};
 use crate::config::{Config, ModelChoice, Provider, ProviderProtocol, ResolvedProviderSelection};
-use microcrab_protocol::application::WireError;
-use microcrab_storage::{ModelSelection};
-use crate::storage::domain::{configuration::ConfigurationRecord};
+use crate::storage::domain::configuration::ConfigurationRecord;
 use microcrab_generate_transport::AuthMode;
+use microcrab_protocol::application::WireError;
+use microcrab_storage::ModelSelection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -328,17 +328,16 @@ fn validate_shared_override(
             ));
         }
         route.model = m.id.clone();
-        if m.variants.iter().any(|v| v != "default") && !route.protocol.supports_reasoning_variants()
+        if m.variants.iter().any(|v| v != "default")
+            && !route.protocol.supports_reasoning_variants()
         {
             return Err(invalid(
                 "Reasoning variants require openai-compatible or openai-responses protocol",
             ));
         }
-        route
-            .validate_transport_config()
-            .map_err(|_| {
-                invalid("Provider protocol, endpoint or authentication configuration is inconsistent")
-            })?;
+        route.validate_transport_config().map_err(|_| {
+            invalid("Provider protocol, endpoint or authentication configuration is inconsistent")
+        })?;
     }
     Ok(())
 }
@@ -449,7 +448,10 @@ async fn admin_override_map(
     }
     Ok(map)
 }
-async fn discover_models(mut route: Provider, target: String) -> Result<Vec<ModelOverlay>, WireError> {
+async fn discover_models(
+    mut route: Provider,
+    target: String,
+) -> Result<Vec<ModelOverlay>, WireError> {
     route.model = "discovery".into();
     let models = tokio::task::spawn_blocking(move || Config::discover_provider(route, &target))
         .await
@@ -502,7 +504,13 @@ pub(crate) async fn command(
                     .transpose()?
                     .unwrap_or_default();
                 let baseline = admin_baseline(&manager.config, &p.provider_id, &ov);
-                return Ok(public_admin(&p.provider_id, &base, baseline, ov.models, revision));
+                return Ok(public_admin(
+                    &p.provider_id,
+                    &base,
+                    baseline,
+                    ov.models,
+                    revision,
+                ));
             }
             if !p.provider_id.starts_with("user:") {
                 return Err(WireError::new("not_found", "Provider not found"));
@@ -839,7 +847,11 @@ pub(crate) async fn relay_candidates(
             let Ok(transport_cfg) = provider.try_client_transport_config() else {
                 continue;
             };
-            if config.relay.check_transport(config, &transport_cfg).is_err() {
+            if config
+                .relay
+                .check_transport(config, &transport_cfg)
+                .is_err()
+            {
                 continue;
             }
             out.push(RelayCandidate {
@@ -879,7 +891,11 @@ pub(crate) async fn relay_candidates(
             let Ok(transport_cfg) = provider.try_client_transport_config() else {
                 continue;
             };
-            if config.relay.check_transport(config, &transport_cfg).is_err() {
+            if config
+                .relay
+                .check_transport(config, &transport_cfg)
+                .is_err()
+            {
                 continue;
             }
             out.push(RelayCandidate {

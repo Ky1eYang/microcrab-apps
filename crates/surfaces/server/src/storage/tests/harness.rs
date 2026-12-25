@@ -1,13 +1,21 @@
 //! Shared fixtures and imports for the modularized storage test suites.
 
 pub(super) use crate::storage::app::{AppStorage, PostgresOpenOptions};
+pub(super) use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
 pub(super) use crate::storage::domain::directory::{
     Directory, OperationRecord, OperationSettlement, SessionRecord,
 };
+pub(super) use crate::storage::domain::directory::{OperationEntry, SessionDescriptor};
 pub(super) use crate::storage::domain::execution::{
     ProjectBinding, ProjectGrant, SessionBinding, SessionComponent,
 };
-pub(super) use crate::storage::domain::ir::*;
+pub(super) use crate::storage::domain::library::{
+    LibraryMountEntry, LibraryObjectEntry, MountTargetKind,
+};
+pub(super) use crate::storage::domain::operations::{OperationPhase, RequestBinding, TargetKind};
+pub(super) use crate::storage::domain::teamwork::TeamworkEntry;
 pub(super) use crate::storage::orchestrator::dashboard::AppDashboardStore;
 pub(super) use crate::storage::orchestrator::directory::AppDirectory;
 pub(super) use crate::storage::orchestrator::execution::AppExecutionPins;
@@ -24,8 +32,8 @@ pub(super) use microcrab_storage::display::{ArchiveRecord, DisplayArchive, Displ
 pub(super) use microcrab_storage::history::{
     CreatorEnvelope, CreatorJournal, RestoreTarget, RuntimeJournalBackend, Travel, TravelCommit,
 };
-pub(super) use microcrab_storage::ir::{InboxBatchCommit, InboxBatchRow};
 pub(super) use microcrab_storage::ir::*;
+pub(super) use microcrab_storage::ir::{InboxBatchCommit, InboxBatchRow};
 pub(super) use serde_json::json;
 pub(super) use sha2::{Digest, Sha256};
 pub(super) use std::collections::{BTreeMap, BTreeSet};
@@ -142,7 +150,8 @@ pub(super) fn repair_sample_envelope(sid: &str, text: &str) -> CreatorEnvelope {
     let limits = Limits::default();
     let mut ctx = Context::new("SYSTEM".into(), vec![], limits.max_context_bytes).unwrap();
     if !text.is_empty() {
-        ctx.admit_user(text.to_owned(), &serde_json::json!({})).unwrap();
+        ctx.admit_user(text.to_owned(), &serde_json::json!({}))
+            .unwrap();
     }
     CreatorEnvelope {
         session_id: sid.into(),
@@ -185,7 +194,14 @@ pub(super) fn repair_sample_session(owner: &str, sid: &str, rev: u64) -> Session
     }
 }
 
-pub(super) fn repair_sample_op(owner: &str, sid: &str, op_id: &str, method: &str, status: &str, rev: u64) -> OperationRecord {
+pub(super) fn repair_sample_op(
+    owner: &str,
+    sid: &str,
+    op_id: &str,
+    method: &str,
+    status: &str,
+    rev: u64,
+) -> OperationRecord {
     OperationRecord {
         version: 1,
         id: op_id.into(),

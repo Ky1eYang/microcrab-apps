@@ -2,8 +2,8 @@
 //! Accepts standard Chat Completions parameters without leaking Session features.
 use super::Failure;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use microcrab_protocol::{ImageSource, InputPart, ToolCall, ToolDefinition};
 use microcrab_generate_transport::{Content, ContentItem, OpenAiCompatibleRequestOptions};
+use microcrab_protocol::{ImageSource, InputPart, ToolCall, ToolDefinition};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;

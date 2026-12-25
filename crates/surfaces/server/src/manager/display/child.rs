@@ -73,20 +73,18 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         delegate: Option<Arc<dyn microcrab_session::Client>>,
     ) -> Result<Option<Arc<dyn microcrab_creator::delegate::ChildDisplayFactory>>, Error> {
         let Some(raw) = model_id else {
-            let Some(client) = delegate else { return Ok(self.for_epoch(epoch)) };
+            let Some(client) = delegate else {
+                return Ok(self.for_epoch(epoch));
+            };
             let mut captured = self.clone();
             captured.routing = super::super::model::Routing::from_delegate(client.as_ref())?;
             return Ok(Some(Arc::new(captured)));
         };
         let selection = super::super::model::parse_model_id(raw)?;
         let manager = self.manager.upgrade().ok_or(Error::Closed)?;
-        let target = super::super::model::target(
-            &manager,
-            &self.owner,
-            &selection,
-            self.hub.clone(),
-        )
-        .await?;
+        let target =
+            super::super::model::target(&manager, &self.owner, &selection, self.hub.clone())
+                .await?;
         let mut routing = super::super::model::Routing::new(target);
         if let Some(dashboard) = self.routing.dashboard_sink() {
             routing = routing.with_dashboard(dashboard);
@@ -103,13 +101,9 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
             return Ok(None);
         };
         let manager = self.manager.upgrade().ok_or(Error::Closed)?;
-        let target = super::super::model::target(
-            &manager,
-            &self.owner,
-            &selection,
-            self.hub.clone(),
-        )
-        .await?;
+        let target =
+            super::super::model::target(&manager, &self.owner, &selection, self.hub.clone())
+                .await?;
         if witness
             .as_ref()
             .is_some_and(|witness| !target.matches_restore_witness(witness))
@@ -162,12 +156,7 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
             .ok_or_else(|| Error::config("Manager dropped before child display open"))?
             .storage
             .clone();
-        let source = super::source_with_storage(
-            &storage,
-            &self.owner,
-            &self.root,
-            id,
-        );
+        let source = super::source_with_storage(&storage, &self.owner, &self.root, id);
         let anchor = journal.history_anchor();
         let identities = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let observed_identities = identities.clone();

@@ -5,6 +5,16 @@ use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigurationEntry {
+    pub owner: String,
+    pub kind: String,
+    pub target: String,
+    pub rev: u64,
+    pub deleted: bool,
+    pub value_bytes: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigurationRecord {

@@ -12,6 +12,7 @@
 //! enqueue. Enqueue and reply append take the owner fence before Core's respective
 //! communication/reply-store fence; Core prepare must run before either one.
 use super::{Manager, safe, store};
+use crate::storage::domain::SessionRecord;
 use microcrab_permission::{Action, Matcher, Permission};
 use microcrab_protocol::{ToolDefinition, application::WireError};
 use microcrab_session::{
@@ -21,7 +22,6 @@ use microcrab_session::{
         DialogueReplyRegistration, DialogueReplyRequest,
     },
 };
-use crate::storage::domain::SessionRecord;
 use serde_json::json;
 use std::sync::{Arc, Weak};
 
@@ -199,7 +199,8 @@ impl DialogueReplyAdapter for Scope {
         let authority = manager.speaker_gate(&self.owner).lock_owned().await;
         match self.enabled(&manager).await {
             Ok(true) => {
-                if let Some(reason) = manager.is_dialogue_stale(&self.session, &request.dialogue_id) {
+                if let Some(reason) = manager.is_dialogue_stale(&self.session, &request.dialogue_id)
+                {
                     manager
                         .settle_session_external_dialogue(&self.session, &request.dialogue_id)
                         .await;
@@ -245,7 +246,8 @@ impl Manager {
         project: &str,
     ) -> Arc<()> {
         let mut markers = self
-            .external_messaging.markers
+            .external_messaging
+            .markers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         markers.retain(|_, marker| marker.strong_count() > 0);
@@ -264,7 +266,8 @@ impl Manager {
         project: &str,
     ) -> Result<(), WireError> {
         if self
-            .external_messaging.markers
+            .external_messaging
+            .markers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(owner.to_owned(), project.to_owned()))

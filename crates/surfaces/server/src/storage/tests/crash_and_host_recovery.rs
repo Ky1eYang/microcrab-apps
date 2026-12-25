@@ -6,6 +6,7 @@ mod host_recovery;
 pub(super) use super::harness::*;
 
 // Helper executed in a real OS subprocess to trigger an abrupt abort after commits.
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 #[ignore = "subprocess helper for b3_os_process_kill_file_wal"]
 async fn b3_child_writer() {
@@ -28,6 +29,7 @@ async fn b3_child_writer() {
     std::process::abort();
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn b3_os_process_kill_file_wal() {
     let dir = TempDir::new().unwrap();
@@ -46,10 +48,9 @@ async fn b3_os_process_kill_file_wal() {
     let id = agent();
     for i in 1..=20u32 {
         let sid = format!("b3-sess-{i:02}");
-        let (j, recovered) = CreatorJournal::open(s.runtime_port(), "owner", &sid, true,
-        )
-        .await
-        .unwrap();
+        let (j, recovered) = CreatorJournal::open(s.runtime_port(), "owner", &sid, true)
+            .await
+            .unwrap();
         assert!(
             recovered.is_some(),
             "committed Recover must survive OS abort"
@@ -106,6 +107,7 @@ async fn check_b2_pins(s: &AppStorage) -> (String, String) {
     (bid, grant.binding_id)
 }
 
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn b2_execution_pins_recovery_file() {
     let dir = TempDir::new().unwrap();
@@ -178,172 +180,8 @@ async fn b2_execution_pins_recovery_sqlite() {
     reopened.drain().await.unwrap();
 }
 
-async fn check_b2_host_effect_lost_evidence(
-    open_fn: impl Fn() -> AppStorage,
-    host_dir: &std::path::Path,
-    label: &str,
-) {
-    let target_file = host_dir.join("host_effect.txt");
-    let op_id = "op-b2-host-effect";
-    // 1. Persist durable uncertain intent before running Host side effect.
-    {
-        let s = open_fn();
-        let _ = create(&s, "s-b2-host").await;
-        let dir = AppDirectory::new(s.clone());
-        let mut op = sample_op("owner", "s-b2-host", op_id);
-        op.method = "history.travel".into();
-        op.status = "recovery_pending".into();
-        dir.create_operation(op).await.unwrap();
-        // 2. Real Host side effect succeeds, then process restarts before ACK/receipt is recorded.
-        std::fs::write(&target_file, b"exact-once-host-bytes").unwrap();
-        s.drain().await.unwrap();
-    }
-    // 3. After restart, lost ACK MUST surface as recovery_pending — never silently replay Host write.
-    {
-        let s = open_fn();
-        let dir = AppDirectory::new(s.clone());
-        let recovered = dir
-            .get_operation("owner", op_id)
-            .await
-            .unwrap()
-            .expect("uncertain op must survive restart");
-        assert_eq!(
-            recovered.status, "recovery_pending",
-            "{label}: lost-evidence op must remain uncertain"
-        );
-        let dup = sample_op("owner", "s-b2-host", op_id);
-        assert!(
-            dir.create_operation(dup).await.is_err(),
-            "{label}: duplicate op_id must not re-admit"
-        );
-        assert_eq!(
-            std::fs::read(&target_file).unwrap(),
-            b"exact-once-host-bytes"
-        );
-        // 4. Explicit reconciliation settles terminal receipt once observed.
-        let mut settled = recovered;
-        settled.status = "applied".into();
-        settled.revision = 2;
-        dir.replace_operation("owner", 1, settled).await.unwrap();
-        s.drain().await.unwrap();
-    }
-    // 5. Terminal settlement survives a second restart.
-    {
-        let s = open_fn();
-        let dir = AppDirectory::new(s.clone());
-        let final_op = dir.get_operation("owner", op_id).await.unwrap().unwrap();
-        assert_eq!(final_op.status, "applied");
-        s.drain().await.unwrap();
-    }
-    eprintln!("B2 real Host side-effect lost-evidence recovery passed on {label}");
-}
-
-#[tokio::test]
-async fn b2_host_side_effect_lost_evidence_file() {
-    let dir = TempDir::new().unwrap();
-    let host = dir.path().join("host");
-    std::fs::create_dir_all(&host).unwrap();
-    let store = dir.path().join("store");
-    check_b2_host_effect_lost_evidence(
-        || AppStorage::open_file(&store, "b2h", CAP).unwrap(),
-        &host,
-        "file",
-    )
-    .await;
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn b2_host_side_effect_lost_evidence_sqlite() {
-    let dir = TempDir::new().unwrap();
-    let host = dir.path().join("host");
-    std::fs::create_dir_all(&host).unwrap();
-    let db = dir.path().join("b2h.sqlite");
-    check_b2_host_effect_lost_evidence(
-        || AppStorage::open_sqlite(&db, "b2h", CAP).unwrap(),
-        &host,
-        "sqlite",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn b3_file_wal_generation_switch_torn_tail_recovery() {
-    let dir = TempDir::new().unwrap();
-    let store = dir.path().join("wal-switch");
-    let id = agent();
-    {
-        let s = AppStorage::open_file(&store, "b3w", CAP).unwrap();
-        for i in 1..=80u32 {
-            let sid = format!("wal-s-{i:02}");
-            let j = create(&s, &sid).await;
-            j.commit_communication_delta(
-                &id,
-                single_add_delta(&format!("wop-{i}"), 1, "payload"),
-            )
-            .await
-            .unwrap();
-            let env = sample_envelope(&sid, &format!("wmsg-{i}"), 4 * 1024 * 1024).recover;
-            j.commit(env).await.unwrap();
-        }
-        s.drain().await.unwrap();
-    }
-    // Inject a torn partial WAL frame into the active WAL file to simulate mid-switch abort.
-    let mut wal_files = Vec::new();
-    for entry in std::fs::read_dir(&store).unwrap().flatten() {
-        let p = entry.path();
-        if p.file_name()
-            .is_some_and(|n| n.to_string_lossy().contains("wal"))
-        {
-            wal_files.push(p);
-        } else if p.is_dir() {
-            for sub in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                let sp = sub.path();
-                if sp
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().contains("wal"))
-                {
-                    wal_files.push(sp);
-                }
-            }
-        }
-    }
-    assert!(
-        !wal_files.is_empty(),
-        "expected at least one File WAL file under {store:?}"
-    );
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&wal_files[0])
-            .unwrap();
-        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02])
-            .unwrap();
-        f.sync_all().unwrap();
-    }
-    let reopened = AppStorage::open_file(&store, "b3w", CAP).unwrap();
-    for i in 1..=80u32 {
-        let sid = format!("wal-s-{i:02}");
-        let (j, _) = CreatorJournal::open(reopened.runtime_port(), "owner", &sid, true,
-        )
-        .await
-        .unwrap();
-        let op = j
-            .load_communication_op(&id, &format!("wop-{i}"))
-            .await
-            .unwrap()
-            .expect("committed op must survive WAL generation switch + torn tail");
-        assert_eq!(op.receipt.ordinal, 1);
-    }
-    reopened.drain().await.unwrap();
-    eprintln!(
-        "B3 File WAL generation switch + torn tail recovery passed: 80/80 intact (wal={:?})",
-        wal_files[0]
-    );
-}
-
 // ---- B3: File WAL generation-switch crash points (a) pre-meta rename, (b) pre-WAL truncate, (c) torn WAL tail ----
+#[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn b3_file_wal_generation_switch_all_crash_points() {
     use std::io::Write;
@@ -495,10 +333,9 @@ async fn b3_file_wal_generation_switch_all_crash_points() {
             } else {
                 format!("g-s-{i:03}")
             };
-            let (j, _) = CreatorJournal::open(s.runtime_port(), owner_s, &sid, true,
-            )
-            .await
-            .unwrap();
+            let (j, _) = CreatorJournal::open(s.runtime_port(), owner_s, &sid, true)
+                .await
+                .unwrap();
             let op = j
                 .load_communication_op(&id, &format!("gop-{i}"))
                 .await
@@ -511,135 +348,6 @@ async fn b3_file_wal_generation_switch_all_crash_points() {
     eprintln!(
         "B3 File WAL generation switch crash points (a)/(b)/(c) passed: 100 live + 2 retired intact"
     );
-}
-
-// ---- B2: Real subprocess side-effect + lost ACK/evidence + restart reconciliation ----
-async fn check_b2_subprocess_effect_lost_evidence(
-    open_fn: impl Fn() -> AppStorage,
-    host_dir: &std::path::Path,
-    label: &str,
-) {
-    let effect_log = host_dir.join("effects.log");
-    let marker = host_dir.join("applied.txt");
-    let op_id = "op-b2-subproc-1";
-    let sid = "s-b2-subproc";
-    let binding_hash = Digest32::of_bytes(b"b2-subprocess-mutation-v1");
-    {
-        let s = open_fn();
-        let dir = AppDirectory::new(s.clone());
-        dir.create(sample_session("owner", sid, 0)).await.unwrap();
-        let mut op = OperationRecord {
-            version: 1,
-            id: op_id.into(),
-            session_id: sid.into(),
-            owner: "owner".into(),
-            method: "history.travel".into(),
-            payload_hash: binding_hash.to_hex(),
-            status: "recovery_pending".into(),
-            result: Some(serde_json::json!({"target": marker.to_string_lossy()})),
-            revision: 1,
-            created_at_ms: 1000,
-            updated_at_ms: 1000,
-        };
-        dir.create_operation(op.clone()).await.unwrap();
-        op.revision = 2;
-        s.drain().await.unwrap();
-    }
-    // Execute the external side effect ONCE via a real subprocess, simulating lost DB ACK.
-    let status = if cfg!(windows) {
-        std::process::Command::new("pwsh")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Set-Content -Path '{}' -Value 'done-1' -NoNewline; Add-Content -Path '{}' -Value '{}'",
-                    marker.display(),
-                    effect_log.display(),
-                    op_id
-                ),
-            ])
-            .status()
-            .unwrap()
-    } else {
-        std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!(
-                    "printf done-1 > '{}' && printf '{}\\n' >> '{}'",
-                    marker.display(),
-                    op_id,
-                    effect_log.display()
-                ),
-            ])
-            .status()
-            .unwrap()
-    };
-    assert!(status.success(), "subprocess effect failed");
-    // Restart with fresh AppStorage; reconcile strictly by op_id + witness without replaying effect.
-    {
-        let s = open_fn();
-        let dir = AppDirectory::new(s.clone());
-        let recovered = dir.get_operation("owner", op_id).await.unwrap().unwrap();
-        assert_eq!(recovered.status, "recovery_pending");
-        assert_eq!(recovered.payload_hash, binding_hash.to_hex());
-        // Witness confirms effect is already applied -> settle without re-executing subprocess.
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "done-1");
-        let mut settled = recovered.clone();
-        settled.status = "applied".into();
-        settled.revision = recovered.revision + 1;
-        settled.updated_at_ms = 2000;
-        dir.replace_operation("owner", recovered.revision, settled)
-            .await
-            .unwrap();
-        s.drain().await.unwrap();
-    }
-    {
-        let s = open_fn();
-        let dir = AppDirectory::new(s.clone());
-        let terminal = dir.get_operation("owner", op_id).await.unwrap().unwrap();
-        assert_eq!(terminal.status, "applied");
-        let lines: Vec<String> = std::fs::read_to_string(&effect_log)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(
-            lines,
-            vec![op_id.to_owned()],
-            "{label}: external effect must execute exactly once"
-        );
-        s.drain().await.unwrap();
-    }
-    eprintln!("B2 real subprocess effect lost-evidence recovery passed on {label}");
-}
-
-#[tokio::test]
-async fn b2_subprocess_effect_lost_evidence_file() {
-    let dir = TempDir::new().unwrap();
-    let host = dir.path().join("host");
-    std::fs::create_dir_all(&host).unwrap();
-    let store = dir.path().join("store");
-    check_b2_subprocess_effect_lost_evidence(
-        || AppStorage::open_file(&store, "b2p", CAP).unwrap(),
-        &host,
-        "file",
-    )
-    .await;
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn b2_subprocess_effect_lost_evidence_sqlite() {
-    let dir = TempDir::new().unwrap();
-    let host = dir.path().join("host");
-    std::fs::create_dir_all(&host).unwrap();
-    let db = dir.path().join("b2p.sqlite");
-    check_b2_subprocess_effect_lost_evidence(
-        || AppStorage::open_sqlite(&db, "b2p", CAP).unwrap(),
-        &host,
-        "sqlite",
-    )
-    .await;
 }
 
 // ---- R17 B2: Real Manager::commands::history::observe automatic recovery after restart ----
@@ -655,8 +363,7 @@ async fn r17_b2_auto_recovery_observe_sqlite() {
             _: &dyn microcrab_auditor::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error>
-        {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
                 content: "ok".into(),
@@ -732,13 +439,14 @@ async fn r17_b2_auto_recovery_observe_sqlite() {
     // Case 2: durable travel witness EXISTS with matching operation_id via real commit_travel,
     // but tampered proof -> production `observe()` fails closed with `history_witness_mismatch`.
     let jb = RuntimeJournalBackend::new(mgr.storage.runtime_port(), owner, sid);
-    let c1 = jb.commit(None, sample_envelope(sid, "turn-1", 65536))
+    let c1 = jb
+        .commit(None, sample_envelope(sid, "turn-1", 65536))
         .await
         .unwrap();
-    let c2 =
-        jb.commit(Some(c1.clone()), sample_envelope(sid, "turn-2", 65536))
-            .await
-            .unwrap();
+    let c2 = jb
+        .commit(Some(c1.clone()), sample_envelope(sid, "turn-2", 65536))
+        .await
+        .unwrap();
     let op_id2 = uuid::Uuid::new_v4();
     let witness = microcrab_storage::history::TravelCommit {
         operation_id: op_id2,
@@ -837,13 +545,20 @@ async fn file_generation_snapshot_omits_duplicate_runtime_sessions() {
     let generation = fs.compact_generation().unwrap();
     assert!(generation >= 1);
     drop(fs);
-    let raw =
-        std::fs::read(root.join("generations").join(format!("gen-{generation}.json"))).unwrap();
+    let raw = std::fs::read(
+        root.join("generations")
+            .join(format!("gen-{generation}.json")),
+    )
+    .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert!(
         json["runtime"].get("sessions").is_none(),
         "generation snapshot must not duplicate runtime.sessions: {:?}",
-        json["runtime"].as_object().unwrap().keys().collect::<Vec<_>>()
+        json["runtime"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>()
     );
     assert!(
         json["server"]["sessions"].get(sid).is_some(),

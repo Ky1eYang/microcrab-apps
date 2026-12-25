@@ -1,8 +1,8 @@
 //! Parent-authorized child turns keep Core child settlement separate from parent metadata receipts.
 use super::{Manager, now, safe};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, SessionEvent, SessionInput};
-use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -287,8 +287,14 @@ pub(super) async fn command(
     let record = manager.record(owner, parent_id).await?;
     let parent = manager.active(record, true).await?;
     let _commands = parent.commands.lock().await;
-    if parent.flags.closing.load(std::sync::atomic::Ordering::Acquire)
-        || parent.flags.faulted.load(std::sync::atomic::Ordering::Acquire)
+    if parent
+        .flags
+        .closing
+        .load(std::sync::atomic::Ordering::Acquire)
+        || parent
+            .flags
+            .faulted
+            .load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(WireError::new(
             "closed",
@@ -401,16 +407,18 @@ pub(super) async fn command(
         }
     };
     let response = serde_json::to_value(&receipt).map_err(|error| safe(error.into()))?;
-    parent.hub.publish(super::SessionRuntimeEvent::ChildStatus(json!({
-        "parent_session_id": parent_id,
-        "controlling_session_id": parent_id,
-        "child_id": child,
-        "status": "running",
-        "interaction": "persistent",
-        "accepts_user_input": false,
-        "editable": true,
-        "history_path": format!("/api/v1/sessions/{parent_id}/children/{child}"),
-    })));
+    parent
+        .hub
+        .publish(super::SessionRuntimeEvent::ChildStatus(json!({
+            "parent_session_id": parent_id,
+            "controlling_session_id": parent_id,
+            "child_id": child,
+            "status": "running",
+            "interaction": "persistent",
+            "accepts_user_input": false,
+            "editable": true,
+            "history_path": format!("/api/v1/sessions/{parent_id}/children/{child}"),
+        })));
     let directory = manager.directory.clone();
     let mut drivers = parent.child_drivers.lock().await;
     drivers.spawn(drive_child(
@@ -484,7 +492,8 @@ pub(super) async fn drive_child(
         .map_err(|error| publication(error, &receipt.id));
     if saved.is_err() {
         parent
-            .flags.faulted
+            .flags
+            .faulted
             .store(true, std::sync::atomic::Ordering::Release);
     }
     parent.hub.publish(super::SessionRuntimeEvent::Turn(

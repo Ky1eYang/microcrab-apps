@@ -1,8 +1,8 @@
 //! Real recorder frames prove chronological graph placement and retry exclusion.
 use super::*;
 use microcrab_creator::display::DisplayRecorder;
-use microcrab_storage::display::DisplayScope;
 use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
+use microcrab_storage::display::DisplayScope;
 use std::sync::{Arc, Mutex};
 
 async fn produced_graph(source: DisplayArchive) {
@@ -155,7 +155,10 @@ async fn produced_graph(source: DisplayArchive) {
         "Native producer frames and browser fixture diverged"
     );
     recorder.close().await.unwrap();
-    assert_eq!(page(&source, 0, None, 128).await.unwrap().unwrap(), replayed);
+    assert_eq!(
+        page(&source, 0, None, 128).await.unwrap().unwrap(),
+        replayed
+    );
     immutable_high_water_survives_suffix(&source).await;
 }
 
@@ -220,7 +223,12 @@ async fn immutable_high_water_survives_suffix(source: &DisplayArchive) {
 
 /// Frozen full-chain page projection used before the catch-up cache. Keep this
 /// deliberately linear so comparisons exercise the optimized lookup independently.
-async fn reference_page(source: &DisplayArchive, graph: &DisplayGraph, after: u64, limit: usize) -> Value {
+async fn reference_page(
+    source: &DisplayArchive,
+    graph: &DisplayGraph,
+    after: u64,
+    limit: usize,
+) -> Value {
     let mut selected = envelope(graph).unwrap();
     let nodes = selected["nodes"].as_array().unwrap();
     let ids: HashSet<_> = nodes
@@ -241,7 +249,8 @@ async fn reference_page(source: &DisplayArchive, graph: &DisplayGraph, after: u6
         .into_iter()
         .filter(|record| {
             if record.event["phase"] == "display_fork_remap" {
-                return record.event["target_session_id"].as_str() == Some(source.scope().session.as_str());
+                return record.event["target_session_id"].as_str()
+                    == Some(source.scope().session.as_str());
             }
             if let Some(id) = record.event["display_block"]["block_id"]
                 .as_str()
@@ -485,8 +494,7 @@ async fn file_produced_frames_replay_chronologically_and_exclude_retry_sibling()
     )
     .unwrap();
     seed_root(&storage, "owner", "root").await;
-    produced_graph(DisplayArchive::new(storage.runtime_port(), scope))
-    .await;
+    produced_graph(DisplayArchive::new(storage.runtime_port(), scope)).await;
 }
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
@@ -500,6 +508,5 @@ async fn sqlite_produced_frames_replay_chronologically_and_exclude_retry_sibling
     )
     .unwrap();
     seed_root(&storage, "owner", "root").await;
-    produced_graph(DisplayArchive::new(storage.runtime_port(), scope))
-    .await;
+    produced_graph(DisplayArchive::new(storage.runtime_port(), scope)).await;
 }

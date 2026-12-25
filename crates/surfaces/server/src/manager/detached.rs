@@ -1,10 +1,10 @@
 //! History inspection never assembles an agent or touches a remote workspace.
 use super::{Manager, hub::Hub, safe, view};
+use crate::storage::domain::SessionRecord;
 use crate::storage::recovery::ProjectionRevision;
 use microcrab_protocol::application::WireError;
 use microcrab_session::{Error, Journal};
-use microcrab_storage::{CreatorJournal};
-use crate::storage::domain::{SessionRecord};
+use microcrab_storage::CreatorJournal;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -16,10 +16,15 @@ fn fits_dormant_budget(recover: &Option<microcrab_session::Recover>, messages: &
     struct Budget(usize);
     impl std::io::Write for Budget {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.checked_sub(buf.len()).ok_or(std::io::ErrorKind::FileTooLarge)?;
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
             Ok(buf.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     serde_json::to_writer(Budget(DORMANT_NODE_BYTES), &(recover, messages)).is_ok()
 }
@@ -136,13 +141,13 @@ impl Manager {
                 &record.owner,
                 &record.id,
             )
-                .message_usage(
-                    head.clone(),
-                    &items,
-                    page_items,
-                    &display.legacy_completions,
-                )
-                .await;
+            .message_usage(
+                head.clone(),
+                &items,
+                page_items,
+                &display.legacy_completions,
+            )
+            .await;
         }
         super::statistics::Statistics::new(
             &self.config,
@@ -150,13 +155,13 @@ impl Manager {
             &record.owner,
             &record.id,
         )
-            .turn_usage(
-                head,
-                &display.historical_heads,
-                &items,
-                &mut page["history_view"],
-            )
-            .await;
+        .turn_usage(
+            head,
+            &display.historical_heads,
+            &items,
+            &mut page["history_view"],
+        )
+        .await;
         let active = self
             .registry
             .lock()
@@ -266,10 +271,18 @@ impl Manager {
             }
         }
     }
-    async fn dormant_revision(&self, record: &SessionRecord) -> Result<Option<ProjectionRevision>, Error> {
+    async fn dormant_revision(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<Option<ProjectionRevision>, Error> {
         use crate::storage::orchestrator::map_store_error;
-        let owner = microcrab_storage::ir::OwnerScope::new(&record.owner).map_err(map_store_error)?;
-        self.storage.backend().projection_revision(&owner, &record.id).await.map_err(map_store_error)
+        let owner =
+            microcrab_storage::ir::OwnerScope::new(&record.owner).map_err(map_store_error)?;
+        self.storage
+            .backend()
+            .projection_revision(&owner, &record.id)
+            .await
+            .map_err(map_store_error)
     }
     /// Drop a session's resident projection (deletion, privacy).
     pub(super) fn forget_dormant(&self, id: &str) {
@@ -325,68 +338,69 @@ impl Manager {
         }
         let (journal, recover) = self.inspect_journal(record).await?;
         let opened = self.dormant_revision(record).await?;
-        let entry = match cached {
-            Some(entry) if opened.is_some() && entry.revision == opened => entry,
-            _ => {
-                let history_cursor = journal.cursor().await;
-                let travel_failure = journal.travel_failure().await?;
-                let request_head = journal
-                    .history_anchor()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .request_head
-                    .clone();
-                // Measurement and display projection both walk the whole
-                // Context; run measurement on a blocking worker meanwhile.
-                let measuring = recover.as_ref().map(|recover| {
-                    let context = recover.context.clone();
-                    tokio::task::spawn_blocking(move || {
-                        microcrab_session::context::Context::from_snapshot(context)
-                            .and_then(|context| context.measure())
-                    })
-                });
-                let display = match recover.as_ref() {
-                    Some(recover) => {
-                        view::display_messages(
-                            &journal,
-                            recover.context.compaction.as_ref(),
-                            recover.context.items.to_vec(),
-                            recover.state.epoch_id,
-                            &record.id,
+        let entry =
+            match cached {
+                Some(entry) if opened.is_some() && entry.revision == opened => entry,
+                _ => {
+                    let history_cursor = journal.cursor().await;
+                    let travel_failure = journal.travel_failure().await?;
+                    let request_head = journal
+                        .history_anchor()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .request_head
+                        .clone();
+                    // Measurement and display projection both walk the whole
+                    // Context; run measurement on a blocking worker meanwhile.
+                    let measuring = recover.as_ref().map(|recover| {
+                        let context = recover.context.clone();
+                        tokio::task::spawn_blocking(move || {
+                            microcrab_session::context::Context::from_snapshot(context)
+                                .and_then(|context| context.measure())
+                        })
+                    });
+                    let display = match recover.as_ref() {
+                        Some(recover) => {
+                            view::display_messages(
+                                &journal,
+                                recover.context.compaction.as_ref(),
+                                recover.context.items.to_vec(),
+                                recover.state.epoch_id,
+                                &record.id,
+                            )
+                            .await?
+                        }
+                        None => view::DisplayMessages::default(),
+                    };
+                    let measurement =
+                        match measuring {
+                            Some(measuring) => Some(measuring.await.map_err(|_| {
+                                Error::protocol("context measurement worker failed")
+                            })??),
+                            None => None,
+                        };
+                    let resident = opened.is_some()
+                        && opened == revision
+                        && opened.as_ref().zip(history_cursor.as_ref()).is_some_and(
+                            |(key, cursor)| key.selected.to_hex() == cursor.checkpoint_id,
                         )
-                        .await?
-                    }
-                    None => view::DisplayMessages::default(),
-                };
-                let measurement = match measuring {
-                    Some(measuring) => Some(
-                        measuring
-                            .await
-                            .map_err(|_| Error::protocol("context measurement worker failed"))??,
-                    ),
-                    None => None,
-                };
-                let resident = opened.is_some() && opened == revision
-                    && opened.as_ref().zip(history_cursor.as_ref()).is_some_and(|(key, cursor)| {
-                        key.selected.to_hex() == cursor.checkpoint_id
+                        && fits_dormant_budget(&recover, &display.messages);
+                    Arc::new(Dormant {
+                        session_id: record.id.clone(),
+                        revision: if resident { opened } else { None },
+                        recover,
+                        history: history_cursor,
+                        travel_failure,
+                        model_selection: journal.model_selection().await,
+                        request_head,
+                        measurement,
+                        messages: display.messages,
+                        historical_heads: display.historical_heads,
+                        page_error: display.projection_error,
+                        history_available: std::sync::OnceLock::new(),
                     })
-                    && fits_dormant_budget(&recover, &display.messages);
-                Arc::new(Dormant {
-                    session_id: record.id.clone(),
-                    revision: if resident { opened } else { None },
-                    recover,
-                    history: history_cursor,
-                    travel_failure,
-                    model_selection: journal.model_selection().await,
-                    request_head,
-                    measurement,
-                    messages: display.messages,
-                    historical_heads: display.historical_heads,
-                    page_error: display.projection_error,
-                    history_available: std::sync::OnceLock::new(),
-                })
-            }
-        };
+                }
+            };
         if history && entry.history_available.get().is_none() {
             let available = journal.history_available().await;
             journal.close().await?;
@@ -720,8 +734,8 @@ impl Manager {
                 &record.owner,
                 &record.id,
             )
-                .message_usage(request_head.clone(), &messages, items, &legacy_completions)
-                .await;
+            .message_usage(request_head.clone(), &messages, items, &legacy_completions)
+            .await;
         }
         let lineage = dormant.lineage(&self.instance);
         let epoch = recover.map_or(0, |recover| recover.state.epoch_id);
@@ -732,13 +746,13 @@ impl Manager {
             &record.owner,
             &record.id,
         )
-            .turn_usage(
-                request_head,
-                &display.historical_heads,
-                &messages,
-                &mut history_view,
-            )
-            .await;
+        .turn_usage(
+            request_head,
+            &display.historical_heads,
+            &messages,
+            &mut history_view,
+        )
+        .await;
         let (operations, truncated) = view::operation_page(operations, retry_operation.as_deref());
         let operations = view::project_operation_results(
             operations,

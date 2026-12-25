@@ -172,7 +172,12 @@ async fn probe_pins_commit_filters_clutter_caches_whole_file_and_isolates_errors
         .await
         .unwrap()
         .unwrap();
-    assert!(expanded_overview.as_text().unwrap().contains("Core principles."));
+    assert!(
+        expanded_overview
+            .as_text()
+            .unwrap()
+            .contains("Core principles.")
+    );
 
     // Expand guides/security.md file twice -> only 1 HTTP call because whole file is cached in RAM.
     let guide_file = entries

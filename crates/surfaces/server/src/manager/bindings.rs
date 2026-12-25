@@ -2,11 +2,11 @@
 //! generations and readiness remain transient. Route loss interrupts real turns.
 use super::{Manager, unavailable};
 use crate::auth::Principal;
+use crate::storage::domain::execution::ProjectBinding;
 use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
 use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
-use crate::storage::domain::execution::ProjectBinding;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -926,7 +926,10 @@ impl Manager {
             .await
             .map_err(|error| host_route_error(error, "Project Host has no ready route; inspect its connection and operation receipts before explicitly retrying"))
     }
-    pub(super) async fn project_visible(&self, record: &crate::storage::domain::SessionRecord) -> bool {
+    pub(super) async fn project_visible(
+        &self,
+        record: &crate::storage::domain::SessionRecord,
+    ) -> bool {
         let Some(project) = record.project_id.as_deref() else {
             return self
                 .pins

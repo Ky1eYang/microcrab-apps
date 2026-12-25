@@ -5,10 +5,10 @@ mod continuity;
 #[path = "extra_tests.rs"]
 mod extra;
 use super::*;
+use crate::storage::domain::SessionRecord;
 use crate::{config::Config, manager::Manager};
 use microcrab_session::{Journal, Limits, SessionState, context::Context};
-use microcrab_storage::{CreatorJournal};
-use crate::storage::domain::{SessionRecord};
+use microcrab_storage::CreatorJournal;
 use std::{collections::BTreeMap, sync::Arc};
 
 async fn fixture(root: &Path) -> Arc<Manager> {
@@ -106,7 +106,9 @@ async fn reserve(manager: &Manager, directory: &Path) -> (String, PathBuf) {
     (id, path)
 }
 async fn journal(manager: &Manager, id: &str, recover: Recover) -> CreatorJournal {
-    let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false).await.unwrap();
+    let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false)
+        .await
+        .unwrap();
     journal.commit(recover).await.unwrap();
     journal
 }
@@ -294,16 +296,39 @@ async fn pending_corrupt_and_paginated_children_are_explicit_without_creating_hi
     use microcrab_storage::ir::*;
     let bad = b"not a history frame".to_vec();
     let digest = Digest32::of_bytes(&bad);
-    manager.storage.backend().commit_history(HistoryCommit {
-        owner:"owner".into(), session_id:second.clone(), commit_id:"broken".into(),
-        op_id:None, step:0, input_hash:digest, expected_rev:0, expected_selected:None,
-        node:HistoryNodeEntry {
-            owner:"owner".into(), session_id:second.clone(), node:digest, parent_node:None,
-            epoch:0, request_head:None, kind:HistoryNodeKind::EpochBaseline, payload:digest,
-            header_bytes:b"{}".to_vec(), replay_nodes:1, replay_bytes:bad.len() as u64,
-        },
-        segments:Vec::new(), payload_bytes:bad, action:"commit".into(), travel:None, redo_update:RedoUpdate::Clear,
-    }).await.unwrap();
+    manager
+        .storage
+        .backend()
+        .commit_history(HistoryCommit {
+            owner: "owner".into(),
+            session_id: second.clone(),
+            commit_id: "broken".into(),
+            op_id: None,
+            step: 0,
+            input_hash: digest,
+            expected_rev: 0,
+            expected_selected: None,
+            node: HistoryNodeEntry {
+                owner: "owner".into(),
+                session_id: second.clone(),
+                node: digest,
+                parent_node: None,
+                epoch: 0,
+                request_head: None,
+                kind: HistoryNodeKind::EpochBaseline,
+                payload: digest,
+                header_bytes: b"{}".to_vec(),
+                replay_nodes: 1,
+                replay_bytes: bad.len() as u64,
+            },
+            segments: Vec::new(),
+            payload_bytes: bad,
+            action: "commit".into(),
+            travel: None,
+            redo_update: RedoUpdate::Clear,
+        })
+        .await
+        .unwrap();
     let unavailable = manager
         .inspect_child("owner", detail("parent", &second))
         .await
@@ -397,8 +422,8 @@ async fn sqlite_readonly_selected_checkpoint_does_not_create_or_modify_database(
             .is_err()
     );
     assert!(!database.exists());
-    let app = crate::storage::app::AppStorage::open_sqlite(&database, "ro-test", 1024 * 1024)
-        .unwrap();
+    let app =
+        crate::storage::app::AppStorage::open_sqlite(&database, "ro-test", 1024 * 1024).unwrap();
     app.backend()
         .upsert_directory_session(
             microcrab_storage::ir::SessionScope {
@@ -435,13 +460,11 @@ async fn sqlite_readonly_selected_checkpoint_does_not_create_or_modify_database(
     let before_database = file_digest(&database);
     let wal = root.path().join("history.sqlite-wal");
     let before_wal = wal.try_exists().unwrap().then(|| file_digest(&wal));
-    let ro = crate::storage::app::AppStorage::open_sqlite_readonly(&database, "ro-test", 1024 * 1024)
-        .unwrap();
-    let ro_backend = microcrab_storage::history::RuntimeJournalBackend::new(
-        ro.runtime_port(),
-        "owner",
-        "child",
-    );
+    let ro =
+        crate::storage::app::AppStorage::open_sqlite_readonly(&database, "ro-test", 1024 * 1024)
+            .unwrap();
+    let ro_backend =
+        microcrab_storage::history::RuntimeJournalBackend::new(ro.runtime_port(), "owner", "child");
     let selected = ro_backend
         .restore(microcrab_storage::history::RestoreTarget::Head)
         .await
@@ -460,7 +483,11 @@ async fn sqlite_readonly_selected_checkpoint_does_not_create_or_modify_database(
         microcrab_storage::history::content_hash(&second.checkpoint.recover).unwrap(),
         expected_recover_hash
     );
-    let messages = view::messages(selected.checkpoint.recover.context.items.to_vec(), 0, "child");
+    let messages = view::messages(
+        selected.checkpoint.recover.context.items.to_vec(),
+        0,
+        "child",
+    );
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["text"], "sqlite committed message");
     assert_eq!(file_digest(&database), before_database);

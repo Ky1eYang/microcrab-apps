@@ -1,9 +1,9 @@
 //! Capture history between real inbox admissions. Retain only small witnesses
 //! across samples so the probe itself never pins a Session's shared queue.
 use super::{
-    AgentId, AppStorage, BODY, CAP, ContentDomain, Digest32, RuntimeJournalBackend,
-    HistoryNodeEntry, HistoryNodeKind, Instant, JournalPort, OwnerScope, QUEUE, Recover, Session,
-    WriteProbe, json, signature,
+    AgentId, AppStorage, BODY, CAP, ContentDomain, Digest32, HistoryNodeEntry, HistoryNodeKind,
+    Instant, JournalPort, OwnerScope, QUEUE, Recover, RuntimeJournalBackend, Session, WriteProbe,
+    json, signature,
 };
 use microcrab_session::state::communication::inbox::extend_admission_digest;
 use microcrab_storage::history::RestoreTarget;

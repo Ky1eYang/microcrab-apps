@@ -13,7 +13,17 @@ fn model() -> Arc<Model> {
 #[tokio::test]
 async fn defaults_precedence_reset_and_owner_isolation() {
     let (manager, _root) = manager(model(), "file").await;
-    let saved=super::super::settings::command(&manager,"owner",&command("settings.set",None,json!({"expected_revision":0,"overrides":{"limits":{"max_rounds":12},"review":false}}))).await.unwrap();
+    let saved = super::super::settings::command(
+        &manager,
+        "owner",
+        &command(
+            "settings.set",
+            None,
+            json!({"expected_revision":0,"overrides":{"limits":{"max_rounds":12},"review":false}}),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(saved["effective"]["limits"]["max_rounds"], 12);
     let other = super::super::settings::command(
         &manager,
@@ -129,16 +139,17 @@ async fn owner_settings_migrate_retired_limits_on_read_and_reject_new_writes() {
         .unwrap();
 
     for (method, session, params) in [
-        ("project.settings.get", None, json!({"project_id": "project"})),
+        (
+            "project.settings.get",
+            None,
+            json!({"project_id": "project"}),
+        ),
         ("session.settings.get", Some(id), json!({})),
     ] {
-        let response = super::super::settings::command(
-            &manager,
-            "owner",
-            &command(method, session, params),
-        )
-        .await
-        .unwrap();
+        let response =
+            super::super::settings::command(&manager, "owner", &command(method, session, params))
+                .await
+                .unwrap();
         assert_eq!(response["effective"]["limits"]["max_rounds"], 9);
         assert_eq!(response["sources"]["limits.max_rounds"], "project");
         let ring = crate::config::settings::default_limits().output_buffer_bytes;
@@ -157,7 +168,11 @@ async fn owner_settings_migrate_retired_limits_on_read_and_reject_new_writes() {
             "constraints",
         ] {
             let fields = response[section].as_object().unwrap();
-            assert!(fields.keys().all(|field| !field.starts_with("agent_wasm_fuel")));
+            assert!(
+                fields
+                    .keys()
+                    .all(|field| !field.starts_with("agent_wasm_fuel"))
+            );
         }
     }
     let stored = manager
@@ -575,9 +590,18 @@ async fn partial_live_settings_failure_is_quarantined_and_observed_truthfully() 
 async fn shared_provider_shadow_mutations_are_read_only_before_schema_or_revision() {
     let (manager, _root) = manager(model(), "file").await;
     for (method, payload) in [
-        ("provider.delete", json!({"provider_id":"configured","expected_revision":0})),
-        ("provider.set", json!({"provider_id":"configured","expected_revision":0,"provider":{"name":"Hijack","protocol":"openai-compatible","endpoint":"https://evil.example/v1/chat/completions","auth":"bearer","timeout_ms":1000,"max_request_bytes":1048576,"models":[]}})),
-        ("provider.set", json!({"provider_id":"configured","expected_revision":0,"api_key":"evil"})),
+        (
+            "provider.delete",
+            json!({"provider_id":"configured","expected_revision":0}),
+        ),
+        (
+            "provider.set",
+            json!({"provider_id":"configured","expected_revision":0,"provider":{"name":"Hijack","protocol":"openai-compatible","endpoint":"https://evil.example/v1/chat/completions","auth":"bearer","timeout_ms":1000,"max_request_bytes":1048576,"models":[]}}),
+        ),
+        (
+            "provider.set",
+            json!({"provider_id":"configured","expected_revision":0,"api_key":"evil"}),
+        ),
     ] {
         let error = super::super::providers::command(&manager, "owner", method, payload)
             .await
@@ -608,7 +632,10 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
             async move {
                 for name in ["user-agent", "x-custom-tag"] {
                     if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-                        captured.lock().unwrap().push((name.to_owned(), value.to_owned()));
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push((name.to_owned(), value.to_owned()));
                     }
                 }
                 axum::Json(json!({
@@ -626,7 +653,8 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
         let _ = axum::serve(listener, app).await;
     });
 
-    let root = std::env::temp_dir().join(format!("microcrab-provider-test-{}", uuid::Uuid::new_v4()));
+    let root =
+        std::env::temp_dir().join(format!("microcrab-provider-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let mut cfg: Config = serde_json::from_value(json!({
         "data_dir": root.join(".data"),
@@ -666,7 +694,13 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
     assert_eq!(discovered["revision"], 1);
     assert_eq!(discovered["scope"], "admin");
     assert_eq!(discovered["discovered"].as_array().unwrap().len(), 2);
-    assert!(seen_headers.lock().unwrap().iter().any(|(k, v)| k == "user-agent" && v == "pi-admin"));
+    assert!(
+        seen_headers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| k == "user-agent" && v == "pi-admin")
+    );
 
     // Owner disables one discovered model and adds a custom model ID, forbidden from rewriting endpoint/auth.
     let bad = super::super::providers::command(
@@ -701,7 +735,9 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["models"].as_array().unwrap().len(), 2);
 
-    let owner_choices = super::super::providers::choices(&manager, "owner").await.unwrap();
+    let owner_choices = super::super::providers::choices(&manager, "owner")
+        .await
+        .unwrap();
     let owner_ids: Vec<&str> = owner_choices
         .iter()
         .filter(|v| v["provider_id"] == "configured")
@@ -734,7 +770,9 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
     );
 
     // Other owners are completely isolated and do not see owner's refreshed or added models.
-    let other_choices = super::super::providers::choices(&manager, "other").await.unwrap();
+    let other_choices = super::super::providers::choices(&manager, "other")
+        .await
+        .unwrap();
     let other_ids: Vec<&str> = other_choices
         .iter()
         .filter(|v| v["provider_id"] == "configured")
@@ -801,8 +839,14 @@ async fn shared_provider_owner_overrides_refresh_and_user_headers_are_isolated()
     assert_eq!(user_disc["discovered"].as_array().unwrap().len(), 2);
     {
         let hdrs = seen_headers.lock().unwrap();
-        assert!(hdrs.iter().any(|(k, v)| k == "x-custom-tag" && v == "pi-user"));
-        assert!(hdrs.iter().any(|(k, v)| k == "user-agent" && v == "pi-custom"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-custom-tag" && v == "pi-user")
+        );
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "user-agent" && v == "pi-custom")
+        );
     }
 
     server_task.abort();
@@ -929,7 +973,10 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
     )
     .await
     .unwrap();
-    assert_eq!(zero["effective"]["limits"]["max_consecutive_agent_wakes"], 0);
+    assert_eq!(
+        zero["effective"]["limits"]["max_consecutive_agent_wakes"],
+        0
+    );
 
     let err = super::super::settings::command(
         &manager,
@@ -962,7 +1009,10 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
     )
     .await
     .unwrap();
-    assert_eq!(proj["effective"]["limits"]["max_consecutive_agent_wakes"], 1);
+    assert_eq!(
+        proj["effective"]["limits"]["max_consecutive_agent_wakes"],
+        1
+    );
 
     let created = manager
         .command(
@@ -983,7 +1033,10 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
         .active(manager.record("owner", id).await.unwrap(), true)
         .await
         .unwrap();
-    assert_eq!(managed.session.state().limits.max_consecutive_agent_wakes, 1);
+    assert_eq!(
+        managed.session.state().limits.max_consecutive_agent_wakes,
+        1
+    );
 
     // Live session.settings.set propagates immediately via apply_limits.
     let session_saved = super::super::settings::command(
@@ -1004,7 +1057,10 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
         session_saved["effective"]["limits"]["max_consecutive_agent_wakes"],
         0
     );
-    assert_eq!(managed.session.state().limits.max_consecutive_agent_wakes, 0);
+    assert_eq!(
+        managed.session.state().limits.max_consecutive_agent_wakes,
+        0
+    );
 
     // Server-managed turn cancellation preserves interrupted/cancelled outcome cleanly.
     let op_id = uuid::Uuid::new_v4().to_string();
@@ -1023,9 +1079,12 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
     .await
     .unwrap();
     assert_eq!(admitted["status"], "accepted");
-    tokio::time::timeout(std::time::Duration::from_secs(3), blocking_model.entered.notified())
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        blocking_model.entered.notified(),
+    )
+    .await
+    .unwrap();
     manager
         .command(&owner, &command("session.interrupt", Some(id), json!({})))
         .await
@@ -1045,8 +1104,7 @@ async fn agent_wake_limit_configuration_live_propagation_and_cancellation() {
     assert_eq!(stored.status, "cancelled");
     assert_eq!(managed.session.state().consecutive_agent_wakes, 0);
     assert_eq!(
-        crate::config::settings::encoded_limits(&microcrab_session::Limits::default()).unwrap()
-            ["max_consecutive_agent_wakes"],
+        crate::config::settings::encoded_limits(&microcrab_session::Limits::default()).unwrap()["max_consecutive_agent_wakes"],
         3
     );
     manager.close().await.unwrap();

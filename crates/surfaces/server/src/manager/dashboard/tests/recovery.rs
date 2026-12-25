@@ -1,7 +1,7 @@
 //! Relay has no Usage source to replay. Reopen the actual storage authority
 //! between delivery, unnotified Session catch-up, and retention checks.
 use super::*;
-use crate::storage::{orchestrator::dashboard::AppDashboardStore, app::AppStorage};
+use crate::storage::{app::AppStorage, orchestrator::dashboard::AppDashboardStore};
 use microcrab_storage::ir::{StoreResult, StreamKey, StreamKind, StreamPort};
 
 const OWNER: &str = "dashboard-owner";
@@ -41,7 +41,11 @@ async fn check_head(storage: &AppStorage, ledger: &str, seq: u64, through: Optio
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((head.seq, head.dashboard_through), (seq, through), "{ledger}");
+    assert_eq!(
+        (head.seq, head.dashboard_through),
+        (seq, through),
+        "{ledger}"
+    );
 }
 
 async fn check_recovery<F>(open: impl Fn() -> F)
@@ -54,7 +58,10 @@ where
         let storage = open().await.unwrap();
         create_session(&storage, OWNER, SESSION).await;
         let store = AppDashboardStore::new(storage.clone());
-        assert_eq!(store.activation_since_ms(activation).await.unwrap(), activation);
+        assert_eq!(
+            store.activation_since_ms(activation).await.unwrap(),
+            activation
+        );
         let dashboard = Dashboard::open_with_storage(storage.clone()).await.unwrap();
         dashboard.record_relay(
             OWNER,
@@ -78,7 +85,10 @@ where
         assert_eq!(snapshot.rows.len(), 1);
         let event = &snapshot.rows[0];
         assert_eq!(event.source, Source::Relay);
-        assert_eq!(event.event_id, stable_event_id(Source::Relay, "relay-key", ORIGIN));
+        assert_eq!(
+            event.event_id,
+            stable_event_id(Source::Relay, "relay-key", ORIGIN)
+        );
         assert!(event.usage.is_none());
         assert!(event.ts_ms > activation);
         let mut old = event.clone();
@@ -99,7 +109,8 @@ where
 
         // Both observations fall inside the retention period, but only the
         // second one belongs to this Dashboard's activation window.
-        let mut usage = crate::storage::usage_bridge::usage_handle(&storage, OWNER, SESSION, "usage.jsonl");
+        let mut usage =
+            crate::storage::usage_bridge::usage_handle(&storage, OWNER, SESSION, "usage.jsonl");
         usage
             .append_with_metrics("older", BODY, dimensions("older", activation - 1))
             .await
@@ -108,10 +119,15 @@ where
             .append_with_metrics(ORIGIN, BODY, dimensions(ORIGIN, activation))
             .await
             .unwrap();
-        crate::storage::usage_bridge::usage_handle(&storage, OWNER, SESSION, "aggregate_usage.jsonl")
-            .append_with_metrics(ORIGIN, BODY, None)
-            .await
-            .unwrap();
+        crate::storage::usage_bridge::usage_handle(
+            &storage,
+            OWNER,
+            SESSION,
+            "aggregate_usage.jsonl",
+        )
+        .append_with_metrics(ORIGIN, BODY, None)
+        .await
+        .unwrap();
         check_head(&storage, "usage.jsonl", 2, None).await;
         storage.drain().await.unwrap();
         relay.clone()
@@ -120,15 +136,25 @@ where
     let projected = {
         let storage = open().await.unwrap();
         let store = AppDashboardStore::new(storage.clone());
-        assert_eq!(store.read(&owner, 0, CAPACITY).await.unwrap(), [relay.clone()]);
+        assert_eq!(
+            store.read(&owner, 0, CAPACITY).await.unwrap(),
+            [relay.clone()]
+        );
         let dashboard = Dashboard::open_with_storage(storage.clone()).await.unwrap();
         // No notification or active Session. Discovery must run before Read.
         let snapshot = dashboard.snapshot(OWNER).await.unwrap();
         assert_eq!(snapshot.observed_since_ms, activation);
         assert_eq!(snapshot.rows.len(), 2);
-        let session = snapshot.rows.iter().find(|ev| ev.source == Source::Session).unwrap();
+        let session = snapshot
+            .rows
+            .iter()
+            .find(|ev| ev.source == Source::Session)
+            .unwrap();
         assert_eq!(session.ts_ms, activation);
-        assert_eq!(session.event_id, stable_event_id(Source::Session, SESSION, ORIGIN));
+        assert_eq!(
+            session.event_id,
+            stable_event_id(Source::Session, SESSION, ORIGIN)
+        );
         assert_eq!(session.usage.as_ref().unwrap().total_tokens, Some(9));
         let rows = store.read(&owner, 0, CAPACITY).await.unwrap();
         assert_eq!(rows.len(), 2);
@@ -139,7 +165,8 @@ where
         check_head(&storage, "aggregate_usage.jsonl", 1, None).await;
 
         // Replay the exact persisted deliveries, including the Relay timestamp.
-        let mut usage = crate::storage::usage_bridge::usage_handle(&storage, OWNER, SESSION, "usage.jsonl");
+        let mut usage =
+            crate::storage::usage_bridge::usage_handle(&storage, OWNER, SESSION, "usage.jsonl");
         usage.recover_entries().await.unwrap();
         let (_, replayed) = usage
             .append_with_metrics(ORIGIN, BODY, dimensions(ORIGIN, activation))
@@ -147,7 +174,10 @@ where
             .unwrap();
         assert!(replayed);
         dashboard.notify_usage_stream(OWNER, SESSION);
-        dashboard.record(owner.clone(), serde_json::from_slice(&relay.metrics_bytes).unwrap());
+        dashboard.record(
+            owner.clone(),
+            serde_json::from_slice(&relay.metrics_bytes).unwrap(),
+        );
         assert_eq!(dashboard.snapshot(OWNER).await.unwrap().rows.len(), 2);
         assert_eq!(dashboard.dropped_relay_count(), 0);
         dashboard.close().await.unwrap();
@@ -168,10 +198,19 @@ where
     // Move the inclusive occurrence cutoff instead of sleeping for 30 days.
     // Read with cutoff 0 to check physical removal as well as API filtering.
     assert_eq!(store.prune(relay.occurred_ms).await.unwrap(), 1);
-    assert_eq!(store.read(&owner, 0, CAPACITY).await.unwrap(), [relay.clone()]);
+    assert_eq!(
+        store.read(&owner, 0, CAPACITY).await.unwrap(),
+        [relay.clone()]
+    );
     let expired = relay.occurred_ms + 1;
     assert_eq!(store.prune(expired).await.unwrap(), 1);
-    assert_eq!(store.record_batch(&owner, vec![relay], expired, CAPACITY).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .record_batch(&owner, vec![relay], expired, CAPACITY)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(store.read(&owner, 0, CAPACITY).await.unwrap().is_empty());
     storage.drain().await.unwrap();
 }
@@ -180,7 +219,8 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_survives_usage_recovery_file() {
     let dir = tempfile::tempdir().unwrap();
-    check_recovery(|| std::future::ready(AppStorage::open_file(dir.path(), NAMESPACE, FRAME_CAP))).await;
+    check_recovery(|| std::future::ready(AppStorage::open_file(dir.path(), NAMESPACE, FRAME_CAP)))
+        .await;
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -188,7 +228,8 @@ async fn relay_survives_usage_recovery_file() {
 async fn relay_survives_usage_recovery_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dashboard.sqlite");
-    check_recovery(|| std::future::ready(AppStorage::open_sqlite(&path, NAMESPACE, FRAME_CAP))).await;
+    check_recovery(|| std::future::ready(AppStorage::open_sqlite(&path, NAMESPACE, FRAME_CAP)))
+        .await;
 }
 
 #[cfg(feature = "storage-postgres")]
@@ -203,7 +244,10 @@ async fn relay_survives_usage_recovery_postgres() {
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    admin.batch_execute(&format!("CREATE SCHEMA {schema}")).await.unwrap();
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
     let options = crate::storage::app::PostgresOpenOptions {
         url,
         schema: schema.clone(),
@@ -216,6 +260,9 @@ async fn relay_survives_usage_recovery_postgres() {
         check_recovery(|| AppStorage::open_postgres(options.clone())).await;
     })
     .await;
-    admin.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await.unwrap();
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
     result.unwrap();
 }

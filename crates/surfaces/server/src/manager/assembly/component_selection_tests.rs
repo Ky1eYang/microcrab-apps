@@ -96,9 +96,7 @@ async fn discover(
     _project: Option<&str>,
     restore: bool,
 ) -> Result<Vec<ComponentCatalog>, Error> {
-    component_catalog(config, host, restore)
-        .await?
-        .discovered()
+    component_catalog(config, host, restore).await?.discovered()
 }
 
 fn write_component(path: &Path, describe_body: &str) {
@@ -131,7 +129,9 @@ async fn configured_component_discovers_after_finite_guest_work() {
     let mut config = config();
     config.agent = Some(serde_json::from_value(json!({"path": path})).unwrap());
     let host = Arc::new(RouteHost);
-    let catalog = discover(&config, host, Some("project"), false).await.unwrap();
+    let catalog = discover(&config, host, Some("project"), false)
+        .await
+        .unwrap();
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].agents[0].name, "fixture");
 }
@@ -155,19 +155,33 @@ fn pinned_selection_skips_unselected_guests_and_propagates_selected_traps() {
     write_component(&trap, "unreachable");
     write_component(&valid, "");
     let digest = |path: &Path| microcrab_host_protocol::sha256(&std::fs::read(path).unwrap());
-    let candidates = || vec![
-        serde_json::from_value(json!({"path":trap})).unwrap(),
-        serde_json::from_value(json!({"path":valid})).unwrap(),
-    ];
+    let candidates = || {
+        vec![
+            serde_json::from_value(json!({"path":trap})).unwrap(),
+            serde_json::from_value(json!({"path":valid})).unwrap(),
+        ]
+    };
     let host = Arc::new(RouteHost);
-    let (selected, guest) = load_pinned(candidates(), &digest(&valid), host.clone(), None, None).unwrap();
+    let (selected, guest) =
+        load_pinned(candidates(), &digest(&valid), host.clone(), None, None).unwrap();
     assert_eq!(selected.source.path, valid);
     assert_eq!(selected.agents, guest.agents());
-    let trap_error = load_pinned(candidates(), &digest(&trap), host.clone(), None, None).err().unwrap();
-    assert_eq!(super::super::safe(trap_error).details.unwrap()["diagnostic"]["wasm_failure"]["cause"], "unreachable");
+    let trap_error = load_pinned(candidates(), &digest(&trap), host.clone(), None, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        super::super::safe(trap_error).details.unwrap()["diagnostic"]["wasm_failure"]["cause"],
+        "unreachable"
+    );
     std::fs::write(&valid, b"replaced").unwrap();
-    let error = load_pinned(candidates(), &selected.digest, host, None, None).err().unwrap();
-    assert!(error.to_string().contains("pinned agent component unavailable"));
+    let error = load_pinned(candidates(), &selected.digest, host, None, None)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned agent component unavailable")
+    );
 }
 
 #[test]
@@ -180,24 +194,56 @@ fn prepared_agent_is_bound_to_the_selected_source_host_and_mode() {
     let (_, digest) = microcrab_app_bootstrap::agent::catalog(&path).unwrap();
     let host: Arc<dyn Host> = Arc::new(RouteHost);
     let other: Arc<dyn Host> = Arc::new(RouteHost);
-    let prepare = || PreparedAgent::load(
-        source.clone(), &digest, host.clone(), "fixture".into(), "execute".into(),
-    ).unwrap();
+    let prepare = || {
+        PreparedAgent::load(
+            source.clone(),
+            &digest,
+            host.clone(),
+            "fixture".into(),
+            "execute".into(),
+        )
+        .unwrap()
+    };
     let name = Some("fixture");
     let mode = Some("execute");
     let prepared = prepare();
     let original = prepared.guest.tools()[0].clone();
-    let (_, admitted) = prepared.admit(candidates, &digest, &host, name, mode).unwrap();
+    let (_, admitted) = prepared
+        .admit(candidates, &digest, &host, name, mode)
+        .unwrap();
     assert!(Arc::ptr_eq(&original, &admitted.tools()[0]));
-    assert!(prepare().admit(candidates, &digest, &other, name, mode).is_err());
+    assert!(
+        prepare()
+            .admit(candidates, &digest, &other, name, mode)
+            .is_err()
+    );
     assert!(prepare().admit(&[], &digest, &host, name, mode).is_err());
-    assert!(prepare().admit(candidates, OTHER, &host, name, mode).is_err());
-    assert!(prepare().admit(candidates, &digest, &host, name, Some("other")).is_err());
-    assert!(prepare().admit(candidates, &digest, &host, Some("other"), mode).is_err());
+    assert!(
+        prepare()
+            .admit(candidates, OTHER, &host, name, mode)
+            .is_err()
+    );
+    assert!(
+        prepare()
+            .admit(candidates, &digest, &host, name, Some("other"))
+            .is_err()
+    );
+    assert!(
+        prepare()
+            .admit(candidates, &digest, &host, Some("other"), mode)
+            .is_err()
+    );
     let pending = prepare();
     write_component(&path, "unreachable");
-    let error = pending.admit(candidates, &digest, &host, name, mode).err().unwrap();
-    assert!(error.to_string().contains("pinned agent component unavailable"));
+    let error = pending
+        .admit(candidates, &digest, &host, name, mode)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned agent component unavailable")
+    );
 }
 
 #[test]
@@ -222,7 +268,11 @@ fn static_pin_includes_hidden_agents_and_modes_without_executing_exports() {
     let selected = select_component(&components, None, false).unwrap().unwrap();
     assert!(selected.main_agent("helper").is_none());
     let pin = selected.discovery_digest().unwrap();
-    let mut loaded: Vec<_> = declaration.agents().iter().map(AgentIdentity::unresolved).collect();
+    let mut loaded: Vec<_> = declaration
+        .agents()
+        .iter()
+        .map(AgentIdentity::unresolved)
+        .collect();
     assert_eq!(pin, identity_digest(&loaded).unwrap());
     assert_ne!(pin, identity_digest(&loaded[1..]).unwrap());
     loaded[1].modes.pop();
@@ -258,7 +308,9 @@ async fn guest_trap_is_reported_when_discovery_has_no_usable_candidate() {
     let mut config = config();
     config.agent = Some(serde_json::from_value(json!({"path": trap})).unwrap());
     let host = Arc::new(RouteHost);
-    let outcome = component_catalog(&config, host.clone(), false).await.unwrap();
+    let outcome = component_catalog(&config, host.clone(), false)
+        .await
+        .unwrap();
     let (listed, unavailable) = main_components(config.configured_agents().cloned().collect());
     assert_eq!(unavailable, 0);
     assert_eq!(listed.len(), 1);
@@ -295,7 +347,8 @@ async fn browser_real_component_is_cataloged_from_its_imports() {
     let mut config = config();
     config.agent = None;
     config.agents = vec![serde_json::from_value(json!({"path": path})).unwrap()];
-    let host = Arc::new(NativeHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap());
+    let host =
+        Arc::new(NativeHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap());
     assert!(
         discover(&config, Arc::new(RouteHost), Some("project"), false)
             .await

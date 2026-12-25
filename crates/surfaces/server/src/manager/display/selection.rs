@@ -232,12 +232,8 @@ async fn navigation_head(
     target: &Value,
 ) -> Result<Option<NavigationHead>, String> {
     let record = managed.record.lock().await.clone();
-    let source = super::source_with_storage(
-        &manager.storage,
-        &record.owner,
-        &record.id,
-        &record.id,
-    );
+    let source =
+        super::source_with_storage(&manager.storage, &record.owner, &record.id, &record.id);
     let intent = intent.to_owned();
     let target = target.clone();
     let mut rows = Vec::new();

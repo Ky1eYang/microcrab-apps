@@ -2,7 +2,20 @@
 //! and deterministic `FaultInjector` for unit tests and contract verification.
 
 use super::{AppTableKernel, AppWalDelta, ServerDelta};
-use crate::storage::domain::ir::*;
+use crate::storage::domain::client_tools::{
+    ClientCallRow, ClientCatalogRow, InteractionReceiptRow,
+};
+use crate::storage::domain::configuration::ConfigurationEntry;
+use crate::storage::domain::dialogue_reply::{DialogueReplyEntry, DialogueReplyPort};
+use crate::storage::domain::directory::{
+    DirectoryPayload, DirectoryPort, OperationEntry, SessionDescriptor,
+};
+use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
+use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
+use crate::storage::domain::operations::{OperationPhase, OwnerReceipt, RequestBinding};
+use crate::storage::domain::ports::{OwnerStorePort, ServerExtensionPort};
+use crate::storage::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use crate::storage::domain::teamwork::TeamworkEntry;
 use crate::storage::orchestrator::quota::verify_library_content_length;
 use crate::storage::orchestrator::receipts::OwnerMutation;
 use crate::storage::recovery::{ProjectionRevision, RecoveryPort};
@@ -51,7 +64,9 @@ impl MemoryAppInner {
     ) -> StoreResult<ContentRef> {
         domain.validate()?;
         if self.frame_cap == 0 {
-            return Err(StoreError::InvalidInput("frame cap must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame cap must be positive".into(),
+            ));
         }
         let digest = Digest32::of_bytes(bytes);
         let key = (
@@ -141,9 +156,7 @@ impl MemoryAppInner {
                 writes: WriteCounts::zero(),
             });
         }
-        if fail_on_persist
-            && let Some(err) = faults.take(FaultPoint::PostStaging)
-        {
+        if fail_on_persist && let Some(err) = faults.take(FaultPoint::PostStaging) {
             // Strict two-phase guarantee: memory state stays completely unmutated on step-3 failure.
             return Err(err);
         }
@@ -311,10 +324,7 @@ impl JournalPort for MemoryAppStorage {
         session_id: &str,
         node: Digest32,
     ) -> StoreResult<Option<HistoryNodeEntry>> {
-        self.lock()
-            .kernel
-            .runtime
-            .get_node(owner, session_id, node)
+        self.lock().kernel.runtime.get_node(owner, session_id, node)
     }
 
     async fn get_commit_witness(
@@ -436,8 +446,7 @@ impl JournalPort for MemoryAppStorage {
             .runtime
             .prepare_write_recovery(owner, session_id, update)?
             .map_deltas(AppWalDelta::Runtime);
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 }
 
@@ -463,10 +472,7 @@ impl InboxPort for MemoryAppStorage {
         owner: &OwnerScope,
         session_id: &str,
     ) -> StoreResult<Option<InboxHeadEntry>> {
-        self.lock()
-            .kernel
-            .runtime
-            .get_inbox_head(owner, session_id)
+        self.lock().kernel.runtime.get_inbox_head(owner, session_id)
     }
 
     async fn admit_message(
@@ -552,8 +558,7 @@ impl InboxPort for MemoryAppStorage {
             .runtime
             .prepare_apply_inbox_batch(batch)?
             .map_deltas(AppWalDelta::Runtime);
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 }
 
@@ -628,7 +633,12 @@ impl StreamPort for MemoryAppStorage {
         let prepared = g
             .kernel
             .runtime
-            .prepare_usage_checkpoint(key, expected_checkpoint_seq, new_checkpoint_seq, summary_bytes)?
+            .prepare_usage_checkpoint(
+                key,
+                expected_checkpoint_seq,
+                new_checkpoint_seq,
+                summary_bytes,
+            )?
             .map_deltas(AppWalDelta::Runtime);
         g.commit_prepared(prepared, &self.faults, false)
     }
@@ -837,13 +847,10 @@ impl DirectoryPort for MemoryAppStorage {
         now_ms: u64,
     ) -> StoreResult<CommitOutcome<OperationEntry>> {
         let mut g = self.lock();
-        let prepared = g.kernel.server.prepare_execute_owner_operation(
-            binding,
-            receipt,
-            phase,
-            error_code,
-            now_ms,
-        )?;
+        let prepared = g
+            .kernel
+            .server
+            .prepare_execute_owner_operation(binding, receipt, phase, error_code, now_ms)?;
         g.commit_prepared(prepared, &self.faults, false)
     }
 
@@ -975,10 +982,10 @@ impl OwnerStorePort for MemoryAppStorage {
         quota_limit_bytes: u64,
     ) -> StoreResult<CommitOutcome<LibraryObjectEntry>> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .server
-            .prepare_put_library_object(entry, bytes, quota_limit_bytes)?;
+        let prepared =
+            g.kernel
+                .server
+                .prepare_put_library_object(entry, bytes, quota_limit_bytes)?;
         g.commit_prepared(prepared, &self.faults, false)
     }
 
@@ -1024,10 +1031,10 @@ impl OwnerStorePort for MemoryAppStorage {
         object_id: &str,
     ) -> StoreResult<CommitOutcome<bool>> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .server
-            .prepare_unmount_library(owner, target_kind, target_id, object_id)?;
+        let prepared =
+            g.kernel
+                .server
+                .prepare_unmount_library(owner, target_kind, target_id, object_id)?;
         g.commit_prepared(prepared, &self.faults, false)
     }
 
@@ -1101,8 +1108,7 @@ impl ServerExtensionPort for MemoryAppStorage {
             .kernel
             .server
             .prepare_create_relay_key(row, max_per_owner)?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn update_relay_key(
@@ -1133,8 +1139,7 @@ impl ServerExtensionPort for MemoryAppStorage {
             .kernel
             .server
             .prepare_delete_relay_key(owner, key_id, expected_rev)?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn touch_relay_key(
@@ -1154,8 +1159,7 @@ impl ServerExtensionPort for MemoryAppStorage {
     async fn put_client_catalog(&self, row: ClientCatalogRow) -> StoreResult<()> {
         let mut g = self.lock();
         let prepared = g.kernel.server.prepare_put_client_catalog(row)?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn list_client_catalogs(
@@ -1180,8 +1184,7 @@ impl ServerExtensionPort for MemoryAppStorage {
             .kernel
             .server
             .prepare_commit_client_batch(calls, receipts)?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn list_client_calls(
@@ -1251,11 +1254,11 @@ impl ServerExtensionPort for MemoryAppStorage {
         &self,
         owner: &OwnerScope,
         kind: &str,
-    ) -> StoreResult<Vec<RawConfigurationRow>> {
+    ) -> StoreResult<Vec<ConfigurationEntry>> {
         Ok(self.lock().kernel.server.list_configurations(owner, kind))
     }
 
-    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<RawTeamworkRow>> {
+    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<TeamworkEntry>> {
         Ok(self.lock().kernel.server.list_teamworks(owner))
     }
 
@@ -1273,7 +1276,11 @@ impl ServerExtensionPort for MemoryAppStorage {
         Ok(g.commit_prepared(prepared, &self.faults, false)?.value)
     }
 
-    async fn read_library_blob(&self, owner: &OwnerScope, id: &str) -> StoreResult<Option<Vec<u8>>> {
+    async fn read_library_blob(
+        &self,
+        owner: &OwnerScope,
+        id: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
         let domain = ContentDomain::OwnerLibrary {
             owner: owner.owner.clone(),
         };
@@ -1295,7 +1302,9 @@ impl ServerExtensionPort for MemoryAppStorage {
             .get_content(&domain, digest)
             .ok_or_else(|| StoreError::Corrupt("library content missing".into()))?;
         if bytes.len() as u64 != entry.logical_bytes {
-            return Err(StoreError::Corrupt("library content length mismatch".into()));
+            return Err(StoreError::Corrupt(
+                "library content length mismatch".into(),
+            ));
         }
         Ok(Some(bytes))
     }
@@ -1329,14 +1338,11 @@ impl ServerExtensionPort for MemoryAppStorage {
     async fn list_library_objects(
         &self,
         owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryObjectRow>> {
+    ) -> StoreResult<Vec<LibraryObjectEntry>> {
         Ok(self.lock().kernel.server.list_library_objects(owner))
     }
 
-    async fn list_library_mounts(
-        &self,
-        owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryMountRow>> {
+    async fn list_library_mounts(&self, owner: &OwnerScope) -> StoreResult<Vec<LibraryMountEntry>> {
         Ok(self.lock().kernel.server.list_library_mounts(owner))
     }
 
@@ -1344,7 +1350,7 @@ impl ServerExtensionPort for MemoryAppStorage {
         &self,
         owner: &OwnerScope,
         kind: ExecutionPinKind,
-    ) -> StoreResult<Vec<RawPinRow>> {
+    ) -> StoreResult<Vec<ExecutionPinEntry>> {
         Ok(self.lock().kernel.server.list_pins_by_kind(owner, kind))
     }
 
@@ -1390,8 +1396,7 @@ impl ServerExtensionPort for MemoryAppStorage {
             created_ms,
             updated_ms,
         )?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn upsert_directory_operation(
@@ -1418,8 +1423,7 @@ impl ServerExtensionPort for MemoryAppStorage {
             created_ms,
             updated_ms,
         )?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn verify_purge_eligible(
@@ -1442,10 +1446,11 @@ impl ServerExtensionPort for MemoryAppStorage {
             ));
         }
         for sid in &ids {
-            g.kernel.apply(AppWalDelta::Server(ServerDelta::PurgeSession {
-                owner: owner.owner.clone(),
-                sid: sid.clone(),
-            }));
+            g.kernel
+                .apply(AppWalDelta::Server(ServerDelta::PurgeSession {
+                    owner: owner.owner.clone(),
+                    sid: sid.clone(),
+                }));
             g.contents
                 .retain(|(o, s, _), _| !(o == &owner.owner && s == sid));
         }
@@ -1460,9 +1465,9 @@ impl ServerExtensionPort for MemoryAppStorage {
         now_ms: u64,
     ) -> StoreResult<usize> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .prepare_retire_directory_session(owner, session_id, expected_rev, now_ms)?;
+        let prepared =
+            g.kernel
+                .prepare_retire_directory_session(owner, session_id, expected_rev, now_ms)?;
         Ok(g.commit_prepared(prepared, &self.faults, false)?.value)
     }
 
@@ -1481,9 +1486,11 @@ impl ServerExtensionPort for MemoryAppStorage {
 
     async fn ensure_child_session(&self, scope: SessionScope, now_ms: u64) -> StoreResult<()> {
         let mut g = self.lock();
-        let prepared = g.kernel.server.prepare_ensure_child_session(scope, now_ms)?;
-        g.commit_prepared(prepared, &self.faults, false)
-            .map(|_| ())
+        let prepared = g
+            .kernel
+            .server
+            .prepare_ensure_child_session(scope, now_ms)?;
+        g.commit_prepared(prepared, &self.faults, false).map(|_| ())
     }
 
     async fn list_retiring_sessions(&self) -> StoreResult<Vec<(String, String)>> {
@@ -1548,10 +1555,10 @@ impl ServerExtensionPort for MemoryAppStorage {
         now_ms: u64,
     ) -> StoreResult<CommitOutcome<OwnerReceipt>> {
         let mut g = self.lock();
-        let prepared =
-            g.kernel
-                .server
-                .prepare_execute_owner_mutation_with_op(binding, mutation, now_ms)?;
+        let prepared = g
+            .kernel
+            .server
+            .prepare_execute_owner_mutation_with_op(binding, mutation, now_ms)?;
         g.commit_prepared(prepared, &self.faults, false)
     }
 
@@ -1595,6 +1602,7 @@ impl RecoveryPort for MemoryAppStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::domain::operations::{OwnerOutcomePayload, TargetKind};
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
@@ -1673,16 +1681,31 @@ mod tests {
             method: "session.create".into(),
             input_hash: Digest32::of_bytes(b"in"),
         };
-        store
-            .faults()
-            .arm(FaultPoint::PostStaging, StoreError::Unknown("simulated WAL failure".into()));
+        store.faults().arm(
+            FaultPoint::PostStaging,
+            StoreError::Unknown("simulated WAL failure".into()),
+        );
         let err = store
-            .admit_session(scope, None, "t".into(), Some(b"{}".to_vec()), None, binding, 1)
+            .admit_session(
+                scope,
+                None,
+                "t".into(),
+                Some(b"{}".to_vec()),
+                None,
+                binding,
+                1,
+            )
             .await
             .expect_err("must fail before apply");
         assert!(matches!(err, StoreError::Unknown(_)));
         assert!(store.get_session(&owner, "s1").await.unwrap().is_none());
-        assert!(store.get_operation(&owner, "op-fail").await.unwrap().is_none());
+        assert!(
+            store
+                .get_operation(&owner, "op-fail")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1913,9 +1936,10 @@ mod tests {
             replay_nodes: 1,
             replay_bytes: payload.len() as u64,
         };
-        store
-            .faults()
-            .arm(FaultPoint::PostJournalCommitLostAck, StoreError::Unknown("lost ack".into()));
+        store.faults().arm(
+            FaultPoint::PostJournalCommitLostAck,
+            StoreError::Unknown("lost ack".into()),
+        );
         let err = store
             .commit_history(HistoryCommit {
                 owner: "alice".into(),
@@ -1973,7 +1997,14 @@ mod tests {
         let (sess, _) = admit_ready(&store, "alice", "s1", "op-1").await;
 
         let set = store
-            .cas_configuration(&owner, "k".into(), "t".into(), 0, false, Some(b"v1".to_vec()))
+            .cas_configuration(
+                &owner,
+                "k".into(),
+                "t".into(),
+                0,
+                false,
+                Some(b"v1".to_vec()),
+            )
             .await
             .unwrap();
         assert_eq!(set.value.rev, 1);
@@ -1984,7 +2015,14 @@ mod tests {
         assert!(tomb.value.deleted && tomb.value.rev == 2);
         assert!(
             store
-                .cas_configuration(&owner, "k".into(), "t".into(), 0, false, Some(b"stale".to_vec()))
+                .cas_configuration(
+                    &owner,
+                    "k".into(),
+                    "t".into(),
+                    0,
+                    false,
+                    Some(b"stale".to_vec())
+                )
                 .await
                 .is_err()
         );
@@ -2001,7 +2039,10 @@ mod tests {
             created_ms: 1,
             updated_ms: 1,
         };
-        store.put_library_object(obj1, Some(b"123456"), 10).await.unwrap();
+        store
+            .put_library_object(obj1, Some(b"123456"), 10)
+            .await
+            .unwrap();
         let obj2 = LibraryObjectEntry {
             owner: "alice".into(),
             object_id: "o2".into(),

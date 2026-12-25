@@ -65,6 +65,23 @@ impl AppDialogueReplies {
             .map_err(map_store_error)?
             .ok_or_else(|| Error::audit("dialogue reply body missing from contents"))?;
         let record = DurableDialogueReply::from_storage_bytes(&bytes)?;
+        // Binding creates row revision 1 with an empty reply at logical revision 0.
+        let state = if record.terminal().is_some() {
+            "settled"
+        } else {
+            "open"
+        };
+        if entry.owner != self.owner
+            || entry.session_id != self.session_id
+            || entry.agent != self.agent_id.as_str()
+            || entry.reply_id != reply_id
+            || record.revision().checked_add(1) != Some(entry.rev)
+            || entry.state != state
+        {
+            return Err(Error::audit(
+                "dialogue reply metadata disagrees with the durable record",
+            ));
+        }
         Ok(Some((entry.rev, record)))
     }
 }

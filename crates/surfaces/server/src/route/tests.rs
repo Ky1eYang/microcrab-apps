@@ -1,9 +1,8 @@
 //! Transport regression checks: owner isolation, browser mutation admission,
 //! durable create reconciliation and logical deletion remain Manager contracts.
 mod attachments;
-mod library;
-mod citations;
 mod children;
+mod citations;
 #[path = "dashboard_tests.rs"]
 mod dashboard;
 mod execution_history;
@@ -11,6 +10,7 @@ mod external_reply;
 mod external_speakers;
 mod host_connection;
 mod images;
+mod library;
 mod model_metadata;
 mod permission_ask;
 mod prompt_history;
@@ -39,6 +39,28 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 impl Fixture {
+    fn config(root: &std::path::Path, max_frame_bytes: Option<usize>) -> crate::config::Config {
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+        value["agent"] = Value::Null;
+        value["auto_rename"] = json!(false);
+        value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
+        // Transport tests mint application cookies directly; they do not serve
+        // an OIDC listener or perform discovery. Keep endpoint resolution local.
+        value["auth"]["dev_oidc"] = json!(false);
+        value["auth"]["discovery"] = json!(false);
+        value["auth"]["issuer"] = json!("http://127.0.0.1:19091");
+        value["auth"]["authorization_endpoint"] = json!("http://127.0.0.1:19091/authorize");
+        value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
+        value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
+        value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
+        if let Some(max_frame_bytes) = max_frame_bytes {
+            value["max_frame_bytes"] = json!(max_frame_bytes);
+        }
+        let mut config: crate::config::Config = serde_json::from_value(value).unwrap();
+        config.resolve(root).unwrap();
+        config
+    }
     async fn new(embedded: bool) -> Self {
         Self::with_client(embedded, None).await
     }
@@ -66,25 +88,7 @@ impl Fixture {
         max_frame_bytes: Option<usize>,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut value: Value =
-            serde_json::from_str(include_str!("../../config.example.json")).unwrap();
-        value["agent"] = Value::Null;
-        value["auto_rename"] = json!(false);
-        value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
-        // Transport tests mint application cookies directly; they do not serve
-        // an OIDC listener or perform discovery. Keep endpoint resolution local.
-        value["auth"]["dev_oidc"] = json!(false);
-        value["auth"]["discovery"] = json!(false);
-        value["auth"]["issuer"] = json!("http://127.0.0.1:19091");
-        value["auth"]["authorization_endpoint"] = json!("http://127.0.0.1:19091/authorize");
-        value["auth"]["token_endpoint"] = json!("http://127.0.0.1:19091/token");
-        value["auth"]["jwks_uri"] = json!("http://127.0.0.1:19091/jwks");
-        value["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
-        if let Some(max_frame_bytes) = max_frame_bytes {
-            value["max_frame_bytes"] = json!(max_frame_bytes);
-        }
-        let mut config: crate::config::Config = serde_json::from_value(value).unwrap();
-        config.resolve(root.path()).unwrap();
+        let mut config = Self::config(root.path(), max_frame_bytes);
         config.storage = storage;
         let (router, state) = if let Some(client) = client {
             assert!(
@@ -104,25 +108,35 @@ impl Fixture {
         } else {
             crate::application(config).await.unwrap()
         };
+        Self::from_router(root, router, state, true).await
+    }
+    async fn from_router(
+        root: tempfile::TempDir,
+        router: Router,
+        state: Arc<Application>,
+        create: bool,
+    ) -> Self {
         let token = state.auth.login_for_test("owner");
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            "cookie",
-            format!("microcrab_session={token}").parse().unwrap(),
-        );
-        let owner = state.auth.authenticate(&headers).unwrap().owner;
-        state
-            .manager
-            .projects
-            .create(
-                &owner,
-                serde_json::from_value(json!({
-                    "id":"workspace", "name":"Workspace", "root":".", "owners":[owner.clone()]
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        if create {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "cookie",
+                format!("microcrab_session={token}").parse().unwrap(),
+            );
+            let owner = state.auth.authenticate(&headers).unwrap().owner;
+            state
+                .manager
+                .projects
+                .create(
+                    &owner,
+                    serde_json::from_value(json!({
+                        "id":"workspace", "name":"Workspace", "root":".", "owners":[owner.clone()]
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
         Self {
             router,
             state,
@@ -296,7 +310,10 @@ async fn api_errors_are_json_and_unsafe_requests_require_cookie_origin_json_and_
         (
             Some("http://127.0.0.1:4096"),
             "application/json",
-            format!("{}[]", " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1)),
+            format!(
+                "{}[]",
+                " ".repeat(microcrab_protocol::application::MAX_FRAME_BYTES + 1)
+            ),
             StatusCode::BAD_REQUEST,
             "invalid_request",
         ),
@@ -428,7 +445,10 @@ async fn create_operation_lookup_http_observes_owner_receipts_without_replaying(
     let fixture = Fixture::new(true).await;
     let capabilities = body(fixture.request("GET", "/api/v1/capabilities", None).await).await;
     assert!(
-        capabilities["methods"].as_array().unwrap().iter()
+        capabilities["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|method| method == crate::manager::commands::SESSION_CREATE_OPERATION)
     );
     let operation = uuid::Uuid::new_v4().to_string();
@@ -681,10 +701,9 @@ async fn auth_loss_after_admission_marks_only_mutations_as_unknown() {
 }
 
 #[tokio::test]
-async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bundled_or_inbox() {
+async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bundled_or_a2a() {
     let root = tempfile::tempdir().unwrap();
-    let mut value: Value =
-        serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    let mut value: Value = serde_json::from_str(include_str!("../../config.example.json")).unwrap();
     value["agent"] = Value::Null;
     value["auto_rename"] = json!(false);
     value["provider"]["endpoint"] = json!("http://127.0.0.1:1/v1/chat/completions");
@@ -800,7 +819,7 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
         "x-request-id, x-microcrab-export-truncated"
     );
 
-    // Bundled server_origin OPTIONS remains 405 without CORS credentials, and inbox bearer CORS stays untouched.
+    // Bundled server_origin OPTIONS remains 405 without CORS credentials, and A2A bearer CORS stays untouched.
     let same_origin_preflight = router
         .clone()
         .oneshot(
@@ -815,7 +834,10 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
         )
         .await
         .unwrap();
-    assert_eq!(same_origin_preflight.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        same_origin_preflight.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
     assert!(
         !same_origin_preflight
             .headers()
@@ -842,26 +864,26 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
             .contains_key("access-control-allow-origin")
     );
 
-    let inbox_preflight = router
+    let a2a_preflight = router
         .oneshot(
             Request::builder()
                 .method("OPTIONS")
-                .uri("/api/v1/sessions/absent/inbox")
+                .uri("/api/v1/a2a/sessions/absent")
                 .header("origin", "http://127.0.0.1:5173")
-                .header("access-control-request-method", "GET")
+                .header("access-control-request-method", "POST")
                 .header("access-control-request-headers", "Authorization")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(inbox_preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(a2a_preflight.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        inbox_preflight.headers()["access-control-allow-origin"],
+        a2a_preflight.headers()["access-control-allow-origin"],
         "http://127.0.0.1:5173"
     );
     assert!(
-        !inbox_preflight
+        !a2a_preflight
             .headers()
             .contains_key("access-control-allow-credentials")
     );
@@ -913,7 +935,9 @@ async fn owner_api_cors_authorizes_configured_cross_origin_without_breaking_bund
             .get_all("vary")
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .any(|v| v.split(',').any(|item| item.trim().eq_ignore_ascii_case("origin")))
+            .any(|v| v
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case("origin")))
     );
 
     let bundled_options = bundled_router

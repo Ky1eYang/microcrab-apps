@@ -3,7 +3,9 @@
 //! pending attach can be awaiting this very reply.
 use super::{
     GlobalMethod, HOST_TEXT_FRAME_BYTES, Rejected, ServerFrame, command_completed, command_span,
-    decode_value, fragment::FragmentDecoder, params,
+    decode_value,
+    fragment::FragmentDecoder,
+    params,
     writer::{self, Delivery, LANE, send},
 };
 use crate::{Application, auth::Principal};
@@ -381,13 +383,31 @@ async fn watch_project(
     sender: mpsc::Sender<Delivery>,
     token: CancellationToken,
 ) {
-    let ProjectWatch { project_id, subscription_id } = watch;
+    let ProjectWatch {
+        project_id,
+        subscription_id,
+    } = watch;
     if !crate::config::valid_id(&project_id) || uuid::Uuid::parse_str(&subscription_id).is_err() {
-        let _ = send(&sender, ServerFrame::result(request_id, Err(WireError::new("invalid_request", "Invalid Project watch scope"))), &token).await;
+        let _ = send(
+            &sender,
+            ServerFrame::result(
+                request_id,
+                Err(WireError::new(
+                    "invalid_request",
+                    "Invalid Project watch scope",
+                )),
+            ),
+            &token,
+        )
+        .await;
         return;
     }
     let queue = |frame| {
-        let delivery = Delivery::ProjectHost { project: project_id.clone(), watch: token.clone(), frame };
+        let delivery = Delivery::ProjectHost {
+            project: project_id.clone(),
+            watch: token.clone(),
+            frame,
+        };
         let sender = &sender;
         let token = &token;
         async move {
@@ -413,7 +433,12 @@ async fn watch_project(
             return;
         }
     };
-    if !queue(ServerFrame::result(request_id, Ok(json!({"subscription_id":subscription_id,"sequence":0,"summary":previous})))).await {
+    if !queue(ServerFrame::result(
+        request_id,
+        Ok(json!({"subscription_id":subscription_id,"sequence":0,"summary":previous})),
+    ))
+    .await
+    {
         return;
     }
     let mut sequence = 0u64;
@@ -436,20 +461,31 @@ async fn watch_project(
         let summary = match sample().await {
             Ok((next, remote)) => {
                 remote_changes = remote;
-                if next == previous { continue; }
+                if next == previous {
+                    continue;
+                }
                 previous = next.clone();
                 Some(next)
             }
             Err(_) => None,
         };
         let terminal = summary.is_none();
-        let Some(next) = sequence.checked_add(1) else { break };
+        let Some(next) = sequence.checked_add(1) else {
+            break;
+        };
         sequence = next;
         if !queue(ServerFrame::ProjectHostEvent {
             v: microcrab_protocol::application::VERSION,
-            project_id: project_id.clone(), subscription_id: subscription_id.clone(),
-            sequence, summary,
-        }).await || terminal { break; }
+            project_id: project_id.clone(),
+            subscription_id: subscription_id.clone(),
+            sequence,
+            summary,
+        })
+        .await
+            || terminal
+        {
+            break;
+        }
     }
 }
 

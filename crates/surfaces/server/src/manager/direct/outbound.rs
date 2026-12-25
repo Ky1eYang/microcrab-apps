@@ -420,17 +420,19 @@ impl Manager {
             })?;
         // Workspace admission may have outlived this offer.
         attempt.check_auth()?;
-        let prior = self.disarm_restart(
-            &attempt.params.project_id,
-            Authority::User(&attempt.principal),
-            None,
-        )
-        .await?;
+        let prior = self
+            .disarm_restart(
+                &attempt.params.project_id,
+                Authority::User(&attempt.principal),
+                None,
+            )
+            .await?;
         // Mark before write: a partial write can have delivered a complete Pair.
         if let Err(cancelled) = attempt.begin_auth() {
             // Still under the Project gate; authentication never reached the wire.
             if prior.is_some() {
-                self.save_direct_credential(&attempt.params.project_id, prior).await?;
+                self.save_direct_credential(&attempt.params.project_id, prior)
+                    .await?;
             }
             return Err(cancelled);
         }

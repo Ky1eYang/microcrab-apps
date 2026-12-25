@@ -351,10 +351,7 @@ async fn restart_interrupts_unsettled_records_and_retains_catalog() {
     assert!(snapshot.pending.is_empty());
     // Keep the simulated old process from overwriting the restarted store.
     assert!(
-        bridge
-            .settle_all("old test process cleanup")
-            .await
-            .is_err(),
+        bridge.settle_all("old test process cleanup").await.is_err(),
         "stale handle must not overwrite restarted client_calls revision"
     );
     assert_eq!(
@@ -1187,10 +1184,8 @@ async fn setup_detached_definition(
 async fn detached_blocking_interaction_admits_and_settles_on_bind() {
     let (_directory, bridge, tool, digest) =
         setup_detached_definition(interaction_definition(60_000)).await;
-    let task = tokio::spawn(async move {
-        tool.execute(json!({}), context("detached_blocking"))
-            .await
-    });
+    let task =
+        tokio::spawn(async move { tool.execute(json!({}), context("detached_blocking")).await });
     let call = pending(&bridge).await;
     assert_eq!(call.status, CallStatus::Pending);
     let rebound = bridge
@@ -1235,7 +1230,10 @@ async fn detached_deferred_interaction_admits_as_buffered_and_settles_on_bind() 
         microcrab_session::runtime::tool::ToolOutput::Buffered(output) => output,
         _ => panic!("expected buffered output for deferred interaction"),
     };
-    let mut rev = buffered.snapshot(65_536).expect("initial buffered snapshot").revision;
+    let mut rev = buffered
+        .snapshot(65_536)
+        .expect("initial buffered snapshot")
+        .revision;
     let call = pending(&bridge).await;
     assert_eq!(call.status, CallStatus::Pending);
     assert!(!bridge.with_execution_idle(|idle| idle).await);
@@ -1350,12 +1348,17 @@ async fn detached_blocking_interaction_pauses_after_deadline_then_recovers_on_bi
 
 #[tokio::test]
 async fn detached_non_interaction_and_non_reclaimable_still_fail() {
-    let (_directory, bridge, non_interaction, _) = setup_detached_definition(definition(true)).await;
+    let (_directory, bridge, non_interaction, _) =
+        setup_detached_definition(definition(true)).await;
     let error = non_interaction
         .execute(json!({}), context("non_interaction"))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("client tool executor unavailable"));
+    assert!(
+        error
+            .to_string()
+            .contains("client tool executor unavailable")
+    );
     assert!(bridge.snapshot().await.pending.is_empty());
 
     let mut non_reclaimable_def = interaction_definition(60_000);
@@ -1366,6 +1369,10 @@ async fn detached_non_interaction_and_non_reclaimable_still_fail() {
         .execute(json!({}), context("non_reclaimable"))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("client tool executor unavailable"));
+    assert!(
+        error
+            .to_string()
+            .contains("client tool executor unavailable")
+    );
     assert!(bridge.snapshot().await.pending.is_empty());
 }

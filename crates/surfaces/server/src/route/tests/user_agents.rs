@@ -70,7 +70,9 @@ async fn user_agents_http_routes_cover_isolation_upload_dedup_probe_toggle_and_d
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/v1/users/{user_id}/agents?filename=custom.wasm"))
+                .uri(format!(
+                    "/api/v1/users/{user_id}/agents?filename=custom.wasm"
+                ))
                 .header("cookie", format!("microcrab_session={}", fixture.token))
                 .header("origin", "http://127.0.0.1:4096")
                 .header("content-type", "application/wasm")

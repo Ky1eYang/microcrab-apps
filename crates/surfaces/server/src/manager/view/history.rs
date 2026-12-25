@@ -70,7 +70,13 @@ pub(in crate::manager) async fn coherent_messages(
             && before.epoch == after.epoch
             && managed.journal.display_witness().await == journal
         {
-            return Ok(CoherentMessages { display, journal, epoch: state.epoch_id, request_head, measurement: before });
+            return Ok(CoherentMessages {
+                display,
+                journal,
+                epoch: state.epoch_id,
+                request_head,
+                measurement: before,
+            });
         }
     }
     Err(Error::Busy)
@@ -81,7 +87,13 @@ pub(in crate::manager) async fn live_message_page(
     id: &str,
     params: &crate::manager::commands::Messages,
 ) -> Result<Value, WireError> {
-    let CoherentMessages { display, journal, epoch, request_head: head, measurement } = coherent_messages(managed, id)
+    let CoherentMessages {
+        display,
+        journal,
+        epoch,
+        request_head: head,
+        measurement,
+    } = coherent_messages(managed, id)
         .await
         .map_err(crate::manager::safe)?;
     let messages = display.messages;

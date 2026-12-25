@@ -16,10 +16,21 @@
 mod leases;
 
 use super::content::DEFAULT_CHUNK_BYTES;
-use super::domain::ir::*;
+use super::domain::client_tools::{ClientCallRow, ClientCatalogRow, InteractionReceiptRow};
+use super::domain::configuration::ConfigurationEntry;
+use super::domain::dialogue_reply::{DialogueReplyEntry, DialogueReplyPort};
+use super::domain::directory::{
+    DirectoryPayload, DirectoryPort, OperationEntry, SessionDescriptor,
+};
+use super::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
+use super::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
+use super::domain::operations::{OperationPhase, OwnerReceipt, RequestBinding, TargetKind};
+use super::domain::ports::{OwnerStorePort, ServerExtensionPort};
+use super::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use super::domain::teamwork::TeamworkEntry;
+use super::kernel::{AppTableKernel, AppWalDelta, ServerDelta};
 use super::orchestrator::quota::verify_library_content_length;
 use super::orchestrator::receipts::OwnerMutation;
-use super::kernel::{AppTableKernel, AppWalDelta, ServerDelta};
 use super::recovery::{ProjectionRevision, RecoveryPort};
 use super::schema::SCHEMA_FORMAT_VERSION;
 use async_trait::async_trait;
@@ -653,8 +664,9 @@ impl FileStorageInstance {
     fn commit_deltas(&self, g: &mut FileInner, deltas: Vec<AppWalDelta>) -> StoreResult<()> {
         self.ensure_mutable(g, "write WAL")?;
         g.needs_recovery = true;
-        let written = append_wal_frames(&self.root.join("wal.log"), &deltas)
-            .map_err(|e| StoreError::Unknown(format!("observe File store after WAL failure: {e}")))?;
+        let written = append_wal_frames(&self.root.join("wal.log"), &deltas).map_err(|e| {
+            StoreError::Unknown(format!("observe File store after WAL failure: {e}"))
+        })?;
         g.needs_recovery = false;
         g.wal_bytes_written += written;
         for d in deltas {
@@ -781,7 +793,8 @@ impl ContentPort for FileStorageInstance {
         let Some((mut file, len)) = open_content(&path)? else {
             return Ok(None);
         };
-        read_verified_payload(&mut file, len, digest.as_bytes(), self.frame_cap, "content").map(Some)
+        read_verified_payload(&mut file, len, digest.as_bytes(), self.frame_cap, "content")
+            .map(Some)
     }
 
     async fn chunk_count(
@@ -821,10 +834,7 @@ impl JournalPort for FileStorageInstance {
         session_id: &str,
         node: Digest32,
     ) -> StoreResult<Option<HistoryNodeEntry>> {
-        self.lock()
-            .kernel
-            .runtime
-            .get_node(owner, session_id, node)
+        self.lock().kernel.runtime.get_node(owner, session_id, node)
     }
 
     async fn get_commit_witness(
@@ -953,10 +963,7 @@ impl InboxPort for FileStorageInstance {
         owner: &OwnerScope,
         session_id: &str,
     ) -> StoreResult<Option<InboxHeadEntry>> {
-        self.lock()
-            .kernel
-            .runtime
-            .get_inbox_head(owner, session_id)
+        self.lock().kernel.runtime.get_inbox_head(owner, session_id)
     }
 
     async fn admit_message(
@@ -1320,13 +1327,10 @@ impl DirectoryPort for FileStorageInstance {
         now_ms: u64,
     ) -> StoreResult<CommitOutcome<OperationEntry>> {
         let mut g = self.lock();
-        let prepared = g.kernel.server.prepare_execute_owner_operation(
-            binding,
-            receipt,
-            phase,
-            error_code,
-            now_ms,
-        )?;
+        let prepared = g
+            .kernel
+            .server
+            .prepare_execute_owner_operation(binding, receipt, phase, error_code, now_ms)?;
         self.execute_prepared(&mut g, prepared)
     }
 
@@ -1458,10 +1462,10 @@ impl OwnerStorePort for FileStorageInstance {
         quota_limit_bytes: u64,
     ) -> StoreResult<CommitOutcome<LibraryObjectEntry>> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .server
-            .prepare_put_library_object(entry, bytes, quota_limit_bytes)?;
+        let prepared =
+            g.kernel
+                .server
+                .prepare_put_library_object(entry, bytes, quota_limit_bytes)?;
         self.execute_prepared(&mut g, prepared)
     }
 
@@ -1507,10 +1511,10 @@ impl OwnerStorePort for FileStorageInstance {
         object_id: &str,
     ) -> StoreResult<CommitOutcome<bool>> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .server
-            .prepare_unmount_library(owner, target_kind, target_id, object_id)?;
+        let prepared =
+            g.kernel
+                .server
+                .prepare_unmount_library(owner, target_kind, target_id, object_id)?;
         self.execute_prepared(&mut g, prepared)
     }
 
@@ -1748,11 +1752,11 @@ impl ServerExtensionPort for FileStorageInstance {
         &self,
         owner: &OwnerScope,
         kind: &str,
-    ) -> StoreResult<Vec<RawConfigurationRow>> {
+    ) -> StoreResult<Vec<ConfigurationEntry>> {
         Ok(self.lock().kernel.server.list_configurations(owner, kind))
     }
 
-    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<RawTeamworkRow>> {
+    async fn list_teamworks(&self, owner: &OwnerScope) -> StoreResult<Vec<TeamworkEntry>> {
         Ok(self.lock().kernel.server.list_teamworks(owner))
     }
 
@@ -1771,7 +1775,11 @@ impl ServerExtensionPort for FileStorageInstance {
         Ok(self.execute_prepared(&mut g, prepared)?.value)
     }
 
-    async fn read_library_blob(&self, owner: &OwnerScope, id: &str) -> StoreResult<Option<Vec<u8>>> {
+    async fn read_library_blob(
+        &self,
+        owner: &OwnerScope,
+        id: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
         let domain = ContentDomain::OwnerLibrary {
             owner: owner.owner.clone(),
         };
@@ -1792,7 +1800,9 @@ impl ServerExtensionPort for FileStorageInstance {
         let (mut file, len) = open_content(&self.content_path(&domain, digest))?
             .ok_or_else(|| StoreError::Corrupt("library content missing".into()))?;
         if len != entry.logical_bytes {
-            return Err(StoreError::Corrupt("library content length mismatch".into()));
+            return Err(StoreError::Corrupt(
+                "library content length mismatch".into(),
+            ));
         }
         // The open descriptor pins the selected bytes even after an unlink.
         drop(g);
@@ -1852,14 +1862,11 @@ impl ServerExtensionPort for FileStorageInstance {
     async fn list_library_objects(
         &self,
         owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryObjectRow>> {
+    ) -> StoreResult<Vec<LibraryObjectEntry>> {
         Ok(self.lock().kernel.server.list_library_objects(owner))
     }
 
-    async fn list_library_mounts(
-        &self,
-        owner: &OwnerScope,
-    ) -> StoreResult<Vec<RawLibraryMountRow>> {
+    async fn list_library_mounts(&self, owner: &OwnerScope) -> StoreResult<Vec<LibraryMountEntry>> {
         Ok(self.lock().kernel.server.list_library_mounts(owner))
     }
 
@@ -1867,7 +1874,7 @@ impl ServerExtensionPort for FileStorageInstance {
         &self,
         owner: &OwnerScope,
         kind: ExecutionPinKind,
-    ) -> StoreResult<Vec<RawPinRow>> {
+    ) -> StoreResult<Vec<ExecutionPinEntry>> {
         Ok(self.lock().kernel.server.list_pins_by_kind(owner, kind))
     }
 
@@ -1978,7 +1985,10 @@ impl ServerExtensionPort for FileStorageInstance {
         // interrupted cleanup can always retry using the same identity fence.
         self.compact_locked(&mut g)?;
         for sid in ids {
-            let base = self.root.join("contents").join(short_hash_hex(&owner.owner));
+            let base = self
+                .root
+                .join("contents")
+                .join(short_hash_hex(&owner.owner));
             let directory = base.join(short_hash_hex(&sid));
             if directory.exists() {
                 let canonical = directory
@@ -2014,9 +2024,9 @@ impl ServerExtensionPort for FileStorageInstance {
     ) -> StoreResult<usize> {
         self.ensure_writable()?;
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .prepare_retire_directory_session(owner, session_id, expected_rev, now_ms)?;
+        let prepared =
+            g.kernel
+                .prepare_retire_directory_session(owner, session_id, expected_rev, now_ms)?;
         Ok(self.execute_prepared(&mut g, prepared)?.value)
     }
 
@@ -2036,7 +2046,10 @@ impl ServerExtensionPort for FileStorageInstance {
     async fn ensure_child_session(&self, scope: SessionScope, now_ms: u64) -> StoreResult<()> {
         self.ensure_writable()?;
         let mut g = self.lock();
-        let prepared = g.kernel.server.prepare_ensure_child_session(scope, now_ms)?;
+        let prepared = g
+            .kernel
+            .server
+            .prepare_ensure_child_session(scope, now_ms)?;
         self.execute_prepared(&mut g, prepared).map(|_| ())
     }
 
@@ -2106,10 +2119,10 @@ impl ServerExtensionPort for FileStorageInstance {
     ) -> StoreResult<CommitOutcome<OwnerReceipt>> {
         self.ensure_writable()?;
         let mut g = self.lock();
-        let prepared =
-            g.kernel
-                .server
-                .prepare_execute_owner_mutation_with_op(binding, mutation, now_ms)?;
+        let prepared = g
+            .kernel
+            .server
+            .prepare_execute_owner_mutation_with_op(binding, mutation, now_ms)?;
         self.execute_prepared(&mut g, prepared)
     }
 
@@ -2160,7 +2173,11 @@ mod tests {
     fn torn_transaction_never_recovers_a_prefix() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("wal.log");
-        append_wal_frames(&path, &[AppWalDelta::Server(ServerDelta::DashboardSince(7))]).unwrap();
+        append_wal_frames(
+            &path,
+            &[AppWalDelta::Server(ServerDelta::DashboardSince(7))],
+        )
+        .unwrap();
         let start = std::fs::metadata(&path).unwrap().len();
         append_wal_frames(
             &path,
