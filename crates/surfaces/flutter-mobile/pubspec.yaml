@@ -1,7 +1,7 @@
 name: microcrab_mobile
 description: "Cross-platform mobile client (Android & iOS) for microcrab."
 publish_to: 'none'
-version: 0.6.24+6
+version: 0.6.25+7
 
 environment:
   sdk: ^3.14.3

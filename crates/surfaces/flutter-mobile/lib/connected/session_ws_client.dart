@@ -59,6 +59,7 @@ class SessionWsClient {
   SessionTranscriptState _state;
   bool _boundClientTools = false;
   int _lastAckedPreviewProgress = 0;
+  bool _disposed = false;
 
   SessionTranscriptState get state => _state;
   bool get isConnected => _connection != null;
@@ -76,8 +77,8 @@ class SessionWsClient {
     _connection = await _connector.connect(uri, headers: headers);
     _subscription = _connection!.incoming.listen(
       _onRawFrame,
-      onError: (_) => _handleClose('Session WebSocket error'),
-      onDone: () => _handleClose('Session WebSocket closed'),
+      onError: (Object error) => _handleClose('Session WebSocket error: $error'),
+      onDone: () => _handleClose('Session WebSocket closed unexpectedly'),
     );
   }
 
@@ -221,7 +222,17 @@ class SessionWsClient {
   }
 
   void _onRawFrame(String raw) {
-    final frame = _reassembler.pushFrame(raw);
+    final Map<String, dynamic>? frame;
+    try {
+      frame = _reassembler.pushFrame(raw);
+    } catch (e) {
+      _updateState(_reducer.applyMalformedRawFrame(
+        _state,
+        'Malformed session WebSocket frame',
+        e.toString(),
+      ));
+      return;
+    }
     if (frame == null) return;
 
     final type = frame['type']?.toString();
@@ -293,6 +304,11 @@ class SessionWsClient {
     onStateChanged?.call(next);
   }
 
+  void clearLastError() {
+    if (_state.lastError == null) return;
+    _updateState(_reducer.clearError(_state));
+  }
+
   void _handleClose(String reason) {
     final error = StateError(reason);
     for (final c in _pending.values) {
@@ -300,10 +316,16 @@ class SessionWsClient {
     }
     _pending.clear();
     _connection = null;
-    onDisconnected?.call();
+    if (!_disposed && _state.hasActiveTurn) {
+      _updateState(_reducer.applyTransportError(_state, reason));
+    }
+    if (!_disposed) {
+      onDisconnected?.call();
+    }
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     await _subscription?.cancel();
     _subscription = null;
     final conn = _connection;

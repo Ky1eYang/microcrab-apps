@@ -337,7 +337,16 @@ class AppController extends ChangeNotifier {
   }
 
   void clearUiError(UiErrorScope scope) {
-    if (_errors.remove(scope) != null) {
+    var changed = _errors.remove(scope) != null;
+    if (scope == UiErrorScope.sessionStream) {
+      if (_sessionWs != null) {
+        _sessionWs!.clearLastError();
+      } else if (_transcript.lastError != null) {
+        _transcript = _transcript.copyWith(clearError: true);
+        changed = true;
+      }
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -935,6 +944,14 @@ class AppController extends ChangeNotifier {
       connector: _wsConnector,
       onSessionsChanged: () => unawaited(refreshWorkspace()),
       onResyncRequired: () => unawaited(refreshWorkspace()),
+      onError: (msg) {
+        _setUiError(
+          UiErrorScope.sessionStream,
+          msg,
+          sessionId: _selectedSessionId,
+        );
+        notifyListeners();
+      },
       onDisconnected: () {
         if (_disposed || !identical(_globalWs, ws)) return;
         _globalWs = null;

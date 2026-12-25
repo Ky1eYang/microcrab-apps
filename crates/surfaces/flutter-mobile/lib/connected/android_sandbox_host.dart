@@ -142,6 +142,7 @@ class AndroidSandboxHost {
     required this.browserId,
     required this.workspaceId,
     required this.baseDir,
+    this.onDiagnostic,
   }) : lease = generateUuidV4(),
        bridgeInstanceId = generateUuidV4();
 
@@ -150,6 +151,7 @@ class AndroidSandboxHost {
   final Directory baseDir;
   final String lease;
   final String bridgeInstanceId;
+  final void Function(String message)? onDiagnostic;
 
   final Map<int, _Proc> _procs = {};
   int _nextHandle = 0;
@@ -384,9 +386,41 @@ class AndroidSandboxHost {
       return;
     }
     if (kind == 'cancel') return;
-    await prepare();
+    final operation = frame['operation_id']?.toString() ?? '';
+    if (kind != 'status' && kind != 'request') {
+      final msg = 'Unsupported conversation_host frame kind: $kind';
+      onDiagnostic?.call(msg);
+      if (frame['request_id'] != null) {
+        await send({
+          'kind': 'response',
+          'request_id': frame['request_id'],
+          'operation_id': operation,
+          'result': {
+            'Err': {'code': 'unsupported_method', 'message': msg},
+          },
+        });
+      }
+      return;
+    }
+    try {
+      await prepare();
+    } catch (e) {
+      final msg = _bounded('Sandbox prepare failed: $e');
+      onDiagnostic?.call(msg);
+      if (kind == 'request') {
+        await send({
+          'kind': 'response',
+          'request_id': frame['request_id'],
+          'operation_id': operation,
+          'result': {
+            'Err': {'code': 'internal_error', 'message': msg},
+          },
+        });
+      }
+      return;
+    }
     if (kind == 'status') {
-      final receipt = _receipts[frame['operation_id']?.toString()];
+      final receipt = _receipts[operation];
       await send({
         'kind': 'receipt',
         'request_id': frame['request_id'],
@@ -394,12 +428,22 @@ class AndroidSandboxHost {
       });
       return;
     }
-    if (kind != 'request') return;
     final method = frame['method'];
-    if (method is! Map) return;
+    if (method is! Map) {
+      const msg = 'Malformed conversation_host request: method must be an object';
+      onDiagnostic?.call(msg);
+      await send({
+        'kind': 'response',
+        'request_id': frame['request_id'],
+        'operation_id': operation,
+        'result': {
+          'Err': {'code': 'invalid_request', 'message': msg},
+        },
+      });
+      return;
+    }
     final request = Map<String, dynamic>.from(method);
     final name = request['method']?.toString() ?? '';
-    final operation = frame['operation_id']?.toString() ?? '';
 
     Map<String, dynamic> result;
     try {
@@ -415,10 +459,15 @@ class AndroidSandboxHost {
         result = {'Ok': await execute(name, _params(request))};
       }
     } on HostFault catch (e) {
+      if (e.code == 'unsupported_method') {
+        onDiagnostic?.call('Unsupported sandbox host method "$name": ${e.message}');
+      }
       result = {'Err': e.toJson()};
     } catch (e) {
+      final msg = _bounded(e.toString());
+      onDiagnostic?.call('Sandbox host error in "$name": $msg');
       result = {
-        'Err': {'code': 'io', 'message': _bounded(e.toString())},
+        'Err': {'code': 'internal_error', 'message': msg},
       };
     }
 
@@ -790,7 +839,7 @@ class AndroidSandboxHost {
         e.cursor = _Pos((out['next'] as Map)['line'] as int, (out['next'] as Map)['column'] as int);
         return out;
     }
-    throw HostFault('unsupported', 'Host operation is unavailable in the Android sandbox');
+    throw HostFault('unsupported_method', 'Unsupported host operation: $method');
   }
 
   Future<Map<String, dynamic>> _writeFile(dynamic path, dynamic content, dynamic precondition) async {

@@ -67,6 +67,23 @@ class LiveStreamingPreview {
   }
 }
 
+/// Diagnostic record for unknown events, malformed frames, turn errors, or transport drops.
+class SessionDiagnosticEvent {
+  const SessionDiagnosticEvent({
+    required this.kind,
+    required this.summary,
+    this.detail,
+    required this.timestampMs,
+    this.isError = false,
+  });
+
+  final String kind;
+  final String summary;
+  final String? detail;
+  final int timestampMs;
+  final bool isError;
+}
+
 /// Immutable snapshot of an active microcrab session transcript & interactive cards.
 class SessionTranscriptState {
   const SessionTranscriptState({
@@ -88,6 +105,7 @@ class SessionTranscriptState {
     this.lastError,
     this.slashCatalog = const [],
     this.controlModel,
+    this.diagnosticEvents = const [],
   });
 
   final String? sessionId;
@@ -108,6 +126,12 @@ class SessionTranscriptState {
   final String? lastError;
   final List<SlashCatalogEntry> slashCatalog;
   final ControlModelActivity? controlModel;
+  final List<SessionDiagnosticEvent> diagnosticEvents;
+
+  bool get hasActiveTurn =>
+      (sessionMeta?.isRunning ?? false) ||
+      !streamingPreview.isEmpty ||
+      (controlModel?.isActive ?? false);
 
   bool get hasPendingInteractions =>
       pendingPermissions.isNotEmpty ||
@@ -135,6 +159,7 @@ class SessionTranscriptState {
     List<SlashCatalogEntry>? slashCatalog,
     ControlModelActivity? controlModel,
     bool clearControlModel = false,
+    List<SessionDiagnosticEvent>? diagnosticEvents,
   }) {
     return SessionTranscriptState(
       sessionId: sessionId ?? this.sessionId,
@@ -155,6 +180,7 @@ class SessionTranscriptState {
       lastError: clearError ? null : (lastError ?? this.lastError),
       slashCatalog: slashCatalog ?? this.slashCatalog,
       controlModel: clearControlModel ? null : (controlModel ?? this.controlModel),
+      diagnosticEvents: diagnosticEvents ?? this.diagnosticEvents,
     );
   }
 }
@@ -167,24 +193,148 @@ class SessionStateReducer {
     SessionTranscriptState state,
     Map<String, dynamic> frame,
   ) {
-    final type = frame['type']?.toString();
+    try {
+      return _applyFrameInner(state, frame);
+    } catch (e) {
+      final type = frame['type']?.toString() ?? 'unknown';
+      final eventName = frame['event']?.toString();
+      final label = eventName != null && eventName.isNotEmpty ? '$type:$eventName' : type;
+      return applyMalformedRawFrame(
+        state,
+        'Malformed session frame ($label)',
+        e.toString(),
+      );
+    }
+  }
+
+  SessionTranscriptState _applyFrameInner(
+    SessionTranscriptState state,
+    Map<String, dynamic> frame,
+  ) {
+    final type = frame['type']?.toString() ?? '';
     if (type == 'subscribed') {
       return _applySubscribed(state, frame);
     }
     if (type == 'event') {
       final eventName = frame['event']?.toString() ?? '';
       final rawData = frame['data'];
-      final data = rawData is Map<String, dynamic> ? rawData : const <String, dynamic>{};
+      final data = rawData is Map
+          ? Map<String, dynamic>.from(rawData)
+          : const <String, dynamic>{};
       return _applyEvent(state, eventName, data);
     }
     if (type == 'error') {
-      final err = frame['error'];
-      final msg = err is Map<String, dynamic>
-          ? (err['message'] ?? err['code'] ?? 'Session socket error').toString()
-          : 'Session socket error';
-      return state.copyWith(lastError: msg);
+      final msg = _extractErrorMessage(frame) ?? 'Session socket error';
+      return _settleWithError(
+        state,
+        kind: 'socket_error',
+        summary: 'Session socket error',
+        message: msg,
+      );
     }
-    return state;
+    if (type == 'result' || type == 'pong' || type == 'ack') {
+      return state;
+    }
+    final errMsg = _extractErrorMessage(frame);
+    final isError = errMsg != null || _looksLikeErrorName(type);
+    if (isError) {
+      final msg = errMsg ?? 'Unexpected server frame: ${type.isEmpty ? "unknown" : type}';
+      return _settleWithError(
+        state,
+        kind: 'unknown_frame',
+        summary: 'Unknown frame: ${type.isEmpty ? "unknown" : type}',
+        message: msg,
+      );
+    }
+    return _appendDiagnostic(
+      state,
+      SessionDiagnosticEvent(
+        kind: 'unknown_frame',
+        summary: 'Unknown frame type: ${type.isEmpty ? "unknown" : type}',
+        detail: frame.keys.take(12).join(', '),
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  /// Records a transport-level disconnect/error and settles any active turn so
+  /// the UI never remains stuck in a busy/thinking state.
+  SessionTranscriptState applyTransportError(
+    SessionTranscriptState state,
+    String reason,
+  ) {
+    final msg = reason.trim().isEmpty ? 'Session connection interrupted' : reason.trim();
+    return _settleWithError(
+      state,
+      kind: 'transport_error',
+      summary: 'Connection interrupted',
+      message: msg,
+    );
+  }
+
+  /// Records a malformed raw WS frame or reducer exception without crashing the
+  /// stream. Settles any active turn so the user can retry immediately.
+  SessionTranscriptState applyMalformedRawFrame(
+    SessionTranscriptState state,
+    String summary,
+    String detail,
+  ) {
+    final cleanDetail = detail.length > 320 ? '${detail.substring(0, 320)}…' : detail;
+    final msg = '$summary: $cleanDetail';
+    return _settleWithError(
+      state,
+      kind: 'malformed_frame',
+      summary: summary,
+      message: msg,
+      settleTurn: state.hasActiveTurn,
+    );
+  }
+
+  SessionTranscriptState clearError(SessionTranscriptState state) {
+    if (state.lastError == null) return state;
+    return state.copyWith(clearError: true);
+  }
+
+  SessionTranscriptState _appendDiagnostic(
+    SessionTranscriptState state,
+    SessionDiagnosticEvent event,
+  ) {
+    final next = [...state.diagnosticEvents, event];
+    final bounded = next.length > 50 ? next.sublist(next.length - 50) : next;
+    return state.copyWith(diagnosticEvents: bounded);
+  }
+
+  SessionTranscriptState _settleWithError(
+    SessionTranscriptState state, {
+    required String kind,
+    required String summary,
+    required String message,
+    bool settleTurn = true,
+  }) {
+    final diag = SessionDiagnosticEvent(
+      kind: kind,
+      summary: summary,
+      detail: message,
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      isError: true,
+    );
+    final nextDiagnostics = [...state.diagnosticEvents, diag];
+    final bounded = nextDiagnostics.length > 50
+        ? nextDiagnostics.sublist(nextDiagnostics.length - 50)
+        : nextDiagnostics;
+    final nextMeta = settleTurn && state.sessionMeta != null && state.sessionMeta!.isRunning
+        ? state.sessionMeta!.copyWith(status: 'idle')
+        : state.sessionMeta;
+    final nextControl = settleTurn && state.controlModel?.isActive == true
+        ? state.controlModel!.copyWith(phase: 'failed', outcome: message)
+        : state.controlModel;
+    return state.copyWith(
+      sessionMeta: nextMeta,
+      streamingPreview: settleTurn ? LiveStreamingPreview.empty : state.streamingPreview,
+      controlModel: nextControl,
+      lastError: message,
+      diagnosticEvents: bounded,
+    );
   }
 
   SessionTranscriptState applyBindResult(
@@ -297,19 +447,50 @@ class SessionStateReducer {
       case 'model_observation':
         return _applyModelObservation(state, data);
       case 'display.dirty':
+      case 'statistics.updated':
+      case 'audit.available':
         return state;
       case 'executions.updated':
         return state.copyWith(executionsVersion: state.executionsVersion + 1);
       case 'turn':
         final turnStatus = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        if (turnStatus == 'failed' ||
+            turnStatus == 'error' ||
+            turnStatus == 'interrupted' ||
+            turnStatus == 'panic') {
+          final msg = _extractErrorMessage(data) ?? 'Turn $turnStatus';
+          return _settleWithError(
+            state,
+            kind: 'turn_error',
+            summary: 'Turn $turnStatus',
+            message: msg,
+          );
+        }
         if (turnStatus == 'completed' ||
-            turnStatus == 'failed' ||
             turnStatus == 'cancelled' ||
             turnStatus == 'stopped' ||
             turnStatus == 'idle') {
-          return state.copyWith(streamingPreview: LiveStreamingPreview.empty);
+          final nextMeta = state.sessionMeta != null && state.sessionMeta!.isRunning
+              ? state.sessionMeta!.copyWith(status: 'idle')
+              : state.sessionMeta;
+          return state.copyWith(
+            sessionMeta: nextMeta,
+            streamingPreview: LiveStreamingPreview.empty,
+          );
         }
         return state;
+      case 'turn.failed':
+      case 'session.error':
+      case 'model_error':
+      case 'provider_error':
+      case 'error':
+        final errMsg = _extractErrorMessage(data) ?? 'Session error ($eventName)';
+        return _settleWithError(
+          state,
+          kind: 'turn_error',
+          summary: eventName,
+          message: errMsg,
+        );
       case 'history.reset':
         final lineage = _extractLineage(data) ?? state.historyLineage;
         return state.copyWith(
@@ -440,7 +621,8 @@ class SessionStateReducer {
           settledInteractions: _appendSettled(state.settledInteractions, settled),
         );
       case 'client_tools.lease_changed':
-        final canInteract = data['can_interact'] as bool?;
+        final rawCanInteract = data['can_interact'];
+        final canInteract = rawCanInteract is bool ? rawCanInteract : null;
         final leaseId = data['lease_id']?.toString();
         return state.copyWith(
           canInteract: canInteract ?? state.canInteract,
@@ -458,7 +640,33 @@ class SessionStateReducer {
       case 'control_model':
         return _applyControlModel(state, data);
       default:
-        return state;
+        final errMsg = _extractErrorMessage(data);
+        final status = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        final isError = errMsg != null ||
+            _looksLikeErrorName(eventName) ||
+            status == 'failed' ||
+            status == 'error' ||
+            status == 'panic' ||
+            status == 'faulted';
+        final label = eventName.isEmpty ? 'unnamed' : eventName;
+        if (isError) {
+          final msg = errMsg ?? 'Unexpected server event: $label';
+          return _settleWithError(
+            state,
+            kind: 'unknown_event',
+            summary: 'Unknown error event: $label',
+            message: msg,
+          );
+        }
+        return _appendDiagnostic(
+          state,
+          SessionDiagnosticEvent(
+            kind: 'unknown_event',
+            summary: 'Unknown event: $label',
+            detail: data.keys.take(12).join(', '),
+            timestampMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
     }
   }
 
@@ -773,10 +981,100 @@ SessionTranscriptState _applyControlModel(
     case 'cancelled':
       if (current != null && current.callId != callId) return state;
       final base = current ?? ControlModelActivity(callId: callId, phase: phase);
+      final outcome = data['outcome']?.toString();
+      final errMsg = phase == 'failed'
+          ? (_extractErrorMessage(data) ?? (outcome != null && outcome.isNotEmpty ? outcome : null))
+          : null;
+      final nextDiagnostics = errMsg != null
+          ? [
+              ...state.diagnosticEvents,
+              SessionDiagnosticEvent(
+                kind: 'control_model_error',
+                summary: 'Control model failed',
+                detail: errMsg,
+                timestampMs: DateTime.now().millisecondsSinceEpoch,
+                isError: true,
+              ),
+            ]
+          : state.diagnosticEvents;
+      final bounded = nextDiagnostics.length > 50
+          ? nextDiagnostics.sublist(nextDiagnostics.length - 50)
+          : nextDiagnostics;
       return state.copyWith(
-        controlModel: base.copyWith(phase: phase, outcome: data['outcome']?.toString()),
+        controlModel: base.copyWith(phase: phase, outcome: outcome),
+        lastError: errMsg ?? state.lastError,
+        diagnosticEvents: bounded,
       );
     default:
       return state;
   }
+}
+
+bool _looksLikeErrorName(String name) {
+  final lower = name.toLowerCase();
+  return lower.contains('error') ||
+      lower.contains('fail') ||
+      lower.contains('panic') ||
+      lower.contains('exception') ||
+      lower.contains('fault') ||
+      lower.contains('abort') ||
+      lower.contains('crash') ||
+      lower.contains('unsupported');
+}
+
+String? _extractErrorMessage(Map<String, dynamic> payload) {
+  String? formatErrorObj(dynamic raw) {
+    if (raw is String) {
+      final t = raw.trim();
+      return t.isEmpty ? null : t;
+    }
+    if (raw is Map) {
+      final code = raw['code']?.toString().trim();
+      final message = raw['message']?.toString().trim();
+      final reason = raw['reason']?.toString().trim();
+      final details = raw['details'];
+      final detailReason =
+          details is Map ? details['reason']?.toString().trim() : null;
+      final primary = (message != null && message.isNotEmpty)
+          ? message
+          : (reason != null && reason.isNotEmpty)
+              ? reason
+              : (detailReason != null && detailReason.isNotEmpty)
+                  ? detailReason
+                  : null;
+      if (primary != null) {
+        if (code != null && code.isNotEmpty && !primary.contains(code)) {
+          return '$primary ($code)';
+        }
+        return primary;
+      }
+      if (code != null && code.isNotEmpty) return code;
+    }
+    return null;
+  }
+
+  final direct = formatErrorObj(payload['error']);
+  if (direct != null) return direct;
+
+  final result = payload['result'];
+  if (result is Map) {
+    final resultErr = formatErrorObj(result['error']);
+    if (resultErr != null) return resultErr;
+    final resultErrVariant = formatErrorObj(result['Err']);
+    if (resultErrVariant != null) return resultErrVariant;
+  }
+
+  final status = (payload['status'] ?? payload['state'] ?? '').toString().toLowerCase();
+  if (status == 'failed' || status == 'error' || status == 'panic' || status == 'faulted') {
+    final fallback = formatErrorObj(payload);
+    if (fallback != null) return fallback;
+  }
+
+  final reason = payload['reason']?.toString().trim();
+  if (reason != null &&
+      reason.isNotEmpty &&
+      _looksLikeErrorName(reason)) {
+    return reason;
+  }
+  return null;
 }
