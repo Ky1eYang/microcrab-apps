@@ -11,7 +11,12 @@ use microcrab_auditor::{Auditor, VariableView};
 use microcrab_creator::{RetryPolicy, RetryingClient};
 use microcrab_protocol::{Response, application::WireError};
 use microcrab_session::{Client, Error};
-use microcrab_storage::{ModelSelection, SessionRecord};
+use microcrab_session::decision_transport::{
+    DecisionClient, DecisionError, DecisionRequest, DecisionResponse, client::DecisionObserver,
+};
+use microcrab_session::runtime::control_model::TerminalObservation;
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{SessionRecord};
 use microcrab_generate_transport::{Content, ModelAttempt, ModelEvent, ResponseOutcome};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -19,10 +24,12 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) struct Target {
     selection: ModelSelection,
+    protocol: microcrab_generate_transport::Protocol,
     witness: String,
     legacy_witness: Option<String>,
     main: Arc<dyn Client>,
     child: Arc<dyn Client>,
+    control: Arc<dyn Client>,
     recordable: Option<RetryingClient>,
     dashboard_model: Option<super::dashboard::Model>,
     context_window_tokens: Option<u64>,
@@ -30,7 +37,7 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn matches_restore_witness(&self, witness: &str) -> bool {
+    pub(super) fn matches_restore_witness(&self, witness: &str) -> bool {
         self.witness == witness || self.legacy_witness.as_deref() == Some(witness)
     }
 }
@@ -68,6 +75,27 @@ impl ModelOutput {
             configured,
             effective,
             cap_source,
+        }
+    }
+
+    fn clamp_tokens(self, requested: u32) -> u32 {
+        self.effective((requested.max(1), "request")).effective.max(1)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct AppliedRoles {
+    pub functional_generate: Option<ModelSelection>,
+    pub delegate_generate: Option<ModelSelection>,
+    pub functional_decision: Option<ModelSelection>,
+}
+
+impl AppliedRoles {
+    pub(super) fn from_settings(settings: &crate::config::settings::SettingsOverrides) -> Self {
+        Self {
+            functional_generate: settings.functional_generate.clone().flatten().map(normalize),
+            delegate_generate: settings.delegate_generate.clone().flatten().map(normalize),
+            functional_decision: settings.functional_decision.clone().flatten().map(normalize),
         }
     }
 }
@@ -124,6 +152,14 @@ impl microcrab_session::context::TokenEstimator for RouteEstimator {
     }
 }
 impl Routing {
+    /// Recover the exact authorized route captured when this delegation was issued.
+    pub(super) fn from_delegate(client: &dyn Client) -> Result<Self, Error> {
+        (client as &dyn std::any::Any).downcast_ref::<RoutedClient>()
+            .map(|routed| routed.routing.frozen())
+            .ok_or_else(|| Error::config("delegate model lacks a Server route witness"))
+    }
+
+
     pub(super) fn witness(&self) -> String {
         self.target
             .lock()
@@ -243,6 +279,20 @@ impl Routing {
             anchors: None,
         })
     }
+    pub(super) fn epoch_identity(&self, epoch: u64) -> Option<microcrab_session::ModelIdentity> {
+        let target = self
+            .epoch_targets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&epoch)
+            .cloned()
+            .unwrap_or_else(|| self.target.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        Some(microcrab_session::ModelIdentity {
+            protocol: microcrab_session::ModelProtocol::Generate(target.protocol),
+            model: target.selection.model.clone(),
+            variant: target.selection.variant.clone(),
+        })
+    }
     pub(super) fn selection(&self) -> ModelSelection {
         self.target
             .lock()
@@ -279,7 +329,7 @@ impl Routing {
         &self,
         recording: Arc<microcrab_creator::display::DisplayRecorder>,
         id: String,
-        source: microcrab_storage::display::DisplaySource,
+        source: microcrab_storage::display::DisplayArchive,
         failure: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Arc<dyn Client> {
         let anchors = super::display::anchors::Anchors::new(id, source, recording.clone());
@@ -305,7 +355,7 @@ impl Routing {
     }
 }
 impl RoutedClient {
-    fn snapshot(&self, visible: bool) -> (Arc<dyn Client>, Arc<Target>) {
+    fn snapshot_for(&self, visible: bool, control_plane: bool) -> (Arc<dyn Client>, Arc<Target>) {
         let target = self
             .routing
             .target
@@ -313,7 +363,11 @@ impl RoutedClient {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let client = if !visible {
-            target.child.clone()
+            if control_plane {
+                target.control.clone()
+            } else {
+                target.child.clone()
+            }
         } else if self.main {
             target.main.clone()
         } else if let (Some(recording), Some(client)) = (&self.recording, &target.recordable) {
@@ -322,6 +376,25 @@ impl RoutedClient {
             target.child.clone()
         };
         (client, target)
+    }
+
+    fn snapshot(&self, visible: bool) -> (Arc<dyn Client>, Arc<Target>) {
+        self.snapshot_for(visible, false)
+    }
+
+    fn clamped_content<'a>(
+        &self,
+        target: &Target,
+        content: &'a Content,
+    ) -> std::borrow::Cow<'a, Content> {
+        let cap = target.model_output.clamp_tokens(content.max_output_tokens);
+        if cap < content.max_output_tokens {
+            let mut adjusted = content.clone();
+            adjusted.max_output_tokens = cap;
+            std::borrow::Cow::Owned(adjusted)
+        } else {
+            std::borrow::Cow::Borrowed(content)
+        }
     }
 
     fn dashboard_auditor<'a>(
@@ -472,8 +545,9 @@ impl Client for RoutedClient {
         let auditor = measured
             .as_ref()
             .map_or(auditor, |observer| observer as &dyn Auditor);
+        let content = self.clamped_content(&target, content);
         client
-            .stream_admitted_outcome(content, auditor, variables, cancellation, events)
+            .stream_admitted_outcome(&content, auditor, variables, cancellation, events)
             .await
     }
     async fn complete(
@@ -483,7 +557,8 @@ impl Client for RoutedClient {
         variables: &dyn VariableView,
         cancellation: CancellationToken,
     ) -> Result<Response, microcrab_generate_transport::Error> {
-        let (client, target) = self.snapshot(false);
+        let control_plane = content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
+        let (client, target) = self.snapshot_for(false, control_plane);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
             .as_ref()
@@ -497,8 +572,9 @@ impl Client for RoutedClient {
         let auditor = measured
             .as_ref()
             .map_or(auditor, |observer| observer as &dyn Auditor);
+        let content = self.clamped_content(&target, content);
         client
-            .complete(content, auditor, variables, cancellation)
+            .complete(&content, auditor, variables, cancellation)
             .await
     }
     async fn stream(
@@ -509,7 +585,8 @@ impl Client for RoutedClient {
         cancellation: CancellationToken,
         events: Option<mpsc::Sender<ModelEvent>>,
     ) -> Result<Response, microcrab_generate_transport::Error> {
-        let (client, target) = self.snapshot(false);
+        let control_plane = content.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT);
+        let (client, target) = self.snapshot_for(false, control_plane);
         let dashboard = self.dashboard_auditor(&target, auditor);
         let auditor = dashboard
             .as_ref()
@@ -523,8 +600,9 @@ impl Client for RoutedClient {
         let auditor = measured
             .as_ref()
             .map_or(auditor, |observer| observer as &dyn Auditor);
+        let content = self.clamped_content(&target, content);
         client
-            .stream(content, auditor, variables, cancellation, events)
+            .stream(&content, auditor, variables, cancellation, events)
             .await
     }
 }
@@ -623,6 +701,7 @@ async fn prepare_route(
     owner: &str,
     selection: &ModelSelection,
 ) -> Result<PreparedModelRoute, Error> {
+    Box::pin(async move {
     let super::providers::ResolvedModel {
         resolved,
         configuration_revision,
@@ -640,7 +719,9 @@ async fn prepare_route(
             )
         })?;
     use sha2::Digest;
-    let transport = resolved.provider.client_transport_config();
+    let transport = resolved.provider.try_client_transport_config().map_err(|error| {
+        Error::Config(format!("selected model unavailable ({}): {}", error.code, error.cause).into())
+    })?;
     let protocol = transport.protocol;
     let endpoint = transport.request_endpoint()?;
     let route_witness = |legacy_limit: Option<u64>| -> Result<String, serde_json::Error> {
@@ -691,9 +772,9 @@ async fn prepare_route(
     let legacy_witness = legacy_response_limit
         .map(|cap| route_witness(Some(cap)))
         .transpose()?;
-    let client = RetryingClient::new_transport(transport, retry_policy())?
-        .with_function_response_media(resolved.provider.google_function_response_media)
-        .with_request_options(resolved.options)?;
+    let model = microcrab_session::Model::generate(transport, resolved.options)?;
+    let client = RetryingClient::from_model(model, retry_policy())?
+        .with_function_response_media(resolved.provider.google_function_response_media);
     Ok(PreparedModelRoute {
         witness,
         legacy_witness,
@@ -706,6 +787,7 @@ async fn prepare_route(
             provider_limit: metadata.provider_output_token_limit,
         },
     })
+    }).await
 }
 
 pub(super) async fn target(
@@ -728,6 +810,10 @@ pub(super) async fn target(
         .client_override
         .clone()
         .unwrap_or_else(|| Arc::new(client.clone()));
+    let control = manager
+        .client_override
+        .clone()
+        .unwrap_or_else(|| Arc::new(client.clone().with_observer(hub.clone())));
     let client = if let Some(recording) = hub.recording() {
         client.with_recording(recording)
     } else {
@@ -739,10 +825,12 @@ pub(super) async fn target(
         .unwrap_or_else(|| Arc::new(client.with_observer(hub)));
     Ok(Target {
         selection: selection.clone(),
+        protocol,
         witness,
         legacy_witness,
         main,
         child,
+        control,
         recordable,
         dashboard_model: manager
             .client_override
@@ -757,26 +845,191 @@ pub(super) async fn target(
     })
 }
 
-/// Resolve a dedicated target using the existing provider catalog and retry assembly.
-pub(super) async fn review_target(
+pub(super) async fn validate_roles(
     manager: &Manager,
     owner: &str,
-    session_id: &str,
-    selection: &microcrab_permission::ReviewModelSelection,
+    settings: &crate::config::settings::SettingsOverrides,
+) -> Result<(), super::WireError> {
+    for selection in [&settings.functional_generate, &settings.delegate_generate]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let normalized = normalize(selection.clone());
+        let resolved = super::providers::resolve(manager, owner, &normalized).await?;
+        if resolved.resolved.provider.protocol.is_decision() {
+            return Err(super::WireError::new(
+                "invalid_params",
+                "Native Decision models can only be assigned to functional_decision",
+            ));
+        }
+    }
+    if let Some(selection) = settings.functional_decision.as_ref().and_then(|s| s.as_ref()) {
+        let normalized = normalize(selection.clone());
+        let resolved = super::providers::resolve(manager, owner, &normalized).await?;
+        resolved
+            .resolved
+            .provider
+            .validate_transport_route()
+            .map_err(|error| {
+                super::WireError::new(
+                    "model_unavailable",
+                    microcrab_protocol::diagnostic::describe(&error, 1800),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+// Native Decision dispatch and terminal settlement happen on opposite sides
+// of evaluate_observed. Bind the issued route at dispatch, never on a later
+// settings lookup, and leave the transport and audit settlement unchanged.
+struct RoutedDecision {
+    client: Arc<dyn DecisionClient>,
+    observation: TerminalObservation,
+}
+
+#[async_trait]
+impl DecisionClient for RoutedDecision {
+    async fn evaluate(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.client.evaluate(request, cancellation).await
+    }
+
+    async fn evaluate_observed(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+        observer: Option<&mut dyn DecisionObserver>,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.observation
+            .clone()
+            .scope(self.client.evaluate_observed(request, cancellation, observer))
+            .await
+    }
+}
+
+async fn resolve_generate_role(
+    manager: &Manager,
+    owner: &str,
+    session_routing: &Routing,
+    selection: &Option<Option<ModelSelection>>,
     hub: Arc<Hub>,
-) -> Result<Arc<dyn Client>, Error> {
-    let selected = normalize(ModelSelection {
-        provider_id: selection.provider_id.clone(),
-        model: selection.model.clone(),
-        variant: selection.variant.clone(),
-    });
-    Ok(Routing::new(target(manager, owner, &selected, hub).await?)
-        .with_dashboard(super::dashboard::SessionSink::new(
-            manager.dashboard.clone(),
+    default_cap: u32,
+) -> Result<Option<microcrab_session::Model<dyn Client>>, Error> {
+    let Some(Some(selected)) = selection else {
+        return Ok(None);
+    };
+    let normalized = normalize(selected.clone());
+    let resolved_target = target(manager, owner, &normalized, hub).await?;
+    let cap = resolved_target.model_output.clamp_tokens(default_cap);
+    let identity = microcrab_session::ModelIdentity {
+        protocol: microcrab_session::ModelProtocol::Generate(resolved_target.protocol),
+        model: resolved_target.selection.model.clone(),
+        variant: resolved_target.selection.variant.clone(),
+    };
+    let mut routing = Routing::new(resolved_target);
+    routing.dashboard = session_routing.dashboard_sink().map(super::dashboard::SessionSink::for_role);
+    let client = routing.client(false);
+    Ok(Some(
+        microcrab_session::Model::from_client_with_identity(client, identity)
+            .with_max_output_tokens(Some(cap)),
+    ))
+}
+
+pub(super) async fn model_roles(
+    manager: &Manager,
+    owner: &str,
+    session_routing: &Routing,
+    settings: &crate::config::settings::SettingsOverrides,
+    hub: Arc<Hub>,
+) -> Result<microcrab_session::ModelRoles, Error> {
+    Box::pin(async move {
+    let functional_decision = if let Some(Some(selected)) = &settings.functional_decision {
+        let normalized = normalize(selected.clone());
+        let resolved = super::providers::resolve(manager, owner, &normalized)
+            .await
+            .map_err(|error| {
+                Error::Config(
+                    format!(
+                        "selected model unavailable ({}): {}",
+                        error.code, error.message
+                    )
+                    .into(),
+                )
+            })?;
+        match resolved.resolved.provider.protocol {
+            crate::config::ProviderProtocol::Decision(decision_protocol) => {
+                let decision_cfg = resolved
+                    .resolved
+                    .provider
+                    .decision_transport_config(decision_protocol);
+                let mut model = microcrab_session::Model::decision(decision_cfg)
+                    .map_err(|error| Error::Config(error.to_string().into()))?;
+                if let Some(sink) = session_routing.dashboard_sink() {
+                    let identity = model
+                        .identity()
+                        .expect("configured Decision transport always has a model identity")
+                        .clone();
+                    let route = super::dashboard::Model {
+                        provider_id: normalized.provider_id.clone(),
+                        model: identity.model.clone(),
+                        // The Dashboard protocol field covers Generate transports only.
+                        protocol: None,
+                    };
+                    let routed = RoutedDecision {
+                        client: model.client(),
+                        observation: sink.for_role().observation(route, false),
+                    };
+                    model = microcrab_session::Model::from_decision_client_with_identity(
+                        Arc::new(routed),
+                        identity,
+                    )
+                    .with_max_output_tokens(model.max_output_tokens());
+                }
+                Some(microcrab_session::DecisionModel::Native(model))
+            }
+            crate::config::ProviderProtocol::Generate(_) => {
+                resolve_generate_role(
+                    manager,
+                    owner,
+                    session_routing,
+                    &settings.functional_decision,
+                    hub.clone(),
+                    4_096,
+                )
+                .await?
+                .map(microcrab_session::DecisionModel::Generate)
+            }
+        }
+    } else {
+        None
+    };
+    Ok(microcrab_session::ModelRoles {
+        functional_generate: resolve_generate_role(
+            manager,
             owner,
-            session_id,
-        ))
-        .client(false))
+            session_routing,
+            &settings.functional_generate,
+            hub.clone(),
+            32_768,
+        )
+        .await?,
+        delegate_generate: resolve_generate_role(
+            manager,
+            owner,
+            session_routing,
+            &settings.delegate_generate,
+            hub,
+            32_768,
+        )
+        .await?,
+        functional_decision,
+    })
+    }).await
 }
 
 impl Manager {
@@ -831,7 +1084,13 @@ pub(super) async fn select(
 ) -> Result<serde_json::Value, WireError> {
     let selection = normalize(selection);
     let owner = managed.record.lock().await.owner.clone();
-    super::providers::resolve(manager, &owner, &selection).await?;
+    let resolved = super::providers::resolve(manager, &owner, &selection).await?;
+    if resolved.resolved.provider.protocol.is_decision() {
+        return Err(WireError::new(
+            "invalid_params",
+            "Native Decision models can only be assigned to functional_decision",
+        ));
+    }
     // Constructibility is checked at admission, but the active route stays pinned.
     let _prepared = target(manager, &owner, &selection, managed.hub.clone())
         .await
@@ -914,6 +1173,14 @@ pub(super) fn project_route(
         } else {
             serde_json::Value::Null
         };
+    let applied_roles = managed
+        .applied_roles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    value["functional_generate"] = serde_json::json!(applied_roles.functional_generate);
+    value["delegate_generate"] = serde_json::json!(applied_roles.delegate_generate);
+    value["functional_decision"] = serde_json::json!(applied_roles.functional_decision);
     value["pending_model_change"] =
         serde_json::json!(record.model_selection.as_ref() != Some(&applied));
 }

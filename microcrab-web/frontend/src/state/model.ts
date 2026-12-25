@@ -34,6 +34,8 @@ export function initialState(): AppState {
     filter: "",
     transcript: createTranscript(),
     composer: "",
+    composerSlashChips: [],
+    slashCatalog: [],
     composerImages: [],
     imageRetryEpoch: 0,
     statistics: null,
@@ -75,7 +77,7 @@ export function initialState(): AppState {
     apiBase: resolveApiBase(),
     sandboxSession: null,
     currentWorkspace: "",
-    draftWorkspace: { kind: "chat_only" },
+    draftWorkspace: { kind: "browser_sandbox" },
     draftModel: null,
     userSessionDefaults: null,
     projectSessionDefaults: null,
@@ -187,12 +189,10 @@ export function selectedModel(state: AppState): ModelChoice | null {
   };
 }
 export function workspaceLabel(w: DraftWorkspace) {
-  return w.kind === "chat_only"
-    ? t("home.picker.chatOnly")
-    : w.kind === "browser_sandbox"
-      ? t("home.picker.browserSandbox")
-      : w.label?.trim() ||
-        w.path?.split(/[\\/]/).filter(Boolean).at(-1) ||
+  return w.kind === "browser_sandbox"
+    ? t("home.picker.browserSandbox")
+    : w.label?.trim() ||
+      w.path?.split(/[\\/]/).filter(Boolean).at(-1) ||
         w.host ||
         "Project";
 }

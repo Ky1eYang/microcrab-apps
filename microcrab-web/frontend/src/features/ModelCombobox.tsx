@@ -39,6 +39,7 @@ export function ModelCombobox({
   nullLabel = t("ownerSettings.currentModel"),
   inputId,
   describedBy,
+  validationPath,
   recentScope,
   disabled = false,
 }: {
@@ -51,6 +52,7 @@ export function ModelCombobox({
   nullLabel?: string;
   inputId?: string;
   describedBy?: string;
+  validationPath?: string;
   recentScope?: string;
   disabled?: boolean;
 }) {
@@ -165,6 +167,7 @@ export function ModelCombobox({
         id={inputId}
         ref={input}
         aria-describedby={describedBy}
+        data-validation-path={validationPath}
         className="settings-input"
         role="combobox"
         aria-label={label}

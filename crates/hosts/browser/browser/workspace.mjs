@@ -3,7 +3,7 @@
 import { sameScope } from './receipts.mjs';
 export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const MAX_WORKSPACE_BYTES = 16 * 1024 * 1024;
-const MAX_FILES = 4096;
+export const MAX_FILES = 4096;
 const encoder = new TextEncoder();
 export function fault(code, message) { return Object.assign(new Error(message), { code }); }
 export function pathOf(input) {
@@ -13,7 +13,7 @@ export function pathOf(input) {
   const parts = [];
   for (const part of path.split('/')) {
     if (!part || part === '.') continue;
-    if (part === '..') { if (!parts.length) throw fault('denied', 'Path leaves workspace'); parts.pop(); }
+    if (part === '..') { if (parts.length <= 1) throw fault('denied', 'Path leaves workspace'); parts.pop(); }
     else parts.push(part);
   }
   if (parts[0] !== 'workspace') throw fault('denied', 'Path leaves workspace');
@@ -23,10 +23,10 @@ export async function digest(value) {
   const bytes = typeof value === 'string' ? encoder.encode(value) : value;
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
 }
-const request = req => new Promise((resolve, reject) => {
+export const request = req => new Promise((resolve, reject) => {
   req.onsuccess = () => resolve(req.result); req.onerror = () => reject(fault(req.error?.name === 'QuotaExceededError' ? 'limit' : 'io', `Browser storage request failed: ${req.error?.name ?? 'UnknownError'}`));
 });
-const complete = tx => new Promise((resolve, reject) => {
+export const complete = tx => new Promise((resolve, reject) => {
   tx.oncomplete = resolve; tx.onabort = () => reject(fault(tx.error?.name === 'QuotaExceededError' ? 'limit' : 'io', `Browser storage transaction aborted before commit: ${tx.error?.name ?? 'AbortError'}`));
 });
 export class Workspace {

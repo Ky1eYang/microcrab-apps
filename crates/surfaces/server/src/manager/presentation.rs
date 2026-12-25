@@ -7,7 +7,6 @@ use std::{collections::BTreeMap, sync::Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Presentation {
-    CodingFile,
     MessageReceipt,
     Reference,
 }
@@ -21,7 +20,6 @@ impl Presentation {
             return None;
         }
         match body.tool_presentation {
-            Some(ToolPresentation::CodingFile) => Some(Self::CodingFile),
             Some(ToolPresentation::MessageReceipt) => Some(Self::MessageReceipt),
             Some(ToolPresentation::Reference) => Some(Self::Reference),
             None => None,

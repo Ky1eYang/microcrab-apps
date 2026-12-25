@@ -1,8 +1,9 @@
-import type {
-  NativeModelSelection,
-  ModelProtocol,
-  Permission,
-  PromptProvenance,
+import {
+  MODEL_PROTOCOLS,
+  type NativeModelSelection,
+  type ModelProtocol,
+  type Permission,
+  type PromptProvenance,
 } from "./types";
 import { isRecord, validatePermission } from "./permissions";
 
@@ -57,7 +58,9 @@ export interface SettingsOverrides {
   mode?: string;
   permissions?: Permission[];
   review?: boolean;
-  review_model?: NativeModelSelection | null;
+  functional_generate?: NativeModelSelection | null;
+  delegate_generate?: NativeModelSelection | null;
+  functional_decision?: NativeModelSelection | null;
   auto_compaction?: AutoCompactionPolicy;
   auto_naming?: boolean;
 }
@@ -81,7 +84,7 @@ export interface SettingsSnapshot {
   };
   desired_effective: SettingsValues;
   applied_revision: number;
-  application: "defaults_saved" | "applied" | "deferred";
+  application: "defaults_saved" | "applied" | "deferred" | "superseded";
   reason: string | null;
 }
 export interface ReferencesSnapshot {
@@ -169,7 +172,9 @@ export function validateSettingsOverrides(
     "mode",
     "permissions",
     "review",
-    "review_model",
+    "functional_generate",
+    "delegate_generate",
+    "functional_decision",
     "auto_compaction",
     "auto_naming",
     ...PROMPT_FIELDS,
@@ -194,7 +199,7 @@ export function validateSettingsOverrides(
         throw Error("settings.limits.max_output_tokens: exceeds u32");
     }
   }
-  for (const field of ["model_selection", "review_model"])
+  for (const field of ["model_selection", "functional_generate", "delegate_generate", "functional_decision"])
     if (row[field] != null) modelSelection(row[field], `settings.${field}`);
   for (const field of ["review", "auto_naming"])
     if (row[field] !== undefined && typeof row[field] !== "boolean")
@@ -267,7 +272,7 @@ export function validateSettingsSnapshot(
       throw Error(`settings.sources.${field}: unknown source`);
   }
   if (
-    !["defaults_saved", "applied", "deferred"].includes(
+    !["defaults_saved", "applied", "deferred", "superseded"].includes(
       String(value.application),
     )
   )
@@ -399,8 +404,8 @@ export function validateModelOverlays(
     }
     if (
       model.protocol !== undefined &&
-      !["openai-compatible", "openai", "anthropic", "google"].includes(
-        String(model.protocol),
+      !MODEL_PROTOCOLS.includes(
+        String(model.protocol) as ModelProtocol,
       )
     )
       throw Error(`${at}.protocol: unsupported protocol`);
@@ -430,8 +435,8 @@ export function validateProviderConfig(
   if (typeof row.name !== "string" || !row.name.trim())
     throw Error("provider.name: expected nonempty string");
   if (
-    !["openai-compatible", "openai", "anthropic", "google"].includes(
-      String(row.protocol),
+    !MODEL_PROTOCOLS.includes(
+      String(row.protocol) as ModelProtocol,
     )
   )
     throw Error("provider.protocol: unsupported protocol");

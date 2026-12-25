@@ -287,12 +287,6 @@ pub(super) async fn connection(
                     if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
                     continue;
                 }
-                if matches!(method, SessionMethod::PermissionProposalReply) {
-                    let result = state.manager.permission_proposal_reply(&principal, &socket_id, &command).instrument(span.clone()).await;
-                    span.in_scope(|| command_completed(&result, started));
-                    if send(&sender, ServerFrame::result(request_id, result), &cancellation).await.is_err() { log.reason = "delivery_failed"; break; }
-                    continue;
-                }
                 if matches!(method, SessionMethod::PermissionReply) {
                     let result = state.manager.permission_reply(&principal, &socket_id, &command).instrument(span.clone()).await;
                     span.in_scope(|| command_completed(&result, started));

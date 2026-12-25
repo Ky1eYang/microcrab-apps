@@ -127,10 +127,12 @@ impl Auth {
             #[cfg(not(feature = "dev"))]
             {
                 tracing::error!(
-                    code = "feature_dev_not_enabled",
+                    code = "dev_oidc_requires_dev_feature",
                     "Development authentication requires the dev feature"
                 );
-                return Err(AuthError::Configuration);
+                return Err(AuthError::ConfigurationReason(
+                    "dev_oidc_requires_dev_feature",
+                ));
             }
         }
         let _ = address;
@@ -141,11 +143,13 @@ impl Auth {
     /// `discovery: true` requires [`Auth::connect`].
     pub fn new(config: AuthConfig) -> Result<Self, AuthError> {
         if config.dev_oidc {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("dev_oidc_requires_listener"));
         }
         config.validate()?;
         if config.discovery {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason(
+                "discovery_requires_async_connect",
+            ));
         }
         let endpoints = discovery::resolve(&config, None)?;
         Self::assemble(config, endpoints, http_client()?)
@@ -154,7 +158,7 @@ impl Auth {
     /// Failure is a startup error; there is no silent fallback to guessed paths.
     pub async fn connect(config: AuthConfig) -> Result<Self, AuthError> {
         if config.dev_oidc {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("dev_oidc_requires_listener"));
         }
         config.validate()?;
         let http = http_client()?;
@@ -188,11 +192,18 @@ impl Auth {
         })
     }
 
+    pub(crate) fn is_dev_oidc(&self) -> bool {
+        self.inner.config.dev_oidc
+    }
+
     pub(crate) fn server_origin(&self) -> &str {
         &self.inner.server_origin
     }
 
     pub(crate) fn is_origin_allowed(&self, origin: &str) -> bool {
+        if self.inner.config.dev_oidc {
+            return config::is_valid_http_origin(origin);
+        }
         self.inner
             .config
             .allowed_origins
@@ -201,7 +212,7 @@ impl Auth {
     }
 
     pub(crate) fn has_cross_origin_allowed_origin(&self) -> bool {
-        self.inner.config.has_cross_origin_allowed_origin()
+        self.inner.config.dev_oidc || self.inner.config.has_cross_origin_allowed_origin()
     }
 
     pub(crate) fn is_cross_origin_allowed(&self, origin: &str) -> bool {

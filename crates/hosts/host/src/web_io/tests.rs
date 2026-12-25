@@ -183,7 +183,10 @@ async fn http_cancellation_drops_body_and_preflight_never_dials() {
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ) => (),
+                    ) =>
+                {
+                    ()
+                }
                 other => panic!("expected closed connection, got {other:?}"),
             }
         };

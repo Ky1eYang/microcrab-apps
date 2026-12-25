@@ -96,7 +96,7 @@ async fn relay_attempt(
 async fn pin(manager: &Manager, project: &str, descriptor: &HostDescriptor) {
     manager
         .pins
-        .pin_project(microcrab_storage::execution::ProjectBinding {
+        .pin_project(crate::storage::domain::execution::ProjectBinding {
             project_id: project.into(),
             owner: "owner".into(),
             host_id: descriptor.host_id.clone(),
@@ -157,7 +157,7 @@ async fn retained_sessions_on_non_provisional_project_reject_before_pair() {
         ]),
     );
     let manager = Manager::new(configuration).await.unwrap();
-    let record: microcrab_storage::SessionRecord = serde_json::from_value(json!({
+    let record: crate::storage::domain::SessionRecord = serde_json::from_value(json!({
         "version":1,"id":"legacy-session","owner":"owner","title":"history",
         "project_id":"a","project_root":"/fixed","agent":null,"mode":null,
         "permissions":[],"review":false,"revision":0,"archived":true,

@@ -21,7 +21,7 @@ use microcrab_session::{
         DialogueReplyRegistration, DialogueReplyRequest,
     },
 };
-use microcrab_storage::SessionRecord;
+use crate::storage::domain::SessionRecord;
 use serde_json::json;
 use std::sync::{Arc, Weak};
 

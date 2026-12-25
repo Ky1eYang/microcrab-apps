@@ -16,6 +16,8 @@ mod service;
 mod session;
 #[cfg(feature = "ws")]
 mod socket;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub use service::BridgeService;
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,9 @@ pub struct Bridge {
     pub(crate) policy: BridgePolicy,
     #[cfg(test)]
     pub(crate) state_dir: PathBuf,
+    #[cfg(feature = "test-support")]
+    pub(crate) test_effect_counter:
+        tokio::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>>,
     pub(crate) authority: Mutex<Authority>,
     /// Active receipt ownership. The value marks raw reads, which consume pipe
     /// bytes without excluding unrelated workspace effects while still active.
@@ -292,6 +297,8 @@ impl Bridge {
             policy,
             #[cfg(test)]
             state_dir,
+            #[cfg(feature = "test-support")]
+            test_effect_counter: tokio::sync::Mutex::new(None),
             authority: Mutex::new(Authority {
                 token,
                 pairing_mode,

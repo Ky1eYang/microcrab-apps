@@ -277,7 +277,7 @@ async fn selection_change_rejects_an_unchanged_empty_history() {
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn dormant_no_head_does_not_create_history_or_migrate_legacy_record() {
-    use microcrab_storage::RECORD_VERSION;
+    use crate::storage::domain::RECORD_VERSION;
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),
         entered: Notify::new(),
@@ -302,7 +302,6 @@ async fn dormant_no_head_does_not_create_history_or_migrate_legacy_record() {
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,

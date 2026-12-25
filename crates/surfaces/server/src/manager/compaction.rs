@@ -4,7 +4,7 @@ use super::{Managed, Manager, commands, now, safe, view};
 use futures_util::FutureExt;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::Error;
-use microcrab_storage::{OperationRecord, RECORD_VERSION, directory::OperationSettlement};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION, directory::OperationSettlement};
 use serde_json::{Value, json};
 use std::{
     panic::AssertUnwindSafe,
@@ -114,7 +114,7 @@ pub(super) async fn start(
 
 async fn settle(
     managed: &Managed,
-    directory: &dyn microcrab_storage::Directory,
+    directory: &dyn crate::storage::domain::Directory,
     model: &str,
     mut operation: OperationRecord,
     result: Result<microcrab_protocol::Response, Error>,

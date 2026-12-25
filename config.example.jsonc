@@ -26,9 +26,20 @@
 
   "auth": {
     // External OpenID Connect is the normal deployment mode (no dev feature).
-    // Local testing only: enable dev_oidc, compile with --features dev, use issuer
-    // http://127.0.0.1:4096/api/dev/oidc, loopback callback/origins, cookie_secure
-    // false and allow_http_loopback true. Do not use that profile in production.
+    // Local or LAN testing only: compile with --features dev, enable dev_oidc,
+    // set redirect_uri to the browser's /api/auth/callback URL, and keep
+    // cookie_secure false for HTTP origins. Any reachable client can sign in;
+    // scope exposure with the host firewall and never use in production.
+    // Example LAN dev profile (issuer and allowed_origins may be omitted):
+    //   "listen": "0.0.0.0:4096",
+    //   "auth": {
+    //     "dev_oidc": true,
+    //     "client_id": "microcrab-dev",
+    //     "redirect_uri": "http://192.168.1.20:4096/api/auth/callback",
+    //     "jwt_secret": "REPLACE_WITH_A_RANDOM_PRIVATE_SIGNING_SECRET_AT_LEAST_32_BYTES",
+    //     "cookie_secure": false,
+    //     "allow_http_loopback": true
+    //   }
     "dev_oidc": false,
     // Exact issuer from your IdP; discovery fetches its well-known configuration.
     "issuer": "https://auth.example.com",
@@ -155,10 +166,10 @@
   // override them within administrator ceilings. This does not rewrite history.
   "session_defaults": {
     "review": true, // internal action review; mode tabs do not grant permission
-    "review_model": null, // use the current model for review
     "limits": {}, // omit per-field overrides to inherit the Server defaults
-    // Optional: model_selection, agent, mode, permissions,
-    // review, review_model, auto_compaction, auto_naming, system_template,
+    // Optional: model_selection, functional_generate, delegate_generate,
+    // functional_decision, agent, mode, permissions,
+    // review, auto_compaction, auto_naming, system_template,
     // compact_template, auto_compact_template, rename_template,
     // action_review_template, client_prompt. Leave absent to inherit rather
     // than fabricating component IDs.

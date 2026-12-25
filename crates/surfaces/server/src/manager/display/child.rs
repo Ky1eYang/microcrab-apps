@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use microcrab_creator::audit::NativeAuditor;
 use microcrab_session::{Error, Session};
 use microcrab_storage::CreatorJournal;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 struct ChildDisplayResources {
     journal: CreatorJournal,
     recorder: Arc<microcrab_creator::display::DisplayRecorder>,
     identities: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    auditor: Arc<NativeAuditor>,
 }
 #[derive(Clone)]
 pub(in crate::manager) struct ChildDisplay {
@@ -69,9 +70,13 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         &self,
         epoch: u64,
         model_id: Option<&str>,
+        delegate: Option<Arc<dyn microcrab_session::Client>>,
     ) -> Result<Option<Arc<dyn microcrab_creator::delegate::ChildDisplayFactory>>, Error> {
         let Some(raw) = model_id else {
-            return Ok(self.for_epoch(epoch));
+            let Some(client) = delegate else { return Ok(self.for_epoch(epoch)) };
+            let mut captured = self.clone();
+            captured.routing = super::super::model::Routing::from_delegate(client.as_ref())?;
+            return Ok(Some(Arc::new(captured)));
         };
         let selection = super::super::model::parse_model_id(raw)?;
         let manager = self.manager.upgrade().ok_or(Error::Closed)?;
@@ -90,13 +95,44 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         captured.routing = routing;
         Ok(Some(Arc::new(captured)))
     }
+    async fn for_restore(
+        &self,
+        journal: &CreatorJournal,
+    ) -> Result<Option<Arc<dyn microcrab_creator::delegate::ChildDisplayFactory>>, Error> {
+        let Some((_, Some(selection), witness)) = journal.restore_model_route().await else {
+            return Ok(None);
+        };
+        let manager = self.manager.upgrade().ok_or(Error::Closed)?;
+        let target = super::super::model::target(
+            &manager,
+            &self.owner,
+            &selection,
+            self.hub.clone(),
+        )
+        .await?;
+        if witness
+            .as_ref()
+            .is_some_and(|witness| !target.matches_restore_witness(witness))
+        {
+            return Err(Error::config(
+                "historical child model wire route differs from current protocol, endpoint or auth policy",
+            ));
+        }
+        let mut routing = super::super::model::Routing::new(target);
+        if let Some(dashboard) = self.routing.dashboard_sink() {
+            routing = routing.with_dashboard(dashboard);
+        }
+        let mut captured = self.clone();
+        captured.routing = routing;
+        Ok(Some(Arc::new(captured)))
+    }
     async fn create(
         &self,
-        directory: &Path,
-        id: &str,
+        scope: &microcrab_creator::delegate::ChildLineageScope,
         journal: &CreatorJournal,
         auditor: Option<Arc<NativeAuditor>>,
     ) -> Result<Arc<dyn microcrab_session::Client>, Error> {
+        let id = scope.child_session.as_str();
         journal
             .prepare_model_route(self.routing.selection(), Some(self.routing.witness()))
             .await;
@@ -120,16 +156,22 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         let Some(auditor) = auditor else {
             return Ok(routing.client(false));
         };
-        let source = super::source(
-            &self.config,
+        let storage = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| Error::config("Manager dropped before child display open"))?
+            .storage
+            .clone();
+        let source = super::source_with_storage(
+            &storage,
             &self.owner,
             &self.root,
             id,
-            directory.to_owned(),
         );
         let anchor = journal.history_anchor();
         let identities = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let observed_identities = identities.clone();
+        let observed_auditor = auditor.clone();
         let child_id = id.to_owned();
         let committed_hub = Arc::downgrade(&self.hub);
         let failed_hub = Arc::downgrade(&self.hub);
@@ -137,7 +179,7 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
         let recorder = microcrab_creator::display::DisplayRecorder::open_with_frame_bytes(source.clone(),
             Arc::new(move |observation| {
                 let anchor=anchor.lock().unwrap_or_else(|e|e.into_inner()).clone();
-                let identity=auditor.request_head(&observation.call_id);
+                let identity=observed_auditor.request_head(&observation.call_id);
                 if let Some(identity)=&identity {observed_identities.lock().unwrap_or_else(|e|e.into_inner()).insert(observation.call_id.clone(),identity.clone());}
                 serde_json::json!({"request_identity":identity,"parent_request":anchor.request_head,"history_head":anchor.history_head,"display_lineage":anchor.display_lineage})
             }),
@@ -161,6 +203,7 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
                             journal: journal.clone(),
                             recorder: recorder.clone(),
                             identities,
+                            auditor: auditor.clone(),
                         },
                     );
                 let projection_hub = Arc::downgrade(&self.hub);
@@ -231,6 +274,9 @@ impl microcrab_creator::delegate::ChildDisplayFactory for ChildDisplay {
             failed=resource.recorder.append(format!("child-close:{id}"),serde_json::json!({"phase":"archive_boundary","coverage":"available","reason":"child_close_acknowledged"})).await.is_err();
         }
         if resource.recorder.close().await.is_err() {
+            failed = true;
+        }
+        if resource.auditor.close().await.is_err() {
             failed = true;
         }
         if failed {

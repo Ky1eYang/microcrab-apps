@@ -1,6 +1,10 @@
 declare const __MICROCRAB_FRONTEND_VERSION__: string;
+declare const __MICROCRAB_DISABLE_PLUGINS__: boolean;
 
 export const frontendVersion = __MICROCRAB_FRONTEND_VERSION__;
+export const pluginsDisabled =
+  typeof __MICROCRAB_DISABLE_PLUGINS__ !== "undefined" &&
+  __MICROCRAB_DISABLE_PLUGINS__;
 
 export function buildSha256(value: unknown): string | undefined {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value)

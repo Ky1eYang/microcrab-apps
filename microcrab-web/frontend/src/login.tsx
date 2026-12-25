@@ -16,6 +16,7 @@ import {
   recordOAuthLoginAttempt,
 } from "./client/auth";
 import { BackendServerControl } from "./features/BackendServerControl";
+import { pluginsDisabled } from "./client/build-identity";
 import { t } from "./i18n";
 import "./styles/auth-transition.css";
 export { authErrorMessage } from "./client/auth";
@@ -24,6 +25,7 @@ export { authErrorMessage } from "./client/auth";
 export function LoginPageView({
   checking,
   error,
+  devOidc = false,
   apiBase = resolveApiBase(),
   backendOpen = false,
   onToggleBackend,
@@ -33,6 +35,7 @@ export function LoginPageView({
 }: {
   checking: boolean;
   error: string;
+  devOidc?: boolean;
   apiBase?: string;
   backendOpen?: boolean;
   onToggleBackend?: (open: boolean) => void;
@@ -51,6 +54,16 @@ export function LoginPageView({
         <div className="auth-wordmark">microcrab</div>
         <h1 id="auth-login-heading">{t("auth.login.title")}</h1>
         <p className="auth-description">{t("auth.login.body")}</p>
+        {devOidc ? (
+          <p
+            className="inline-notice"
+            role="note"
+            data-tone="warn"
+            data-testid="auth-dev-oidc-warning"
+          >
+            {t("auth.login.devWarning")}
+          </p>
+        ) : null}
         {error ? (
           <p className="auth-login-error" role="alert">
             {error}
@@ -110,6 +123,7 @@ export function LoginPage() {
     isCrossOriginApiBase(apiBase),
   );
   const [checking, setChecking] = useState(true);
+  const [devOidc, setDevOidc] = useState(false);
   const [error, setError] = useState(() => authErrorMessage(location.search));
   const alive = useRef(false);
   const probeTicket = useRef(0);
@@ -124,12 +138,14 @@ export function LoginPage() {
       const session = await client.browserSession();
       if (!alive.current || ticket !== probeTicket.current || client !== api.current)
         return false;
+      setDevOidc(session.dev_oidc === true);
       const params = new URLSearchParams(location.search);
       if (session.authenticated) {
         clearAutomaticLogin(client.base);
         // Explicit logout must never silently sign back in, even if IdP logout
         // returned before another tab's cookie changed.
-        if (!params.has("signed_out") || manual) location.replace("/");
+        if (!params.has("signed_out") || manual)
+          location.replace(pluginsDisabled ? location.pathname : "/");
         else setChecking(false);
         return true;
       } else if (
@@ -203,6 +219,7 @@ export function LoginPage() {
     <LoginPageView
       checking={checking}
       error={error}
+      devOidc={devOidc}
       apiBase={apiBase}
       backendOpen={backendOpen}
       onToggleBackend={setBackendOpen}

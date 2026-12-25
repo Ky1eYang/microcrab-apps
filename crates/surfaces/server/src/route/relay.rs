@@ -436,7 +436,24 @@ async fn prepare(
         request_options.reasoning_effort =
             default_variant.or_else(|| selected.resolved.options.reasoning_effort.clone());
     }
-    let transport = selected.resolved.provider.client_transport_config();
+    if selected.resolved.provider.protocol.is_decision() {
+        return Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            "unsupported_capability",
+            "Native Decision models cannot serve Relay chat completions",
+        ));
+    }
+    let transport = selected
+        .resolved
+        .provider
+        .try_client_transport_config()
+        .map_err(|_| {
+            Failure::new(
+                StatusCode::BAD_REQUEST,
+                "unsupported_capability",
+                "Native Decision models cannot serve Relay chat completions",
+            )
+        })?;
     let protocol = transport.protocol;
     let google_media = selected.resolved.provider.google_function_response_media;
     let client = build_client(transport, google_media, request_options)?;

@@ -201,7 +201,6 @@ test.describe("permission policy editor", () => {
           ...config,
           overrides: body.overrides,
           review: body.review,
-          review_model: body.review_model,
         },
         tool_inventory: inventory,
       };
@@ -239,11 +238,8 @@ test.describe("permission policy editor", () => {
     });
     await advanced.click();
     const json = dialog.getByRole("textbox", { name: "高级权限 JSON" });
-    expect(JSON.parse(await json.inputValue())).toEqual({
-      ...config,
-      review_model: null,
-    });
-    const edited = { ...config, review: false, review_model: null };
+    expect(JSON.parse(await json.inputValue())).toEqual(config);
+    const edited = { ...config, review: false };
     await json.fill(JSON.stringify(edited));
     await advanced.click();
     await dialog
@@ -263,7 +259,6 @@ test.describe("permission policy editor", () => {
     expect(writes[0]).toEqual({
       expected_revision: 11,
       review: false,
-      review_model: null,
       overrides: [scoped, simple, conditional, scopedExact, generated],
     });
     await expect(dialog.getByTestId("session-permission-save")).toBeEnabled();
@@ -373,7 +368,6 @@ test.describe("permission policy editor", () => {
     const json = dialog.getByRole("textbox", { name: "高级权限 JSON" });
     const draft = JSON.stringify({
       review: true,
-      review_model: null,
       overrides: [{ tool: { kind: "exact", value: "shell" }, action: "deny" }],
     });
     await json.fill(draft);
@@ -481,7 +475,7 @@ test.describe("permission policy editor", () => {
       .click();
     await expect
       .poll(async () => JSON.parse(await json.inputValue()))
-      .toEqual({ ...newer.config, review_model: null });
+      .toEqual(newer.config);
     expect(reads()).toBeGreaterThan(before);
     await dialog.getByTestId("session-permission-save").click();
     await expect.poll(() => writes().length).toBe(2);

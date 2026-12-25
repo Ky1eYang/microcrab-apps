@@ -66,29 +66,12 @@ test("tool search reports no matches and resets across modes and inventory reloa
   );
 });
 
-test("review filtering keeps the selected model and predicate suggestions accept exact free text", async ({
+test("review tab keeps only review toggle and predicate suggestions accept exact free text", async ({
   page,
 }) => {
   await nativeBackend(page);
   const policy = permissionPolicy();
-  policy.config.review_model = {
-    provider_id: "provider",
-    model: "model-1",
-    variant: "deep",
-  };
   const writes: any[] = [];
-  await page.route("**/api/v1/models", (route) =>
-    route.fulfill({
-      json: {
-        items: Array.from({ length: 6 }, (_, i) => ({
-          id: `model-${i + 1}`,
-          name: `Model ${i + 1}`,
-          provider_id: "provider",
-          variants: ["deep"],
-        })),
-      },
-    }),
-  );
   await page.route("**/api/v1/sessions/s1/permission", async (route) => {
     if (route.request().method() === "PUT")
       writes.push(route.request().postDataJSON());
@@ -103,17 +86,14 @@ test("review filtering keeps the selected model and predicate suggestions accept
   await agent.fill("custom agent / exact");
   await mode.fill("custom mode : exact");
   await dialog.getByTestId("session-permission-tab-review").click();
-  const combobox = dialog.locator("#session-permission-review-model");
-  await combobox.fill("no-such-model");
-  await expect(dialog.getByRole("listbox")).toBeVisible();
-  await expect(dialog.getByRole("status")).toBeVisible();
-  await combobox.press("Escape");
-  await expect(combobox).toHaveValue(/Model 1/);
-  await expect(dialog.getByRole("listbox")).toHaveCount(0);
+  await expect(dialog.locator("#session-permission-review-model")).toHaveCount(0);
+  await expect(
+    dialog.getByText(/Allow (?:proceeds|自动放行)[\s\S]*Deny (?:blocks|自动拒绝)/),
+  ).toBeVisible();
   await dialog.getByTestId("session-permission-save").click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0].expected_revision).toBe(7);
-  expect(writes[0].review_model).toEqual(policy.config.review_model);
+  expect("review_model" in writes[0]).toBe(false);
   expect(writes[0].overrides).toEqual([
     {
       ...policy.config.overrides[0],

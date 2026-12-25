@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useApp } from "../../state";
 import { t } from "../../i18n";
 import { CommandError } from "../../client/errors";
+import { MODEL_PROTOCOLS } from "../../client/types";
 import {
   validateProviderConfig,
   validateModelOverlays,
@@ -440,11 +441,9 @@ export function ProvidersSettings() {
               })
             }
           >
-            {["openai-compatible", "openai", "anthropic", "google"].map(
-              (protocol) => (
-                <option key={protocol}>{protocol}</option>
-              ),
-            )}
+            {MODEL_PROTOCOLS.map((protocol) => (
+              <option key={protocol}>{protocol}</option>
+            ))}
           </select>
         </label>
         <label className="settings-form-group">
@@ -1036,12 +1035,7 @@ export function ProvidersSettings() {
                                       <option value="">
                                         {t("ownerSettings.inherit")}
                                       </option>
-                                      {[
-                                        "openai-compatible",
-                                        "openai",
-                                        "anthropic",
-                                        "google",
-                                      ].map((protocol) => (
+                                      {MODEL_PROTOCOLS.map((protocol) => (
                                         <option key={protocol}>{protocol}</option>
                                       ))}
                                     </select>

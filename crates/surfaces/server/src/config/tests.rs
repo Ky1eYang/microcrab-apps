@@ -45,7 +45,7 @@ fn direct_provider_protocol_and_auth_are_effective_not_display_metadata() {
     assert_eq!(selected.provider.protocol, Protocol::Anthropic);
     assert_eq!(selected.provider.auth, AuthMode::Bearer);
     assert_eq!(
-        selected.provider.client_transport_config().auth,
+        selected.provider.try_client_transport_config().unwrap().auth,
         AuthMode::Bearer
     );
     assert_eq!(config.model_choices()[0].protocol, Protocol::Anthropic);
@@ -75,7 +75,7 @@ fn single_provider_request_budget_maps_to_transport() {
             provider.insert("max_request_bytes".into(), setting);
         }
         let config: Config = serde_json::from_value(value).unwrap();
-        let transport = config.provider.client_transport_config();
+        let transport = config.provider.try_client_transport_config().unwrap();
         assert_eq!(transport.max_request_bytes, expected);
         transport.validate().unwrap();
     }
@@ -86,7 +86,7 @@ fn single_provider_request_budget_maps_to_transport() {
     assert!(
         config
             .provider
-            .client_transport_config()
+            .try_client_transport_config().unwrap()
             .validate()
             .is_err()
     );
@@ -122,7 +122,7 @@ fn startup_ignores_only_named_retired_provider_and_relay_keys() {
         let original = std::fs::read(&path).unwrap();
         let config = Config::read_at(&path, root.path()).unwrap();
         assert_eq!(
-            config.provider.client_transport_config().max_request_bytes,
+            config.provider.try_client_transport_config().unwrap().max_request_bytes,
             request_budget
         );
         assert!(config.relay.enabled);
@@ -257,9 +257,15 @@ fn frame_bytes_defaults_and_rejects_an_unusable_cap() {
 #[test]
 fn private_layout_and_host_anchor_follow_startup() {
     let startup = tempfile::tempdir().unwrap();
+    let mut missing_agent_path = example();
+    missing_agent_path["agent"].as_object_mut().unwrap().remove("path");
+    assert!(
+        serde_json::from_value::<Config>(missing_agent_path).is_err(),
+        "agent.path must be explicitly configured without a hardcoded agent default"
+    );
     let mut value = example();
     value.as_object_mut().unwrap().remove("data_dir");
-    value["agent"].as_object_mut().unwrap().remove("path");
+    value["agent"]["path"] = ".microcrab/agents/registered.wasm".into();
     let mut config: Config = serde_json::from_value(value).unwrap();
     config.resolve(startup.path()).unwrap();
     assert_eq!(config.startup_dir, startup.path().canonicalize().unwrap());
@@ -269,7 +275,7 @@ fn private_layout_and_host_anchor_follow_startup() {
     );
     assert_eq!(
         config.agent.unwrap().path,
-        config.startup_dir.join(DEFAULT_AGENT_PATH)
+        config.startup_dir.join(".microcrab/agents/registered.wasm")
     );
     assert!(config.private_paths.contains(&config.data_dir));
 }
@@ -561,6 +567,22 @@ fn explicit_paths_do_not_fall_back_and_legacy_json_remains_readable() {
         let config = Config::read_at(&path, startup.path()).unwrap();
         assert!(config.private_paths.contains(&path.canonicalize().unwrap()));
     }
+    // Minimal LAN dev_oidc profile omits issuer and allowed_origins.
+    let mut lan = example();
+    lan["listen"] = "0.0.0.0:4096".into();
+    lan["auth"] = serde_json::json!({
+        "dev_oidc": true,
+        "client_id": "microcrab-dev",
+        "redirect_uri": "http://192.168.1.20:4096/api/auth/callback",
+        "jwt_secret": "synthetic-public-example-session-secret-at-least-32-bytes",
+        "cookie_secure": false
+    });
+    let lan_path = startup.path().join("lan-dev.jsonc");
+    std::fs::write(&lan_path, serde_json::to_string(&lan).unwrap()).unwrap();
+    let parsed_lan = Config::read_at(&lan_path, startup.path()).unwrap();
+    assert!(parsed_lan.auth.dev_oidc);
+    assert!(parsed_lan.auth.allowed_origins.is_empty());
+    assert_eq!(parsed_lan.auth.issuer, "");
 }
 
 #[test]
@@ -742,6 +764,20 @@ fn sqlite_selection_diagnoses_old_namespaces_without_changing_source_bytes() {
     );
     assert_eq!(std::fs::read(&old).unwrap(), frozen);
     assert!(!config.data_dir.join("storage.sqlite").exists());
+    config.storage = Storage::Postgres;
+    config.postgres = Some(PostgresConfig {
+        url: "postgres://127.0.0.1:5432/microcrab".into(),
+        schema: "public".into(),
+        max_conns: 4,
+    });
+    assert!(
+        config
+            .validate_storage_namespace()
+            .unwrap_err()
+            .to_string()
+            .contains("PostgreSQL backend found historical file audit/usage/Journal evidence")
+    );
+    assert_eq!(std::fs::read(&old).unwrap(), frozen);
     config.storage = Storage::File;
     config.validate_storage_namespace().unwrap();
 }

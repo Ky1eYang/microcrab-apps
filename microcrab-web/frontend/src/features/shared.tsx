@@ -9,8 +9,7 @@ export const titleCase = (value: string) =>
   value.length <= 3
     ? value.toUpperCase()
     : value.charAt(0).toUpperCase() + value.slice(1);
-export const agentLabel = (name: string) =>
-  name === "browser-use" ? "Browser Use" : name;
+export const agentLabel = (name: string) => name;
 export const formatNumber = (n: number) =>
   Math.round(n).toLocaleString("en-US");
 export const elapsed = (b: FeatureBlock) => {

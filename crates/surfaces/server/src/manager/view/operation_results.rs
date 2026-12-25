@@ -1,5 +1,5 @@
 //! Bounded operation receipts shared by live and detached snapshots.
-use microcrab_storage::OperationRecord;
+use crate::storage::domain::OperationRecord;
 use serde_json::Value;
 
 const PARTIAL_BUDGET: usize = 512 * 1024;
@@ -47,6 +47,7 @@ pub(in crate::manager) fn project_operation_results(
                     "after_message_id",
                     "retry_of_operation_id",
                     "retry_after_message_id",
+                    "slash",
                 ] {
                     if let Some(value) = result.get(field) {
                         projected.insert(field.into(), value.clone());

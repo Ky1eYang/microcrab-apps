@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 pub(super) async fn archived_view(
     manager: &Manager,
-    record: &microcrab_storage::SessionRecord,
+    record: &crate::storage::domain::SessionRecord,
 ) -> Result<Value, WireError> {
     let mut value = view::session(manager, record, &manager.config.provider.model, "closed");
     view::project_pending_resolution(manager, record, &mut value).await?;
@@ -122,24 +122,29 @@ pub(super) async fn delete_session_with_policy(
     } else {
         Some(manager.journal_open_gate(id).lock_owned().await)
     };
-    let Some(record) = manager.directory.get(owner, id).await.map_err(safe)? else {
-        return match tombstone::read(manager, id).await {
-            Some(stone) if stone.owner == owner => {
-                // A retry of an unfinished cleanup resumes it; a settled one is
-                // answered from the receipt with the same result.
-                if stone.state == tombstone::CLEANUP_PENDING {
-                    schedule_cleanup(manager, owner, id);
+    let record = match manager.directory.get(owner, id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return match tombstone::read(manager, id).await {
+                Some(stone) if stone.owner == owner => {
+                    // A retry of an unfinished cleanup resumes it; a settled one is
+                    // answered from the receipt with the same result.
+                    if stone.state == tombstone::CLEANUP_PENDING {
+                        schedule_cleanup(manager, owner, id);
+                    }
+                    Ok(json!({
+                        "deleted": true,
+                        "session_id": id,
+                        "state": stone.state,
+                        "failure": stone.failure,
+                        "removed_operation_receipts": 0,
+                    }))
                 }
-                Ok(json!({
-                    "deleted": true,
-                    "session_id": id,
-                    "state": stone.state,
-                    "failure": stone.failure,
-                    "removed_operation_receipts": 0,
-                }))
-            }
-            _ => Err(unavailable()),
-        };
+                _ => Err(unavailable()),
+            };
+        }
+        Err(microcrab_session::Error::Denied(_)) => return Err(unavailable()),
+        Err(error) => return Err(safe(error)),
     };
     if !force && !manager.project_visible(&record).await {
         return Err(unavailable());
@@ -400,32 +405,48 @@ fn schedule_cleanup(manager: &Manager, owner: &str, id: &str) {
 }
 
 async fn cleanup_bytes(manager: &Manager, owner: &str, id: &str) -> Result<(), WireError> {
-    if manager.config.storage == crate::config::Storage::Sqlite {
-        #[cfg(feature = "storage-sqlite")]
-        {
-            let path = manager.config.data_dir.join("storage.sqlite");
-            let owner = owner.to_owned();
-            let id = id.to_owned();
-            tokio::task::spawn_blocking(move || {
-                microcrab_storage::audit::SqliteAuditStore::purge_root(&path, &owner, &id)
-            })
-            .await
-            .map_err(|_| removal_failed())?
-            .map_err(safe)?;
-        }
-    }
-    #[cfg(not(feature = "storage-sqlite"))]
-    let _ = owner;
-    remove_session_directory(manager, id).await
+    let scope = microcrab_storage::ir::OwnerScope::new(owner)
+        .map_err(crate::storage::orchestrator::map_store_error).map_err(safe)?;
+    // Stage 1: verify the sealed tree and preserve any committed Usage whose
+    // Dashboard notification was lost. Failure keeps both local files and facts.
+    let pending_usage = manager
+        .storage
+        .backend()
+        .verify_purge_eligible(&scope, id)
+        .await
+        .map_err(crate::storage::orchestrator::map_store_error)
+        .map_err(safe)?;
+    manager.dashboard.project_before_purge(pending_usage).await.map_err(safe)?;
+    // Stage 2: idempotently remove local files while DB still keeps `retired` + `settings`.
+    remove_session_directory(manager, id).await?;
+    // Stage 3: re-verify under write tx and purge database rows atomically.
+    manager.storage.backend().purge_retired_root(&scope, id).await
+        .map_err(crate::storage::orchestrator::map_store_error).map_err(safe)
 }
 
 /// Startup convergence for deletions acknowledged before a crash or shutdown.
+/// Driven directly from durable DB state (`retiring` or unpurged `retired` roots)
+/// plus any legacy `deleted-sessions/*.json` receipts.
 pub(super) async fn resume_pending_cleanup(
     manager: &std::sync::Arc<Manager>,
 ) -> Result<(), WireError> {
+    let mut queued = std::collections::BTreeSet::<(String, String)>::new();
+    let db_pending = manager
+        .storage
+        .backend()
+        .list_retiring_sessions()
+        .await
+        .map_err(crate::storage::orchestrator::map_store_error)
+        .map_err(safe)?;
+    for (owner, id) in db_pending {
+        queued.insert((owner, id));
+    }
     for (id, stone) in tombstone::pending(manager).await? {
-        reconcile_record(manager, &stone.owner, &id).await?;
-        schedule_cleanup(manager, &stone.owner, &id);
+        queued.insert((stone.owner, id));
+    }
+    for (owner, id) in queued {
+        reconcile_record(manager, &owner, &id).await?;
+        schedule_cleanup(manager, &owner, &id);
     }
     Ok(())
 }
@@ -631,6 +652,7 @@ fn removal_failed() -> WireError {
     WireError::new("operation_failed", "Session directory removal failed")
 }
 
+#[cfg(test)]
 pub(super) async fn delete_project(
     manager: &Manager,
     owner: &str,

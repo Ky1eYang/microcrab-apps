@@ -199,7 +199,7 @@ pub(super) fn host(root: &std::path::Path) -> Arc<ObservedHost> {
         launches: std::sync::atomic::AtomicUsize::new(0),
     })
 }
-pub(super) async fn admit(manager: &Arc<Manager>, mode: &str) -> microcrab_storage::SessionRecord {
+pub(super) async fn admit(manager: &Arc<Manager>, mode: &str) -> crate::storage::domain::SessionRecord {
     admit_component(manager, "owner", mode, None).await.unwrap()
 }
 
@@ -208,7 +208,7 @@ pub(super) async fn admit_component(
     owner: &str,
     mode: &str,
     component: Option<&str>,
-) -> Result<microcrab_storage::SessionRecord, microcrab_protocol::application::WireError> {
+) -> Result<crate::storage::domain::SessionRecord, microcrab_protocol::application::WireError> {
     let create: Command = serde_json::from_value(json!({
         "v":1, "type":"command", "request_id":uuid::Uuid::new_v4().to_string(),
         "method":commands::SESSION_CREATE, "params":{
@@ -262,7 +262,7 @@ pub(super) async fn bind_id(manager: &Arc<Manager>, id: &str) -> String {
             "executor",
             &command(
                 commands::CLIENT_TOOLS_BIND,
-                &id,
+                id,
                 json!({"client_id":"init-test","catalog_digest":digest}),
             ),
         )

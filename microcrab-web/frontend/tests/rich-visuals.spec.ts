@@ -38,7 +38,7 @@ async function mount(
   });
   await page.route("**/rich-visual-fixture", (route) =>
     route.fulfill({
-      contentType: "text/html",
+      contentType: "text/html; charset=utf-8",
       body: `<html data-theme="light"><body><div id="root"></div><script type="module">
 import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;
 const {default: React}=await import('/node_modules/.vite/deps/react.js');
@@ -117,7 +117,7 @@ test("chart admission preserves complete data or rejects the entire preview", ()
   expect(axes?.series[0]).not.toHaveProperty("unsupportedStyle");
 });
 
-test("Mermaid source admission locks configuration, directives, HTML and complexity", () => {
+test("Mermaid preflight bounds work independently of diagram grammar", () => {
   expect(safeMermaid("flowchart TD\nA[Start] --> B[End]")).toBe(true);
   expect(safeMermaid("flowchart LR\nA <-->|events| B")).toBe(true);
   expect(safeMermaid("graph TD\nA --- B")).toBe(true);
@@ -144,11 +144,13 @@ test("Mermaid source admission locks configuration, directives, HTML and complex
     safeMermaid("flowchart TD\nA@{ shape: rect, label: User's Profile } --> B"),
   ).toBe(true);
   expect(
-    safeMermaid('flowchart TD\nA@{ shape: rect, label: "a #1 & *safe*?" } --> B'),
+    safeMermaid(
+      'flowchart TD\nA@{ shape: rect, label: "a #1 & *safe*?" } --> B',
+    ),
   ).toBe(true);
-  expect(
-    safeMermaid("classDiagram\nLink --> Node\nCallback ..> Handler"),
-  ).toBe(true);
+  expect(safeMermaid("classDiagram\nLink --> Node\nCallback ..> Handler")).toBe(
+    true,
+  );
   expect(
     safeMermaid("sequenceDiagram\nLink ->> Bob: hi\nDetails --> Bob: ok"),
   ).toBe(true);
@@ -165,109 +167,18 @@ test("Mermaid source admission locks configuration, directives, HTML and complex
   expect(
     safeMermaid("sequenceDiagram\nLink->>Bob: hi\nDetails-->Bob: ok"),
   ).toBe(true);
-  expect(safeMermaid("classDiagram\nLink-->Node\nStyle : +int size")).toBe(true);
+  expect(safeMermaid("classDiagram\nLink-->Node\nStyle : +int size")).toBe(
+    true,
+  );
   expect(safeMath("a".repeat(LIMITS.mathBytes + 1))).toBe(false);
   expect(safeMath("\\\\def\\\\x{\\\\x}\\\\x")).toBe(false);
-  for (const source of [
-    "%%{init: {'securityLevel':'loose'}}%%\ngraph TD\nA-->B",
-    "---\nconfig: {}\n---\ngraph TD\nA-->B",
-    'graph TD\nclick A "https://evil.test"',
-    "graph TD\nstyle A fill:#f00",
-    "graph TD\nclassDef bad fill:#f00",
-    "graph TD\nlinkStyle 0 stroke:#f00",
-    'graph TD\nA@{ img: "https://evil.test/x.png" }',
-    'flowchart TD\nA@{\n  img: "//evil.test/x.png"\n}',
-    'flowchart TD\nA@{\n  icon: "fa:user"\n}',
-    'flowchart TD\nA@{ label: "}", img: "//evil.test/x.png" }',
-    'flowchart TD\nA@{ "img": "//evil.test/x.png" }',
-    "flowchart TD\nA@{ 'icon': \"fa:user\" }",
-    "flowchart TD\nA@{ label: 'can\\'t }', img: \"//evil.test/x.png\" }",
-    'flowchart TD\nA@{ a: \'1\\\', img: "//evil.test/x.png" }',
-    'flowchart TD\nA@{ "\\u0069mg": "//evil.test/x.png" }',
-    'flowchart TD\nA@{ label: "unclosed',
-    "flowchart TD\nA@{ a: can't, img: \"//evil.test/x.png\", b: won't }",
-    "flowchart TD\nA@{ a: '1\\\\', img: \"//evil.test/x.png\" # ' }",
-    "flowchart TD\nA@{\n  # '\n  img: \"//evil.test/x.png\"\n  # '\n}",
-    'flowchart TD\nA@{ x: &k img, *k : "//evil.test/x.png" }',
-    'flowchart TD\nB["hello @{"] --> A@{ img: //evil.test/x.png } --> C["}"]',
-    "flowchart TD\nA@{ label: foo 'a, img: //example.test/x.png, b: c' }",
-    "flowchart TD\nA@{\n  label: foo 'bar\n  img: //example.test/x.png\n  other: baz'\n}",
-    "flowchart TD\nA@{\n  label: foo\n    'bar\n  img: //example.test/x.png\n  other: baz'\n}",
-    'flowchart TD\nA@{ label: foo "a, img: //example.test/x.png, b: c" }',
-    "flowchart TD\nA@{ label: foo 'a, x: &k img, *k : //example.test/x.png, b: c' }",
-    "flowchart TD\nA@{ label: '<_ a=\", img: //evil.test/x.png, form: \"y>' }",
-    "flowchart TD\nA@{ label: '<_ a=\", icon: fa:user, form: \"y>' }",
-    "flowchart TD\nB[\"<_ \"]\nA@{ label: 'a=\", img: //evil.test/x.png, form: \"y' }\nC[\">\"]",
-    'flowchart TD\n%% <x\nB[a="]\nA@{ label: "x\', img: //evil.test/new1a.png, form: \'y=" }\nC["] --> D',
-    '%% <0\nflowchart TD\nB[a="]\nA@{ label: "x\', icon: fa:user, form: \'y=" }\nC["] --> D',
-    "flowchart TD\nA@{ label: '<0 a=\", img: //evil.test/x.png, form: \"y>' }",
-    'flowchart TD\rA[hi]\rclick A "/target"',
-    'flowchart TD\n%% comment\rclick A "/target"',
-    'sequenceDiagram\rparticipant Alice\rdetails Alice: secret-id',
-    'classDiagram\rclass Animal\rlink Animal "/target"',
-    'stateDiagram-v2\rA-->B\rstyle A fill:#f00',
-    'flowchart TD' + '\rA-->B'.repeat(200),
-    'sequenceDiagram\nparticipant Alice\nproperties Alice: {"icon": "//evil.test/x.png"}',
-    'sequenceDiagram\nparticipant .a\ndetails.a: secret-id',
-    'sequenceDiagram\nparticipant .a\nproperties.a: {"icon": "//evil.test/new2b.png"}',
-    'sequenceDiagram\nparticipant .a\nproperties.a: {"class": "injected-cls"}',
-    'sequenceDiagram\nparticipant .a\nlink.a: Dash @ //evil.test/new2d',
-    'sequenceDiagram\nparticipant $a\nlinks$a: {"Dash": "//evil.test/new2e"}',
-    'flowchart TD\nA[hi]\naccDescr { hi } click A "/target"',
-    'flowchart TD\nA[hi]\naccDescr {\nhi\n} style A fill:#f00',
-    'sequenceDiagram\nparticipant Alice\naccDescr { hi } details Alice: secret-id',
-    'sequenceDiagram\nparticipant Alice\naccDescr {\nhi\n} properties Alice: {"icon": "//evil.test/x.png"}',
-    'stateDiagram-v2\nA --> B style A fill:#f00',
-    'stateDiagram-v2\nA --> B classDef bad fill:#f00',
-    'stateDiagram-v2\nA --> B click A href "/target"',
-    'stateDiagram-v2\nhide empty description style A fill:#f00',
-    'stateDiagram-v2\nscale 100 width style A fill:#f00',
-    'stateDiagram-v2\nnote right of A\nhi\nend note style A fill:#f00',
-    'stateDiagram-v2\nA" --> B classDef bad fill:url(//evil.test/cd.svg#p) /* " */\nclass B bad',
-    'stateDiagram-v2\nA" --> B style B fill:#f00 /* " */',
-    'stateDiagram-v2\nA" --> B click B href "/target"',
-    'stateDiagram-v2\nA:::c style A fill:url(//evil.test/s.svg#p)',
-    'stateDiagram-v2\nA:::c style A fill:#f00',
-    'stateDiagram-v2\nA:::c classDef bad fill:#f00\nclass A bad',
-    'stateDiagram-v2\nA:::c click A href "/target"',
-    'stateDiagram-v2\n.a\nclick.a "/target" "tip"',
-    'stateDiagram-v2\n$a\nclick$a "/target" "tip"',
-    'flowchart TD\n.a[hi]\nclick.a "/target"',
-    'flowchart TD\n.a[hi]\nstyle.a fill:#f00',
-    'flowchart TD\n.a --> B\nclick .a "//evil.test"',
-    'flowchart TD\n-a --> B\nclick -a "//evil.test"',
-    'flowchart TD\n.a --> B\nstyle .a fill:#f00',
-    'flowchart TD\nclassDef .bad fill:#f00',
-    'flowchart TD\n-x[Node]\nclick -x "/target"',
-    'flowchart TD\n-x[Node]\nstyle -x fill:#f00',
-    'flowchart TD\nA:::-x\nclassDef -x fill:#f00',
-    'classDiagram\nclass `-x`\nclick -x href "/target"',
-    'classDiagram\nclass `a`\nclick`a` href "/target"',
-    'classDiagram\nclass `a`\nlink`a` "//evil.test/new3b"',
-    'classDiagram\nclass `a`\ncallback`a` "fn"',
-    'classDiagram\nclass -a\nclick-a href "/target"',
-    'classDiagram\nclass -a\nlink-a "//evil.test/new3e"',
-    'flowchart TD\nsubgraph s1\nA\nend click A "/target"',
-    'flowchart TD\nsubgraph s1\nA\nend style A fill:#f00',
-    'flowchart TD\nsubgraph s1\nA\nend classDef bad fill:#f00',
-    'flowchart TD\nA --> B\nsubgraph s1\nC\nend linkStyle 0 stroke:#f00',
-    'stateDiagram-v2 style A fill:#f00',
-    'stateDiagram-v2\nstate A {\nB\n} classDef bad fill:#f00',
-    "sequenceDiagram\nlink Alice: Dash @ //evil.test",
-    "sequenceDiagram\ndetails Alice: secret-dom-node",
-    "sequenceDiagram details Alice: secret-id",
-    "sequenceDiagram link Alice: Dash @ //example.test",
-    'sequenceDiagram links Alice: {"Dash": "//example.test"}',
-    "sequenceDiagram\nparticipant Alice\nloop x\nAlice->>Bob: hi\nend details Alice: secret-id",
-    "sequenceDiagram\nlink -x: Dash @ //example.test",
-    'classDiagram\nlink Animal "//evil.test" "tip"',
-    'classDiagram\ncallback Animal "fn"',
-    'graph TD\nA["x<10"] --> B[<img src=x>]',
-    "graph TD\nA[<img src=x>]",
-    "graph TD\nA[javascript:alert(1)]",
-    "graph TD\n" + "A-->B\n".repeat(200),
-  ])
-    expect(safeMermaid(source), source.slice(0, 120)).toBe(false);
+  expect(safeMermaid("a".repeat(12000))).toBe(true);
+  expect(safeMermaid("a".repeat(12001))).toBe(false);
+  expect(safeMermaid("A\n".repeat(159))).toBe(true);
+  expect(safeMermaid("A\n".repeat(160))).toBe(false);
+  expect(safeMermaid("A-->".repeat(240))).toBe(true);
+  expect(safeMermaid("A-->".repeat(241))).toBe(false);
+  expect(safeMermaid('graph TD\nA["' + "(".repeat(300) + '"]')).toBe(true);
   expect(closedFence("```mermaid\nA-->B")).toBe(false);
   expect(closedFence("```mermaid\nA-->B\n```")).toBe(true);
   expect(closedFence("````mermaid\nA-->B\n```")).toBe(false);
@@ -307,7 +218,9 @@ test("Mermaid renders bidirectional edges in the architecture flowchart", async 
   await mount(page, fence("mermaid", source));
   const preview = page.getByTestId("mermaid-preview");
   await expect(preview).toBeVisible({ timeout: 30000 });
-  await expect(preview.locator("svg path[marker-start][marker-end]")).toHaveCount(6);
+  await expect(
+    preview.locator("svg path[marker-start][marker-end]"),
+  ).toHaveCount(6);
 });
 
 test("generic Markdown stays raw; streaming renders closed fences immediately without remounting and defers math", async ({
@@ -416,7 +329,9 @@ test("ECharts retains container and interactions through updates and invalid rec
     const engine = await import(
       /* @vite-ignore */ "/tests/echarts-instance.ts"
     );
-    const element = document.querySelector<HTMLElement>('[data-testid="echarts-preview"]')!;
+    const element = document.querySelector<HTMLElement>(
+      '[data-testid="echarts-preview"]',
+    )!;
     (window as any).__chartElement = element;
     const chart = engine.getInstanceByDom(element)!;
     chart.dispatchAction({ type: "legendUnSelect", name: "Count" });
@@ -586,4 +501,58 @@ test("currency, ambiguous dollars, malformed math and untrusted math fall back q
   );
   await update(page, { text: "$\\frac{$" });
   await expect(page.getByTestId("math-preview")).toHaveCount(0);
+});
+
+test("Mermaid links, styles, resources and strict security", async ({
+  page,
+}) => {
+  await page.route("https://chart.test/**", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12"/></svg>',
+    }),
+  );
+  const image = page.waitForRequest("https://chart.test/img.svg");
+  await mount(
+    page,
+    [
+      '---\ntitle: Diagram\n---\nflowchart LR\nA[metadata: ok] --> B\nstyle A fill:#ff0000\nclick A "https://chart.test/docs"',
+      'flowchart LR\nA@{ img: "https://chart.test/img.svg", label: "Test", h: 50, w: 50 }',
+      '%%{init: {"securityLevel":"loose"}}%%\nflowchart LR\nA-->B\nclick A "javascript:window.__ran=1"',
+      "stateDiagram-v2\nstate f <<fork>>\nstate j <<join>>\nf --> j",
+      "sequenceDiagram;A->>B: hi",
+    ]
+      .map((s) => fence("mermaid", s))
+      .join("\n\n"),
+  );
+  const previews = page.getByTestId("mermaid-preview");
+  await expect(previews).toHaveCount(5, { timeout: 15000 });
+  await image;
+  await expect(previews.nth(0).locator("a")).toHaveAttribute(
+    "xlink:href",
+    "https://chart.test/docs",
+  );
+  await expect(previews.nth(0).locator(".node rect").first()).toHaveCSS(
+    "fill",
+    "rgb(255, 0, 0)",
+  );
+  await expect(previews.nth(1).locator("image")).toHaveCount(1);
+  await expect(
+    previews.nth(2).locator("script,[onclick],[onload]"),
+  ).toHaveCount(0);
+  expect(
+    await previews
+      .nth(2)
+      .locator("a")
+      .evaluateAll((links) =>
+        links
+          .flatMap((a) => [
+            a.getAttribute("href"),
+            a.getAttribute("xlink:href"),
+          ])
+          .some((url) => url?.startsWith("javascript:")),
+      ),
+  ).toBe(false);
+  await previews.nth(2).locator(".node").first().click();
+  expect(await page.evaluate(() => (window as any).__ran)).toBeUndefined();
 });

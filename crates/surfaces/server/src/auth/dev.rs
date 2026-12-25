@@ -41,57 +41,38 @@ impl Provider {
         mut config: AuthConfig,
         address: Option<SocketAddr>,
     ) -> Result<Auth, AuthError> {
-        // Only an actual numeric loopback listener can expose this mock identity
-        // source. No Host/Forwarded header is an authority for provider URLs.
-        let configured =
-            url::Url::parse(&config.redirect_uri).map_err(|_| AuthError::Configuration)?;
-        let ip = configured
-            .host_str()
-            .and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-            })
-            .ok_or(AuthError::Configuration)?;
-        let address = address.ok_or(AuthError::Configuration)?;
-        if !address.ip().is_loopback()
-            || address.port() == 0
-            || !ip.is_loopback()
-            || configured.scheme() != "http"
+        // Any bound non-zero listener can expose the development issuer when
+        // compiled with the `dev` feature. Provider URLs derive from the
+        // configured `redirect_uri` origin, never from Host/Forwarded headers.
+        let address = address.ok_or(AuthError::ConfigurationReason("listener_missing"))?;
+        if address.port() == 0 {
+            return Err(AuthError::ConfigurationReason("listener_port_zero"));
+        }
+        let mut configured = url::Url::parse(&config.redirect_uri)
+            .map_err(|_| AuthError::ConfigurationReason("redirect_uri_invalid"))?;
+        if !matches!(configured.scheme(), "http" | "https")
+            || configured.host_str().is_none()
             || !configured.username().is_empty()
             || configured.password().is_some()
             || configured.query().is_some()
             || configured.fragment().is_some()
             || configured.path() != "/api/auth/callback"
-            || config.cookie_secure
-            || !config.allow_http_loopback
         {
-            return Err(AuthError::Configuration);
+            return Err(AuthError::ConfigurationReason("redirect_uri_invalid"));
         }
-        let origin = format!("http://{address}");
-        // Keep the server's own listener origin first (dev/http.rs rotation checks
-        // index 0) while preserving any configured standalone HTTP loopback origins.
-        let mut allowed_origins = vec![origin.clone()];
-        for configured_origin in &config.allowed_origins {
-            if configured_origin != &origin
-                && let Ok(parsed) = url::Url::parse(configured_origin)
-                && parsed.scheme() == "http"
-                && parsed.path() == "/"
-                && parsed.query().is_none()
-                && parsed.fragment().is_none()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.origin().ascii_serialization() == *configured_origin
-                && super::config::loopback_url(&parsed)
-                && !allowed_origins.contains(configured_origin)
-                && allowed_origins.len() < 16
-            {
-                allowed_origins.push(configured_origin.clone());
-            }
+        if configured.scheme() == "http" && config.cookie_secure {
+            return Err(AuthError::ConfigurationReason(
+                "cookie_secure_requires_https",
+            ));
         }
+        if configured.port() == Some(0) {
+            configured
+                .set_port(Some(address.port()))
+                .map_err(|_| AuthError::ConfigurationReason("redirect_uri_invalid"))?;
+        }
+        let origin = configured.origin().ascii_serialization();
         config.issuer = format!("{origin}{PREFIX}");
         config.redirect_uri = format!("{origin}/api/auth/callback");
-        config.allowed_origins = allowed_origins;
         config.post_logout_redirect_uri = Some(format!("{origin}/login"));
         config.discovery = true;
         config.authorization_endpoint = None;
@@ -118,6 +99,10 @@ impl Provider {
         Arc::get_mut(&mut auth.inner)
             .ok_or(AuthError::Unavailable)?
             .provider = Some(provider);
+        tracing::warn!(
+            listen = %address,
+            "development identity is open to every client that can reach this address"
+        );
         Ok(auth)
     }
 
@@ -239,6 +224,39 @@ impl Provider {
         )
     }
 
+    pub(super) fn exchange_http(
+        &self,
+        request: oauth2::HttpRequest,
+    ) -> Result<oauth2::HttpResponse, AuthError> {
+        let (parts, body) = request.into_parts();
+        let result = http::parse_token(&parts.headers, &body).and_then(|form| self.token(form));
+        let (status, payload) = match result {
+            Ok(value) => (
+                axum::http::StatusCode::OK,
+                serde_json::to_vec(&value).map_err(|_| AuthError::Unavailable)?,
+            ),
+            Err(_) => (
+                axum::http::StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid_grant"}"#.to_vec(),
+            ),
+        };
+        axum::http::Response::builder()
+            .status(status)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .map_err(|_| AuthError::Unavailable)
+    }
+
+    pub(super) fn jwks_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        let jwks = self
+            .0
+            .keys
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?
+            .jwks();
+        serde_json::to_vec(&jwks).map_err(|_| AuthError::Unavailable)
+    }
+
     fn logout(&self, query: http::Logout) -> Result<Option<String>, AuthError> {
         let config = &self.0.config;
         if query
@@ -263,15 +281,13 @@ impl Provider {
         };
         let allowed_target = Some(&target) == config.post_logout_redirect_uri.as_ref()
             || url::Url::parse(&target).ok().is_some_and(|parsed| {
-                parsed.username().is_empty()
+                matches!(parsed.scheme(), "http" | "https")
+                    && parsed.host_str().is_some()
+                    && parsed.username().is_empty()
                     && parsed.password().is_none()
                     && parsed.path() == "/login"
                     && parsed.query().is_none()
                     && parsed.fragment().is_none()
-                    && config
-                        .allowed_origins
-                        .iter()
-                        .any(|allowed| *allowed == parsed.origin().ascii_serialization())
             });
         if !allowed_target {
             return Err(AuthError::InvalidRequest);

@@ -13,9 +13,8 @@ use crate::auth::Principal;
 use async_trait::async_trait;
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::policy::{
-    Action, AskAttribution, AskReply, Decision, FutureGrantAdoption, FutureGrantProposal,
-    PermissionError, PermissionFeatures, PermissionInteraction, PermissionRequest, PolicySnapshot,
-    ReviewResult, SessionPermission,
+    Action, AskAttribution, AskReply, Decision, PermissionError, PermissionFeatures,
+    PermissionInteraction, PermissionRequest, PolicySnapshot, ReviewResult, SessionPermission,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,11 +30,12 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_SETTLED: usize = 128;
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 const GRACE: Duration = Duration::from_secs(5);
-const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Serialize)]
 struct ReviewSummary {
     action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
     reason: String,
 }
 #[derive(Clone, Serialize)]
@@ -67,32 +67,10 @@ struct Settled {
     user_reason: Option<String>,
     evidence: Value,
 }
-#[derive(Clone, Serialize)]
-struct Proposal {
-    proposal_id: String,
-    parent_session_id: String,
-    #[serde(flatten)]
-    grant: FutureGrantProposal,
-    created_at_ms: u64,
-    expires_at_ms: u64,
-}
-struct PendingProposal {
-    proposal: Proposal,
-    deadline: Instant,
-    sender: oneshot::Sender<bool>,
-    adoption: Arc<dyn FutureGrantAdoption>,
-}
-struct ProposalReceipt {
-    id: String,
-    result: Value,
-}
 #[derive(Default)]
 struct State {
     pending: HashMap<String, Pending>,
     settled: VecDeque<Settled>,
-    proposals: HashMap<String, PendingProposal>,
-    proposal_receipts: VecDeque<ProposalReceipt>,
-    proposal_committing: HashMap<String, ProposalReceipt>,
     closed: bool,
 }
 pub(super) struct PermissionAsk {
@@ -128,14 +106,6 @@ impl ReplyDecision {
             Self::Deny => Action::Deny,
         }
     }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProposalReply {
-    proposal_id: String,
-    #[serde(default)]
-    lease_id: String,
-    accept: bool,
 }
 struct Interaction {
     bridge: Arc<PermissionAsk>,
@@ -259,21 +229,14 @@ impl PermissionAsk {
         for id in ids {
             self.retire_locked(&mut state, &id, "session_closed");
         }
-        for (_, proposal) in state.proposals.drain() {
-            let _ = proposal.sender.send(false);
-        }
     }
     async fn snapshot(&self) -> Value {
         self.tools.with_executor(|executor| {
             let state=self.state.lock().unwrap_or_else(|e|e.into_inner());
             let mut requests:Vec<_>=state.pending.values().map(|p|p.request.clone()).collect();
             requests.sort_by(|a,b|a.created_at_ms.cmp(&b.created_at_ms).then(a.request_id.cmp(&b.request_id)));
-            let mut proposals:Vec<_>=state.proposals.values().filter(|p|Instant::now()<p.deadline).map(|p|p.proposal.clone()).collect();
-            proposals.sort_by(|a,b|a.proposal_id.cmp(&b.proposal_id));
-            let mut proposal_results:Vec<_>=state.proposal_receipts.iter().chain(state.proposal_committing.values()).map(|receipt|receipt.result.clone()).collect();
-            proposal_results.sort_by(|a,b|a["proposal_id"].as_str().cmp(&b["proposal_id"].as_str()));
             let decisions:Vec<_>=state.settled.iter().map(|receipt|receipt.evidence.clone()).collect();
-            json!({"parent_session_id":self.parent,"requests":requests,"decisions":decisions,"proposals":proposals,"proposal_results":proposal_results,"interactive_ask":!state.closed,"remembered_grants":true,"executor_connected":executor.is_some(),"server_now_ms":now()})
+            json!({"parent_session_id":self.parent,"requests":requests,"decisions":decisions,"interactive_ask":!state.closed,"remembered_grants":false,"executor_connected":executor.is_some(),"server_now_ms":now()})
         }).await
     }
     async fn reply(&self, socket: &str, reply: Reply) -> Result<Value, WireError> {
@@ -444,6 +407,7 @@ impl PermissionInteraction for Interaction {
                     pending.request.phase = "review_grace";
                     pending.request.review = Some(ReviewSummary {
                         action: result.action,
+                        code: result.code.clone(),
                         reason: result.reason.clone(),
                     });
                     self.bridge
@@ -503,7 +467,7 @@ impl SessionPermission for PermissionAsk {
     fn features(&self) -> PermissionFeatures {
         PermissionFeatures {
             interactive_ask: true,
-            remembered_grants: true,
+            remembered_grants: false,
             live_edit: true,
         }
     }
@@ -537,13 +501,6 @@ impl SessionPermission for PermissionAsk {
             _=tokio::time::sleep_until(interaction.deadline())=>{interaction.settle(&Decision::new(Action::Deny,"permission deadline exceeded","timeout")).await},
         }
     }
-    async fn propose_future_grant(
-        &self,
-        proposal: FutureGrantProposal,
-        adoption: Arc<dyn FutureGrantAdoption>,
-    ) -> Result<(), PermissionError> {
-        self.propose(proposal, adoption).await
-    }
 }
 impl Manager {
     async fn permission_bridge(&self, parent: &str) -> Option<Arc<PermissionAsk>> {
@@ -565,7 +522,7 @@ impl Manager {
         match self.permission_bridge(parent).await {
             Some(bridge) => Ok(bridge.snapshot().await),
             None => Ok(
-                json!({"parent_session_id":parent,"requests":[],"proposals":[],"interactive_ask":false,"remembered_grants":false,"executor_connected":false}),
+                json!({"parent_session_id":parent,"requests":[],"interactive_ask":false,"remembered_grants":false,"executor_connected":false}),
             ),
         }
     }
@@ -612,25 +569,6 @@ impl Manager {
         }
         Ok(response)
     }
-    pub(crate) async fn permission_proposal_reply(
-        &self,
-        principal: &Principal,
-        socket: &str,
-        command: &Command,
-    ) -> Result<Value, WireError> {
-        let parent = command.session_id.as_deref().ok_or_else(unavailable)?;
-        self.record(&principal.owner, parent).await?;
-        let reply: ProposalReply = super::commands::parse(command)?;
-        if reply.proposal_id.len() > 256 || reply.lease_id.len() > 256 {
-            return Err(unavailable());
-        }
-        self.permission_bridge(parent)
-            .await
-            .ok_or_else(unavailable)?
-            .proposal_reply(socket, reply)
-            .await
-    }
 }
-mod proposals;
 #[cfg(test)]
 mod tests;

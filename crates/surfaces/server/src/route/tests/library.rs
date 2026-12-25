@@ -15,6 +15,36 @@ fn owner_id(fixture: &Fixture) -> String {
 }
 
 #[tokio::test]
+async fn library_json_create_replays_blank_titles_and_rejects_changed_content() {
+    let fixture = Fixture::new(true).await;
+    let user_id = owner_id(&fixture);
+    let path = format!("/api/v1/users/{user_id}/library/objects");
+    for (field, title, original, changed) in
+        [("text", "", "abc", "abd"), ("base64", "  ", "YWJj", "YWJk")]
+    {
+        let mut request = json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "title": title,
+            "media_type": "text/plain",
+            (field): original,
+        });
+        let response = fixture.request("POST", &path, Some(request.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created = body(response).await;
+        assert!(created["id"].as_str().unwrap().starts_with("ref_"));
+        assert_eq!(created["title"], created["id"]);
+        let replay = fixture.request("POST", &path, Some(request.clone())).await;
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(body(replay).await, created);
+        request[field] = json!(changed);
+        let conflict = fixture.request("POST", &path, Some(request)).await;
+        assert!(conflict.status().is_client_error());
+        assert_eq!(body(conflict).await["error"]["code"], "conflict");
+    }
+    fixture.state.manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn library_json_upload_preserves_bytes_instead_of_interpreting_a_create_command() {
     let fixture = Fixture::new(true).await;
     let user_id = owner_id(&fixture);

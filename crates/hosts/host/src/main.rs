@@ -55,6 +55,7 @@ async fn run(
     #[cfg(not(feature = "grpc"))]
     let mut grpc_listen: Option<SocketAddr> = None;
     let mut require_token = false;
+    let mut explicit_no_token = false;
     let mut custom_token = None;
     let mut policy = BridgePolicy::default();
 
@@ -65,7 +66,7 @@ async fn run(
                     "microcrab-host --root PATH --origin ORIGIN [--allow-root PATH]... [--unrestricted-fs] [--max-cpu-percent N] [--max-cores N] [--max-memory-mb N] [--unlimited-resources] [--listen 127.0.0.1:8788] [--grpc-listen 127.0.0.1:8789] [--no-token] [--require-token] [--token TOKEN] [--ready-file .microcrab/ready.json]\n\
                      Device Host service with isolated workspaces inside configured allowed roots.\n\
                      WebSocket /host stays loopback for the client relay. gRPC is the direct carrier the server dials.\n\
-                     A non-loopback gRPC bind requires --require-token. Default mode: no-token.\n\
+                     A non-loopback gRPC bind requires --require-token (debug/dev builds also accept an explicit --no-token with a warning). Default mode: no-token.\n\
                      Token mode: pass --require-token or --token <KEY>.\n\
                      Restrictions: --read-only disables typed writes/cache points and all new process starts.\n\
                      --no-process disables process and shell launch capabilities.\n\
@@ -130,10 +131,17 @@ async fn run(
                 }
                 grpc_listen = Some(args.next().ok_or("--grpc-listen needs a value")?.parse()?);
             }
-            "--no-token" => require_token = false,
-            "--require-token" => require_token = true,
+            "--no-token" => {
+                require_token = false;
+                explicit_no_token = true;
+            }
+            "--require-token" => {
+                require_token = true;
+                explicit_no_token = false;
+            }
             "--token" => {
                 require_token = true;
+                explicit_no_token = false;
                 custom_token = Some(args.next().ok_or("--token needs a value")?);
             }
             _ => {
@@ -147,8 +155,18 @@ async fn run(
     if listen.is_some_and(|addr| !addr.ip().is_loopback()) {
         return Err("only loopback WebSocket listeners are supported".into());
     }
-    if grpc_listen.is_some_and(|addr| !addr.ip().is_loopback()) && !require_token {
-        return Err("a non-loopback gRPC listener requires --require-token".into());
+    let non_loopback_grpc_no_token = grpc_listen.is_some_and(|addr| !addr.ip().is_loopback()) && !require_token;
+    if non_loopback_grpc_no_token {
+        if cfg!(debug_assertions) && explicit_no_token {
+            eprintln!("WARNING: gRPC is listening on a non-loopback address without a token; any peer that presents the configured origin can use this Host. Debug/dev builds only.");
+        } else {
+            let hint = if cfg!(debug_assertions) {
+                " (or an explicit --no-token in debug/dev builds)"
+            } else {
+                ""
+            };
+            return Err(format!("a non-loopback gRPC listener requires --require-token{hint}").into());
+        }
     }
     let origin = origin.ok_or("explicit --allowed-origin is required")?;
     let parsed: axum::http::Uri = origin.parse()?;

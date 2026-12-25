@@ -18,7 +18,7 @@ import {
 } from "./composer/ComposerActionMenu";
 import "../styles/composer-controls.css";
 import { activeSession, useAppDispatch, useAppSelector } from "../state";
-import { parseSlash } from "../state/composer-draft";
+import { parseComposerSlashBatch } from "../state/composer-draft";
 import { hostReadiness } from "../state/host-readiness";
 import { selectedModel } from "../state/model";
 import { agentLabel } from "./shared";
@@ -87,6 +87,8 @@ export function Composer({
       (
         [
           "composer",
+          "composerSlashChips",
+          "slashCatalog",
           "composerImages",
           "composerFocusRequest",
           "sessionId",
@@ -216,11 +218,24 @@ export function Composer({
       };
     });
   };
+  const parsedBatch = parseComposerSlashBatch(
+    draft,
+    state.composerImages.length > 0,
+    state.composerSlashChips,
+    state.slashCatalog,
+  );
   const slashMatch = SLASH_QUERY.exec(draft);
   const slashVisible = !offlineDraft && !!slashMatch && dismissedSlash !== draft;
   useEffect(() => {
     if (slashVisible && menu === "plus") setMenu(null);
   }, [slashVisible, menu]);
+  const slashAvailable =
+    !!state.sessionId &&
+    !child &&
+    ready &&
+    has("session.slash") &&
+    !state.modeSelectionPending &&
+    !state.agentInitRetryRequired;
   const compactAvailable =
     !!state.sessionId &&
     !child &&
@@ -231,8 +246,8 @@ export function Composer({
     !state.agentInitRetryRequired;
   const chooseCompact = () => {
     if (!compactAvailable) return;
-    const parsed = parseSlash(draft);
-    const instruction = parsed?.kind === "compact" ? parsed.instruction : "";
+    const instruction =
+      parsedBatch.kind === "server_compact" ? parsedBatch.instruction : "";
     const value = `/compact ${instruction}`;
     dispatch({ type: "SetComposer", value });
     setDismissedSlash(value);
@@ -272,11 +287,21 @@ export function Composer({
       state.agentInitRetryRequired ||
       state.sessionRecoveryUnknown ||
       state.imageIntakePending ||
-      (!draft.trim() && !state.composerImages.length)
+      (!draft.trim() &&
+        !state.composerImages.length &&
+        state.composerSlashChips.length === 0)
     )
       return;
-    if (turnActive) {
-      if (slashMatch) return;
+    const canBusyDirectSlash =
+      turnActive &&
+      parsedBatch.kind === "agent_batch" &&
+      parsedBatch.allowWhileBusy &&
+      slashAvailable;
+    if (turnActive && !canBusyDirectSlash) {
+      if (parsedBatch.kind !== "none") {
+        void dispatch({ type: "Submit" });
+        return;
+      }
       const method = steer ? "turn.steer" : "turn.queue";
       if (!inboxBlocked && has(method)) {
         void dispatch(
@@ -288,12 +313,18 @@ export function Composer({
       return;
     }
     if (
-      draft.startsWith("/") ||
+      canBusyDirectSlash ||
+      parsedBatch.kind !== "none" ||
       (has("turn.queue") && (state.sessionId || has("session.create")))
     ) {
+      const hasTurnInput =
+        parsedBatch.kind === "none" ||
+        (parsedBatch.kind === "agent_batch" &&
+          (parsedBatch.trailingText.trim().length > 0 ||
+            state.composerImages.length > 0));
       void dispatch({
         type: "Submit",
-        onAdmitted: !parseSlash(draft) ? onSubmitIntent?.() : undefined,
+        onAdmitted: hasTurnInput ? onSubmitIntent?.() : undefined,
       });
     }
   };
@@ -309,6 +340,43 @@ export function Composer({
   const historyReadLocked =
     !!state.historyMutationPending || !!state.retryPending;
   const historyLocked = historyReadLocked || !!state.agentInitRetryRequired;
+  const agentSlashActions: ComposerMenuAction[] = state.slashCatalog
+    .filter((entry) => entry.owner === "agent")
+    .map((entry) => {
+      const requiresArgs = !!entry.args?.some((arg) => arg.required);
+      return {
+        id: `agent:${entry.name}`,
+        commandName: entry.name,
+        section: "command",
+        label: `/${entry.name}`,
+        description: entry.description || entry.usage,
+        icon: "activity",
+        hint: entry.usage,
+        optionId: `composer-slash-agent-${entry.name}`,
+        disabled:
+          !slashAvailable ||
+          historyLocked ||
+          (busy && !entry.allow_while_busy),
+        run: () => {
+          setMenu(null);
+          if (slashMatch) {
+            const value = requiresArgs ? `/${entry.name} ` : `/${entry.name}`;
+            dispatch({ type: "SetComposer", value });
+            setDismissedSlash(value);
+          } else if (requiresArgs) {
+            const value = draft ? `/${entry.name} \n${draft}` : `/${entry.name} `;
+            dispatch({ type: "SetComposer", value });
+            setDismissedSlash(value);
+          } else {
+            dispatch({
+              type: "AddSlashChip",
+              chip: { command: entry.name, raw_args: "" },
+            });
+          }
+          input.current?.focus();
+        },
+      };
+    });
   const menuActions: ComposerMenuAction[] = [
     {
       id: "add_file",
@@ -325,6 +393,7 @@ export function Composer({
         input.current?.focus();
       },
     },
+    ...agentSlashActions,
     {
       id: "compact",
       section: "command",
@@ -704,6 +773,31 @@ export function Composer({
         images={state.composerImages}
         onRemove={(id) => dispatch({ type: "RemoveComposerImage", value: id })}
       />
+      {state.composerSlashChips.length > 0 && (
+        <div className="composer-slash-chips" data-testid="composer-control-strip">
+          {state.composerSlashChips.map((chip, index) => (
+            <span
+              key={`${chip.command}-${index}`}
+              className="composer-slash-chip"
+            >
+              <span className="composer-slash-chip-name">
+                /{chip.command}
+                {chip.raw_args ? ` ${chip.raw_args}` : ""}
+              </span>
+              <button
+                type="button"
+                className="composer-slash-chip-remove"
+                aria-label={t("composer.slash.removeChip", {
+                  name: chip.command,
+                })}
+                onClick={() => dispatch({ type: "RemoveSlashChip", index })}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       <div className="composer-editor">
       {canExpand && (
         <button
@@ -806,7 +900,10 @@ export function Composer({
               if (slashAction.disabled) return;
               if (slashAction.id === "compact") chooseCompact();
               else
-                dispatch({ type: "SetComposer", value: `/${slashAction.id}` });
+                dispatch({
+                  type: "SetComposer",
+                  value: `/${slashAction.commandName ?? slashAction.id}`,
+                });
             } else {
               setSlashIndex(
                 (index) =>
@@ -819,19 +916,24 @@ export function Composer({
             return;
           }
           if (slashVisible && e.key === "Enter" && !e.shiftKey && slashAction) {
-            // Commands exposed by the shared menu must never become literal user turns.
-            // Exact /compact retains the existing instruction-submission contract.
-            if (
-              slashAction.id !== "compact" ||
-              slashMatch![1].toLowerCase() !== "compact"
-            ) {
+            const actionName = (
+              slashAction.commandName ?? slashAction.id
+            ).toLowerCase();
+            const typedLower = slashMatch![1].toLowerCase();
+            const isBuiltinUiCommand =
+              !slashAction.commandName && slashAction.id !== "compact";
+            if (isBuiltinUiCommand) {
+              e.preventDefault();
+              if (slashAction.disabled) return;
+              dispatch({ type: "SetComposer", value: "" });
+              slashAction.run();
+              return;
+            }
+            if (actionName !== typedLower) {
               e.preventDefault();
               if (slashAction.disabled) return;
               if (slashAction.id === "compact") chooseCompact();
-              else {
-                dispatch({ type: "SetComposer", value: "" });
-                slashAction.run();
-              }
+              else slashAction.run();
               return;
             }
           }
@@ -1013,7 +1115,38 @@ export function Composer({
               >
                 <Icon name="stop" size={12} />
               </button>
+              {parsedBatch.kind === "agent_batch" &&
+                parsedBatch.allowWhileBusy &&
+                slashAvailable && (
+                  <button
+                    className="composer-send-arrow-btn"
+                    data-testid="busy-slash-send"
+                    title={t("composer.send")}
+                    aria-label={t("composer.send")}
+                    disabled={
+                      child ||
+                      !ready ||
+                      faulted ||
+                      state.isCreatingSession ||
+                      state.historyMutationPending ||
+                      state.retryPending ||
+                      state.inboxPending ||
+                      state.compactInflight ||
+                      state.modelSelectionPending ||
+                      state.modeSelectionPending ||
+                      state.sessionRecoveryPending ||
+                      state.agentInitRetryRequired ||
+                      state.sessionRecoveryUnknown ||
+                      state.imageIntakePending
+                    }
+                    type="button"
+                    onClick={() => submit()}
+                  >
+                    <Icon name="send" size={16} aria-hidden="true" />
+                  </button>
+                )}
               {(draft.trim() || state.composerImages.length > 0) &&
+                parsedBatch.kind === "none" &&
                 turnActive && (
                   <>
                     <button
@@ -1071,9 +1204,12 @@ export function Composer({
                 faulted ||
                 !ready ||
                 isProjectOffline ||
-                (!draft.trim() && !state.composerImages.length) ||
-                (!slashMatch && !has("turn.queue")) ||
-                (!!slashMatch && !compactAvailable) ||
+                (!draft.trim() &&
+                  !state.composerImages.length &&
+                  state.composerSlashChips.length === 0) ||
+                (parsedBatch.kind === "none" && !has("turn.queue")) ||
+                (parsedBatch.kind === "server_compact" && !compactAvailable) ||
+                (parsedBatch.kind === "agent_batch" && !slashAvailable) ||
                 state.sessionRecoveryPending ||
                 state.agentInitRetryRequired ||
                 state.sessionRecoveryUnknown ||

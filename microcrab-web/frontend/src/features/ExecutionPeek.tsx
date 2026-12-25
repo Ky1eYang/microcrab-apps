@@ -13,6 +13,7 @@ import { ContentDialog } from "./ContentDialog";
 import { Payload } from "./Payload";
 import { ToolDiagnostic } from "./ToolDiagnostic";
 import {
+  executionDisplayName,
   executionElapsed,
   executionStatus,
   pendingExecution,
@@ -97,7 +98,7 @@ function ExecutionPeekContent({
 
   useEffect(() => {
     // One fixed-end batch at a time. Continuous output is sampled, not followed
-    // by an unbounded catch-up loop; model drain/release facts trigger refresh too.
+    // by an unbounded catch-up loop; execution/release facts trigger refresh too.
     const timer = setInterval(() => {
       if (
         !readingRef.current &&
@@ -262,7 +263,7 @@ function ExecutionPeekContent({
     <ContentDialog
       maximizable
       title={t("execution.peekTitle", {
-        tool: execution.tool,
+        tool: executionDisplayName(execution),
         id: execution.execution_id,
       })}
       onClose={onClose}

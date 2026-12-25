@@ -8,8 +8,8 @@ pub(crate) use subscription::Reception;
 pub use subscription::SubscriptionReceiver;
 
 use microcrab_creator::display::DisplayRecorder;
-use microcrab_storage::display::ArchiveRecord;
 use microcrab_generate_transport::{ModelObservation, ModelObserver};
+use microcrab_storage::display::ArchiveRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,8 @@ pub enum SessionRuntimeEvent {
     Tool(Value),
     #[serde(rename = "model_observation")]
     ModelObservation(Value),
+    #[serde(rename = "control_model")]
+    ControlModel(Value),
     #[serde(rename = "display.dirty")]
     DisplayDirty(Value),
     #[serde(rename = "display.unavailable")]
@@ -55,10 +57,6 @@ pub enum SessionRuntimeEvent {
     PermissionRequested(Value),
     #[serde(rename = "permission.updated")]
     PermissionUpdated(Value),
-    #[serde(rename = "permission.proposal.requested")]
-    PermissionProposalRequested(Value),
-    #[serde(rename = "permission.proposal.settled")]
-    PermissionProposalSettled(Value),
     #[serde(rename = "permission.settled")]
     PermissionSettled(Value),
     #[serde(rename = "round_limit.requested")]
@@ -91,6 +89,8 @@ pub enum SessionRuntimeEvent {
     HostDetached(Value),
     #[serde(rename = "host_connection")]
     HostConnection(Value),
+    #[serde(rename = "session.slash_catalog_updated")]
+    SlashCatalogUpdated(Value),
     #[serde(rename = "resync_required")]
     ResyncRequired(ResyncReason),
 }
@@ -129,6 +129,7 @@ impl SessionRuntimeEvent {
             Self::Turn(..) => "turn",
             Self::Tool(..) => "tool",
             Self::ModelObservation(..) => "model_observation",
+            Self::ControlModel(..) => "control_model",
             Self::DisplayDirty(..) => "display.dirty",
             Self::DisplayUnavailable(..) => "display.unavailable",
             Self::ExecutionsUpdated(..) => "executions.updated",
@@ -137,8 +138,6 @@ impl SessionRuntimeEvent {
             Self::PermissionRequested(..) => "permission.requested",
             Self::PermissionSettled(..) => "permission.settled",
             Self::PermissionUpdated(..) => "permission.updated",
-            Self::PermissionProposalRequested(..) => "permission.proposal.requested",
-            Self::PermissionProposalSettled(..) => "permission.proposal.settled",
             Self::RoundLimitRequested(..) => "round_limit.requested",
             Self::RoundLimitSettled(..) => "round_limit.settled",
             Self::ClientToolRequested(..) => "client_tool.requested",
@@ -154,6 +153,7 @@ impl SessionRuntimeEvent {
             Self::ChildPermissionUpdated(..) => "child.permission.updated",
             Self::HostDetached(..) => "host_detached",
             Self::HostConnection(..) => "host_connection",
+            Self::SlashCatalogUpdated(..) => "session.slash_catalog_updated",
             Self::ResyncRequired(..) => "resync_required",
         }
     }
@@ -172,6 +172,7 @@ impl SessionRuntimeEvent {
             | Turn(v)
             | Tool(v)
             | ModelObservation(v)
+            | ControlModel(v)
             | DisplayDirty(v)
             | DisplayUnavailable(v)
             | ExecutionsUpdated(v)
@@ -180,8 +181,6 @@ impl SessionRuntimeEvent {
             | PermissionRequested(v)
             | PermissionSettled(v)
             | PermissionUpdated(v)
-            | PermissionProposalRequested(v)
-            | PermissionProposalSettled(v)
             | RoundLimitRequested(v)
             | RoundLimitSettled(v)
             | ClientToolRequested(v)
@@ -196,7 +195,8 @@ impl SessionRuntimeEvent {
             | ChildStatus(v)
             | ChildPermissionUpdated(v)
             | HostDetached(v)
-            | HostConnection(v) => v,
+            | HostConnection(v)
+            | SlashCatalogUpdated(v) => v,
             ResyncRequired(_) => &NO_PAYLOAD,
         }
     }
@@ -228,6 +228,8 @@ struct State {
     display_failed: bool,
     recorded_calls: std::collections::HashSet<String>,
     request_identities: std::collections::HashMap<String, String>,
+    active_control_calls: std::collections::HashSet<String>,
+    control_deciding: std::collections::HashSet<String>,
 }
 pub(crate) struct Hub {
     state: Mutex<State>,
@@ -255,6 +257,8 @@ impl Hub {
                 display_failed: false,
                 recorded_calls: std::collections::HashSet::new(),
                 request_identities: std::collections::HashMap::new(),
+                active_control_calls: std::collections::HashSet::new(),
+                control_deciding: std::collections::HashSet::new(),
             }),
             reliable,
             preview,
@@ -374,6 +378,11 @@ impl Hub {
                 {
                     &self.preview
                 }
+                SessionRuntimeEvent::ControlModel(value)
+                    if value["phase"].as_str() == Some("reasoning_delta") =>
+                {
+                    &self.preview
+                }
                 _ => &self.reliable,
             };
             let _ = sender.send(Notification { sequence, event });
@@ -395,6 +404,17 @@ impl Hub {
         self.send(
             &mut state,
             SessionRuntimeEvent::ExecutionsUpdated(json!({"items":items})),
+        );
+    }
+    pub fn slash_catalog(&self, items: Value) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.snapshot["slash_catalog"] == items {
+            return;
+        }
+        state.snapshot["slash_catalog"] = items.clone();
+        self.send(
+            &mut state,
+            SessionRuntimeEvent::SlashCatalogUpdated(json!({"items": items})),
         );
     }
     /// Lifecycle updates reuse the last settled conversation and statistics.
@@ -588,7 +608,23 @@ impl Hub {
         state.operation_cancel = operation
             .as_ref()
             .map(|_| tokio_util::sync::CancellationToken::new());
+        if operation.is_none() {
+            state.active_control_calls.clear();
+            state.control_deciding.clear();
+        }
         state.operation = operation;
+    }
+    pub fn register_control_call(&self, call_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.active_control_calls.len() >= 256 {
+            state.active_control_calls.clear();
+        }
+        state.active_control_calls.insert(call_id.to_owned());
+    }
+    pub fn clear_control_call(&self, call_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.active_control_calls.remove(call_id);
+        state.control_deciding.remove(call_id);
     }
     pub fn operation_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
         self.state
@@ -605,7 +641,52 @@ impl Hub {
 }
 impl ModelObserver for Hub {
     fn publish(&self, observation: ModelObservation) {
-        if observation.subagent.is_some() {
+        if let Some(subagent) = observation.subagent.as_deref() {
+            if subagent != microcrab_auditor::CONTROL_PLANE_SUBAGENT {
+                return;
+            }
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.active_control_calls.contains(&observation.call_id) {
+                return;
+            }
+            let operation = state.operation.clone();
+            match observation.state {
+                microcrab_generate_transport::ObservationState::ReasoningDelta { text }
+                    if !text.is_empty() =>
+                {
+                    self.send(
+                        &mut state,
+                        SessionRuntimeEvent::ControlModel(json!({
+                            "phase": "reasoning_delta",
+                            "call_id": observation.call_id,
+                            "operation_id": operation,
+                            "text": text,
+                        })),
+                    );
+                }
+                microcrab_generate_transport::ObservationState::TextDelta { text }
+                    if !text.is_empty() =>
+                {
+                    if state.control_deciding.len() >= 256 {
+                        state.control_deciding.clear();
+                    }
+                    if state.control_deciding.insert(observation.call_id.clone()) {
+                        self.send(
+                            &mut state,
+                            SessionRuntimeEvent::ControlModel(json!({
+                                "phase": "deciding",
+                                "call_id": observation.call_id,
+                                "operation_id": operation,
+                            })),
+                        );
+                    }
+                }
+                microcrab_generate_transport::ObservationState::Validated { .. }
+                | microcrab_generate_transport::ObservationState::Invalidated { .. } => {
+                    state.control_deciding.remove(&observation.call_id);
+                }
+                _ => {}
+            }
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -799,5 +880,90 @@ mod tests {
         let next = hub.subscribe();
         assert_eq!(next.sequence, 2);
         assert_eq!(next.snapshot["messages"][0]["text"], "canonical");
+    }
+    #[test]
+    fn control_plane_observations_stream_thinking_and_single_deciding_transition_without_touching_snapshot() {
+        let hub = Hub::new();
+        hub.replace(json!({"session":{"id":"s"},"messages":[]}));
+        let mut sub = hub.subscribe();
+        hub.set_operation(Some("op-slash".into()));
+
+        // Non-control_plane subagents remain suppressed.
+        ModelObserver::publish(
+            &hub,
+            ModelObservation {
+                call_id: "rename-call".into(),
+                epoch: 0,
+                turn: None,
+                round: None,
+                subagent: Some("rename".into()),
+                state: microcrab_generate_transport::ObservationState::ReasoningDelta {
+                    text: "ignored".into(),
+                },
+            },
+        );
+        assert!(sub.receiver.try_recv().is_err());
+
+        // Unregistered (e.g., delegated child) control_plane observations are ignored.
+        ModelObserver::publish(
+            &hub,
+            ModelObservation {
+                call_id: "child-dec-orphan".into(),
+                epoch: 0,
+                turn: None,
+                round: None,
+                subagent: Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT.into()),
+                state: microcrab_generate_transport::ObservationState::ReasoningDelta {
+                    text: "child orphan".into(),
+                },
+            },
+        );
+        assert!(sub.receiver.try_recv().is_err());
+
+        // Registered parent control_plane reasoning_delta emits on control_model preview lane.
+        hub.register_control_call("dec-1");
+        ModelObserver::publish(
+            &hub,
+            ModelObservation {
+                call_id: "dec-1".into(),
+                epoch: 0,
+                turn: None,
+                round: None,
+                subagent: Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT.into()),
+                state: microcrab_generate_transport::ObservationState::ReasoningDelta {
+                    text: "analyzing intent".into(),
+                },
+            },
+        );
+        let thinking = sub.receiver.try_recv().unwrap();
+        assert_eq!(thinking.event.name(), "control_model");
+        assert_eq!(thinking.event.payload()["phase"], "reasoning_delta");
+        assert_eq!(thinking.event.payload()["call_id"], "dec-1");
+        assert_eq!(thinking.event.payload()["operation_id"], "op-slash");
+        assert_eq!(thinking.event.payload()["text"], "analyzing intent");
+
+        // First TextDelta transitions once to deciding without leaking raw JSON bytes.
+        for chunk in ["{\"answers\":", "{\"q\":{}}}"] {
+            ModelObserver::publish(
+                &hub,
+                ModelObservation {
+                    call_id: "dec-1".into(),
+                    epoch: 0,
+                    turn: None,
+                    round: None,
+                    subagent: Some("control_plane".into()),
+                    state: microcrab_generate_transport::ObservationState::TextDelta {
+                        text: chunk.into(),
+                    },
+                },
+            );
+        }
+        let deciding = sub.receiver.try_recv().unwrap();
+        assert_eq!(deciding.event.name(), "control_model");
+        assert_eq!(deciding.event.payload()["phase"], "deciding");
+        assert_eq!(deciding.event.payload()["call_id"], "dec-1");
+        assert!(deciding.event.payload().get("text").is_none());
+        assert!(sub.receiver.try_recv().is_err());
+        assert_eq!(hub.snapshot(), json!({"session":{"id":"s"},"messages":[]}));
     }
 }

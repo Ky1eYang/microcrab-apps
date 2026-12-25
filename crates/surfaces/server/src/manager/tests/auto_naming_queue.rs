@@ -187,7 +187,7 @@ fn insert(method: &str, id: &str, input: SessionInput) -> Command {
         json!({"operation_id":uuid::Uuid::new_v4().to_string(),"input":input}),
     )
 }
-async fn claim(manager: &Manager, id: &str) -> Option<microcrab_storage::OperationRecord> {
+async fn claim(manager: &Manager, id: &str) -> Option<crate::storage::domain::OperationRecord> {
     let operation = microcrab_storage::history::content_hash(&format!("{id}:auto-rename")).unwrap();
     manager
         .directory

@@ -1,4 +1,4 @@
-//! Dedicated review selection is durable configuration, not a provider replay.
+//! Permission review toggle and retired review_model rejection contracts.
 use super::*;
 use serde_json::json;
 
@@ -38,126 +38,81 @@ async fn contract(storage: &str) {
         .unwrap();
     let context = serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap();
     let history = managed.journal.cursor().await;
-    let target = model::default_selection(&manager.config);
-    let selection = serde_json::to_value(microcrab_permission::ReviewModelSelection {
-        provider_id: target.provider_id,
-        model: target.model,
-        variant: target.variant,
-    })
-    .unwrap();
     let overrides = json!([{"agent":"future-agent","mode":"plan","tool":{"kind":"glob","value":"read*"},"args":[{"pointer":"/path","matcher":{"kind":"glob","value":"docs/**"}}],"action":"ask"}]);
-    let set = |revision: Value, review_model: Value| {
-        command(
-            "permission.set",
-            Some(&id),
-            json!({"expected_revision":revision,"overrides":overrides,"review":true,"review_model":review_model}),
+
+    // Retired review_model on permission.set is explicitly rejected with guidance to functional_decision.
+    for retired_value in [
+        json!({"provider_id":"default","model":"stub","variant":null}),
+        Value::Null,
+    ] {
+        let err = commands::execute(
+            &manager,
+            &principal,
+            &command(
+                "permission.set",
+                Some(&id),
+                json!({"expected_revision":initial["revision"],"overrides":overrides,"review":true,"review_model":retired_value}),
+            ),
         )
-    };
-    let saved = commands::execute(
-        &manager,
-        &principal,
-        &set(initial["revision"].clone(), selection.clone()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(saved["config"]["review_model"], selection);
-    assert!(saved["config"].get("initialization").is_none());
-    let stale = commands::execute(
-        &manager,
-        &principal,
-        &set(initial["revision"].clone(), Value::Null),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(stale.code, "revision_conflict");
-    let record = manager.record("owner", &id).await.unwrap();
-    let bad = commands::execute(
-        &manager,
-        &principal,
-        &set(
-            saved["revision"].clone(),
-            json!({"provider_id":"not-configured","model":"unavailable","variant":null}),
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(bad.code, "model_unavailable");
-    assert_eq!(manager.record("owner", &id).await.unwrap(), record);
-    let after_bad = commands::execute(&manager, &principal, &get())
         .await
-        .unwrap();
-    assert_eq!(after_bad, saved);
-    // Old clients omit the additive selection field: preserving it is mandatory.
-    let omitted = commands::execute(
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("functional_decision"), "got: {}", err.message);
+    }
+
+    let saved = commands::execute(
         &manager,
         &principal,
         &command(
             "permission.set",
             Some(&id),
-            json!({"expected_revision":saved["revision"],"overrides":overrides,"review":true}),
+            json!({"expected_revision":initial["revision"],"overrides":overrides,"review":true}),
         ),
     )
     .await
     .unwrap();
-    assert_eq!(omitted["config"]["review_model"], selection);
-    assert!(omitted["config"].get("initialization").is_none());
+    assert!(saved["config"].get("review_model").is_none());
+    let stale = commands::execute(
+        &manager,
+        &principal,
+        &command(
+            "permission.set",
+            Some(&id),
+            json!({"expected_revision":initial["revision"],"overrides":overrides,"review":true}),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code, "revision_conflict");
     assert_eq!(
         serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(),
         context
     );
     assert_eq!(managed.journal.cursor().await, history);
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-    let config = manager.config.clone();
-    manager.close().await.unwrap();
-    drop(managed);
-    drop(manager);
-    let restored = Manager::with_client(config, model.clone()).await.unwrap();
-    let current = commands::execute(&restored, &principal, &get())
-        .await
-        .unwrap();
-    assert_eq!(current["config"]["review_model"], selection);
-    assert!(current["config"].get("initialization").is_none());
-    assert_eq!(
-        current["config"]["overrides"],
-        omitted["config"]["overrides"]
-    );
-    let reset = commands::execute(
-        &restored,
-        &principal,
-        &set(current["revision"].clone(), Value::Null),
-    )
-    .await
-    .unwrap();
-    assert!(reset["config"].get("review_model").is_none());
-    assert!(
-        restored
-            .record("owner", &id)
-            .await
-            .unwrap()
-            .review_model
-            .is_none()
-    );
-    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+
     let disabled = commands::execute(
-        &restored,
+        &manager,
         &principal,
         &command(
             "permission.set",
             Some(&id),
-            json!({"expected_revision":reset["revision"],"overrides":overrides,"review":false}),
+            json!({"expected_revision":saved["revision"],"overrides":overrides,"review":false}),
         ),
     )
     .await
     .unwrap();
     assert_eq!(disabled["config"]["review"], false);
-    let config = restored.config.clone();
-    restored.close().await.unwrap();
-    drop(restored);
+    let config = manager.config.clone();
+    manager.close().await.unwrap();
+    drop(managed);
+    drop(manager);
     let reopened = Manager::with_client(config, model.clone()).await.unwrap();
     let retained = commands::execute(&reopened, &principal, &get())
         .await
         .unwrap();
     assert_eq!(retained["config"]["review"], false);
+    assert!(retained["config"].get("review_model").is_none());
     assert!(!reopened.record("owner", &id).await.unwrap().review);
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     reopened.close().await.unwrap();

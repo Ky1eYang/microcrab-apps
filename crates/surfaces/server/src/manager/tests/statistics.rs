@@ -124,9 +124,9 @@ async fn aba_head_and_context_calculation_stays_bound_to_captured_a_source() {
     // without replacing the active Session's writer or its bound auditor.
     let mut config = manager.config.clone();
     config.data_dir = root.join("aba-statistics");
-    let directory = config.data_dir.join("sessions").join(id);
-    std::fs::create_dir_all(&directory).unwrap();
-    let mut recorder = Recorder::open(&directory, RecorderOptions::default()).unwrap();
+    let storage = crate::manager::audit::fixture::store(&config.data_dir, id).await;
+    let source = crate::manager::audit::source_with_storage(&storage, "owner", id, id);
+    let mut recorder = Recorder::open(source, RecorderOptions::default()).await.unwrap();
     let make = |call: &str| EffectiveRequest {
         call_id: call.into(),
         epoch: measurement_a.epoch,
@@ -137,10 +137,10 @@ async fn aba_head_and_context_calculation_stays_bound_to_captured_a_source() {
         subagent: None,
         request_body: "{}".into(),
     };
-    let head_a = recorder.effective(make("A")).unwrap();
-    recorder.publish(serde_json::json!({"event":"round_completed","call_id":"A","outcome":"accepted","usage":{"input_tokens":111},"context_fingerprint":measurement_a.fingerprint,"context_target":serde_json::to_string(record.model_selection.as_ref().unwrap()).unwrap()})).unwrap();
-    let head_b = recorder.effective(make("B")).unwrap();
-    recorder.publish(serde_json::json!({"event":"round_completed","call_id":"B","outcome":"accepted","usage":{"input_tokens":222}})).unwrap();
+    let head_a = recorder.effective(make("A")).await.unwrap();
+    recorder.publish(serde_json::json!({"event":"round_completed","call_id":"A","outcome":"accepted","usage":{"input_tokens":111},"context_fingerprint":measurement_a.fingerprint,"context_target":serde_json::to_string(record.model_selection.as_ref().unwrap()).unwrap()})).await.unwrap();
+    let head_b = recorder.effective(make("B")).await.unwrap();
+    recorder.publish(serde_json::json!({"event":"round_completed","call_id":"B","outcome":"accepted","usage":{"input_tokens":222}})).await.unwrap();
     let anchor = managed.journal.history_anchor();
     let original_head = anchor.lock().unwrap().request_head.clone();
     anchor.lock().unwrap().request_head = Some(head_a.clone());
@@ -161,7 +161,7 @@ async fn aba_head_and_context_calculation_stays_bound_to_captured_a_source() {
         managed.session.context_measurement().unwrap().fingerprint,
         measurement_a.fingerprint
     );
-    let statistics = crate::manager::statistics::Statistics::new(&config, id);
+    let statistics = crate::manager::statistics::Statistics::new(&config, storage, "owner", id);
     let value = statistics
         .snapshot(&managed, &record, &[], &witness_a)
         .await

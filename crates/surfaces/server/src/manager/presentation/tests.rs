@@ -102,7 +102,6 @@ fn presentation_requires_an_exact_scoped_producer_observation() {
 #[test]
 fn typed_results_bind_generic_presentation_only_to_exact_native_rows() {
     for (witness, value) in [
-        (ToolPresentation::CodingFile, "coding-file"),
         (ToolPresentation::MessageReceipt, "message-receipt"),
         (ToolPresentation::Reference, "reference"),
     ] {

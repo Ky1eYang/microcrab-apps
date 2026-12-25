@@ -12,7 +12,7 @@ use microcrab_session::{
         tool::{DenyAll, ToolContext},
     },
 };
-use microcrab_storage::SessionRecord;
+use crate::storage::domain::SessionRecord;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -25,6 +25,13 @@ const RECEIPT: &str = "session_initial_resolve";
 const RESTORE: &str = "session_restore_resolve";
 const UNPUBLISHED: &str = "session_restore_pending";
 const CLEANUP: &str = "session_resolve_cleanup";
+
+pub(super) struct ResolveFreshInput<'a> {
+    pub(super) limits: Limits,
+    pub(super) operation_id: &'a str,
+    pub(super) bootstrap: Option<ResolveBootstrap>,
+    pub(super) route: &'a agent_init::ExecutionRoute,
+}
 
 /// Keep the actual Core owner, never reconstruct a process handle from disk.
 pub(in crate::manager) struct PendingCleanup {
@@ -104,7 +111,7 @@ impl PendingCleanup {
                 if generation != 0 {
                     let _ = insert_live();
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
         if previous.as_ref().is_some_and(|entry| entry.value.is_some()) {
@@ -134,7 +141,7 @@ impl PendingCleanup {
                     pending.remove(&key);
                 }
             }
-            return Err(error.into());
+            return Err(error);
         }
         Ok(())
     }
@@ -584,10 +591,12 @@ impl PreparedAgent {
             &record,
             &component,
             host,
-            limits,
-            rebuild.unwrap_or(operation),
-            bootstrap,
-            route,
+            ResolveFreshInput {
+                limits,
+                operation_id: rebuild.unwrap_or(operation),
+                bootstrap,
+                route,
+            },
         ))
         .await
         .map_err(safe)?;
@@ -631,14 +640,17 @@ impl PreparedAgent {
 
     pub(super) async fn resolve_fresh(
         manager: &Manager,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
         component: &MainComponent,
         host: Arc<dyn Host>,
-        limits: Limits,
-        operation_id: &str,
-        bootstrap: Option<ResolveBootstrap>,
-        route: &agent_init::ExecutionRoute,
+        input: ResolveFreshInput<'_>,
     ) -> Result<Self, Error> {
+        let ResolveFreshInput {
+            limits,
+            operation_id,
+            bootstrap,
+            route,
+        } = input;
         // Manual attempts get independent immutable identities. Never overwrite
         // the original intent or turn a duplicate create into a fresh attempt.
         let receipt = if record.pending_resolution.is_some() {

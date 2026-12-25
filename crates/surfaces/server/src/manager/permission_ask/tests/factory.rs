@@ -42,7 +42,7 @@ impl Client for DelegateModel {
 
 #[tokio::test]
 async fn native_child_factory_injects_callback_and_preserves_child_identity() {
-    let (root, bridge, lease) = setup().await;
+    let (_root, bridge, lease) = setup().await;
     let count = Arc::new(AtomicUsize::new(0));
     let children = microcrab_creator::Children::default();
     let host: Arc<dyn microcrab_host_api::Host> = Arc::new(crate::noop::NoopHost);
@@ -76,7 +76,7 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
     .unwrap();
     let factory = NativeChildFactory::new(NativeDelegateConfig {
         children: children.clone(),
-        aggregate: microcrab_creator::UsageLedger::open(None).unwrap(),
+        aggregate: microcrab_creator::UsageLedger::memory().unwrap(),
         client: Arc::new(Model),
         host: host.clone(),
         agent_binding: None,
@@ -85,8 +85,7 @@ async fn native_child_factory_injects_callback_and_preserves_child_identity() {
         catalog: catalog.clone(),
         permissions: runtime.permission_controller(),
         limits: Limits::default(),
-        directory: root.path().join("children"),
-        disk: false,
+        lineage: microcrab_creator::delegate::ParentLineageScope::ephemeral("parent"),
         system: None,
         auditors: None,
         journals: None,
@@ -266,7 +265,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         }
     }
 
-    let (root, bridge, lease) = setup().await;
+    let (_root, bridge, lease) = setup().await;
     let children = microcrab_creator::Children::default();
     let host: Arc<dyn microcrab_host_api::Host> = Arc::new(crate::noop::NoopHost);
     let catalog = vec![AgentInfo {
@@ -290,7 +289,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         bridge.clone(),
     )
     .unwrap();
-    let aggregate = microcrab_creator::UsageLedger::open(None).unwrap();
+    let aggregate = microcrab_creator::UsageLedger::memory().unwrap();
     let factory = NativeChildFactory::new(NativeDelegateConfig {
         children: children.clone(),
         aggregate,
@@ -302,8 +301,7 @@ async fn delegated_auto_allow_ask_and_duplicate_reply_returns_child_identity() {
         catalog: catalog.clone(),
         permissions: runtime.permission_controller(),
         limits: Limits::default(),
-        directory: root.path().join("children"),
-        disk: false,
+        lineage: microcrab_creator::delegate::ParentLineageScope::ephemeral("parent"),
         system: None,
         auditors: None,
         journals: None,

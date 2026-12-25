@@ -10,7 +10,7 @@ test("ContentDialog Payload puts exact-evidence icon toggle inside ContentViewer
   context,
 }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  const raw = `{"version":"${fullDigest}","count":18446744073709551615}`;
+  const raw = `{"artifact":"${fullDigest}","count":18446744073709551615}`;
   await page.route("**/v0236-dialog-exact", (route) =>
     route.fulfill({
       contentType: "text/html; charset=utf-8",
@@ -30,7 +30,7 @@ test("ContentDialog Payload puts exact-evidence icon toggle inside ContentViewer
             label: '请求内容增量',
             dialogTitle: '内容',
             value,
-            projection: toolReferenceProjection(value, 'coding-file', 'result'),
+            projection: toolReferenceProjection(value, 'plugin-artifact', 'arguments'),
           }),
         );
       </script></body></html>`,
@@ -159,7 +159,7 @@ test("Home WorkspacePicker opens single-Host flyout with compact root paths with
           this.update({
             authSession: { authenticated: true, principal: { owner: 'owner-1' } },
             connection: 'ws',
-            draftWorkspace: { kind: 'chat_only' },
+            draftWorkspace: { kind: 'browser_sandbox' },
             projects: [
               { id: 'p-old', name: 'Older App', root: '/srv/work/org/older-app', host_id: 'h1', host_connected: true },
               { id: 'p-new', name: 'Active App', root: '/home/dev/code/active-app', host_id: 'h1', host_connected: true },

@@ -8,6 +8,16 @@ import { t } from "../i18n";
 export const pendingExecution = (execution: NativeExecution) =>
   ["running", "waiting", "cancelling"].includes(execution.status);
 
+export const executionDisplayName = (
+  execution: Pick<NativeExecution, "tool" | "subject" | "call_id">,
+): string =>
+  execution.tool ||
+  (execution.subject?.kind === "agent_lifecycle"
+    ? execution.subject.event
+    : execution.subject?.kind === "agent_init"
+      ? "agent_init"
+      : execution.call_id);
+
 /** A missing start stays unknown; terminal time never grows with the browser clock. */
 export function executionElapsed(
   execution: NativeExecution,

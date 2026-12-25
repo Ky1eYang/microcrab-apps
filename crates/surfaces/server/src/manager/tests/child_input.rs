@@ -1,6 +1,6 @@
 //! Real Session streams exercise joined child drivers, caller cancellation and durable receipt failures.
 use super::*;
-use microcrab_storage::{Directory, OperationRecord};
+use crate::storage::domain::{Directory, OperationRecord};
 use serde_json::json;
 struct ChildModel {
     entered: Semaphore,
@@ -83,7 +83,7 @@ async fn receipt(manager: &Manager, parent: &Managed) -> OperationRecord {
     manager
         .directory
         .create_operation(OperationRecord {
-            version: microcrab_storage::RECORD_VERSION,
+            version: crate::storage::domain::RECORD_VERSION,
             id: uuid::Uuid::new_v4().to_string(),
             session_id: id,
             owner: "owner".into(),
@@ -308,7 +308,7 @@ impl Directory for RejectTerminal {
     async fn settle_operation(
         &self,
         o: &str,
-        s: microcrab_storage::directory::OperationSettlement,
+        s: crate::storage::domain::directory::OperationSettlement,
     ) -> Result<(SessionRecord, OperationRecord), Error> {
         self.inner.settle_operation(o, s).await
     }

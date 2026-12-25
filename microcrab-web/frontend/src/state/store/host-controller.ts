@@ -193,22 +193,12 @@ export class StoreHostController {
   }
 
   savedDraftFlavor(): ConversationHostFlavor {
-    try {
-      const saved = localStorage.getItem(
-        "microcrab.conversation-flavor.v1:" + this.hostScope(),
-      );
-      if (saved === "browser_sandbox" || saved === "chat_only") return saved;
-    } catch {}
-    return this.deps.getState().accountPreferences
-      ?.default_conversation_flavor === "browser_sandbox"
-      ? "browser_sandbox"
-      : "chat_only";
+    return "browser_sandbox";
   }
 
   draftFlavor(): ConversationHostFlavor | undefined {
-    const kind = this.deps.getState().draftWorkspace.kind;
-    return kind === "chat_only" || kind === "browser_sandbox"
-      ? kind
+    return this.deps.getState().draftWorkspace.kind === "browser_sandbox"
+      ? "browser_sandbox"
       : undefined;
   }
 
@@ -567,12 +557,9 @@ export class StoreHostController {
       agents: [],
     });
     try {
-      const browser =
-        flavor === "chat_only" && !draft
-          ? { serverOwned: true, participant: false }
-          : await this.deps
-              .getApi()
-              .connectBrowserConversation(id, owner, flavor);
+      const browser = await this.deps
+        .getApi()
+        .connectBrowserConversation(id, owner, flavor);
       if (!current()) return;
       const catalog = await this.deps.call<{ items: AgentInfo[] }>(
         "agent.catalog",

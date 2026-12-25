@@ -8,12 +8,17 @@ mod store;
 mod tests;
 
 pub(crate) use bridge::ClientTools;
-pub(in crate::manager) fn decisions_in_dir(
-    session_dir: &std::path::Path,
+pub(in crate::manager) async fn decisions_for_session_storage(
+    storage: &crate::storage::app::AppStorage,
+    owner: &str,
+    parent_session_id: &str,
     kind: &str,
     session_id: &str,
 ) -> Result<Vec<serde_json::Value>, microcrab_session::Error> {
-    Ok(decisions::DecisionStore::open(session_dir)?.for_session(kind, session_id))
+    let store =
+        decisions::DecisionStore::open_with_storage(storage.clone(), owner, parent_session_id)
+            .await?;
+    Ok(store.for_session(kind, session_id))
 }
 pub(super) use model::validate_catalog;
 pub(crate) use model::{

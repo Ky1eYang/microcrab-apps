@@ -236,8 +236,10 @@ export function citationComponents(scope: CitationScope): Components {
             {alt}
           </FileCitation>
         );
-      return typeof src === "string" && /^https?:/i.test(src) ? (
-        <a href={src}>{alt}</a>
+      return typeof src === "string" && /^(?:https?:)?\/\//i.test(src) ? (
+        <a href={src}>
+          <img src={src} alt={alt ?? ""} referrerPolicy="no-referrer" />
+        </a>
       ) : (
         <span>{alt}</span>
       );

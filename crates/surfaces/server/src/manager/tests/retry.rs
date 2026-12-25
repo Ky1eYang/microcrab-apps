@@ -72,20 +72,13 @@ async fn retry_policy_preserves_provider_timeout_and_historical_limits() {
         drop(managed);
         drop(manager);
 
-        let directory = config.data_dir.join("sessions").join(&id);
-        let (journal, _) = microcrab_storage::CreatorJournal::open(
-            directory.to_str().unwrap(),
-            id.clone(),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+        let (storage, journal, _) =
+            storage_fixture::reopen_journal(&config, "owner", &id).await;
         microcrab_session::Journal::commit(&journal, historical)
             .await
             .unwrap();
         let cursor = journal.cursor().await.unwrap();
-        microcrab_session::Journal::close(&journal).await.unwrap();
+        storage_fixture::close_journal(storage, journal).await;
 
         let manager = Manager::with_client(config, model.clone()).await.unwrap();
         let managed = manager

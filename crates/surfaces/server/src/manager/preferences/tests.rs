@@ -13,7 +13,7 @@ async fn storage_contract(storage: &dyn Configuration) {
         "dashboard_default_range": "30d",
         "low_cache_hit_warn_pct": 25,
         "relay_default_selection": {"provider_id":"user:personal", "model":"exact"},
-        "default_conversation_flavor": "chat_only",
+        "default_conversation_flavor": "browser_sandbox",
         "theme": "dark",
         "locale": "zh-CN"
     });
@@ -26,7 +26,7 @@ async fn storage_contract(storage: &dyn Configuration) {
         })
     );
     assert!(matches!(
-        save(storage, "one", update(input.clone()), &[]).await,
+        save(storage, None, "one", update(input.clone()), &[]).await,
         Err(PreferencesError::Invalid(_))
     ));
     let models = [ModelSelection {
@@ -35,8 +35,8 @@ async fn storage_contract(storage: &dyn Configuration) {
         variant: None,
     }];
     let (a, b) = tokio::join!(
-        save(storage, "one", update(input.clone()), &models),
-        save(storage, "one", update(input.clone()), &models)
+        save(storage, None, "one", update(input.clone()), &models),
+        save(storage, None, "one", update(input.clone()), &models)
     );
     assert!(matches!(
         (&a, &b),
@@ -48,7 +48,7 @@ async fn storage_contract(storage: &dyn Configuration) {
     assert_eq!(current.values.low_cache_hit_warn_pct, Some(25));
     assert_eq!(
         current.values.default_conversation_flavor,
-        Some(ConversationFlavor::ChatOnly)
+        Some(ConversationFlavor::BrowserSandbox)
     );
     assert_eq!(current.values.theme, Some(ThemePreference::Dark));
     assert_eq!(current.values.locale, Some(LocalePreference::ZhCn));
@@ -56,11 +56,11 @@ async fn storage_contract(storage: &dyn Configuration) {
     input["expected_revision"] = json!(1);
     input["low_cache_hit_warn_pct"] = json!(100);
     assert!(matches!(
-        save(storage, "one", update(input.clone()), &models).await,
+        save(storage, None, "one", update(input.clone()), &models).await,
         Err(PreferencesError::Invalid(_))
     ));
     input["low_cache_hit_warn_pct"] = Value::Null;
-    let retired = save(storage, "one", update(input.clone()), &[])
+    let retired = save(storage, None, "one", update(input.clone()), &[])
         .await
         .unwrap();
     assert_eq!(
@@ -69,7 +69,7 @@ async fn storage_contract(storage: &dyn Configuration) {
     );
     input["expected_revision"] = json!(2);
     input["relay_default_selection"] = Value::Null;
-    let cleared = save(storage, "one", update(input), &[]).await.unwrap();
+    let cleared = save(storage, None, "one", update(input), &[]).await.unwrap();
     assert_eq!(cleared.revision, 3);
     assert!(cleared.values.relay_default_selection.is_none());
 }
@@ -87,6 +87,10 @@ fn wire_validates_synced_fields_and_rejects_unknown_keys() {
     });
     assert!(PreferencesUpdate::parse(&serde_json::to_vec(&valid).unwrap()).is_ok());
 
+    let mut bad_flavor = valid.clone();
+    bad_flavor["default_conversation_flavor"] = json!("chat_only");
+    assert!(PreferencesUpdate::parse(&serde_json::to_vec(&bad_flavor).unwrap()).is_err());
+
     let mut bad_theme = valid.clone();
     bad_theme["theme"] = json!("neon");
     assert!(PreferencesUpdate::parse(&serde_json::to_vec(&bad_theme).unwrap()).is_err());
@@ -99,26 +103,97 @@ fn wire_validates_synced_fields_and_rejects_unknown_keys() {
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn file_preferences_owner_cas_survives_restart() {
-    use microcrab_storage::configuration::FileConfiguration;
     let root = tempfile::tempdir().unwrap();
-    let storage = FileConfiguration::open(root.path()).await.unwrap();
+    let app = crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(app);
     storage_contract(&storage).await;
     storage.close().await.unwrap();
-    let reopened = FileConfiguration::open(root.path()).await.unwrap();
+    let app2 = crate::storage::app::AppStorage::open_file(root.path(), "prefs-file", 1024 * 1024).unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(app2);
     assert_eq!(load(&reopened, "one").await.unwrap().revision, 3);
+    // Stored retired "chat_only" preference remains inert on read without schema failure.
+    reopened
+        .compare_exchange(
+            "legacy",
+            KIND,
+            TARGET,
+            0,
+            Some(json!({
+                "values": {
+                    "dashboard_default_range": "7d",
+                    "low_cache_hit_warn_pct": null,
+                    "relay_default_selection": null,
+                    "default_conversation_flavor": "chat_only",
+                    "theme": "light",
+                    "locale": "en"
+                },
+                "operation_id": null
+            })),
+        )
+        .await
+        .unwrap();
+    let legacy = load(&reopened, "legacy").await.unwrap();
+    assert_eq!(legacy.values.default_conversation_flavor, None);
+    assert_eq!(legacy.values.theme, Some(ThemePreference::Light));
     reopened.close().await.unwrap();
 }
 
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn sqlite_preferences_owner_cas_survives_restart() {
-    use microcrab_storage::configuration::SqliteConfiguration;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("preferences.sqlite");
-    let storage = SqliteConfiguration::open(&path).await.unwrap();
+    let app = crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(app);
     storage_contract(&storage).await;
     storage.close().await.unwrap();
-    let reopened = SqliteConfiguration::open(&path).await.unwrap();
+    let app2 = crate::storage::app::AppStorage::open_sqlite(&path, "prefs-sqlite", 1024 * 1024).unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(app2);
     assert_eq!(load(&reopened, "one").await.unwrap().revision, 3);
     reopened.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_preferences_stale_rev_with_op_maps_to_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("prefs_op_conflict.sqlite");
+    let app = crate::storage::app::AppStorage::open_sqlite(&path, "prefs-op", 1024 * 1024).unwrap();
+    let cfg = crate::storage::orchestrator::configuration::AppConfiguration::new(app.clone());
+    let op1 = Uuid::new_v4();
+    let first = json!({
+        "expected_revision": 0,
+        "operation_id": op1,
+        "dashboard_default_range": "30d",
+        "low_cache_hit_warn_pct": 25,
+        "relay_default_selection": null,
+        "default_conversation_flavor": null,
+        "theme": "dark",
+        "locale": "zh-CN"
+    });
+    let saved = save(&cfg, Some(&app), "one", update(first.clone()), &[])
+        .await
+        .unwrap();
+    assert_eq!(saved.revision, 1);
+    // Exact replay converges to original revision 1.
+    let replayed = save(&cfg, Some(&app), "one", update(first), &[])
+        .await
+        .unwrap();
+    assert_eq!(replayed.revision, 1);
+    // Fresh op_id with stale expected_revision MUST map to Conflict (HTTP 409), not Mutation (HTTP 500).
+    let stale = json!({
+        "expected_revision": 0,
+        "operation_id": Uuid::new_v4(),
+        "dashboard_default_range": "7d",
+        "low_cache_hit_warn_pct": null,
+        "relay_default_selection": null,
+        "default_conversation_flavor": null,
+        "theme": "light",
+        "locale": "en"
+    });
+    assert!(matches!(
+        save(&cfg, Some(&app), "one", update(stale), &[]).await,
+        Err(PreferencesError::Conflict)
+    ));
+    app.drain().await.unwrap();
 }

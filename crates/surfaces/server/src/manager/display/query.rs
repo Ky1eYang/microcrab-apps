@@ -2,9 +2,8 @@
 use super::super::{Manager, hub::Hub};
 use super::{
     anchors::{Index, ReplayCompletion},
-    error, selected_attempts, source, unadmitted_heads,
+    error, selected_attempts, source_with_storage, unadmitted_heads,
 };
-use crate::config::Storage;
 use microcrab_protocol::application::WireError;
 use microcrab_storage::{display::ArchiveRecord, history::AuditAnchor};
 use serde::Deserialize;
@@ -124,7 +123,7 @@ pub(in crate::manager) async fn query_cached(
     })
     .await
     .map_err(|_| error("Display scope worker failed"))??;
-    let source = source(&manager.config, owner, id, &actual, directory.clone());
+    let source = source_with_storage(&manager.storage, owner, id, &actual);
     let child_point = if child.is_some() {
         manager.child_checkpoint(&directory, &actual).await?
     } else {
@@ -210,17 +209,18 @@ pub(in crate::manager) async fn query_cached(
         .as_ref()
         .filter(|cached| cached.lineage == lineage && Some(cached.high) == graph_high)
         .and_then(|cached| Some((cached.graph.clone()?, cached.completions.clone())));
-    let (graph_page, reader_permit) = tokio::task::spawn_blocking(move || {
-        let graph = (|| -> Result<_, microcrab_session::Error> {
+    let (graph_page, reader_permit) = async {
+        let graph = async {
             if let Some(cached) = graph_cached {
-                return Ok(Some(cached));
+                return Ok::<_, microcrab_session::Error>(Some(cached));
             }
-            let Some(first) = graph_source.query(0, graph_high, 1)? else {
+            let Some(first) = graph_source.query(0, graph_high, 1).await? else {
                 return Ok(None);
             };
             let mut index = Index::new(&graph_source);
             index
                 .refresh_at(&graph_source, first.high_water)
+                .await
                 .map_err(|error| {
                     microcrab_session::Error::audit_with_private(
                         "Display graph replay failed",
@@ -230,21 +230,26 @@ pub(in crate::manager) async fn query_cached(
             let graph = super::graph::PreparedGraph::new(index.graph())?;
             let timings = index.completion_projection().unwrap_or_default();
             Ok(Some((Arc::new(graph), Arc::new(timings))))
-        })();
-        let result = graph.and_then(|graph| {
-            let page = graph
-                .as_ref()
-                .map(|(graph, _)| {
-                    super::graph::page_from_prepared(&graph_source, graph, graph_after, limit)
-                })
-                .transpose()?
-                .flatten();
-            Ok((page, graph))
-        });
+        }
+        .await;
+        let result = match graph {
+            Ok(graph) => {
+                let page = match graph.as_ref() {
+                    Some((graph, _)) => {
+                        super::graph::page_from_prepared(&graph_source, graph, graph_after, limit)
+                            .await
+                            .transpose()
+                            .transpose()
+                    }
+                    None => Ok(None),
+                };
+                page.map(|p| (p, graph))
+            }
+            Err(err) => Err(err),
+        };
         (result, reader_permit)
-    })
-    .await
-    .map_err(|_| error("Display graph worker failed"))?;
+    }
+    .await;
     let (graph_page, prepared) = graph_page.map_err(|cause| {
         WireError::new(
             "display_unavailable",
@@ -297,12 +302,11 @@ pub(in crate::manager) async fn query_cached(
             };
             completions
                 .project_legacy(
-                    super::super::audit::source(
-                        &manager.config,
+                    super::super::audit::source_with_storage(
+                        &manager.storage,
                         owner,
                         id,
                         &actual,
-                        directory.clone(),
                     ),
                     head,
                     &mut resolved,
@@ -420,40 +424,13 @@ pub(in crate::manager) async fn query_cached(
     let mut heads: HashSet<String> = anchor.request_head.into_iter().collect();
     let mut checkpoints = HashSet::new();
     if let Some(head) = anchor.history_head {
-        let ancestry = match manager.config.storage {
-            Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::inspect_request_heads(
-                        &directory,
-                        actual.clone(),
-                        head,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(microcrab_session::Error::config("File storage unavailable"))
-                }
-            }
-            Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_request_heads(
-                        manager.config.data_dir.join("storage.sqlite"),
-                        actual.clone(),
-                        head,
-                    )
-                    .await
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(microcrab_session::Error::config(
-                        "SQLite storage unavailable",
-                    ))
-                }
-            }
-        }
+        let ancestry = microcrab_storage::inspect_request_heads(
+            manager.storage.runtime_port(),
+            owner,
+            &actual,
+            &head,
+        )
+        .await
         .map_err(|_| error("Selected display ancestry unavailable"))?;
         for (checkpoint, request_head) in ancestry {
             checkpoints.insert(checkpoint);
@@ -524,7 +501,7 @@ pub(in crate::manager) async fn query_cached(
         .clone()
         .filter(|selection| selection.lineage == journal_lineage);
     let prepared_lineage = journal_lineage.clone();
-    let (result, mut prepared) = tokio::task::spawn_blocking(move || {
+    let (result, mut prepared) = async {
         // Dropping the async waiter cannot cancel a running storage read. Keep
         // admission here until that read exits, including replaced subscriptions.
         let _reader_permit = reader_permit;
@@ -533,7 +510,7 @@ pub(in crate::manager) async fn query_cached(
         } else {
             // Metadata selection is independent of audit body retention and its attempt
             // limit. Scan archive pages through a fixed verified committed boundary.
-            let Some(first) = source.query(0, high, 256)? else {
+            let Some(first) = source.query(0, high, 256).await? else {
                 return Ok::<_, microcrab_session::Error>((None, None));
             };
             let high = first.high_water;
@@ -558,7 +535,7 @@ pub(in crate::manager) async fn query_cached(
                 .collect();
             let mut next = first.next_cursor;
             while let Some(cursor) = next {
-                let page = source.query(cursor, Some(high), 256)?.ok_or_else(|| {
+                let page = source.query(cursor, Some(high), 256).await?.ok_or_else(|| {
                     microcrab_session::Error::audit("Display archive disappeared")
                 })?;
                 next = page.next_cursor;
@@ -636,7 +613,8 @@ pub(in crate::manager) async fn query_cached(
             ..
         } = prepared;
         let page = source
-            .query(after, Some(high), limit)?
+            .query(after, Some(high), limit)
+            .await?
             .ok_or_else(|| microcrab_session::Error::audit("Display archive disappeared"))?;
         let records: Vec<_> = page
             .records
@@ -666,9 +644,8 @@ pub(in crate::manager) async fn query_cached(
             Some((records, high, page.next_cursor, complete)),
             Some(prepared),
         ))
-    })
+    }
     .await
-    .map_err(|_| error("Display read worker failed"))?
     .map_err(|_| error("Display archive read failed"))?;
     if let Some(prepared) = &mut prepared {
         prepared.graph = graph;
@@ -856,18 +833,17 @@ pub(super) async fn resolve_fork_record(
         let checked_id = id.clone();
         let checked_directory = directory.clone();
         tokio::task::spawn_blocking(move || {
-            check_scope(&sessions, &checked_id, None, &checked_directory, true)
+            check_scope(&sessions, &checked_id, None, &checked_directory, false)
         })
         .await
         .map_err(|_| error("Display fork scope worker failed"))??;
-        let source = source(&manager.config, owner, &id, &id, directory);
-        let original =
-            tokio::task::spawn_blocking(move || source.query(sequence - 1, Some(high), 1))
-                .await
-                .map_err(|_| error("Display fork source worker failed"))?
-                .map_err(|_| error("Display fork source unavailable"))?
-                .and_then(|page| page.records.into_iter().next())
-                .ok_or_else(|| error("Display fork source record missing"))?;
+        let source = source_with_storage(&manager.storage, owner, &id, &id);
+        let original = source
+            .query(sequence - 1, Some(high), 1)
+            .await
+            .map_err(|_| error("Display fork source unavailable"))?
+            .and_then(|page| page.records.into_iter().next())
+            .ok_or_else(|| error("Display fork source record missing"))?;
         let hash = microcrab_storage::history::content_hash(&original)
             .map_err(|_| error("Display fork source integrity unavailable"))?;
         if event["source_record_hash"].as_str() != Some(hash.as_str())

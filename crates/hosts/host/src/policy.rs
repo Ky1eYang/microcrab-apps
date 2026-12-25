@@ -98,19 +98,9 @@ impl BridgePolicy {
             "shell" | "shell.launch" | "process" | "process.spawn" => {
                 !self.read_only && !self.no_process
             }
-            "net"
-            | "net.resolve"
-            | "net.connect-tcp"
-            | "net.listen-tcp"
-            | "net.accept"
-            | "net.read"
-            | "net.write"
-            | "net.close-socket"
-            | "net.close-listener"
-            | "net.bind-udp"
-            | "net.send-to"
-            | "net.recv-from"
-            | "net.close-udp" => !self.no_net,
+            "net" | "net.resolve" | "net.connect-tcp" | "net.listen-tcp" | "net.accept"
+            | "net.read" | "net.write" | "net.close-socket" | "net.close-listener"
+            | "net.bind-udp" | "net.send-to" | "net.recv-from" | "net.close-udp" => !self.no_net,
             _ => true,
         }
     }

@@ -48,7 +48,7 @@ function parseWispExtensions(payload: Buffer): Map<number, Buffer> {
   return exts;
 }
 
-export async function routeWispPeer(page: Page, targetPort: number) {
+export async function routeWispPeer(page: Page, targetPort: number, exampleTunnel?: number) {
   const connections: RecordedWispConnection[] = [];
   await page.routeWebSocket(/\/wisp\/(v2-auth|v2-open|v1-open)$/, (ws) => {
     const reqUrl = new URL(ws.url());
@@ -118,11 +118,16 @@ export async function routeWispPeer(page: Page, targetPort: number) {
         const port = body.readUInt16LE(1);
         const host = body.subarray(3).toString("utf8");
         record.connects.push({ host, port, streamType });
-        if (host !== "127.0.0.1" || port !== targetPort || streamType !== 1) {
+        // The optional TLS probe can reach only the fixture's loopback
+        // tunnel. Never accept a dial address from a guest.
+        const localPort = host === "example.com" && port === 443
+          ? exampleTunnel
+          : host === "127.0.0.1" && port === targetPort ? targetPort : undefined;
+        if (!localPort || streamType !== 1) {
           ws.send(makeWispClose(streamId, 0x03));
           return;
         }
-        const upstream = net.connect(port, host, () => {
+        const upstream = net.connect(localPort, "127.0.0.1", () => {
           ws.send(makeWispContinue(streamId, 32));
         });
         upstreamSockets.set(streamId, upstream);

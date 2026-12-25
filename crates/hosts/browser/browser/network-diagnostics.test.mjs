@@ -54,3 +54,9 @@ test('broker forwards one diagnostic and known cancellation without rewriting it
   assert.equal(host.httpRequests, 0);
   assert.equal(entry.httpControllers.size, 0);
 });
+
+test('Wisp failures disclose only observed phases and never echo credentials', () => {
+  const failure = browserHttpFailure({ wispStage: 'authentication', message: 'secret' }, request);
+  assert.deepEqual(failure, { code:'io', message:'Wisp POST https://api.test [path omitted] failed during authentication' });
+  assert.doesNotMatch(browserHttpFailure({ wispStage:'secret' }, request).message, /secret/);
+});

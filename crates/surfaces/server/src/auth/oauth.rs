@@ -104,11 +104,20 @@ impl Auth {
     ) -> Result<Identity, AuthError> {
         let client = self.oauth_client()?;
         let http = self.inner.http.clone();
+        #[cfg(feature = "dev")]
+        let dev_provider = self.inner.provider.clone();
         // OAuth2's SDK handles request/response semantics. The custom transport
-        // bounds the body before parsing and never follows provider redirects.
+        // bounds the body before parsing, never follows provider redirects, and
+        // dispatches embedded dev_oidc exchanges in-process.
         let transport = move |request: oauth2::HttpRequest| {
             let http = http.clone();
+            #[cfg(feature = "dev")]
+            let dev_provider = dev_provider.clone();
             async move {
+                #[cfg(feature = "dev")]
+                if let Some(provider) = dev_provider {
+                    return provider.exchange_http(request);
+                }
                 let (parts, body) = request.into_parts();
                 let response = http
                     .request(parts.method, parts.uri.to_string())
@@ -116,13 +125,23 @@ impl Auth {
                     .body(body)
                     .send()
                     .await
-                    .map_err(|_| {
+                    .map_err(|error| {
+                        tracing::warn!(
+                            error = %error.without_url(),
+                            "OAuth token endpoint connection failed"
+                        );
                         AuthError::UnavailableReason(
                             "identity provider token endpoint connection failed",
                         )
                     })?;
                 let status = response.status();
                 let headers = response.headers().clone();
+                if status.is_server_error() {
+                    tracing::warn!(status = status.as_u16(), "OAuth token endpoint returned server error");
+                    return Err(AuthError::UnavailableReason(
+                        "identity provider token endpoint returned a server error",
+                    ));
+                }
                 let body = bounded(response, 64 * 1024).await?;
                 let mut response = axum::http::Response::builder()
                     .status(status)
@@ -137,7 +156,12 @@ impl Auth {
             .set_pkce_verifier(oauth2::PkceCodeVerifier::new(verifier))
             .request_async(&transport)
             .await
-            .map_err(|_| AuthError::UnauthorizedReason("identity provider token exchange rejected the authorization code or returned invalid token data"))?;
+            .map_err(|error| match error {
+                oauth2::RequestTokenError::Request(auth_error) => auth_error,
+                _ => AuthError::UnauthorizedReason(
+                    "identity provider token exchange rejected the authorization code or returned invalid token data",
+                ),
+            })?;
         self.verify_identity(
             &token.extra_fields().id_token,
             nonce,
@@ -251,18 +275,34 @@ impl Auth {
             }
             cache.forced_refresh = Some(current);
         }
-        let response = self
-            .inner
-            .http
-            .get(&self.inner.endpoints.jwks)
-            .send()
-            .await
-            .map_err(|_| AuthError::Unavailable)?;
-        if !response.status().is_success() {
-            return Err(AuthError::Unavailable);
-        }
         let max_keys = self.inner.config.jwks_max_keys;
-        let bytes = bounded(response, (max_keys * 4096).max(64 * 1024)).await?;
+        #[cfg(feature = "dev")]
+        let dev_bytes = self
+            .inner
+            .provider
+            .as_ref()
+            .map(super::dev::Provider::jwks_bytes)
+            .transpose()?;
+        #[cfg(not(feature = "dev"))]
+        let dev_bytes: Option<Vec<u8>> = None;
+        let bytes = if let Some(bytes) = dev_bytes {
+            bytes
+        } else {
+            let response = self
+                .inner
+                .http
+                .get(&self.inner.endpoints.jwks)
+                .send()
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = %error.without_url(), "OIDC JWKS request failed");
+                    AuthError::Unavailable
+                })?;
+            if !response.status().is_success() {
+                return Err(AuthError::Unavailable);
+            }
+            bounded(response, (max_keys * 4096).max(64 * 1024)).await?
+        };
         let keys: JwkSet = serde_json::from_slice(&bytes).map_err(|_| AuthError::Unauthorized)?;
         if keys.keys.is_empty() || keys.keys.len() > max_keys {
             return Err(AuthError::Unauthorized);

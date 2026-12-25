@@ -1,7 +1,7 @@
 //! HTTP route and Mode-A cross-Project Teamwork E2E acceptance tests.
 use super::*;
 use crate::project::ProjectRecord;
-use microcrab_storage::library::{CreateLibraryObject, LocalBlobOrigin};
+use crate::storage::domain::library::{CreateLibraryObject, LocalBlobOrigin};
 use std::{
     sync::{
         Mutex,

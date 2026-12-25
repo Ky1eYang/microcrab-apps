@@ -255,36 +255,64 @@ async fn idle_resume_preserves_sibling_workspace_and_cannot_replace_a_new_contro
     std::fs::create_dir(root.path().join("b")).unwrap();
     let (service, _) = BridgeService::open(root.path(), &[], false, None).unwrap();
     let (a, hello) = service.authenticate(pair("", "a")).await.unwrap();
-    let HostFrame::Hello { descriptor, credential, .. } = hello else { panic!("Hello required") };
+    let HostFrame::Hello {
+        descriptor,
+        credential,
+        ..
+    } = hello
+    else {
+        panic!("Hello required")
+    };
     let mut second = pair("", "b");
     if let HostFrame::Pair { directory, .. } = &mut second {
         *directory = Some("b".into());
     }
     let (b, _) = service.authenticate(second).await.unwrap();
     let sibling = authority(&b).await;
-    let resume = guarded(HostFrame::Resume {
-        credential,
-        expected_idle_instance: Some(descriptor.bridge_instance_id.clone()),
-        scope: BindingScope::project("backend".into(), "binding-a".into(), "a".into()),
-        directory: None,
-        expected_host_id: None,
-        expected_workspace_id: None,
-        expected_descriptor_digest: None,
-        expected_workspace_root: None,
-    }, &descriptor);
+    let resume = guarded(
+        HostFrame::Resume {
+            credential,
+            expected_idle_instance: Some(descriptor.bridge_instance_id.clone()),
+            scope: BindingScope::project("backend".into(), "binding-a".into(), "a".into()),
+            directory: None,
+            expected_host_id: None,
+            expected_workspace_id: None,
+            expected_descriptor_digest: None,
+            expected_workspace_root: None,
+        },
+        &descriptor,
+    );
     let resume = decode_frame(&encode_frame(&resume).unwrap()).unwrap();
     let before = authority(&a).await;
-    assert_eq!(inspect(&service, "active", &resume).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(
+        inspect(&service, "active", &resume).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
     assert_eq!(authority(&a).await, before);
     a.authority.lock().await.lease_stop.cancel();
     let mut changed = resume.clone();
-    if let HostFrame::Resume { expected_idle_instance, .. } = &mut changed {
+    if let HostFrame::Resume {
+        expected_idle_instance,
+        ..
+    } = &mut changed
+    {
         *expected_idle_instance = Some("other-instance".into());
     }
-    assert_eq!(inspect(&service, "changed", &changed).await.unwrap_err().code, ErrorCode::BindingMismatch);
+    assert_eq!(
+        inspect(&service, "changed", &changed)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::BindingMismatch
+    );
     inspect(&service, "idle", &resume).await.unwrap();
     let (_, hello) = service.authenticate(resume.clone()).await.unwrap();
-    let HostFrame::Hello { lease_generation, .. } = hello else { panic!("Hello required") };
+    let HostFrame::Hello {
+        lease_generation, ..
+    } = hello
+    else {
+        panic!("Hello required")
+    };
     assert!(a.check_lease(&lease_generation).await.is_ok());
     a.authority.lock().await.lease_stop.cancel();
     inspect(&service, "race", &resume).await.unwrap();

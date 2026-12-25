@@ -46,12 +46,7 @@ const permissionRoute = (
   page.route("**/api/v1/sessions/s1/permission", async (route) => {
     if (opts.hold) await new Promise(() => {}); // stays loading for review
     const policy = permissionPolicy();
-    if (opts.review)
-      (policy.config as any).review_model = {
-        provider_id: "retired-provider",
-        model: "explicit-review-model",
-        variant: "fast",
-      };
+    if (opts.review !== undefined) policy.config.review = opts.review;
     await route.fulfill({ json: policy });
   });
 const openPermissions = async () => {

@@ -52,13 +52,58 @@ const browserWasmTools = () => ({
   },
 });
 
+const demoStripClientPlugins = (): Plugin => {
+  const clientPluginsStub = fileURLToPath(
+    new URL("./src/demo-stubs/client-plugins.ts", import.meta.url),
+  );
+  const noopPluginsStub = fileURLToPath(
+    new URL("./src/demo-stubs/noop-plugins.tsx", import.meta.url),
+  );
+  const strippedUiSuffixes = [
+    "/src/plugins/PluginsPage.tsx",
+    "/src/plugins/ExpandedPluginPage.tsx",
+    "/src/plugins/PluginSidebar.tsx",
+    "/src/plugins/PluginWorkspaceDialog.tsx",
+    "/src/features/dashboard/views/PluginsView.tsx",
+  ];
+  return {
+    name: "microcrab-demo-strip-client-plugins",
+    enforce: "pre",
+    async resolveId(source, importer, options) {
+      if (!importer || source.startsWith("\0")) return null;
+      const resolved = await this.resolve(source, importer, {
+        ...options,
+        skipSelf: true,
+      });
+      if (!resolved) return null;
+      const normalized = resolved.id.replaceAll("\\", "/");
+      if (normalized.endsWith("/src/state/client-plugins.ts")) {
+        return clientPluginsStub;
+      }
+      if (strippedUiSuffixes.some((suffix) => normalized.endsWith(suffix))) {
+        return noopPluginsStub;
+      }
+      return null;
+    },
+  };
+};
+
 export default defineConfig(({ mode }) => {
+  const isDemo = mode === "demo";
   const env = loadEnv(mode, fileURLToPath(new URL(".", import.meta.url)), "");
   const target = env.MICROCRAB_API_TARGET || "http://127.0.0.1:4096";
   const proxy = { "/api": { target, ws: true, changeOrigin: false } };
   return {
-    plugins: [react(), browserWasmTools(), frontendBuildIdentity()],
-    define: { __MICROCRAB_FRONTEND_VERSION__: JSON.stringify(version) },
+    plugins: [
+      ...(isDemo ? [demoStripClientPlugins()] : []),
+      react(),
+      browserWasmTools(),
+      frontendBuildIdentity(),
+    ],
+    define: {
+      __MICROCRAB_FRONTEND_VERSION__: JSON.stringify(version),
+      __MICROCRAB_DISABLE_PLUGINS__: JSON.stringify(isDemo),
+    },
     base: "./",
     // jco's compiler loads sibling .wasm files through import.meta.url. Flattening
     // this module into the dependency cache changes that URL into an HTML fallback.

@@ -232,37 +232,33 @@ async fn navigation_head(
     target: &Value,
 ) -> Result<Option<NavigationHead>, String> {
     let record = managed.record.lock().await.clone();
-    let source = super::source(
-        &manager.config,
+    let source = super::source_with_storage(
+        &manager.storage,
         &record.owner,
         &record.id,
         &record.id,
-        manager.config.data_dir.join("sessions").join(&record.id),
     );
     let intent = intent.to_owned();
     let target = target.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut rows = Vec::new();
-        let mut after = 0;
-        let mut high = None;
-        loop {
-            let Some(page) = source
-                .query(after, high, 256)
-                .map_err(|cause| cause.to_string())?
-            else {
-                return Ok(None);
-            };
-            high = Some(page.high_water);
-            rows.extend(page.records);
-            let Some(next) = page.next_cursor else {
-                break;
-            };
-            after = next;
-        }
-        resolve_navigation(&rows, &intent, &target)
-    })
-    .await
-    .map_err(|_| "Display navigation worker failed".to_owned())?
+    let mut rows = Vec::new();
+    let mut after = 0;
+    let mut high = None;
+    loop {
+        let Some(page) = source
+            .query(after, high, 256)
+            .await
+            .map_err(|cause| cause.to_string())?
+        else {
+            return Ok(None);
+        };
+        high = Some(page.high_water);
+        rows.extend(page.records);
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        after = next;
+    }
+    resolve_navigation(&rows, &intent, &target)
 }
 
 fn resolve_navigation(
@@ -359,7 +355,7 @@ fn resolve_navigation(
 /// from equal turn/round counters or a shared starting checkpoint.
 pub(in crate::manager) async fn bind_failure(
     managed: &super::super::Managed,
-    operation: &microcrab_storage::OperationRecord,
+    operation: &crate::storage::domain::OperationRecord,
 ) {
     let Some(result) = &operation.result else {
         return;

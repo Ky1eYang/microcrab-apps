@@ -70,7 +70,7 @@ fn proof_matches(operation: &OperationRecord, witness: &TravelCommit) -> bool {
         == Some(witness)
 }
 
-pub(super) async fn observe(
+pub(crate) async fn observe(
     manager: &Manager,
     operation: OperationRecord,
 ) -> Result<OperationRecord, WireError> {

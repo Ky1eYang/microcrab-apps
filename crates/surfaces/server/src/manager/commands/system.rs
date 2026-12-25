@@ -441,12 +441,12 @@ async fn dispatch_inner(
             let mut unavailable = vec![];
             for entry in records {
                 match entry {
-                    microcrab_storage::directory::SessionEntry::Available { record } => {
+                    crate::storage::domain::directory::SessionEntry::Available { record } => {
                         if let Some(item) = list_item(manager, record).await? {
                             items.push(item);
                         }
                     }
-                    microcrab_storage::directory::SessionEntry::Unavailable { id, reason } => {
+                    crate::storage::domain::directory::SessionEntry::Unavailable { id, reason } => {
                         unavailable.push(json!({"id":id,"reason":reason}));
                     }
                 }

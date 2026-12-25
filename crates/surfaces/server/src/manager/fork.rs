@@ -3,7 +3,8 @@
 use super::{Manager, commands, now, safe, unavailable, view};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::Journal;
-use microcrab_storage::{ModelSelection, OperationRecord, RECORD_VERSION};
+use microcrab_storage::{ModelSelection};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -150,10 +151,6 @@ pub(super) async fn execute(
                 .await
                 .get(project)
                 .is_some_and(settled)
-        } else if source.host_flavor == Some(super::conversation_flavors::HostFlavor::ChatOnly) {
-            // session_host verified the Server-owned grant and pin above. There
-            // is no remote route with an operation ledger for this Host.
-            true
         } else {
             manager
                 .conversation_routes
@@ -304,7 +301,7 @@ pub(super) async fn execute(
             manager
                 .pins
                 .pin_conversation_session(
-                    microcrab_storage::execution::ConversationSessionBinding {
+                    crate::storage::domain::execution::ConversationSessionBinding {
                         session_id: id.clone(),
                         conversation: binding,
                         component_digest: source_pin.component_digest,
@@ -341,11 +338,43 @@ pub(super) async fn execute(
             .copy_session_mounts(owner, source_id, &id)
             .await
             .map_err(super::library::library_wire_error)?;
-        if let Some(settings) = manager.configuration.get(owner, "session_effective", source_id)
-            .await.map_err(safe)?.and_then(|entry| entry.value)
+        if manager
+            .configuration
+            .get(owner, "session_effective", &id)
+            .await
+            .map_err(safe)?
+            .is_none()
+            && let Some(settings) = manager
+                .configuration
+                .get(owner, "session_effective", source_id)
+                .await
+                .map_err(safe)?
+                .and_then(|entry| entry.value)
         {
-            manager.configuration.compare_exchange(owner, "session_effective", &id, 0, Some(settings))
-                .await.map_err(safe)?;
+            manager
+                .configuration
+                .compare_exchange(owner, "session_effective", &id, 0, Some(settings))
+                .await
+                .map_err(safe)?;
+        }
+        if manager
+            .configuration
+            .get(owner, "session_settings", &id)
+            .await
+            .map_err(safe)?
+            .is_none()
+            && let Some(settings) = manager
+                .configuration
+                .get(owner, "session_settings", source_id)
+                .await
+                .map_err(safe)?
+                .and_then(|entry| entry.value)
+        {
+            manager
+                .configuration
+                .compare_exchange(owner, "session_settings", &id, 0, Some(settings))
+                .await
+                .map_err(safe)?;
         }
         if manager
             .configuration

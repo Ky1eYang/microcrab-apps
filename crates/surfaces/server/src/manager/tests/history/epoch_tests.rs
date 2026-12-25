@@ -470,7 +470,13 @@ async fn unwitnessed_reopen_contract(storage: &str) {
     .await;
     let record = manager.record("owner", &id).await.unwrap();
     let config = manager.config.clone();
-    manager.close().await.unwrap();
+    manager
+        .command(
+            &crate::auth::Principal::for_test("owner"),
+            &command("session.close", Some(&id), json!({})),
+        )
+        .await
+        .unwrap();
     drop(managed);
     // Model a historical envelope without a route witness after releasing the
     // active writer. Reopening must not persist its live recovery projection.
@@ -482,6 +488,7 @@ async fn unwitnessed_reopen_contract(storage: &str) {
     journal.commit(source.clone()).await.unwrap();
     let departure = journal.cursor().await.unwrap();
     journal.close().await.unwrap();
+    manager.close().await.unwrap();
     drop(manager);
     let reopened = Manager::with_client(config, model.clone()).await.unwrap();
     let restored = reopened

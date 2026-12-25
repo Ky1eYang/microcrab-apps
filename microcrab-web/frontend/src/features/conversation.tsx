@@ -507,6 +507,8 @@ function ConversationList({
     isBusy(transcript) ||
     ["running", "thinking"].includes(lower(transcript.sessionStatus)) ||
     transcript.compactionActive === true ||
+    transcript.slashPending === true ||
+    transcript.controlModelActivity != null ||
     execution === true;
   useEffect(() => {
     const eligible =
@@ -1420,11 +1422,106 @@ function ConversationList({
               </Fragment>
             );
           })}
-          {!readOnly && !state.isCreatingSession &&
+          {!readOnly && !state.isCreatingSession && transcript.controlModelActivity ? (
+            (() => {
+              const activity = transcript.controlModelActivity;
+              const model = activity.model?.trim() || "";
+              const isGenerate = activity.kind === "generate";
+              const statusText =
+                activity.phase === "thinking"
+                  ? model
+                    ? t(
+                        isGenerate
+                          ? "conversation.controlGenerateThinkingModel"
+                          : "conversation.controlDecisionThinkingModel",
+                        { model },
+                      )
+                    : t(
+                        isGenerate
+                          ? "conversation.controlGenerateThinking"
+                          : "conversation.controlDecisionThinking",
+                      )
+                  : activity.phase === "deciding"
+                    ? model
+                      ? t(
+                          isGenerate
+                            ? "conversation.controlGenerateDecidingModel"
+                            : "conversation.controlDecisionDecidingModel",
+                          { model },
+                        )
+                      : t(
+                          isGenerate
+                            ? "conversation.controlGenerateDeciding"
+                            : "conversation.controlDecisionDeciding",
+                        )
+                    : model
+                      ? t(
+                          isGenerate
+                            ? "conversation.controlGenerateWaitingModel"
+                            : "conversation.controlDecisionWaitingModel",
+                          { model },
+                        )
+                      : t(
+                          isGenerate
+                            ? "conversation.controlGenerateWaiting"
+                            : "conversation.controlDecisionWaiting",
+                        );
+              return (
+                <div
+                  className="control-model-live-banner"
+                  data-testid="control-model-live"
+                  data-phase={activity.phase}
+                >
+                  <div className="control-model-live-header">
+                    <div className="generating-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </div>
+                    <span
+                      className="control-model-live-status"
+                      role="status"
+                      aria-live="polite"
+                      aria-atomic="true"
+                    >
+                      {statusText}
+                    </span>
+                  </div>
+                  {activity.thinking ? (
+                    <details className="control-model-thinking" open>
+                      <summary className="control-model-thinking-summary">
+                        {t("conversation.controlDecisionThinkingSummary")}
+                      </summary>
+                      <div
+                        className="control-model-thinking-body"
+                        aria-live="off"
+                      >
+                        {activity.thinking}
+                      </div>
+                    </details>
+                  ) : null}
+                </div>
+              );
+            })()
+          ) : !readOnly && !state.isCreatingSession && transcript.slashPending ? (
+            <div
+              className="session-waiting-banner"
+              data-testid="slash-waiting-banner"
+            >
+              <div className="generating-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+              <span role="status" aria-live="polite" aria-atomic="true">
+                {t("conversation.slashRunning")}
+              </span>
+            </div>
+          ) : !readOnly && !state.isCreatingSession &&
             isBusy(transcript) &&
             !visible.some((b) => b.role === "assistant" && b.payload.text) ? (
             <div className="session-waiting-banner">
-              <div className="generating-dots">
+              <div className="generating-dots" aria-hidden="true">
                 <span />
                 <span />
                 <span />
@@ -1445,18 +1542,13 @@ function ConversationList({
             />
             {!readOnly && !footer && (
               <ComposerNotificationDock
-                showHostNotice={
-                  !transcript.pendingPermission &&
-                  !(state.permissionProposals?.length)
-                }
+                showHostNotice={!transcript.pendingPermission}
               />
             )}
             {footer ??
               (!readOnly && (() => {
                 const pendingRequests = transcript.pendingPermission?.requests ?? [];
-                const pendingProposals = state.permissionProposals ?? [];
-                const hasPermissions =
-                  pendingRequests.length > 0 || pendingProposals.length > 0;
+                const hasPermissions = pendingRequests.length > 0;
                 return (
                   <div
                     className={`conversation-composer-host${hasPermissions ? " has-permission-overlay" : ""}`}
@@ -1466,10 +1558,7 @@ function ConversationList({
                         key="perm-overlay"
                         className="composer-stack conversation-permission-footer"
                       >
-                        <PermissionReviewPanel
-                          requests={pendingRequests}
-                          proposals={pendingProposals}
-                        />
+                        <PermissionReviewPanel requests={pendingRequests} />
                       </div>
                     ) : null}
                     <div

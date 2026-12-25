@@ -47,45 +47,34 @@ test("workspace collision labels use the digest, not the device namespace, and r
 });
 
 test("projection preserves source, JSON lexemes and unclassified payloads", () => {
-  const source = `{"version":"${a}","receipts":[{"outcome":{"version":"${b}"}}],"metadata":{"version":"${a}"},"body":"\\u0061","signed":"https://example.com/${a}","size":18446744073709551615}`;
-  const result = toolReferenceProjection(source, "coding-file", "result")!;
-  expect(result.display).toContain(`"version": "${stem}12345678…~1"`);
-  expect(result.display).toContain(`"version": "${stem}12345678…~2"`);
-  expect(result.display).toContain(`"version": "${a}"`);
+  const source = `{"artifact":"${a}","metadata":{"artifact":"${a}"},"body":"\\u0061","signed":"https://example.com/${a}","size":18446744073709551615}`;
+  const result = toolReferenceProjection(source, "plugin-artifact", "arguments")!;
+  expect(result.display).toContain(`"artifact": "${stem}…"`);
+  expect(result.display).toContain(`"artifact": "${a}"`);
   expect(result.display).toContain(`"body": "\\u0061"`);
   expect(result.display).toContain(`"size": 18446744073709551615`);
   expect(result.display).toContain(`"signed": "https://example.com/${a}"`);
-  expect(toolReferenceProjection(source, undefined, "result")).toBeUndefined();
+  expect(toolReferenceProjection(source, undefined, "arguments")).toBeUndefined();
   expect(
     toolReferenceProjection(source, "plugin-artifact", "result"),
   ).toBeUndefined();
   expect(
-    toolReferenceProjection(`Output: ${source}`, "coding-file", "result"),
+    toolReferenceProjection(`Output: ${source}`, "plugin-artifact", "arguments"),
   ).toBeUndefined();
   expect(
     toolReferenceProjection(
-      { expected_version: `fv_${stem}` },
-      "coding-file",
+      { artifact: `fv_${stem}` },
+      "plugin-artifact",
       "arguments",
     ),
   ).toBeUndefined();
-});
-
-test("Coding hash result and multi-file precondition slots are typed", () => {
-  const args = {
-    expected_hash: a,
-    preconditions: [
-      { path: "first", expected: a },
-      { path: "second", expected: "missing" },
-    ],
-  };
-  const projection = toolReferenceProjection(args, "coding-file", "arguments")!;
-  expect(projection.display).toContain(stem);
-  expect(projection.display).not.toContain(a);
-  expect(projection.display).toContain('"expected": "missing"');
-  const output = toolReferenceProjection({ file_hash: a }, "coding-file", "result")!;
-  expect(output.display).toContain(stem);
-  expect(output.display).not.toContain(a);
+  const receipt = toolReferenceProjection(
+    { operation_id: `msg_${a}` },
+    "message-receipt",
+    "result",
+  )!;
+  expect(receipt.display).toContain(`msg_${stem}…`);
+  expect(receipt.display).not.toContain(a);
 });
 
 test("State projection uses descriptors and known paths, not custom field names", () => {
@@ -125,7 +114,7 @@ test("State projection uses descriptors and known paths, not custom field names"
 });
 
 test("native transcript carries provenance from the DTO, not the tool's name", () => {
-  const call = { id: "call", name: "read", arguments: { expected_version: a } };
+  const call = { id: "call", name: "fetch_artifact", arguments: { artifact: a } };
   const [unknown, known] = messageBlocks(
     "session",
     {
@@ -133,12 +122,12 @@ test("native transcript carries provenance from the DTO, not the tool's name", (
       id: "row",
       text: null,
       parts: [],
-      tool_calls: [call, { ...call, presentation: "coding-file" }],
+      tool_calls: [call, { ...call, presentation: "plugin-artifact" }],
     },
     "/api",
   );
   expect(unknown.tool?.presentation).toBeUndefined();
-  expect(known.tool?.presentation).toBe("coding-file");
+  expect(known.tool?.presentation).toBe("plugin-artifact");
   expect(known.tool?.input).toEqual(call.arguments);
 });
 
@@ -148,7 +137,7 @@ test("ordinary copy is compact; exact evidence mode copies retained source bytes
 }) => {
   page.on("pageerror", (error) => console.error(error.message));
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  const raw = ` { "version": "${a}", "n": 18446744073709551615 }\n`;
+  const raw = ` { "artifact": "${a}", "n": 18446744073709551615 }\n`;
   await page.route("**/reference-fixture", (route) =>
     route.fulfill({
       contentType: "text/html",
@@ -160,7 +149,7 @@ test("ordinary copy is compact; exact evidence mode copies retained source bytes
       const {Payload} = await import('/src/features/Payload.tsx');
       const {toolReferenceProjection} = await import('/src/features/toolReferences.ts');
       const value = ${JSON.stringify(raw)};
-      ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(Payload, {testid:'reference-payload', variant:'trajectory', value, projection:toolReferenceProjection(value, 'coding-file', 'result')}));
+      ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(Payload, {testid:'reference-payload', variant:'trajectory', value, projection:toolReferenceProjection(value, 'plugin-artifact', 'arguments')}));
     </script></body></html>`,
     }),
   );
@@ -223,9 +212,9 @@ test("chat and trajectory report shorten certified slots without rewriting user 
       tool_calls: [
         {
           id: callId,
-          name: "edit",
-          presentation: "coding-file",
-          arguments: { expected_version: a, path: "sample.md" },
+          name: "plugin_fetch",
+          presentation: "plugin-artifact",
+          arguments: { artifact: a, path: "sample.md" },
         },
       ],
       position,
@@ -233,23 +222,23 @@ test("chat and trajectory report shorten certified slots without rewriting user 
     {
       id: "typed-tool",
       role: "tool",
-      text: JSON.stringify({ version: a }),
+      text: JSON.stringify({ operation_id: `msg_${a}` }),
       parts: [],
       tool_calls: [],
       call_id: callId,
-      tool_name: "edit",
-      presentation: "coding-file",
+      tool_name: "plugin_fetch",
+      presentation: "message-receipt",
       position,
     },
   ];
   await page.goto("/#session/s1");
   await page.getByRole("button", { name: "工具调用 1 次" }).click();
-  const tool = page.getByTestId("tool-row").filter({ hasText: "edit" });
+  const tool = page.getByTestId("tool-row").filter({ hasText: "plugin_fetch" });
   await expect(tool).toHaveAttribute("aria-label", new RegExp(stem + "…"));
   await expect(tool).not.toHaveAttribute("aria-label", new RegExp(a));
   await tool.click();
   await expect(page.getByTestId("tool-payload-output")).toContainText(
-    stem + "…",
+    `msg_${stem}…`,
   );
   await page.getByRole("tab", { name: "轨迹", exact: true }).click();
   await page.getByRole("button", { name: "复制轨迹报告" }).click();

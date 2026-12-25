@@ -4,7 +4,7 @@ use super::{Managed, now};
 use async_trait::async_trait;
 use microcrab_creator::naming::{AutoNamingStore, maybe_rename};
 use microcrab_session::{Error, SessionInput};
-use microcrab_storage::{Directory, OperationRecord, RECORD_VERSION, SessionRecord};
+use crate::storage::domain::{Directory, OperationRecord, RECORD_VERSION, SessionRecord};
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
@@ -559,14 +559,28 @@ pub(super) fn start_guest_rename(managed: Arc<Managed>, manager: Arc<super::Mana
 pub(super) fn spawn_child_rename_watcher(
     child: microcrab_session::Session,
     owner: String,
-    configuration: Arc<dyn microcrab_storage::configuration::Configuration>,
+    configuration: Arc<dyn crate::storage::domain::configuration::Configuration>,
 ) {
     let mut turns = child.subscribe_turns();
+    let mut activity = child.subscribe_activity();
+    if activity.borrow().retired {
+        return;
+    }
     let child_id = child.process_control().session_id().to_owned();
     let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         loop {
-            match turns.recv().await {
+            let received = tokio::select! {
+                biased;
+                changed = activity.changed() => {
+                    if changed.is_err() || activity.borrow().retired {
+                        break;
+                    }
+                    continue;
+                }
+                msg = turns.recv() => msg,
+            };
+            match received {
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     if !child.take_pending_rename() {
                         continue;
@@ -624,7 +638,7 @@ pub(super) fn spawn_child_rename_watcher(
 }
 
 pub(super) async fn load_child_title(
-    configuration: &dyn microcrab_storage::configuration::Configuration,
+    configuration: &dyn crate::storage::domain::configuration::Configuration,
     owner: &str,
     child_id: &str,
 ) -> Option<String> {

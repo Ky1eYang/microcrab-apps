@@ -6,7 +6,7 @@ use microcrab_host_protocol::{
     decode_frame_with_native_control_features, encode_frame_with_native_control_features,
     file_read_v1_negotiated,
 };
-use microcrab_storage::execution::ProjectBinding;
+use crate::storage::domain::execution::ProjectBinding;
 
 fn mismatch(
     reason: &'static str,

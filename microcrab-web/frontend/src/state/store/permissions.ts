@@ -11,7 +11,6 @@ import type {
   AppState,
   ChildPermissionProjection,
   NativeEvent,
-  PermissionProposal,
   PermissionRequest,
   PermissionRequests,
   PolicySnapshot,
@@ -30,16 +29,12 @@ export interface PermissionControllerDeps {
   toast: (text: string, kind?: string) => void;
 }
 
-/** Owns pending permission requests, proposals, optimistic submission locks, and decision projection. */
+/** Owns pending permission requests, optimistic submission locks, and decision projection. */
 export class PermissionController {
   private permissionParent: string | null = null;
   private permissionRequests = new Map<string, PermissionRequest>();
   private permissionSettled = new Set<string>();
-  private permissionProposals = new Map<string, PermissionProposal>();
-  private proposalSettled = new Set<string>();
-  private proposalSubmitting = new Set<string>();
   private permissionSubmitting = new Set<string>();
-  private proposalTimers = new Map<string, number>();
   private requestDeadlines = new Map<string, number>();
   private requestExpiryTimers = new Map<string, number>();
   private serverClockOffsetMs = 0;
@@ -47,11 +42,6 @@ export class PermissionController {
   private permissionEventVersion = 0;
 
   constructor(private readonly deps: PermissionControllerDeps) {}
-
-  private clearProposalTimers() {
-    for (const timer of this.proposalTimers.values()) clearTimeout(timer);
-    this.proposalTimers.clear();
-  }
 
   private clearRequestTimers() {
     for (const timer of this.requestExpiryTimers.values()) clearTimeout(timer);
@@ -80,22 +70,6 @@ export class PermissionController {
       }, remaining + 20);
       this.requestExpiryTimers.set(request.request_id, timer);
     }
-  }
-
-  private scheduleProposalExpiry(proposal: PermissionProposal) {
-    const existing = this.proposalTimers.get(proposal.proposal_id);
-    if (existing !== undefined) clearTimeout(existing);
-    const remaining = proposal.expires_at_ms - (Date.now() + this.serverClockOffsetMs);
-    if (remaining <= 0) {
-      this.permissionProposals.delete(proposal.proposal_id);
-      this.proposalTimers.delete(proposal.proposal_id);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      this.proposalTimers.delete(proposal.proposal_id);
-      if (this.permissionProposals.delete(proposal.proposal_id)) this.project();
-    }, remaining + 20);
-    this.proposalTimers.set(proposal.proposal_id, timer);
   }
 
   private calibrateServerClock(serverNowMs?: number) {
@@ -153,37 +127,9 @@ export class PermissionController {
       : null;
   }
 
-  proposalProjection() {
-    const state = this.deps.getState();
-    const clientTools = this.deps.getClientTools();
-    const executor =
-      state.connection === "ws" &&
-      clientTools.canInteract &&
-      clientTools.sessionId === state.sessionId;
-    const serverNow = Date.now() + this.serverClockOffsetMs;
-    return [...this.permissionProposals.values()]
-      .filter(
-        (proposal) =>
-          proposal.parent_session_id === state.sessionId &&
-          !this.proposalSettled.has(proposal.proposal_id) &&
-          proposal.expires_at_ms > serverNow,
-      )
-      .map((proposal) => ({
-        ...proposal,
-        observer: !executor,
-        submitting: this.proposalSubmitting.has(proposal.proposal_id),
-        serverClockOffsetMs: this.serverClockOffsetMs,
-        disabled:
-          !executor ||
-          this.proposalSubmitting.has(proposal.proposal_id) ||
-          proposal.expires_at_ms <= serverNow,
-      }));
-  }
-
   project() {
     const state = this.deps.getState();
     this.deps.update({
-      permissionProposals: this.proposalProjection(),
       transcript: {
         ...state.transcript,
         pendingPermission: this.projection(),
@@ -192,7 +138,6 @@ export class PermissionController {
   }
 
   reset(parent: string | null = null) {
-    this.clearProposalTimers();
     this.clearRequestTimers();
     this.requestDeadlines.clear();
     this.serverClockOffsetMs = 0;
@@ -200,9 +145,6 @@ export class PermissionController {
     this.deps.resetRoundLimits(parent);
     this.permissionParent = parent;
     this.permissionRequests.clear();
-    this.permissionProposals.clear();
-    this.proposalSettled.clear();
-    this.proposalSubmitting.clear();
     this.permissionSettled.clear();
     this.permissionSubmitting.clear();
     this.permissionSync++;
@@ -224,7 +166,6 @@ export class PermissionController {
       this.clearRequestTimers();
       this.requestDeadlines.clear();
       this.permissionRequests.clear();
-      this.permissionProposals.clear();
       this.project();
       return Promise.resolve();
     }
@@ -232,7 +173,6 @@ export class PermissionController {
       return Promise.resolve();
     this.permissionSync++;
     this.calibrateServerClock(snapshot.server_now_ms);
-    this.clearProposalTimers();
     this.clearRequestTimers();
     this.requestDeadlines.clear();
     const decisions = retainPermissionDecisions(
@@ -244,24 +184,6 @@ export class PermissionController {
     for (const decision of decisions)
       this.permissionSettled.add(decision.request_id);
     this.permissionRequests.clear();
-    this.permissionProposals.clear();
-    for (const result of snapshot.proposal_results ?? []) {
-      if (result.status === "persisting" || result.status === "outcome_unknown")
-        this.proposalSubmitting.add(result.proposal_id);
-      else {
-        this.proposalSettled.add(result.proposal_id);
-        this.proposalSubmitting.delete(result.proposal_id);
-      }
-    }
-    for (const proposal of snapshot.proposals ?? []) {
-      if (
-        proposal.parent_session_id === parent &&
-        !this.proposalSettled.has(proposal.proposal_id)
-      ) {
-        this.permissionProposals.set(proposal.proposal_id, proposal);
-        this.scheduleProposalExpiry(proposal);
-      }
-    }
     // Settled tombstones fence a pending set captured before its live settlement.
     for (const request of snapshot.requests ?? []) {
       if (
@@ -336,7 +258,6 @@ export class PermissionController {
             expected_revision: snapshot.revision,
             overrides: next.overrides,
             review: next.review,
-            review_model: next.review_model ?? null,
           },
           parent,
         );
@@ -497,94 +418,6 @@ export class PermissionController {
     }
   }
 
-  async replyProposal(proposalId: string, accept: boolean) {
-    const state = this.deps.getState();
-    const clientTools = this.deps.getClientTools();
-    const parent = state.sessionId;
-    const proposal = this.permissionProposals.get(proposalId);
-    const binding = clientTools.binding;
-    if (
-      !parent ||
-      !proposal ||
-      proposal.parent_session_id !== parent ||
-      this.proposalSettled.has(proposalId)
-    )
-      throw Error(t("error.permission.ended"));
-    if (this.proposalSubmitting.has(proposalId)) return;
-    if (
-      state.connection !== "ws" ||
-      !clientTools.canInteract ||
-      clientTools.sessionId !== parent
-    )
-      throw Error(t("error.permission.observer"));
-    if (proposal.expires_at_ms <= Date.now() + this.serverClockOffsetMs) {
-      this.permissionProposals.delete(proposalId);
-      this.project();
-      return;
-    }
-    const cycle = this.deps.getLifecycle();
-    this.proposalSubmitting.add(proposalId);
-    this.project();
-    let unknown = false;
-    try {
-      const result = await this.deps
-        .getApi()
-        .request<import("../../client/types").PermissionProposalResult>(
-          "permission.proposal.reply",
-          {
-            proposal_id: proposalId,
-            ...(binding?.lease_id ? { lease_id: binding.lease_id } : {}),
-            accept,
-          },
-          parent,
-        );
-      if (
-        cycle === this.deps.getLifecycle() &&
-        parent === this.deps.getState().sessionId
-      ) {
-        if (result.status === "persisting" || result.status === "outcome_unknown")
-          unknown = true;
-        else {
-          this.proposalSettled.add(proposalId);
-          this.permissionProposals.delete(proposalId);
-        }
-      }
-    } catch (error) {
-      unknown = error instanceof CommandError && error.outcomeUnknown;
-      if (unknown) {
-        const receipt = await this.deps
-          .getApi()
-          .request<import("../../client/types").PermissionProposalResult>(
-            "client_tools.decision",
-            { kind: "permission_proposal", request_id: proposalId },
-            parent,
-          )
-          .catch(() => null);
-        if (
-          cycle === this.deps.getLifecycle() &&
-          parent === this.deps.getState().sessionId &&
-          receipt?.proposal_id === proposalId &&
-          ["accepted", "declined", "expired", "stale", "failed"].includes(
-            receipt.status,
-          )
-        ) {
-          unknown = false;
-          this.proposalSettled.add(proposalId);
-          this.permissionProposals.delete(proposalId);
-          return;
-        }
-      }
-      throw error;
-    } finally {
-      if (!unknown) this.proposalSubmitting.delete(proposalId);
-      if (
-        cycle === this.deps.getLifecycle() &&
-        parent === this.deps.getState().sessionId
-      )
-        this.project();
-    }
-  }
-
   onPermissionRequested(request: PermissionRequest | undefined) {
     if (
       request?.parent_session_id === this.deps.getState().sessionId &&
@@ -598,39 +431,6 @@ export class PermissionController {
       this.recordRequestDeadline(request);
       this.project();
     }
-  }
-
-  onProposalRequested(proposal: PermissionProposal) {
-    if (
-      proposal.parent_session_id === this.deps.getState().sessionId &&
-      !this.proposalSettled.has(proposal.proposal_id)
-    ) {
-      this.calibrateServerClock(proposal.created_at_ms);
-      this.permissionProposals.set(proposal.proposal_id, proposal);
-      this.scheduleProposalExpiry(proposal);
-      this.project();
-    }
-  }
-
-  onProposalSettled(
-    data: Extract<
-      NativeEvent,
-      { event: "permission.proposal.settled" }
-    >["data"],
-  ) {
-    const timer = this.proposalTimers.get(data.proposal_id);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.proposalTimers.delete(data.proposal_id);
-    }
-    this.proposalSettled.add(data.proposal_id);
-    this.permissionProposals.delete(data.proposal_id);
-    this.proposalSubmitting.delete(data.proposal_id);
-    this.project();
-    this.deps.toast(
-      t(`permission.proposal.${data.status}`) +
-        (data.reason ? ` · ${data.reason}` : ""),
-    );
   }
 
   onPermissionSettled(

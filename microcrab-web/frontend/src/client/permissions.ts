@@ -85,7 +85,12 @@ export function canAlwaysAllowPermission(
   supports: (method: string) => boolean,
 ): boolean {
   if (request.confirmation) return false;
-  if (request.subject?.kind === "agent_init") return false;
+  if (
+    request.subject?.kind === "agent_init" ||
+    request.subject?.kind === "agent_lifecycle"
+  ) {
+    return false;
+  }
   if (request.tool === "escalate" || request.tool === "delegate") return false;
   if (
     request.tool === "send_message" &&
@@ -184,7 +189,6 @@ export function validatePermissionConfig(
   const row = object(value, "config", [
     "overrides",
     "review",
-    "review_model",
     "agent",
     "mode",
     "defaults",
@@ -207,25 +211,6 @@ export function validatePermissionConfig(
   // Initialization has its own lifecycle gate; omission has the shared Ask default.
   for (const key of ["agent", "mode"])
     if (row[key] !== undefined) text(row[key], `config.${key}`, 128);
-  if (row.review_model != null) {
-    const model = object(row.review_model, "config.review_model", [
-      "provider_id",
-      "model",
-      "variant",
-    ]);
-    text(model.provider_id, "config.review_model.provider_id", 256);
-    text(model.model, "config.review_model.model", 1024);
-    if (model.variant !== undefined)
-      text(model.variant, "config.review_model.variant", 64);
-    for (const key of ["provider_id", "model", "variant"])
-      if (
-        typeof model[key] === "string" &&
-        (!model[key].length || /[\u0000-\u001f\u007f-\u009f]/.test(model[key]))
-      )
-        throw Error(
-          `config.review_model.${key}: expected nonempty text without control characters`,
-        );
-  }
 }
 
 function owners(value: unknown, path: string) {

@@ -83,6 +83,12 @@ export async function mutate(workspace, input, signal, receipt = null) {
   const data = kind === 'delete' ? null : encoder.encode(r.content);
   const hash = data ? await digest(data) : null;
   const output = { version: hash, bytes: data?.byteLength ?? 0, source_removed: kind !== 'write', destination_written: kind !== 'delete', diagnostic: null };
+  if (workspace.commitMutation) {
+    const changes = [];
+    if (kind !== 'write') changes.push({ path: r.path, remove: true });
+    if (data) changes.push({ path: r.destination ?? r.path, kind: 'file', data });
+    return workspace.commitMutation(changes, (rows, state) => validate([normalized], rows, state), output, receipt, signal);
+  }
   const publish = async () => {
     if (signal?.aborted) throw signal.reason ?? fault('cancelled', 'Mutation cancelled before commit');
     const tx = workspace.db.transaction(receipt ? ['files', 'meta', 'receipts'] : ['files', 'meta'], 'readwrite'), done = complete(tx);

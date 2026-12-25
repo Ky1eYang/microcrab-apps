@@ -9,7 +9,7 @@ async fn capabilities_negotiate_relay_and_display_without_cross_socket_authority
     assert_eq!(response.status(), StatusCode::OK);
     let capabilities = body(response).await;
     let methods = capabilities["methods"].as_array().unwrap();
-    for method in ["host.relay_attach", "display.blocks"] {
+    for method in ["host.relay_attach", "display.blocks", "session.slash"] {
         assert!(
             methods.iter().any(|value| value == method),
             "cannot negotiate {method}"
@@ -28,7 +28,10 @@ async fn capabilities_negotiate_relay_and_display_without_cross_socket_authority
         } else {
             assert!(matches!(
                 decode::<SessionMethod>(&frame),
-                Ok((_, SessionMethod::DisplayBlocks))
+                Ok((
+                    _,
+                    SessionMethod::DisplayBlocks | SessionMethod::SessionSlash
+                ))
             ));
             assert!(decode::<GlobalMethod>(&frame).is_err());
         }

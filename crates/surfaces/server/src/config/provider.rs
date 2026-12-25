@@ -1,8 +1,9 @@
 //! Private multi-provider configuration resolution happens once before application assembly.
 //! Inputs and parser errors may contain credentials; public errors use static codes.
-use super::{ConfigError, ModelChoice, Provider};
+use super::{ConfigError, ModelChoice, Provider, ProviderProtocol};
 mod discovery;
 use microcrab_generate_transport::{AuthMode, Protocol};
+use microcrab_session::DecisionProtocol;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -56,7 +57,7 @@ pub(super) fn discard_retired_options(provider: &mut serde_json::Value) {
 #[serde(deny_unknown_fields)]
 struct Entry {
     #[serde(default = "super::provider_protocol")]
-    protocol: Protocol,
+    protocol: ProviderProtocol,
     #[serde(default)]
     auth: AuthMode,
     #[serde(default)]
@@ -85,7 +86,7 @@ struct ModelMeta {
     #[serde(default)]
     google_function_response_media: bool,
     #[serde(default)]
-    protocol: Option<Protocol>,
+    protocol: Option<ProviderProtocol>,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -189,8 +190,14 @@ pub(super) fn resolve(
     let selected = provider_entries
         .get(&name)
         .ok_or_else(|| ConfigError::new("provider_catalog", "provider_not_found"))?;
-    if protocol(selected).is_none() {
-        return Err(ConfigError::new("provider_catalog", "unsupported_protocol"));
+    let selected_protocol =
+        protocol(selected).ok_or_else(|| ConfigError::new("provider_catalog", "unsupported_protocol"))?;
+    if selected_protocol.is_decision() {
+        return Err(ConfigError::with_cause(
+            "provider_catalog",
+            "unsupported_capability",
+            "native Decision provider cannot be default_provider; assign it to functional_decision",
+        ));
     }
 
     let mut providers = BTreeMap::new();
@@ -214,7 +221,9 @@ pub(super) fn resolve(
         if provider_id.trim().is_empty() {
             return Err(ConfigError::new("provider_catalog", "invalid_provider"));
         }
-        if entry.google_function_response_media && entry.protocol != Protocol::Google {
+        if entry.google_function_response_media
+            && entry.protocol != ProviderProtocol::Generate(Protocol::Google)
+        {
             return Err(ConfigError::new(
                 "provider_catalog",
                 "google_media_requires_google_protocol",
@@ -247,14 +256,9 @@ pub(super) fn resolve(
             headers: entry.headers.clone(),
         };
         discovery_provider
-            .client_transport_config()
-            .validate()
+            .validate_transport_config()
             .map_err(|error| {
-                ConfigError::with_cause(
-                    "provider_catalog",
-                    "invalid_options",
-                    &error.diagnostic_reason(),
-                )
+                ConfigError::with_cause("provider_catalog", "invalid_options", &error.cause)
             })?;
         let mut merged = match discovery::discover(discovery_provider.clone()) {
             Ok(models) => models,
@@ -351,8 +355,8 @@ pub(super) fn resolve(
                             "a model using a different protocol from a fixed provider endpoint requires an explicit model endpoint",
                         )
                     })?;
-                    if (effective_protocol == Protocol::Google)
-                        != (entry.protocol == Protocol::Google)
+                    if (effective_protocol == ProviderProtocol::Generate(Protocol::Google))
+                        != (entry.protocol == ProviderProtocol::Generate(Protocol::Google))
                     {
                         return Err(model_failure(
                             "model_endpoint_required",
@@ -378,19 +382,20 @@ pub(super) fn resolve(
             route
                 .validate_media_capability()
                 .map_err(|error| model_failure(error.code, &error.cause))?;
-            microcrab_generate_transport::TransportClient::new(route.client_transport_config()).map_err(
-                |error| model_failure("invalid_model_route", &error.diagnostic_reason()),
-            )?;
+            route
+                .validate_transport_route()
+                .map_err(|error| model_failure("invalid_model_route", &error.cause))?;
             routes.insert((provider_id.clone(), id.clone()), route);
-            let mut variants = vec!["default".to_string()];
+            let mut variants = if effective_protocol.is_decision() {
+                Vec::new()
+            } else {
+                vec!["default".to_string()]
+            };
             for variant in meta.variants {
                 if variant == "default" {
                     continue;
                 }
-                if !matches!(
-                    effective_protocol,
-                    Protocol::OpenaiCompatible | Protocol::OpenaiResponses
-                ) {
+                if !effective_protocol.supports_reasoning_variants() {
                     return Err(model_failure(
                         "invalid_variants",
                         "explicit reasoning-effort variants require the effective openai-compatible or openai-responses protocol",
@@ -477,23 +482,28 @@ pub(super) fn resolve(
     }))
 }
 
-fn protocol(entry: &serde_json::Value) -> Option<Protocol> {
+fn protocol(entry: &serde_json::Value) -> Option<ProviderProtocol> {
     match entry.get("protocol") {
-        None => Some(Protocol::OpenaiCompatible),
+        None => Some(ProviderProtocol::Generate(Protocol::OpenaiCompatible)),
         Some(value) => value.as_str()?.parse().ok(),
     }
 }
 
 #[cfg(test)]
 fn endpoint(explicit: Option<String>, base: Option<String>) -> Result<String, ConfigError> {
-    endpoint_for_protocol(Protocol::OpenaiCompatible, explicit, base)
+    endpoint_for_protocol(
+        ProviderProtocol::Generate(Protocol::OpenaiCompatible),
+        explicit,
+        base,
+    )
 }
 
 fn endpoint_for_protocol(
-    protocol: Protocol,
+    protocol: impl Into<ProviderProtocol>,
     explicit: Option<String>,
     base: Option<String>,
 ) -> Result<String, ConfigError> {
+    let protocol = protocol.into();
     match (explicit, base) {
         (Some(endpoint), None) => Ok(endpoint),
         (None, Some(base)) => {
@@ -512,15 +522,42 @@ fn endpoint_for_protocol(
                 return Err(ConfigError::new("provider_catalog", "invalid_endpoint"));
             }
             let path = url.path().trim_end_matches('/');
-            let known_suffix = ["/chat/completions", "/responses", "/messages"]
-                .into_iter()
-                .find(|suffix| path.ends_with(*suffix));
+            let known_suffix = [
+                "/chat/completions",
+                "/responses",
+                "/messages",
+                "/decisions",
+                "/systemone",
+            ]
+            .into_iter()
+            .find(|suffix| path.ends_with(*suffix));
             let google_method = path.ends_with(":generateContent")
                 || path.ends_with(":streamGenerateContent")
                 || path.contains("/models/");
-            if (protocol == Protocol::Google && known_suffix.is_some())
-                || (protocol != Protocol::Google && google_method)
-            {
+            let cross_family = match protocol {
+                ProviderProtocol::Generate(Protocol::Google) => known_suffix.is_some(),
+                ProviderProtocol::Generate(_) => {
+                    google_method
+                        || matches!(known_suffix, Some("/decisions" | "/systemone"))
+                }
+                ProviderProtocol::Decision(DecisionProtocol::SystemOne) => {
+                    google_method
+                        || matches!(
+                            known_suffix,
+                            Some("/chat/completions" | "/responses" | "/messages" | "/decisions")
+                        )
+                }
+                ProviderProtocol::Decision(
+                    DecisionProtocol::Openai | DecisionProtocol::Google,
+                ) => {
+                    google_method
+                        || matches!(
+                            known_suffix,
+                            Some("/chat/completions" | "/responses" | "/messages" | "/systemone")
+                        )
+                }
+            };
+            if cross_family {
                 return Err(ConfigError::with_cause(
                     "provider_catalog",
                     "model_endpoint_required",
@@ -528,11 +565,15 @@ fn endpoint_for_protocol(
                 ));
             }
             let suffix = match protocol {
-                Protocol::OpenaiCompatible => "/chat/completions",
-                Protocol::OpenaiResponses => "/responses",
-                Protocol::Anthropic => "/messages",
+                ProviderProtocol::Generate(Protocol::OpenaiCompatible) => "/chat/completions",
+                ProviderProtocol::Generate(Protocol::OpenaiResponses) => "/responses",
+                ProviderProtocol::Generate(Protocol::Anthropic) => "/messages",
                 // Google resolves /models/{model}:action at request time.
-                Protocol::Google => return Ok(url.into()),
+                ProviderProtocol::Generate(Protocol::Google) => return Ok(url.into()),
+                ProviderProtocol::Decision(DecisionProtocol::SystemOne) => "/systemone",
+                ProviderProtocol::Decision(
+                    DecisionProtocol::Openai | DecisionProtocol::Google,
+                ) => "/decisions",
             };
             // A known endpoint is a suffix, never a base to append another suffix to.
             let path = format!(

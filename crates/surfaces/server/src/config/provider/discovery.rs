@@ -1,7 +1,8 @@
 //! Bounded gateway model discovery; the parent owns fallback and catalog overlays.
 //! Only safe diagnostics cross this boundary; bodies, credentials and URLs stay private.
-use super::{ConfigError, ModelMeta, Provider};
+use super::{ConfigError, ModelMeta, Provider, ProviderProtocol};
 use microcrab_generate_transport::Protocol;
+use microcrab_session::DecisionProtocol;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,7 +54,8 @@ fn error(code: &'static str) -> ConfigError {
     ConfigError::new("provider_catalog", code)
 }
 
-fn models_url(base: &str, protocol: Protocol) -> Result<url::Url, ConfigError> {
+fn models_url(base: &str, protocol: impl Into<ProviderProtocol>) -> Result<url::Url, ConfigError> {
+    let protocol = protocol.into();
     let mut url = url::Url::parse(base).map_err(|failure| {
         ConfigError::with_cause(
             "provider_catalog",
@@ -68,7 +70,11 @@ fn models_url(base: &str, protocol: Protocol) -> Result<url::Url, ConfigError> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.path().contains(':')
-        || (protocol == Protocol::Google && url.path().trim_end_matches('/').contains("/models/"))
+        || (matches!(
+            protocol,
+            ProviderProtocol::Generate(Protocol::Google)
+                | ProviderProtocol::Decision(DecisionProtocol::Google)
+        ) && url.path().trim_end_matches('/').contains("/models/"))
     {
         return Err(error("invalid_endpoint"));
     }
@@ -76,10 +82,14 @@ fn models_url(base: &str, protocol: Protocol) -> Result<url::Url, ConfigError> {
     // Strip only the exact request suffix belonging to this protocol. Model IDs
     // never participate in discovery routing or diagnostics.
     let suffix = match protocol {
-        Protocol::OpenaiCompatible => "/chat/completions",
-        Protocol::OpenaiResponses => "/responses",
-        Protocol::Anthropic => "/messages",
-        Protocol::Google => "",
+        ProviderProtocol::Generate(Protocol::OpenaiCompatible) => "/chat/completions",
+        ProviderProtocol::Generate(Protocol::OpenaiResponses) => "/responses",
+        ProviderProtocol::Generate(Protocol::Anthropic) => "/messages",
+        ProviderProtocol::Generate(Protocol::Google) => "",
+        ProviderProtocol::Decision(DecisionProtocol::SystemOne) => "/systemone",
+        ProviderProtocol::Decision(DecisionProtocol::Openai | DecisionProtocol::Google) => {
+            "/decisions"
+        }
     };
     let path = if suffix.is_empty() {
         path
@@ -95,7 +105,10 @@ fn models_url(base: &str, protocol: Protocol) -> Result<url::Url, ConfigError> {
     Ok(url)
 }
 
-fn parse_page(bytes: &[u8]) -> Result<(BTreeMap<String, ModelMeta>, Option<String>), ConfigError> {
+fn parse_page(
+    bytes: &[u8],
+    require_generate_content: bool,
+) -> Result<(BTreeMap<String, ModelMeta>, Option<String>), ConfigError> {
     let page: Page = serde_json::from_slice(bytes).map_err(|failure| {
         ConfigError::with_cause(
             "provider_catalog",
@@ -105,10 +118,11 @@ fn parse_page(bytes: &[u8]) -> Result<(BTreeMap<String, ModelMeta>, Option<Strin
     })?;
     let mut models = BTreeMap::new();
     for model in page.models {
-        if !model
-            .supported_generation_methods
-            .iter()
-            .any(|method| method == "generateContent")
+        if require_generate_content
+            && !model
+                .supported_generation_methods
+                .iter()
+                .any(|method| method == "generateContent")
         {
             continue;
         }
@@ -289,15 +303,8 @@ pub(super) fn discover(provider: Provider) -> Result<BTreeMap<String, ModelMeta>
 
 async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, ConfigError> {
     provider
-        .client_transport_config()
-        .validate()
-        .map_err(|failure| {
-            ConfigError::with_cause(
-                "provider_catalog",
-                "invalid_options",
-                &microcrab_protocol::diagnostic::describe(&failure, 2048),
-            )
-        })?;
+        .validate_transport_config()
+        .map_err(|failure| ConfigError::with_cause("provider_catalog", "invalid_options", &failure.cause))?;
     let base = models_url(&provider.endpoint, provider.protocol)?;
     let client = microcrab_generate_transport::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -311,6 +318,11 @@ async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, Config
             &microcrab_protocol::diagnostic::describe(&failure, 2048),
         )
     })?;
+    let auth_protocol = match provider.protocol {
+        ProviderProtocol::Generate(p) => p,
+        ProviderProtocol::Decision(DecisionProtocol::Google) => Protocol::Google,
+        ProviderProtocol::Decision(_) => Protocol::OpenaiCompatible,
+    };
     let mut models = BTreeMap::new();
     let mut token: Option<String> = None;
     let mut seen = BTreeSet::new();
@@ -318,24 +330,26 @@ async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, Config
     for _ in 0..MAX_PAGES {
         let mut url = base.clone();
         match provider.protocol {
-            Protocol::Google => {
+            ProviderProtocol::Generate(Protocol::Google)
+            | ProviderProtocol::Decision(DecisionProtocol::Google) => {
                 url.query_pairs_mut().append_pair("pageSize", "1000");
                 if let Some(token) = &token {
                     url.query_pairs_mut().append_pair("pageToken", token);
                 }
             }
-            Protocol::Anthropic => {
+            ProviderProtocol::Generate(Protocol::Anthropic) => {
                 url.query_pairs_mut().append_pair("limit", "1000");
                 if let Some(token) = &token {
                     url.query_pairs_mut().append_pair("after_id", token);
                 }
             }
-            Protocol::OpenaiCompatible | Protocol::OpenaiResponses => {}
+            ProviderProtocol::Generate(Protocol::OpenaiCompatible | Protocol::OpenaiResponses)
+            | ProviderProtocol::Decision(_) => {}
         }
         let request = microcrab_generate_transport::apply_auth(
             provider.auth,
             microcrab_generate_transport::apply_custom_headers(client.get(url), &custom_headers),
-            provider.protocol,
+            auth_protocol,
             provider.api_key.as_deref(),
         );
         let mut response = request.send().await.map_err(request_error)?;
@@ -365,8 +379,11 @@ async fn fetch(provider: Provider) -> Result<BTreeMap<String, ModelMeta>, Config
             bytes.extend_from_slice(&chunk);
         }
         let (page, next) = match provider.protocol {
-            Protocol::Google => parse_page(&bytes)?,
-            protocol => parse_data_page(&bytes, protocol)?,
+            ProviderProtocol::Generate(Protocol::Google) => parse_page(&bytes, true)?,
+            ProviderProtocol::Decision(DecisionProtocol::Google) => {
+                parse_page(&bytes, false).or_else(|_| parse_data_page(&bytes, auth_protocol))?
+            }
+            _ => parse_data_page(&bytes, auth_protocol)?,
         };
         for (id, model) in page {
             if models.insert(id, model).is_some() || models.len() > MAX_MODELS {
@@ -434,7 +451,7 @@ mod tests {
         });
         let provider = Provider {
             google_function_response_media: false,
-            protocol: microcrab_generate_transport::Protocol::Google,
+            protocol: microcrab_generate_transport::Protocol::Google.into(),
             auth: microcrab_generate_transport::AuthMode::Native,
             endpoint: base.clone(),
             model: "discovery".into(),
@@ -495,7 +512,7 @@ mod tests {
             });
             let provider = Provider {
                 google_function_response_media: false,
-                protocol: microcrab_generate_transport::Protocol::Google,
+                protocol: microcrab_generate_transport::Protocol::Google.into(),
                 auth: microcrab_generate_transport::AuthMode::Native,
                 endpoint,
                 model: "discovery".into(),
@@ -535,7 +552,7 @@ mod tests {
         });
         let provider = Provider {
             google_function_response_media: false,
-            protocol: microcrab_generate_transport::Protocol::Google,
+            protocol: microcrab_generate_transport::Protocol::Google.into(),
             auth: microcrab_generate_transport::AuthMode::Native,
             endpoint,
             model: "discovery".into(),
@@ -552,10 +569,10 @@ mod tests {
         let _ = server.await;
     }
 
-    fn provider(protocol: Protocol, endpoint: String) -> Provider {
+    fn provider(protocol: impl Into<ProviderProtocol>, endpoint: String) -> Provider {
         Provider {
             google_function_response_media: false,
-            protocol,
+            protocol: protocol.into(),
             auth: microcrab_generate_transport::AuthMode::Native,
             endpoint,
             // This routing identity must never be appended to the discovery URL.

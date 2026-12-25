@@ -60,11 +60,115 @@ impl std::error::Error for ConfigError {}
 #[cfg(test)]
 mod tests;
 use microcrab_generate_transport::{AuthMode, Protocol, TransportConfig};
+use microcrab_session::{DecisionConfig, DecisionProtocol};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+/// Unified wire protocol selector covering both Generate and Native Decision transports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderProtocol {
+    Generate(Protocol),
+    Decision(DecisionProtocol),
+}
+
+impl ProviderProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generate(protocol) => protocol.as_str(),
+            Self::Decision(protocol) => protocol.as_str(),
+        }
+    }
+
+    pub const fn as_generate(self) -> Option<Protocol> {
+        match self {
+            Self::Generate(protocol) => Some(protocol),
+            Self::Decision(_) => None,
+        }
+    }
+
+    pub const fn as_decision(self) -> Option<DecisionProtocol> {
+        match self {
+            Self::Generate(_) => None,
+            Self::Decision(protocol) => Some(protocol),
+        }
+    }
+
+    pub const fn is_decision(self) -> bool {
+        matches!(self, Self::Decision(_))
+    }
+
+    pub const fn supports_reasoning_variants(self) -> bool {
+        matches!(
+            self,
+            Self::Generate(Protocol::OpenaiCompatible | Protocol::OpenaiResponses)
+        )
+    }
+}
+
+impl std::fmt::Display for ProviderProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProviderProtocol {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if let Ok(decision) = raw.parse::<DecisionProtocol>() {
+            Ok(Self::Decision(decision))
+        } else if let Ok(generate) = raw.parse::<Protocol>() {
+            Ok(Self::Generate(generate))
+        } else {
+            Err(format!("unsupported provider protocol {raw:?}"))
+        }
+    }
+}
+
+impl From<Protocol> for ProviderProtocol {
+    fn from(protocol: Protocol) -> Self {
+        Self::Generate(protocol)
+    }
+}
+
+impl From<DecisionProtocol> for ProviderProtocol {
+    fn from(protocol: DecisionProtocol) -> Self {
+        Self::Decision(protocol)
+    }
+}
+
+impl PartialEq<Protocol> for ProviderProtocol {
+    fn eq(&self, other: &Protocol) -> bool {
+        matches!(self, Self::Generate(protocol) if protocol == other)
+    }
+}
+
+impl PartialEq<ProviderProtocol> for Protocol {
+    fn eq(&self, other: &ProviderProtocol) -> bool {
+        matches!(other, ProviderProtocol::Generate(protocol) if protocol == self)
+    }
+}
+
+impl serde::Serialize for ProviderProtocol {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderProtocol {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 pub const DEFAULT_CONFIG_PATH: &str = ".microcrab/config.jsonc";
-pub const DEFAULT_AGENT_PATH: &str = ".microcrab/agents/coding.wasm";
 pub(crate) const MIN_FRAME_BYTES: usize = 1024;
 
 fn default_max_frame_bytes() -> usize {
@@ -81,15 +185,15 @@ pub struct PersonalLibraryConfig {
 impl Default for PersonalLibraryConfig {
     fn default() -> Self {
         Self {
-            max_user_bytes: microcrab_storage::library::DEFAULT_MAX_USER_BYTES,
-            max_user_entries: microcrab_storage::library::DEFAULT_MAX_USER_ENTRIES,
-            max_object_bytes: microcrab_storage::library::DEFAULT_MAX_OBJECT_BYTES,
+            max_user_bytes: crate::storage::domain::library::DEFAULT_MAX_USER_BYTES,
+            max_user_entries: crate::storage::domain::library::DEFAULT_MAX_USER_ENTRIES,
+            max_object_bytes: crate::storage::domain::library::DEFAULT_MAX_OBJECT_BYTES,
         }
     }
 }
 impl PersonalLibraryConfig {
-    pub(crate) fn limits(self) -> microcrab_storage::library::LibraryLimits {
-        microcrab_storage::library::LibraryLimits {
+    pub(crate) fn limits(self) -> crate::storage::domain::library::LibraryLimits {
+        crate::storage::domain::library::LibraryLimits {
             max_user_bytes: self.max_user_bytes,
             max_user_entries: self.max_user_entries,
             max_object_bytes: self.max_object_bytes,
@@ -119,6 +223,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub storage: Storage,
+    #[serde(default)]
+    pub postgres: Option<PostgresConfig>,
     #[serde(default)]
     pub personal_library: PersonalLibraryConfig,
     #[serde(default)]
@@ -204,9 +310,47 @@ fn frontend_dir() -> PathBuf {
 fn max_sessions() -> usize {
     64
 }
-fn agent_path() -> PathBuf {
-    DEFAULT_AGENT_PATH.into()
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresConfig {
+    pub url: String,
+    #[serde(default = "default_pg_schema")]
+    pub schema: String,
+    #[serde(default = "default_pg_max_conns")]
+    pub max_conns: usize,
 }
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConfig")
+            .field("url", &"<redacted>")
+            .field("schema", &self.schema)
+            .field("max_conns", &self.max_conns)
+            .finish()
+    }
+}
+fn default_pg_schema() -> String {
+    "microcrab".into()
+}
+fn default_pg_max_conns() -> usize {
+    8
+}
+impl PostgresConfig {
+    pub(crate) fn resolved_url(&self) -> Result<String, ConfigError> {
+        resolve_secret(&self.url).map_err(|err| {
+            ConfigError::with_cause("postgres", "invalid_url", &err.to_string())
+        })
+    }
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.url.trim().is_empty() {
+            return Err(ConfigError::new("postgres", "url_required"));
+        }
+        if self.max_conns == 0 || self.max_conns > 256 {
+            return Err(ConfigError::new("postgres", "invalid_max_conns"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
@@ -214,6 +358,7 @@ pub enum Storage {
     File,
     #[cfg_attr(feature = "storage-sqlite", default)]
     Sqlite,
+    Postgres,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -222,7 +367,7 @@ pub struct ModelChoice {
     pub provider_id: String,
     /// Effective wire protocol; endpoints and credentials remain private.
     #[serde(default = "provider_protocol")]
-    pub protocol: Protocol,
+    pub protocol: ProviderProtocol,
     #[serde(default)]
     pub variants: Vec<String>,
     /// Explicit model capacity metadata, never an estimate of current occupancy.
@@ -250,7 +395,7 @@ where
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     #[serde(default = "provider_protocol")]
-    pub protocol: Protocol,
+    pub protocol: ProviderProtocol,
     #[serde(default)]
     pub auth: AuthMode,
     pub endpoint: String,
@@ -270,15 +415,15 @@ pub struct Provider {
     #[serde(default)]
     pub google_function_response_media: bool,
 }
-fn provider_protocol() -> Protocol {
-    Protocol::OpenaiCompatible
+fn provider_protocol() -> ProviderProtocol {
+    ProviderProtocol::Generate(Protocol::OpenaiCompatible)
 }
 fn timeout() -> u64 {
     60_000
 }
 impl Provider {
     pub(crate) fn validate_media_capability(&self) -> Result<(), ConfigError> {
-        if self.google_function_response_media && self.protocol != Protocol::Google {
+        if self.google_function_response_media && self.protocol != ProviderProtocol::Generate(Protocol::Google) {
             return Err(ConfigError::new(
                 "provider",
                 "google_media_requires_google_protocol",
@@ -287,10 +432,30 @@ impl Provider {
         Ok(())
     }
 
-    pub fn client_transport_config(&self) -> TransportConfig {
-        TransportConfig {
-            protocol: self.protocol,
+    pub fn try_client_transport_config(&self) -> Result<TransportConfig, ConfigError> {
+        let Some(protocol) = self.protocol.as_generate() else {
+            return Err(ConfigError::with_cause(
+                "provider",
+                "unsupported_capability",
+                "native Decision provider cannot be used as a Generate transport",
+            ));
+        };
+        Ok(TransportConfig {
+            protocol,
             auth: self.auth,
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            api_key: self.api_key.clone(),
+            timeout_ms: self.timeout_ms,
+            max_request_bytes: self.max_request_bytes,
+            headers: self.headers.clone(),
+        })
+    }
+
+    pub fn decision_transport_config(&self, protocol: DecisionProtocol) -> DecisionConfig {
+        DecisionConfig {
+            auth: self.auth,
+            protocol,
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             api_key: self.api_key.clone(),
@@ -299,11 +464,66 @@ impl Provider {
             headers: self.headers.clone(),
         }
     }
+
+    pub(crate) fn validate_transport_config(&self) -> Result<(), ConfigError> {
+        self.validate_media_capability()?;
+        match self.protocol {
+            ProviderProtocol::Generate(_) => self
+                .try_client_transport_config()?
+                .validate()
+                .map_err(|error| {
+                    ConfigError::with_cause(
+                        "provider",
+                        "invalid_options",
+                        &error.diagnostic_reason(),
+                    )
+                }),
+            ProviderProtocol::Decision(protocol) => self
+                .decision_transport_config(protocol)
+                .validate()
+                .map_err(|error| {
+                    ConfigError::with_cause(
+                        "provider",
+                        "invalid_options",
+                        &microcrab_protocol::diagnostic::describe(&error, 2048),
+                    )
+                }),
+        }
+    }
+
+    pub(crate) fn validate_transport_route(&self) -> Result<(), ConfigError> {
+        self.validate_media_capability()?;
+        match self.protocol {
+            ProviderProtocol::Generate(_) => {
+                microcrab_generate_transport::TransportClient::new(
+                    self.try_client_transport_config()?,
+                )
+                    .map(|_| ())
+                    .map_err(|error| {
+                        ConfigError::with_cause(
+                            "provider",
+                            "invalid_options",
+                            &error.diagnostic_reason(),
+                        )
+                    })
+            }
+            ProviderProtocol::Decision(protocol) => {
+                microcrab_session::create_decision_client(self.decision_transport_config(protocol))
+                    .map(|_| ())
+                    .map_err(|error| {
+                        ConfigError::with_cause(
+                            "provider",
+                            "invalid_options",
+                            &microcrab_protocol::diagnostic::describe(&error, 2048),
+                        )
+                    })
+            }
+        }
+    }
 }
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
-    #[serde(default = "agent_path")]
     pub path: PathBuf,
     #[serde(default)]
     pub name: Option<String>,
@@ -426,12 +646,14 @@ impl Config {
             None => self.provider.clone(),
         };
         provider.validate_media_capability()?;
-        if variant.is_some()
-            && !matches!(
-                provider.protocol,
-                Protocol::OpenaiCompatible | Protocol::OpenaiResponses
-            )
-        {
+        if provider.protocol.is_decision() {
+            return Err(ConfigError::with_cause(
+                "model_selection",
+                "unsupported_capability",
+                "native Decision models can only be assigned to functional_decision",
+            ));
+        }
+        if variant.is_some() && !provider.protocol.supports_reasoning_variants() {
             return Err(ConfigError::new("model_selection", "unsupported_variant"));
         }
         provider.model = model.into();
@@ -511,15 +733,15 @@ impl Config {
             *secret = resolve_secret(secret)?;
         }
         config.provider.validate_media_capability()?;
+        if config.provider.protocol.is_decision() {
+            return Err(Box::new(ConfigError::with_cause(
+                "provider",
+                "unsupported_capability",
+                "native Decision provider cannot be single default provider; configure under `providers` and assign to `functional_decision`",
+            )));
+        }
         if config.provider_catalog.is_none() || !config.provider.model.is_empty() {
-            microcrab_generate_transport::TransportClient::new(config.provider.client_transport_config())
-                .map_err(|error| {
-                    ConfigError::with_cause(
-                        "provider",
-                        "invalid_options",
-                        &error.diagnostic_reason(),
-                    )
-                })?;
+            config.provider.validate_transport_route()?;
         }
         config.resolve(startup).map_err(|error| {
             ConfigError::with_cause(
@@ -534,15 +756,24 @@ impl Config {
     /// A backend switch never imports, rewrites or silently hides old evidence.
     /// Metadata-only bounded traversal deliberately does not read private bodies.
     pub(crate) fn validate_storage_namespace(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.storage != Storage::Sqlite {
-            return Ok(());
-        }
+        let backend_label = match self.storage {
+            Storage::Postgres => {
+                let pg = self
+                    .postgres
+                    .as_ref()
+                    .ok_or("postgres configuration is required when storage = \"postgres\"")?;
+                pg.validate()?;
+                "PostgreSQL"
+            }
+            Storage::Sqlite => "SQLite",
+            Storage::File => return Ok(()),
+        };
         if self
             .data_dir
             .join("directory/directory.json")
             .try_exists()?
         {
-            return Err("SQLite backend would hide an existing file directory; explicitly select storage=file or request a verified migration; source bytes are unchanged".into());
+            return Err(format!("{backend_label} backend would hide an existing file directory; explicitly select storage=file or request a verified migration; source bytes are unchanged").into());
         }
         let root = self.data_dir.join("sessions");
         if !root.try_exists()? {
@@ -584,7 +815,7 @@ impl Config {
                         Err(error) => return Err(error.into()),
                     };
                     if exists {
-                        return Err("SQLite backend found historical file audit/usage/Journal evidence; select storage=file for a file namespace or request an explicit byte-preserving migration for mixed SQLite history; no data was imported or changed".into());
+                        return Err(format!("{backend_label} backend found historical file audit/usage/Journal evidence; select storage=file for a file namespace or request an explicit byte-preserving migration for mixed SQLite history; no data was imported or changed").into());
                     }
                 }
                 let children = session.join("subsessions");

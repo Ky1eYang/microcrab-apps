@@ -67,7 +67,6 @@ pub(crate) fn safe_serde_reason(message: &str) -> serde_json::Value {
         "permissions",
         "overrides",
         "review",
-        "review_model",
         "tool",
         "resource",
         "capability",

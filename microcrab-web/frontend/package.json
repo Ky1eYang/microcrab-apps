@@ -1,6 +1,6 @@
 {
   "name": "microcrab-web",
-  "version": "0.6.19",
+  "version": "0.6.22",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -12,6 +12,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 8080",
     "build": "tsc -b && vite build",
+    "build:demo": "vite build --mode demo --outDir dist-demo",
     "check": "tsc -b",
     "check:tests": "tsc -p tsconfig.tests.json --noEmit",
     "lint": "biome lint src scripts vite.config.ts",

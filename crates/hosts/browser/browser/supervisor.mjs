@@ -5,10 +5,11 @@ import { browserHttpFailure } from './network-diagnostics.mjs';
 import { settleUnknown, sameScope } from './receipts.mjs';
 import { Capture } from './capture.mjs';
 import { preflightMutations, mutate as mutateFile } from './mutations.mjs';
-import { Workspace, pathOf, digest, fault, MAX_FILE_BYTES } from './workspace.mjs';
+import { Workspace, pathOf, digest, fault, MAX_FILE_BYTES, MAX_FILES, MAX_WORKSPACE_BYTES } from './workspace.mjs';
+import { PythonPool } from '../split/python-pool.mjs';
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true });
 export const FRAME_BYTES = 131072, CHUNK_BYTES = 16384;
-const primitiveNames = ['file_mutation', 'filesystem.stat', 'process.status', 'process.wait', 'process.watch', 'process.kill-tree', 'process.release', 'shell.launch', 'shell.capture-status', 'shell.read', 'shell.drain'];
+const primitiveNames = ['file_mutation', 'filesystem.stat', 'process.spawn', 'process.status', 'process.wait', 'process.watch', 'process.kill-tree', 'process.stdout', 'process.stderr', 'process.release', 'shell.launch', 'shell.capture-status', 'shell.read', 'shell.drain'];
 const toolNames = ['read', 'write', 'file_mutation', 'read_file', 'cache_point', 'shell', 'process'];
 export function validateShellInput(input) {
   // wasmsh 0.5.1 parses unquoted/double-quoted literals byte-by-byte as chars.
@@ -45,7 +46,7 @@ function completionPadding(request, processes) {
 function reservedReceiptBytes(receipt, namespace, padding) {
   return size({ ...receipt, namespace, _completion_padding: ' '.repeat(padding) });
 }
-function mutation(method) { return ['write', 'mutate', 'shell_launch', 'process_kill', 'process_release', 'shell_drain'].includes(method); }
+function mutation(method) { return ['write', 'mutate', 'process_spawn', 'shell_launch', 'process_kill', 'process_release', 'shell_drain'].includes(method); }
 export async function loadInstallation(manifestUrl = '/browser-host/current.json') {
   const url = new URL(manifestUrl, location.href);
   if (url.origin !== location.origin) throw fault('denied', 'Browser Host assets must be same-origin');
@@ -70,10 +71,19 @@ export async function loadInstallation(manifestUrl = '/browser-host/current.json
     if (!files.some(file => file.path === required)) throw fault('unsupported', 'Browser Host runtime artifact is incomplete');
   return { manifest, base, files };
 }
+function hostClockStamp(now = new Date()) {
+  const pad = value => String(value).padStart(2, '0');
+  const offsetMinutes = -now.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absolute = Math.abs(offsetMinutes);
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())} UTC${sign}${pad(Math.floor(absolute / 60))}${pad(absolute % 60)}`;
+}
 export class BrowserHost {
   constructor(workspace, installation, options) {
     this.workspace = workspace; this.installation = installation; this.options = options;
-    this.network = new Network(options.allowedOrigins ?? null, new URL(options.backend).origin); this.httpRequests = 0;
+    this.origins = installation?.light ? null : options.allowedOrigins ?? null;
+    this.network = new Network(this.origins, new URL(options.backend).origin, options.transport);
+    this.httpRequests = 0;
     this.processes = new Map(); this.nextHandle = 0; this.sequence = Promise.resolve(); this.closed = false;
     this.lease = crypto.randomUUID(); this.instance = crypto.randomUUID(); this.waiters = new Map(); this.activeEffects = new Set();
   }
@@ -86,18 +96,38 @@ export class BrowserHost {
       await host.boot(); return host;
     } catch (error) { await workspace.close(); throw error; }
   }
+  async activate() {
+    if (this.closed) throw fault('denied', 'Browser Host is closed');
+    if (this.workspace) return;
+    this.opening ??= this.installation.openWorkspace();
+    const workspace = await this.opening;
+    // close() owns the pending mount and awaits its complete release once.
+    if (this.closed) throw fault('denied', 'Browser Host closed during workspace admission');
+    this.workspace = workspace;
+    this.pythonPool = this.installation?.light ? workspace.pythonPool(this.installation.handle.hash,
+      () => new PythonPool(this.installation, { backend: this.options.backend })) : null;
+  }
   async descriptor() {
     const capabilities = [...toolNames].sort();
+    const pythonInfo = this.installation?.light
+      ? { implementation: 'cpython', version: '3.13.2' }
+      : (this.python ?? null);
     const descriptor = {
       protocol_version: 2, host_id: this.options.browserId, workspace_id: this.options.workspaceId,
       bridge_instance_id: '', workspace_root: '/workspace', platform: 'browser',
-      info: { os_family: 'other', os: 'browser', arch: 'wasm32', shell: 'wasmsh', path_separator: '/', newline: '\n', capabilities, virtual_shell: { engine: 'wasmsh', python: this.python ?? null }, description: [
+      info: { os_family: 'other', os: 'browser', arch: 'wasm32', shell: 'wasmsh', path_separator: '/', newline: '\n', capabilities, virtual_shell: { engine: 'wasmsh', python: pythonInfo }, description: [
         'This Host runs wasmsh 0.5.1 in a browser virtual workspace. Native Bash, OS PIDs, PTYs, OS process-tree control and native package installation are unavailable.',
-        this.python ? `Python implementation: ${this.python.implementation}${this.python.version ? ` (${this.python.version})` : ''}. Only pure Python packages and compatible Pyodide wheels are supported; unsupported native extensions fail. Interpreter memory is volatile; durable package artifacts do not resume a running interpreter.` : 'No Python interpreter is advertised. Do not assume Python or pip is available.',
-        `HTTP network ceiling: ${this.options.allowedOrigins == null ? 'brokered Fetch admits external HTTPS subject to the limits below; pinned wasmsh curl/wget have an empty destination allowlist, so every network destination is denied with "curl: network access not available". This is a guest policy state, not evidence of a network outage. Use brokered Fetch, or configure explicit destination origins for curl/wget' : this.options.allowedOrigins.length ? 'brokered Fetch is limited to these exact HTTPS origins: ' + [...this.options.allowedOrigins].sort().join(', ') + '; pinned wasmsh curl/wget additionally check their exact destination host allowlist before reaching that broker' : 'the explicitly configured destination list is empty: brokered Fetch and wasmsh curl/wget network requests are denied. Reset the origin preference for default brokered Fetch access, or configure explicit destination origins'}. Fetch is credential-omitting, CORS-readable, redirect-rejecting and bounded; request cancellation is supported. Explicit API authorization headers are allowed; application cookies and browser identity headers are unavailable.`,
-        'For Python networking, use import js, pyodide_js, uuid; choose path = "/workspace/fetch-" + uuid.uuid4().hex + ".json" and print(path), then launch js.eval(code)(pyodide_js.FS, url, path). Example code: async (FS, url, path) => { let outcome; try { const r = await fetch(url); outcome = {ok:r.ok,status:r.status,body:await r.text()}; } catch (error) { outcome = {ok:false,error:String(error)}; } FS.writeFile(path, JSON.stringify(outcome)); }. Read that exact outcome file after the process finishes; HTTP 4xx/5xx resolve normally and require inspecting ok/status. A fresh path prevents a prior result from being mistaken for this request. A JavaScript async function is supported, but the synchronous Python entrypoint cannot await it with run_sync/asyncio; Python Promise callbacks and asynchronous print are unsupported. Completion drains owned Fetch/body/clone consumers through an idle checkpoint and waits for acknowledged workspace writes; arbitrary detached timers are not owned work. Attach a rejection handler or try/catch and persist its outcome. A missing outcome file is inconclusive: inspect the exact process and persistence receipt rather than treating absence or shell exit zero as HTTP success, failure or a network outage.',
-        'XMLHttpRequest and direct native connections are not brokered and are blocked by the execution realm CSP. Their NetworkError is not evidence that external HTTPS is unavailable; use brokered Fetch. Unknown browser Fetch failures do not by themselves distinguish CORS, TLS, DNS or redirect rejection.',
-        'Browser HTTP requests are subject to CORS, mixed-content restrictions and Host network policy. Raw TCP, listening sockets and UDP are unavailable.',
+        this.installation?.light
+          ? 'Python 3.13.2 (Pyodide 0.29.3) loads on demand on first python/python3/pip/micropip invocation with bundled packaging 24.2, micropip 0.11.0 and numpy 2.2.5. Each Python invocation uses a clean single-use Worker; workspace files and verified packages persist, interpreter memory does not.'
+          : (this.python ? `Python implementation: ${this.python.implementation}${this.python.version ? ` (${this.python.version})` : ''}. Only pure Python packages and compatible Pyodide wheels are supported; unsupported native extensions fail. Interpreter memory is volatile; durable package artifacts do not resume a running interpreter.` : 'No Python interpreter is advertised. Do not assume Python or pip is available.'),
+        ...(this.installation?.light ? [
+          'External HTTPS uses the saved browser or Wisp connection under tool policy. The Host omits ambient credentials, rejects redirects and limits request and response bytes. Browser Fetch is subject to CORS. Raw sockets are unavailable.',
+        ] : [
+          `HTTP network ceiling: ${this.options.allowedOrigins == null ? 'brokered Fetch admits external HTTPS subject to the limits below; pinned wasmsh curl/wget have an empty destination allowlist, so every network destination is denied with "curl: network access not available". This is a guest policy state, not evidence of a network outage. Use brokered Fetch, or configure explicit destination origins for curl/wget' : this.options.allowedOrigins.length ? 'brokered Fetch is limited to these exact HTTPS origins: ' + [...this.options.allowedOrigins].sort().join(', ') + '; pinned wasmsh curl/wget additionally check their exact destination host allowlist before reaching that broker' : 'the explicitly configured destination list is empty: brokered Fetch and wasmsh curl/wget network requests are denied. Reset the origin preference for default brokered Fetch access, or configure explicit destination origins'}. Fetch is credential-omitting, CORS-readable, redirect-rejecting and bounded; request cancellation is supported. Explicit API authorization headers are allowed; application cookies and browser identity headers are unavailable.`,
+          'For Python networking, use import js, pyodide_js, uuid; choose path = "/workspace/fetch-" + uuid.uuid4().hex + ".json" and print(path), then launch js.eval(code)(pyodide_js.FS, url, path). Example code: async (FS, url, path) => { let outcome; try { const r = await fetch(url); outcome = {ok:r.ok,status:r.status,body:await r.text()}; } catch (error) { outcome = {ok:false,error:String(error)}; } FS.writeFile(path, JSON.stringify(outcome)); }. Read that exact outcome file after the process finishes; HTTP 4xx/5xx resolve normally and require inspecting ok/status. A fresh path prevents a prior result from being mistaken for this request. A JavaScript async function is supported, but the synchronous Python entrypoint cannot await it with run_sync/asyncio; Python Promise callbacks and asynchronous print are unsupported. Completion drains owned Fetch/body/clone consumers through an idle checkpoint and waits for acknowledged workspace writes; arbitrary detached timers are not owned work. Attach a rejection handler or try/catch and persist its outcome. A missing outcome file is inconclusive: inspect the exact process and persistence receipt rather than treating absence or shell exit zero as HTTP success, failure or a network outage.',
+          'XMLHttpRequest and direct native connections are not brokered and are blocked by the execution realm CSP. Their NetworkError is not evidence that external HTTPS is unavailable; use brokered Fetch. Unknown browser Fetch failures do not by themselves distinguish CORS, TLS, DNS or redirect rejection.',
+          'Browser HTTP requests are subject to CORS, mixed-content restrictions and Host network policy. Raw TCP, listening sockets and UDP are unavailable.',
+        ]),
         'wasmsh 0.5.1: put non-ASCII shell text in plain single quotes; unquoted, double-quoted and ANSI-C-quoted Unicode are unsupported. Python ASCII escapes or chr() can generate Unicode.',
         'Shell date follows the browser host local time. WASMSH_DATE is bound when the runtime starts and refreshed before each external command; the built-in 2026-01-01 clock is not used.',
       ].join(' ') },
@@ -106,19 +136,23 @@ export class BrowserHost {
     descriptor.descriptor_digest = await digest(JSON.stringify(descriptor));
     descriptor.bridge_instance_id = this.instance; return descriptor;
   }
-  async boot() {
+  async boot(files) {
     if (this.cleanupFailure) throw this.cleanupFailure;
-    const origins = this.options.allowedOrigins ?? null;
+    const origins = this.origins;
     for (const value of origins ?? []) {
       const url = new URL(value);
       if (url.origin !== value || url.protocol !== 'https:' || url.origin === new URL(this.options.backend).origin)
         throw fault('denied', 'Browser network ceiling requires exact external HTTPS origins');
     }
     const frame = document.createElement('iframe');
-    if (!('credentialless' in frame)) throw fault('unsupported', 'This browser cannot isolate execution credentials');
-    frame.credentialless = true; frame.sandbox.add('allow-scripts'); frame.hidden = true;
+    const light = this.installation.light;
+    if (!light && !('credentialless' in frame)) throw fault('unsupported', 'This browser cannot isolate execution credentials');
+    if ('credentialless' in frame) frame.credentialless = true;
+    frame.sandbox.add('allow-scripts'); frame.hidden = true;
     frame.referrerPolicy = 'no-referrer'; frame.setAttribute('aria-hidden', 'true');
-    const realm = new URL(this.installation.manifest.realm, this.installation.base);
+    // A verified blob prevents a second URL fetch between verification and execution.
+    const realmURL = light && URL.createObjectURL(new Blob([light.get('light/realm.html')], { type: 'text/html' }));
+    const realm = light ? new URL(realmURL) : new URL(this.installation.manifest.realm, this.installation.base);
     realm.hash = encodeURIComponent(JSON.stringify({ origins, backend: new URL(this.options.backend).origin }));
     frame.src = realm.href;
     this.frame = frame;
@@ -130,6 +164,11 @@ export class BrowserHost {
     this.port.onmessage = ({ data }) => {
       if (data.type === 'terminated' && data.nonce === this.terminationNonce) { this.terminationResolve?.(); return; }
       if (data.type === 'realm_ready') {
+        if (light) {
+          this.port.postMessage({ type: 'start', source: decoder.decode(light.get('light/shell-worker.mjs')),
+            boot: { type: 'boot', bridge: light.get('light/shell.mjs'), wasm: light.get('light/shell.wasm'), files } });
+          return;
+        }
         const source = this.installation.files.find(file => file.path === 'execution-worker.mjs');
         this.port.postMessage({ type: 'start', source: decoder.decode(source.data), boot: {
           type: 'boot', run_id: null, assetRoot: 'https://microcrab-runtime.invalid/pyodide/',
@@ -137,17 +176,18 @@ export class BrowserHost {
           files: this.bootFiles, allowedOrigins: origins,
         } });
       } else if (data.type === 'ready' && !this.booted) {
+        if (light) return resolveBoot();
         if (data.python?.implementation !== 'cpython' || !/^\d+\.\d+\.\d+$/.test(data.python?.version)) return rejectBoot(fault('unsupported', 'Browser Python metadata is unavailable'));
         this.python = { implementation: data.python.implementation, version: data.python.version }; resolveBoot();
       }
       else if (data.type === 'failed' && !this.booted) rejectBoot(fault('unsupported', data.message ?? 'Browser runtime unavailable'));
       else this.receiveExecution(data);
     };
-    this.port.start(); this.bootFiles = await this.workspace.files();
+    this.port.start(); if (!light) this.bootFiles = await this.workspace.files();
     frame.onload = () => frame.contentWindow.postMessage({ type: 'connect' }, '*', [channel.port2]);
     document.body.append(frame);
     try { await ready; this.booted = true; } catch (error) { await this.terminateRealm(); throw error; }
-    finally { clearTimeout(timer); this.bootFiles = null; }
+    finally { clearTimeout(timer); this.bootFiles = null; if (realmURL) URL.revokeObjectURL(realmURL); }
   }
   async terminateRealm() {
     if (this.cleanupFailure) throw this.cleanupFailure;
@@ -199,14 +239,68 @@ export class BrowserHost {
       }).finally(() => { entry.httpControllers.delete(data.id); this.httpRequests--; });
       return;
     }
+    if (this.installation?.light && data.type === 'python_request') {
+      const port = this.port;
+      const controller = new AbortController();
+      if (entry.pythonController) return this.failProcess(entry, 'Overlapping Python invocation');
+      entry.pythonController = controller;
+      if (!this.pythonPool) {
+        port.postMessage({ type: 'python_response', id: data.id, status: 127, error: 'Python pool unavailable\n', body: new Uint8Array(), files: [], stdout_len: 0 });
+        return;
+      }
+      // Settlement owns the invocation through termination ACK and all writes.
+      // Aborting the signal alone is not a cleanup receipt.
+      entry.persistence = entry.persistence.then(() => this.pythonPool.invoke(data.request, {
+        workspace: this.workspace,
+        network: this.network,
+        signal: controller.signal,
+      })).then(reply => {
+        if (this.port === port && !entry.stopping) {
+          port.postMessage({ type: 'python_response', id: data.id, ...reply });
+        }
+      }).catch(error => {
+        if (this.pythonPool.cleanupFailure || error?.committed) throw error;
+        if (this.port === port && !entry.stopping) {
+          const message = String(error?.message ?? error);
+          port.postMessage({ type: 'python_response', id: data.id, status: 1, error: message + '\n', body: new Uint8Array(), files: [], stdout_len: 0 });
+        }
+      }).finally(() => {
+        if (entry.pythonController === controller) entry.pythonController = null;
+      });
+      void entry.persistence.catch(error => this.failProcess(entry, error.message));
+      return;
+    }
+    if (this.installation?.light && data.type === 'workspace_checkpoint') {
+      const port = this.port;
+      entry.persistence = entry.persistence.then(() => this.workspace.commitShell(data.changes));
+      void entry.persistence.then(() => {
+        if (this.port === port && !entry.stopping)
+          port.postMessage({ type: 'workspace_ack', id: data.id });
+      }, error => this.failProcess(entry, error.message));
+      return;
+    }
     if (data.type === 'output') {
       if (!['stdout', 'stderr'].includes(data.channel) || !(data.data instanceof Uint8Array)) return this.failProcess(entry, 'Invalid execution output');
-      try { entry.capture.append(data.channel, data.data); }
-      catch { return this.failProcess(entry, 'Browser output quota exceeded or invalid UTF-8 output'); }
+      if (entry.rawStreams) {
+        const stream = entry.rawStreams[data.channel];
+        if (entry.rawStreams.totalBytes + data.data.byteLength > entry.outputBytes) {
+          entry.truncated = true;
+          return this.failProcess(entry, 'Browser output quota exceeded');
+        }
+        if (data.data.byteLength > 0) {
+          stream.chunks.push(data.data);
+          stream.bytes += data.data.byteLength;
+          entry.rawStreams.totalBytes += data.data.byteLength;
+        }
+      } else {
+        try { entry.capture.append(data.channel, data.data); }
+        catch { return this.failProcess(entry, 'Browser output quota exceeded or invalid UTF-8 output'); }
+      }
       this.changed(entry); return;
     }
     if (data.type === 'output_limit') { entry.truncated = true; return this.failProcess(entry, 'Browser output quota exceeded'); }
     if (['fs_write', 'fs_remove', 'fs_mkdir', 'fs_rename'].includes(data.type)) {
+      if (this.installation?.light) return this.failProcess(entry, 'Unexpected incremental shell write');
       entry.persistence = entry.persistence.then(() => {
         if (data.type === 'fs_write') return this.workspace.write(data.path, data.data);
         if (data.type === 'fs_mkdir') return this.workspace.write(data.path, new Uint8Array(), undefined, 'directory');
@@ -225,7 +319,7 @@ export class BrowserHost {
         if (results.every(result => result.status === 'fulfilled') && Number.isInteger(data.code)) {
           entry.state = 'exited'; entry.code = data.code;
         } else {
-          entry.state = 'failed'; entry.reason = 'Browser execution completion or cleanup failed';
+          entry.state = 'failed'; entry.reason = results.find(result => result.status === 'rejected')?.reason?.message ?? 'Browser execution completion or cleanup failed';
         }
         this.changed(entry);
       }); return;
@@ -234,15 +328,20 @@ export class BrowserHost {
   }
   failProcess(entry, reason) {
     if (entry.stopping) return; entry.stopping = true;
-    void this.terminateRealm().then(() => {
-      entry.state = 'failed'; entry.reason = reason; this.changed(entry);
-    }).catch(() => {
-      entry.state = 'failed'; entry.reason = 'Browser worker cleanup outcome is unknown'; this.changed(entry);
+    entry.pythonController?.abort();
+    void Promise.allSettled([entry.persistence, this.terminateRealm()]).then(([write, cleanup]) => {
+      if (entry.state !== 'running') return;
+      entry.state = 'failed';
+      entry.reason = cleanup.status === 'rejected' ? 'Browser worker cleanup outcome is unknown'
+        : write.status === 'rejected' ? write.reason?.message ?? reason : reason;
+      this.changed(entry);
     });
   }
   changed(entry) {
+    if (this.installation?.light && entry.state !== 'running') this.workspace.finishShell();
     entry.revision++;
     this.options.onFrame?.({ kind: 'process_changed', lease_generation: this.lease, handle: entry.handle, revision: entry.revision });
+    for (const wake of [...(entry.streamWaiters ?? [])]) wake();
     if (entry.state !== 'running') { entry.capture.finish(); for (const resolve of [...(this.waiters.get(entry.handle) ?? [])]) resolve(); this.waiters.delete(entry.handle); }
   }
   async execute(request, signal, receipt = null, scope = null) {
@@ -296,22 +395,56 @@ export class BrowserHost {
       return this.workspace.write(p.path, encoder.encode(p.content), p.precondition, 'file', receipt, signal);
     }
     if (method === 'stat') {
-      const path = pathOf(p.path), file = await this.workspace.file(path);
+      const path = pathOf(p.path);
       if (path === '/workspace') return { kind: 'directory', size: '0', modified_ms: null };
+      const file = await this.workspace.file(path);
       if (!file) throw fault('not_found', 'File not found'); return { kind: file.kind ?? 'file', size: String(file.data.byteLength), modified_ms: null };
     }
     if (method === 'process_inventory') return [...this.processes.values()].map(entry => ({ handle: entry.handle, pid: null, state: this.state(entry), revision: entry.revision }));
-    if (method === 'shell_launch') {
-      if (typeof p.command !== 'string' || !p.command || encoder.encode(p.command).byteLength > 65536 || !Number.isInteger(p.output_bytes) || p.output_bytes < 1 || p.output_bytes > 1048576) throw fault('invalid_request', 'Invalid virtual shell bounds');
-      validateShellInput(p.command);
+    if (method === 'shell_launch' || method === 'process_spawn') {
+      let command, cwdInput, outputBytes, rawStreams = null;
+      if (method === 'process_spawn') {
+        if (p.pty != null) throw fault('unsupported', 'PTY is unavailable in a browser');
+        if (p.env && Object.keys(p.env).length > 0) throw fault('unsupported', 'Custom process environment is unavailable in a browser');
+        if (p.program !== 'wasmsh') throw fault('unsupported', 'Only the wasmsh virtual shell can be spawned in a browser');
+        if (!Array.isArray(p.args) || p.args.length !== 2 || p.args[0] !== '-c' || typeof p.args[1] !== 'string')
+          throw fault('invalid_request', 'Browser process spawn requires wasmsh -c <command>');
+        command = p.args[1]; cwdInput = p.cwd ?? '/workspace'; outputBytes = 262144;
+        rawStreams = {
+          totalBytes: 0,
+          stdout: { chunks: [], bytes: 0, opened: false },
+          stderr: { chunks: [], bytes: 0, opened: false },
+        };
+      } else {
+        command = p.command; cwdInput = p.cwd ?? '/workspace'; outputBytes = p.output_bytes;
+      }
+      if (typeof command !== 'string' || !command || encoder.encode(command).byteLength > 65536 || !Number.isInteger(outputBytes) || outputBytes < 1 || outputBytes > 1048576) throw fault('invalid_request', 'Invalid virtual shell bounds');
+      validateShellInput(command);
       if ([...this.processes.values()].some(entry => entry.state === 'running')) throw fault('conflict', 'Virtual shell is busy with an existing process');
       if (this.processes.size >= 32) throw fault('limit', 'Virtual process capacity is exhausted');
-      if (!this.booted) await this.boot();
-      if (signal?.aborted) throw signal.reason;
+      const cwd = pathOf(cwdInput);
+      const light = this.installation?.light;
+      const files = light ? await this.workspace.beginShell() : undefined;
+      try {
+        if (!this.booted) await this.boot(files);
+        if (signal?.aborted) throw signal.reason;
+      } catch (error) {
+        if (light) {
+          try { await this.terminateRealm(); } finally { this.workspace.finishShell(); }
+        }
+        throw error;
+      }
       const handle = ++this.nextHandle;
-      const entry = { handle, state: 'running', capture: new Capture(p.output_bytes), revision: 1, started: performance.now(), persistence: Promise.resolve(), truncated: false };
+      const entry = { handle, state: 'running', capture: new Capture(outputBytes), outputBytes, rawStreams, streamWaiters: [], revision: 1, started: performance.now(), persistence: Promise.resolve(), truncated: false };
       this.processes.set(handle, entry);
-      this.port.postMessage({ type: 'run', run_id: handle, command: p.command, cwd: pathOf(p.cwd ?? '/workspace'), output_bytes: p.output_bytes });
+      try {
+        this.port.postMessage({ type: 'run', run_id: handle, command, cwd, output_bytes: outputBytes,
+          ...(light ? { clock: hostClockStamp(), maxFiles: MAX_FILES, maxBytes: MAX_WORKSPACE_BYTES, maxFile: MAX_FILE_BYTES } : {}) });
+      } catch (error) {
+        this.processes.delete(handle);
+        try { await this.terminateRealm(); } finally { if (light) this.workspace.finishShell(); }
+        throw error;
+      }
       return { handle, pid: null, revision: 1 };
     }
     const entry = this.processes.get(p.handle);
@@ -333,19 +466,67 @@ export class BrowserHost {
       if (entry.state === 'running') {
         // A kill acknowledgment cannot certify success before admitted closed
         // writes settle. Keep status/wait observers active through both owners.
+        if (this.installation?.light) entry.stopping = true;
+        entry.pythonController?.abort();
         const results = await Promise.allSettled([this.terminateRealm()]);
         // Cleanup retires the message port; capture the final received write
         // chain after that barrier, including writes received during shutdown.
         results.push(...await Promise.allSettled([entry.persistence]));
         const failure = results.find(result => result.status === 'rejected');
+        if (entry.state === 'failed') throw fault('io', entry.reason);
         if (failure) {
           entry.state = 'failed'; entry.reason = failure.reason?.message ?? 'Browser process cleanup or persistence failed';
           this.changed(entry); throw fault('io', entry.reason);
         }
-        entry.state = 'exited'; entry.code = null; entry.signal = 'Kill'; this.changed(entry);
+        if (entry.state === 'running') {
+          entry.state = 'exited'; entry.code = null; entry.signal = 'Kill'; this.changed(entry);
+        }
       }
       await entry.persistence;
       if (method === 'process_release') this.processes.delete(entry.handle); return null;
+    }
+    if (method === 'process_stream_open') {
+      if (!entry.rawStreams) throw fault('unsupported', 'Raw process streams are unavailable for this handle');
+      const stream = entry.rawStreams[p.stderr ? 'stderr' : 'stdout'];
+      if (stream.opened) throw fault('conflict', 'Process stream already opened');
+      stream.opened = true;
+      return null;
+    }
+    if (method === 'process_stream_read') {
+      if (!entry.rawStreams) throw fault('unsupported', 'Raw process streams are unavailable for this handle');
+      const stream = entry.rawStreams[p.stderr ? 'stderr' : 'stdout'];
+      const offset = Number.isSafeInteger(p.offset) && p.offset >= 0 ? p.offset : 0;
+      const maxBytes = Math.min(Math.max(1, Number.isSafeInteger(p.max_bytes) ? p.max_bytes : CHUNK_BYTES), CHUNK_BYTES);
+      while (stream.bytes <= offset && entry.state === 'running') {
+        await new Promise((resolve, reject) => {
+          const wake = () => { cleanup(); resolve(); };
+          const aborted = () => { cleanup(); reject(signal.reason); };
+          const cleanup = () => {
+            signal?.removeEventListener('abort', aborted);
+            const index = entry.streamWaiters.indexOf(wake);
+            if (index >= 0) entry.streamWaiters.splice(index, 1);
+          };
+          entry.streamWaiters.push(wake);
+          signal?.addEventListener('abort', aborted, { once: true });
+          if (signal?.aborted) aborted();
+        });
+      }
+      const available = Math.max(0, Math.min(stream.bytes - offset, maxBytes));
+      const out = new Uint8Array(available);
+      if (available > 0) {
+        let skipped = 0, copied = 0;
+        for (const chunk of stream.chunks) {
+          if (skipped + chunk.byteLength <= offset) { skipped += chunk.byteLength; continue; }
+          const start = Math.max(0, offset - skipped);
+          const take = Math.min(chunk.byteLength - start, available - copied);
+          out.set(chunk.subarray(start, start + take), copied);
+          copied += take;
+          skipped += chunk.byteLength;
+          if (copied >= available) break;
+        }
+      }
+      const nextOffset = offset + available;
+      return { data: [...out], eof: entry.state !== 'running' && nextOffset >= stream.bytes, next_offset: nextOffset, dropped: false };
     }
     if (method === 'shell_capture_status') {
       const counts = entry.capture.counts();
@@ -387,6 +568,16 @@ export class BrowserHost {
   }
   async handle(frame, scope, send) {
     if (this.closed) throw fault('denied', 'Browser Host is closed');
+    if (this.installation?.openWorkspace) {
+      if (frame.lease_generation !== this.lease || !sameScope(this.options.scope, scope))
+        throw fault('denied', 'Browser Host grant changed');
+      if (frame.kind !== 'ping' && frame.kind !== 'cancel') {
+        if (!this.workspace) await this.activate();
+        if (this.workspace?.renew) this.workspace = this.workspace.renew();
+      }
+    }
+    if (this.workspace?.scope && !sameScope(this.workspace.scope, scope))
+      throw fault('denied', 'Browser Host binding changed');
     if (frame.kind === 'cancel') {
       if (frame.lease_generation !== this.lease) throw fault('denied', 'Browser Host lease changed');
       this.requestCancels?.get(frame.request_id)?.abort(fault('cancelled', 'Browser Host observation cancelled')); return;
@@ -398,6 +589,9 @@ export class BrowserHost {
       else throw fault('limit', 'Browser Host control capacity reached');
       return;
     }
+    // Heartbeats use only the validated lease, even during a reset. They
+    // must neither acquire a mount nor disconnect an idle stale attachment.
+    const release = frame.kind === 'ping' ? undefined : this.workspace?.admit?.();
     this[counter] = (this[counter] ?? 0) + 1;
     const cancel = new AbortController(); let timer;
     if (frame.kind === 'request') {
@@ -406,7 +600,7 @@ export class BrowserHost {
         timer = setTimeout(() => cancel.abort(fault('timeout', 'Browser Host RPC observation budget expired')), Math.min(frame.remaining_budget_ms, 2147483647));
     }
     try { return await this.dispatchFrame(frame, scope, send, cancel.signal); }
-    finally { clearTimeout(timer); this.requestCancels?.delete(frame.request_id); this[counter]--; }
+    finally { clearTimeout(timer); this.requestCancels?.delete(frame.request_id); this[counter]--; release?.(); }
   }
   async dispatchFrame(frame, scope, send, signal) {
     if (size(frame) > FRAME_BYTES) throw fault('limit', 'Browser Host frame exceeds byte limit');
@@ -496,19 +690,33 @@ export class BrowserHost {
     }
     await send({ kind: 'response', request_id: frame.request_id, operation_id: operation, result });
   }
+  async invalidatePython() {
+    await this.pythonPool?.invalidateStandby();
+  }
   async close() {
     if (this.closed) return; this.closed = true;
     for (const cancel of this.requestCancels?.values() ?? []) cancel.abort(fault('cancelled', 'Browser Host closed'));
     let cleanupFailed = false;
     try {
       await Promise.all(this.effectLanes?.values() ?? []);
-      await this.terminateRealm();
+      for (const entry of this.processes.values()) {
+        entry.stopping = true;
+        entry.pythonController?.abort();
+      }
+      const results = await Promise.allSettled([
+        this.terminateRealm(), ...[...this.processes.values()].map(entry => entry.persistence),
+      ]);
+      const failure = results.find(r => r.status === 'rejected');
+      if (failure) throw failure.reason;
       for (const entry of this.processes.values()) if (entry.state === 'running') { entry.state = 'failed'; entry.reason = 'Browser Host detached; effects may have occurred'; this.changed(entry); }
     } catch (error) { cleanupFailed = true; throw error; }
     finally {
       // Realm termination removes its iframe/port even when acknowledgment times
       // out. Retire the durable owner too, preserving the original cleanup cause.
-      try { await this.workspace.close(); } catch (error) { if (!cleanupFailed) throw error; }
+      try {
+        const workspace = this.workspace ?? await this.opening?.catch(() => null);
+        await workspace?.close();
+      } catch (error) { if (!cleanupFailed) throw error; }
     }
   }
 }

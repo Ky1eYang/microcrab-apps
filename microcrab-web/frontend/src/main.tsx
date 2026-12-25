@@ -1,3 +1,4 @@
+import "./client/crypto";
 import "./styles/tokens.css";
 import "./styles/base.css";
 import { useClientPlugins } from "./state";
@@ -14,6 +15,7 @@ import "./features/action-menu.css";
 import "./features/plugin-block-variants.css";
 import "./styles/client-plugins.css";
 import "./styles/plugins.css";
+import { pluginsDisabled } from "./client/build-identity";
 import { reportDiagnostic } from "./client/diagnostics";
 import { preference } from "./client/storage";
 import { syncLocaleFromPreference, t } from "./i18n";
@@ -372,21 +374,35 @@ class ErrorBoundary extends Component<
     return this.props.children;
   }
 }
-const root = document.getElementById("main");
-if (!root) throw new Error("Missing #main application root");
-// /login has no AppProvider. Resolve its existing persisted locale before
-// rendering, just as the store does for the app; no render-time side effects.
-if (location.pathname === "/login")
-  syncLocaleFromPreference(preference("locale", "zh-CN"));
-createRoot(root).render(
-  <ErrorBoundary>
-    {location.pathname === "/login" ? (
-      <LoginPage />
-    ) : (
-      <AppProvider>
-        <Layout />
-      </AppProvider>
-    )}
-    <RecoveredDrafts />
-  </ErrorBoundary>,
-);
+export function MicrocrabWebRoot() {
+  const isLoginView =
+    typeof location !== "undefined" &&
+    (location.pathname === "/login" ||
+      (pluginsDisabled && new URLSearchParams(location.search).get("view") === "login"));
+  useEffect(() => {
+    if (isLoginView) {
+      syncLocaleFromPreference(preference("locale", "zh-CN"));
+    }
+  }, [isLoginView]);
+  return (
+    <ErrorBoundary>
+      {isLoginView ? (
+        <LoginPage />
+      ) : (
+        <AppProvider>
+          <Layout />
+        </AppProvider>
+      )}
+      <RecoveredDrafts />
+    </ErrorBoundary>
+  );
+}
+
+if (
+  typeof document !== "undefined" &&
+  !document.documentElement.hasAttribute("data-mc-homepage")
+) {
+  const root = document.getElementById("main");
+  if (!root) throw new Error("Missing #main application root");
+  createRoot(root).render(<MicrocrabWebRoot />);
+}

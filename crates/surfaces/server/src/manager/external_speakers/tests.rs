@@ -212,7 +212,7 @@ fn generated_keys_and_custom_format_have_explicit_bounds_and_safe_projection() {
         assert!(validate_identity(identity).is_err());
     }
 }
-async fn storage_contract(storage: &dyn microcrab_storage::configuration::Configuration) {
+async fn storage_contract(storage: &dyn crate::storage::domain::configuration::Configuration) {
     let mut config = configuration();
     let result = super::snapshot(
         &config,
@@ -305,9 +305,9 @@ async fn storage_contract(storage: &dyn microcrab_storage::configuration::Config
 #[tokio::test]
 async fn external_speakers_cross_4096_operations_and_1mib() {
     let root = tempfile::tempdir().unwrap();
-    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     let mut config = configuration();
     config
         .validate_scope(Some("project"), None)
@@ -333,9 +333,9 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
     assert_eq!(resources_rev, 1);
     drop(storage);
 
-    let reopened = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let reopened = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     let (_, loaded) = store::load(&reopened, "owner").await.unwrap();
     assert!(
         super::find_receipt(&reopened, "owner", &loaded, "op-0", Some("project"), None)
@@ -349,7 +349,7 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
             .unwrap()
             .is_some()
     );
-    microcrab_storage::configuration::Configuration::close(&reopened)
+    crate::storage::domain::configuration::Configuration::close(&reopened)
         .await
         .unwrap();
 }
@@ -357,14 +357,14 @@ async fn external_speakers_cross_4096_operations_and_1mib() {
 #[tokio::test]
 async fn file_persistence_cas_owner_and_restart() {
     let root = tempfile::tempdir().unwrap();
-    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     storage_contract(&storage).await;
     drop(storage);
-    let storage = microcrab_storage::configuration::FileConfiguration::open(root.path())
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_file(root.path(), "ext-spk-file", 1024 * 1024).unwrap(),
+    );
     assert_eq!(store::load(&storage, "owner").await.unwrap().0, 2);
     assert_eq!(
         store::load(&storage, "owner").await.unwrap().1.operations["saved-operation"]
@@ -380,7 +380,7 @@ async fn file_persistence_cas_owner_and_restart() {
             .authenticate(Some("project"), "after-restart", &key('a'))
             .is_ok()
     );
-    microcrab_storage::configuration::Configuration::close(&storage)
+    crate::storage::domain::configuration::Configuration::close(&storage)
         .await
         .unwrap();
 }
@@ -389,14 +389,14 @@ async fn file_persistence_cas_owner_and_restart() {
 async fn sqlite_persistence_cas_owner_and_restart() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("configuration.sqlite");
-    let storage = microcrab_storage::configuration::SqliteConfiguration::open(&path)
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_sqlite(&path, "ext-spk-sqlite", 1024 * 1024).unwrap(),
+    );
     storage_contract(&storage).await;
     drop(storage);
-    let storage = microcrab_storage::configuration::SqliteConfiguration::open(&path)
-        .await
-        .unwrap();
+    let storage = crate::storage::orchestrator::configuration::AppConfiguration::new(
+        crate::storage::app::AppStorage::open_sqlite(&path, "ext-spk-sqlite", 1024 * 1024).unwrap(),
+    );
     assert_eq!(store::load(&storage, "owner").await.unwrap().0, 2);
     assert_eq!(
         store::load(&storage, "owner").await.unwrap().1.operations["saved-operation"]
@@ -412,7 +412,7 @@ async fn sqlite_persistence_cas_owner_and_restart() {
             .authenticate(Some("project"), "after-restart", &key('a'))
             .is_ok()
     );
-    microcrab_storage::configuration::Configuration::close(&storage)
+    crate::storage::domain::configuration::Configuration::close(&storage)
         .await
         .unwrap();
 }

@@ -1,3 +1,4 @@
+import { randomUuid } from "./crypto";
 import { reportDiagnostic } from "./diagnostics";
 import type { BrowserAuthSession } from "./auth";
 import type { NativeProject } from "./types";
@@ -33,7 +34,7 @@ export function buildSshLocator(
   return `ssh://${userPrefix}${hostPart}${portSuffix}`;
 }
 
-const ephemeralClientId = crypto.randomUUID();
+const ephemeralClientId = randomUuid();
 const memoryLocators = new Map<string, string>();
 /** Locators belong to this browser and authenticated backend owner, never Project identity. */
 export function browserClientId(): string {

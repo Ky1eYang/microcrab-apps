@@ -27,7 +27,7 @@ async fn attach_pending_permissions_are_owner_scoped_and_never_reopen_closed_run
     let permissions = &pending["permissions"];
     assert_eq!(permissions["requests"], json!([]));
     assert_eq!(permissions["interactive_ask"], true);
-    assert_eq!(permissions["remembered_grants"], true);
+    assert_eq!(permissions["remembered_grants"], false);
     assert_eq!(permissions["executor_connected"], false);
     let foreign = microcrab_auth_test_principal(&fixture, "foreign-owner");
     let foreign = fixture.state.manager.pending_requests(&foreign, id).await;

@@ -158,7 +158,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "microcrab-client-plugin-fixture"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-xtask"
-version = "0.5.19"
+version = "0.6.20"
 dependencies = [
  "serde_json",
  "sha2",

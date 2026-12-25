@@ -191,11 +191,7 @@ impl Index {
             entries: BTreeMap::new(),
         }
     }
-    fn validate_fence_entry(
-        entry: &Fence,
-        watermark: u64,
-        sequence: u64,
-    ) -> StorageResult<()> {
+    fn validate_fence_entry(entry: &Fence, watermark: u64, sequence: u64) -> StorageResult<()> {
         let identity = OperationReceipt {
             operation_id: entry.operation_id.clone(),
             payload_digest: entry.payload_digest.clone(),

@@ -1,8 +1,6 @@
 //! Tool policy commands retain durable settings and isolate incompatible records.
 use super::*;
-use microcrab_storage::{
-    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
-};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
 use serde_json::json;
 
 /// Advance native policy after a durable replace, before the command can publish
@@ -13,13 +11,16 @@ struct RebaseDirectory {
 }
 #[async_trait::async_trait]
 impl Directory for RebaseDirectory {
+    async fn session_owner(&self, id: &str) -> Result<Option<String>, Error> {
+        self.inner.session_owner(id).await
+    }
     async fn get(&self, owner: &str, id: &str) -> Result<Option<SessionRecord>, Error> {
         self.inner.get(owner, id).await
     }
     async fn list_entries(
         &self,
         owner: &str,
-    ) -> Result<Vec<microcrab_storage::directory::SessionEntry>, Error> {
+    ) -> Result<Vec<crate::storage::domain::directory::SessionEntry>, Error> {
         self.inner.list_entries(owner).await
     }
     async fn list(&self, owner: &str) -> Result<Vec<SessionRecord>, Error> {
@@ -89,24 +90,23 @@ async fn review_setting_is_rebased_after_native_policy_advances_during_persisten
     let (bootstrap, _) = manager(model.clone(), "file").await;
     let config = bootstrap.config.clone();
     bootstrap.close().await.unwrap();
+    drop(bootstrap);
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
     let directory = Arc::new(RebaseDirectory {
         inner: Arc::new(
-            microcrab_storage::FileDirectory::open_with_history(
-                config.data_dir.join("directory"),
-                config.data_dir.join("sessions"),
-            )
-            .await
-            .unwrap(),
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
         ),
         advance: std::sync::Mutex::new(None),
     });
     let host = crate::host::startup_local_host(&config).unwrap();
-    let manager = Manager::initialize_with_directory(
+    let manager = Manager::initialize_storage(
         config,
         host,
         Some(model.clone()),
         true,
+        storage,
         directory.clone(),
+        None,
     )
     .await
     .unwrap();
@@ -234,6 +234,9 @@ async fn legacy_permission_inputs_are_rejected_without_durable_or_native_mutatio
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn session_list_keeps_healthy_records_and_reports_owner_scoped_unavailable_records() {
+    use crate::manager::storage_fixture::write_legacy_session;
+    use microcrab_storage::ir::{ContentDomain, Digest32, OwnerScope};
+
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),
         entered: Notify::new(),
@@ -258,17 +261,23 @@ async fn session_list_keeps_healthy_records_and_reports_owner_scoped_unavailable
     let config = manager.config.clone();
     manager.close().await.unwrap();
     drop(manager);
-    let path = config.data_dir.join("directory").join("directory.json");
-    let mut source: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut legacy = serde_json::to_value(&record).unwrap();
-    legacy["id"] = json!("legacy-policy");
-    legacy["permissions"] = json!([{"capability":"file.read","action":"allow"}]);
-    source["sessions"]["legacy-policy"] = legacy.clone();
-    legacy["id"] = json!("other-owner-legacy");
-    legacy["owner"] = json!("other-owner");
-    source["sessions"]["other-owner-legacy"] = legacy;
-    let bytes = serde_json::to_vec(&source).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
+    let storage = crate::manager::open_app_storage(&config).await.unwrap();
+    let mut seeded = Vec::new();
+    for (owner, sid) in [("owner", "legacy-policy"), ("other-owner", "other-owner-legacy")] {
+        let mut legacy = record.clone();
+        legacy.owner = owner.into();
+        legacy.id = sid.into();
+        let mut settings = serde_json::to_value(&legacy).unwrap();
+        settings["permissions"] = json!([{"capability":"file.read","action":"allow"}]);
+        let bytes = serde_json::to_vec(
+            &crate::storage::orchestrator::envelopes::SettingsEnvelope::Inline { record: &settings },
+        )
+        .unwrap();
+        write_legacy_session(&storage, &legacy, None, bytes.clone()).await;
+        seeded.push((owner, sid, bytes));
+    }
+    storage.drain().await.unwrap();
+    drop(storage);
     let reopened = Manager::with_client(config, model.clone()).await.unwrap();
     let listed = reopened
         .command(
@@ -301,11 +310,22 @@ async fn session_list_keeps_healthy_records_and_reports_owner_scoped_unavailable
             .unwrap(),
         json!({"items":[],"complete":true,"unavailable":[]})
     );
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        bytes,
-        "inspection must preserve incompatible bytes"
-    );
+    for (owner, sid, bytes) in seeded {
+        let backend = reopened.storage.backend();
+        let scope = OwnerScope::new(owner).unwrap();
+        let row = backend.get_session(&scope, sid).await.unwrap().unwrap();
+        let digest = row.settings.expect("legacy settings stay referenced");
+        assert_eq!(digest, Digest32::of_bytes(&bytes));
+        let domain = ContentDomain::Session {
+            owner: owner.into(),
+            session_id: sid.into(),
+        };
+        assert_eq!(
+            backend.get_bytes(&domain, digest).await.unwrap().unwrap(),
+            bytes,
+            "inspection must preserve incompatible bytes"
+        );
+    }
     assert!(reopened.registry.lock().unwrap().is_empty());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
     reopened.close().await.unwrap();

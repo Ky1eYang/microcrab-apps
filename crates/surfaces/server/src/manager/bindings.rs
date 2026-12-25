@@ -6,7 +6,7 @@ use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
 use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
-use microcrab_storage::execution::ProjectBinding;
+use crate::storage::domain::execution::ProjectBinding;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -282,7 +282,7 @@ impl Manager {
         let grant = match self.pins.grant(project).await.map_err(super::safe)? {
             Some(grant) => grant,
             None => {
-                let grant = microcrab_storage::execution::ProjectGrant {
+                let grant = crate::storage::domain::execution::ProjectGrant {
                     project_id: project.into(),
                     owner: owner.into(),
                     backend_id: self.pins.backend_id().await.map_err(super::safe)?,
@@ -819,11 +819,19 @@ impl Manager {
         let _ = self.track(async move {
             for (id, slot) in slots {
                 let managed = slot.active.lock().await.clone();
-                if let Some(managed) = managed
-                    && manager.close_managed(&managed).await.is_err()
-                {
-                    tracing::warn!("Removed project runtime cleanup failed");
-                    continue;
+                if let Some(managed) = managed {
+                    if managed
+                        .flags
+                        .closing
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        // Destructive deletion / close already owns this runtime's cleanup.
+                        continue;
+                    }
+                    if manager.close_managed(&managed).await.is_err() {
+                        tracing::warn!("Removed project runtime cleanup failed");
+                        continue;
+                    }
                 }
                 let mut registry = manager.registry.lock().unwrap_or_else(|e| e.into_inner());
                 if registry
@@ -868,7 +876,7 @@ impl Manager {
     }
     pub(super) async fn session_host(
         &self,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
     ) -> Result<Arc<dyn Host>, microcrab_session::Error> {
         if self.embedded {
             return Ok(self.host.clone());
@@ -918,7 +926,7 @@ impl Manager {
             .await
             .map_err(|error| host_route_error(error, "Project Host has no ready route; inspect its connection and operation receipts before explicitly retrying"))
     }
-    pub(super) async fn project_visible(&self, record: &microcrab_storage::SessionRecord) -> bool {
+    pub(super) async fn project_visible(&self, record: &crate::storage::domain::SessionRecord) -> bool {
         let Some(project) = record.project_id.as_deref() else {
             return self
                 .pins

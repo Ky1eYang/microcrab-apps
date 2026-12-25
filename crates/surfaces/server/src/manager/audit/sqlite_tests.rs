@@ -2,7 +2,8 @@
 use super::*;
 use microcrab_creator::audit::{AuditStatus, EffectiveRequest, Recorder, RecorderOptions};
 use microcrab_session::Journal;
-use microcrab_storage::{CreatorJournal, SessionRecord, audit::AuditSource};
+use microcrab_storage::CreatorJournal;
+use crate::storage::domain::{SessionRecord};
 use serde_json::json;
 
 fn selector(child: Option<&str>) -> Request {
@@ -36,7 +37,7 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
     );
     let manager = Manager::new(config).await.unwrap();
     let record = SessionRecord {
-        version: microcrab_storage::RECORD_VERSION,
+        version: crate::storage::domain::RECORD_VERSION,
         id: "root".into(),
         owner: "owner".into(),
         title: "Detached".into(),
@@ -50,32 +51,37 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
         pending_resolution: None,
         permissions: vec![],
         review: false,
-        review_model: None,
         revision: 0,
         archived: false,
         created_at_ms: 1,
         updated_at_ms: 1,
     };
+    let mut other = record.clone();
+    other.id = "other-root".into();
+    manager.directory.create(other).await.unwrap();
     manager.directory.create(record).await.unwrap();
     let child = "0123456789abcdef";
     let unrelated = "fedcba9876543210";
     for (root_id, id) in [("root", "root"), ("root", child), ("other-root", unrelated)] {
-        let (journal, _) = CreatorJournal::open_sqlite(
-            manager.config.data_dir.join("storage.sqlite"),
-            id.into(),
-            false,
-        )
-        .await
-        .unwrap();
+        let scope = microcrab_storage::ir::SessionScope {
+            owner: "owner".into(),
+            root_session: root_id.into(),
+            session_id: id.into(),
+            parent_session: (id != root_id).then(|| root_id.into()),
+            project_id: (id != root_id).then(|| "project".to_owned()),
+        };
+        if id != root_id {
+            manager
+                .storage
+                .backend()
+                .ensure_child_session(scope, 1)
+                .await
+                .unwrap();
+        }
+        let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false).await.unwrap();
         journal.close().await.unwrap();
-        let source = source(
-            &manager.config,
-            "owner",
-            root_id,
-            id,
-            root.path().join("unused"),
-        );
-        let mut recorder = Recorder::open_source(source, RecorderOptions::default()).unwrap();
+        let source = super::source_with_storage(&manager.storage, "owner", root_id, id);
+        let mut recorder = Recorder::open(source, RecorderOptions::default()).await.unwrap();
         recorder
             .effective(EffectiveRequest {
                 call_id: "call".into(),
@@ -87,6 +93,7 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
                 subagent: None,
                 request_body: "exact request".into(),
             })
+            .await
             .unwrap();
     }
     let result = query(&manager, "owner", "root", selector(None))
@@ -129,22 +136,20 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
         .await
         .unwrap();
     assert!(super::super::deletion::cleanup_settled(&manager, "root").await);
-    let deleted = source(
-        &manager.config,
+    let deleted = source_with_storage(
+        &manager.storage,
         "owner",
         "root",
         child,
-        root.path().join("unused"),
     );
-    assert!(deleted.reader().unwrap().is_none());
-    let retained = source(
-        &manager.config,
+    assert!(deleted.revision().await.unwrap().is_none());
+    let retained = source_with_storage(
+        &manager.storage,
         "owner",
         "other-root",
         unrelated,
-        root.path().join("unused"),
     );
-    assert!(retained.reader().unwrap().is_some());
+    assert!(retained.revision().await.unwrap().is_some());
     assert!(
         !manager
             .config
@@ -159,5 +164,4 @@ async fn sqlite_detached_queries_archive_and_scoped_hard_delete_need_no_host() {
             .join("sessions/root/.audit.lock")
             .exists()
     );
-    assert!(matches!(retained, AuditSource::Sqlite { .. }));
 }

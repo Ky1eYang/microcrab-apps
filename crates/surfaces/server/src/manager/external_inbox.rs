@@ -1,14 +1,16 @@
 //! Bearer-only admission and observation of exact operations in the canonical Core inbox.
 use super::{Manager, external_speakers::CredentialUse, safe};
 use microcrab_protocol::application::WireError;
-use microcrab_session::state::communication::{
-    AgentId,
-    inbox::{
-        DurableInbox, ExternalCredentialIncarnation, ExternalDialogueReceipt, ExternalReplay,
-        QueuedReceipt,
-    },
+use microcrab_session::state::communication::inbox::{
+    DurableInbox, ExternalCredentialIncarnation, ExternalDialogueReceipt, ExternalReplay,
+    QueuedReceipt,
 };
-use std::{path::Path, sync::Arc};
+use crate::storage::domain::SessionRecord;
+use microcrab_storage::{
+    history::CreatorEnvelope,
+    ir::{InboxPort, OwnerScope},
+};
+use std::sync::Arc;
 
 pub(crate) mod reply;
 
@@ -69,74 +71,36 @@ fn enqueue_error(error: microcrab_session::Error, operation: &str) -> WireError 
 }
 
 impl Manager {
-    async fn inspect_external_inbox(&self, id: &str) -> Result<Option<DurableInbox>, WireError> {
-        let path = self.config.data_dir.join("sessions").join(id);
-        let Some(point) = self.child_checkpoint(&path, id).await? else {
-            return Ok(None);
-        };
-        let identity = point
-            .checkpoint
+    async fn inspect_communication(
+        &self,
+        record: &SessionRecord,
+        selected: &CreatorEnvelope,
+    ) -> Result<Option<DurableInbox>, WireError> {
+        let communication = selected
             .recover
             .state
             .communication
+            .as_ref()
             .ok_or_else(|| {
                 WireError::new(
                     "permission_denied",
                     "Legacy Session has no communication inbox",
                 )
-            })?
-            .identity
-            .agent_id;
-        self.inspect_communication(&path, id, identity).await
-    }
-
-    async fn inspect_communication(
-        &self,
-        path: &Path,
-        id: &str,
-        identity: AgentId,
-    ) -> Result<Option<DurableInbox>, WireError> {
-        let _ = (path, id, &identity);
-        match self.config.storage {
-            crate::config::Storage::File => {
-                #[cfg(feature = "storage-file")]
-                {
-                    microcrab_storage::history::FileJournal::inspect_communication(
-                        path,
-                        id.to_owned(),
-                        identity,
-                    )
-                    .await
-                    .map_err(backend)
-                }
-                #[cfg(not(feature = "storage-file"))]
-                {
-                    Err(WireError::new(
-                        "storage_unavailable",
-                        "File storage is not compiled",
-                    ))
-                }
-            }
-            crate::config::Storage::Sqlite => {
-                #[cfg(feature = "storage-sqlite")]
-                {
-                    microcrab_storage::history::SqliteJournal::inspect_communication(
-                        self.config.data_dir.join("storage.sqlite"),
-                        id.to_owned(),
-                        identity,
-                    )
-                    .await
-                    .map_err(backend)
-                }
-                #[cfg(not(feature = "storage-sqlite"))]
-                {
-                    Err(WireError::new(
-                        "storage_unavailable",
-                        "SQLite storage is not compiled",
-                    ))
-                }
-            }
-        }
+            })?;
+        let Some(bytes) = microcrab_storage::read_inbox_bytes(
+            self.storage.runtime_port(),
+            &record.owner,
+            &record.id,
+            communication.identity.agent_id.as_str(),
+        )
+        .await
+        .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        microcrab_storage::history::inspect_inbox_bytes(&bytes, selected)
+            .map(Some)
+            .map_err(backend)
     }
 
     pub(crate) async fn external_inbox(
@@ -248,9 +212,21 @@ impl Manager {
             .map_err(|error| enqueue_error(error, &operation))
     }
 
+    /// Never wait on activation while holding the speaker gate. A cold, busy
+    /// or legacy Session still needs the selected checkpoint capability check.
+    fn has_live_external_inbox(&self, record: &SessionRecord) -> bool {
+        let slot = self.registry.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&record.id).cloned();
+        let Some(slot) = slot else { return false };
+        let Ok(active) = slot.active.try_lock() else { return false };
+        active.as_ref().is_some_and(|managed| {
+            managed.session.communication_identity().is_some()
+        })
+    }
+
     async fn observe_external_operation_locked(
         &self,
-        record: &microcrab_storage::SessionRecord,
+        record: &SessionRecord,
         bearer: &str,
         operation: &str,
         body: Option<&str>,
@@ -270,7 +246,25 @@ impl Manager {
         {
             return Err(denied());
         }
-        let Some(inbox) = self.inspect_external_inbox(&record.id).await? else {
+        // A fresh POST has no receipt to reconcile. Check the exact durable
+        // key both before and after activation. A miss never authorizes the
+        // write: the caller still checks the credential and Core performs CAS.
+        if body.is_some() && self.has_live_external_inbox(record) {
+            let unavailable = |error| backend(crate::storage::orchestrator::map_store_error(error));
+            let owner = OwnerScope::new(&record.owner).map_err(unavailable)?;
+            if InboxPort::get_message(self.storage.backend().as_ref(), &owner, &record.id, operation)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+        }
+        let path = self.config.data_dir.join("sessions").join(&record.id);
+        let Some(point) = self.child_checkpoint(&path, &record.id).await? else {
+            return Ok(None);
+        };
+        let Some(inbox) = self.inspect_communication(record, &point.checkpoint).await? else {
             return Ok(None);
         };
         if body.is_none()

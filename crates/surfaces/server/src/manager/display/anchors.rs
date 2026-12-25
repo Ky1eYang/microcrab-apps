@@ -3,7 +3,7 @@
 //! The Session serializes admission; this leaf awaits durable writes, and reports
 //! display failure without revoking an already admitted response or retrying it.
 use microcrab_creator::display::DisplayRecorder;
-use microcrab_storage::display::DisplaySource;
+use microcrab_storage::display::DisplayArchive;
 use microcrab_generate_transport::ContentItem;
 use serde_json::{Value, json};
 use std::{
@@ -22,7 +22,7 @@ pub(in crate::manager) use fork::fork_remap_event;
 
 pub(in crate::manager) struct Anchors {
     session_id: String,
-    source: DisplaySource,
+    source: DisplayArchive,
     recorder: Arc<DisplayRecorder>,
     retry: Mutex<Option<String>>,
     index: Arc<Mutex<Option<Index>>>,
@@ -98,7 +98,7 @@ impl ExecutionLink {
 impl Anchors {
     pub(in crate::manager) fn new(
         session_id: String,
-        source: DisplaySource,
+        source: DisplayArchive,
         recorder: Arc<DisplayRecorder>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -126,16 +126,20 @@ impl Anchors {
         Ok(selected.legacy_completions)
     }
     async fn selected(&self) -> Result<Selected, String> {
-        let source = self.source.clone();
-        let cache = self.index.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-            let index = cache.get_or_insert_with(|| Index::new(&source));
-            index.refresh(&source)?;
-            index.selected()
-        })
-        .await
-        .map_err(|error| format!("canonical display inspection worker failed: {error}"))?
+        let mut index = {
+            let mut cache = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            cache.take()
+        }
+        .unwrap_or_else(|| Index::new(&self.source));
+        let res = match index.refresh(&self.source).await {
+            Ok(()) => index.selected(),
+            Err(err) => Err(err),
+        };
+        let mut cache = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_none() {
+            *cache = Some(index);
+        }
+        res
     }
     pub(in crate::manager) fn prepare_retry(&self, attempt: String) {
         *self.retry.lock().unwrap_or_else(|e| e.into_inner()) = Some(attempt);
@@ -474,12 +478,10 @@ impl Anchors {
 /// Read-only projection for live and dormant history. Never use a previously
 /// cached sibling's native id as evidence of the current occurrence.
 pub(in crate::manager) async fn annotate_messages(
-    source: DisplaySource,
+    source: DisplayArchive,
     messages: &mut [Value],
 ) -> Result<LegacyCompletions, String> {
-    let selected = tokio::task::spawn_blocking(move || selected(&source))
-        .await
-        .map_err(|error| format!("canonical source inspection worker failed: {error}"))??;
+    let selected = selected(&source).await?;
     annotate(&selected, messages)?;
     Ok(selected.legacy_completions)
 }
@@ -545,9 +547,9 @@ fn annotate(selected: &Selected, messages: &mut [Value]) -> Result<(), String> {
     }
     Ok(())
 }
-fn selected(source: &DisplaySource) -> Result<Selected, String> {
+async fn selected(source: &DisplayArchive) -> Result<Selected, String> {
     let mut index = Index::new(source);
-    index.refresh(source)?;
+    index.refresh(source).await?;
     index.selected()
 }
 /// Bodies are discarded immediately after suffix replay. Only graph metadata
@@ -571,12 +573,8 @@ struct AssistantCertificate {
 }
 type ReasoningBlocksWithMessage = Vec<(microcrab_storage::display::DisplayBlock, Option<String>)>;
 impl Index {
-    pub(super) fn new(source: &DisplaySource) -> Self {
-        let scope = match source {
-            DisplaySource::File { scope, .. } | DisplaySource::Sqlite { scope, .. } => {
-                scope.clone()
-            }
-        };
+    pub(super) fn new(source: &DisplayArchive) -> Self {
+        let scope = source.scope().clone();
         Self {
             session: scope.session.clone(),
             graph: microcrab_storage::display::DisplayGraph::empty(scope),
@@ -591,12 +589,14 @@ impl Index {
             window_inherited: HashMap::new(),
         }
     }
-    fn refresh(&mut self, source: &DisplaySource) -> Result<(), String> {
-        let high = source
-            .revision()
-            .map_err(|e| e.to_string())?
-            .ok_or("display archive disappeared during canonical admission")?;
-        self.refresh_through(source, high, true)
+    pub(super) async fn refresh(&mut self, source: &DisplayArchive) -> Result<(), String> {
+        let Some(high) = source.revision().await.map_err(|e| e.to_string())? else {
+            if self.graph.high_water == 0 {
+                return Ok(());
+            }
+            return Err("display archive disappeared during canonical admission".into());
+        };
+        self.refresh_through(source, high, true).await
     }
     pub(super) fn graph(&self) -> &microcrab_storage::display::DisplayGraph {
         &self.graph
@@ -608,10 +608,14 @@ impl Index {
             selected.legacy_completions,
         ))
     }
-    pub(super) fn refresh_at(&mut self, source: &DisplaySource, high: u64) -> Result<(), String> {
-        self.refresh_through(source, high, false)
+    pub(super) async fn refresh_at(
+        &mut self,
+        source: &DisplayArchive,
+        high: u64,
+    ) -> Result<(), String> {
+        self.refresh_through(source, high, false).await
     }
-    pub(super) fn window_index(source: &DisplaySource) -> Self {
+    pub(super) fn window_index(source: &DisplayArchive) -> Self {
         Self { window_content: Some(HashMap::new()), ..Self::new(source) }
     }
 
@@ -685,9 +689,9 @@ impl Index {
     pub(super) fn window_inherited(&self, id: &str) -> (u64, &[u64]) {
         (self.graph.content_bytes(id).unwrap_or(0), self.window_inherited.get(id).map_or(&[], Vec::as_slice))
     }
-    fn refresh_through(
+    async fn refresh_through(
         &mut self,
-        source: &DisplaySource,
+        source: &DisplayArchive,
         high: u64,
         strict_certificates: bool,
     ) -> Result<(), String> {
@@ -697,6 +701,7 @@ impl Index {
         while self.graph.high_water < high {
             let page = source
                 .query(self.graph.high_water, Some(high), 128)
+                .await
                 .map_err(|e| e.to_string())?
                 .ok_or("display archive disappeared while refreshing canonical certificates")?;
             if page.records.is_empty() {

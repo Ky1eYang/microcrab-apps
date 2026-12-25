@@ -2,7 +2,7 @@
 //! Directory records and immutable Journal history are never rewritten here.
 use microcrab_protocol::application::Command;
 use microcrab_session::Error;
-use microcrab_storage::OperationRecord;
+use crate::storage::domain::OperationRecord;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 

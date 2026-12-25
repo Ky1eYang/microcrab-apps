@@ -3,27 +3,70 @@ use super::*;
 use microcrab_protocol::{InputPart, ToolCall};
 use microcrab_storage::display::DisplayScope;
 
-fn source(directory: &std::path::Path) -> DisplaySource {
+fn source(directory: &std::path::Path) -> DisplayArchive {
     scoped_source(directory, "session")
 }
-fn scoped_source(directory: &std::path::Path, session_id: &str) -> DisplaySource {
-    let scope = DisplayScope::new("owner", "session", session_id);
-    #[cfg(feature = "storage-sqlite")]
-    {
-        DisplaySource::Sqlite {
-            database: directory.join("display.sqlite"),
-            scope,
-        }
-    }
-    #[cfg(not(feature = "storage-sqlite"))]
-    {
-        DisplaySource::File {
-            directory: directory.to_owned(),
-            scope,
-        }
-    }
+fn ensure_session_row(storage: &crate::storage::app::AppStorage, owner: &str, session_id: &str) {
+    let storage = storage.clone();
+    let owner = owner.to_owned();
+    let sid = session_id.to_owned();
+    let rt = tokio::runtime::Handle::current();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            rt.block_on(async move {
+                let scope = microcrab_storage::ir::OwnerScope::new(&owner).unwrap();
+                if storage.backend().get_session(&scope, &sid).await.unwrap().is_none() {
+                    storage
+                        .backend()
+                        .upsert_directory_session(
+                            microcrab_storage::ir::SessionScope {
+                                owner,
+                                root_session: sid.clone(),
+                                session_id: sid,
+                                parent_session: None,
+                                project_id: None,
+                            },
+                            Some("agent".into()),
+                            "test".into(),
+                            None,
+                            false,
+                            microcrab_storage::ir::SessionStateKind::Ready,
+                            true,
+                            0,
+                            0,
+                            b"{}".to_vec().into(),
+                            0,
+                            0,
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+        })
+        .join()
+        .unwrap();
+    });
 }
-async fn open_recorder(source: DisplaySource) -> Arc<DisplayRecorder> {
+fn scoped_source(directory: &std::path::Path, session_id: &str) -> DisplayArchive {
+    let scope = DisplayScope::new("owner", session_id, session_id);
+    #[cfg(feature = "storage-sqlite")]
+    let storage = crate::storage::app::AppStorage::open_sqlite(
+        directory.join("display.sqlite"),
+        "test-display",
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    #[cfg(not(feature = "storage-sqlite"))]
+    let storage = crate::storage::app::AppStorage::open_file(
+        directory,
+        "test-display",
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    ensure_session_row(&storage, &scope.owner, &scope.session);
+    DisplayArchive::new(storage.runtime_port(), scope)
+}
+async fn open_recorder(source: DisplayArchive) -> Arc<DisplayRecorder> {
     DisplayRecorder::open(
         source,
         Arc::new(|_| json!({})),
@@ -85,7 +128,7 @@ async fn input_certificates_bind_exact_occurrences_and_survive_archive_reopen_wi
     ];
     anchors.observe_input(0, &items, &submissions).await;
     assert_eq!(serde_json::to_vec(&items).unwrap(), frozen);
-    let records = source.query(0, None, 128).unwrap().unwrap();
+    let records = source.query(0, None, 128).await.unwrap().unwrap();
     let certificates: Vec<_> = records
         .records
         .iter()
@@ -104,10 +147,10 @@ async fn input_certificates_bind_exact_occurrences_and_survive_archive_reopen_wi
     recorder.close().await.unwrap();
     let reopened = open_recorder(source.clone()).await;
     let restarted = Anchors::new("session".into(), source.clone(), reopened.clone());
-    let high = source.revision().unwrap();
+    let high = source.revision().await.unwrap();
     restarted.observe(0, &items, None).await;
     assert_eq!(
-        source.revision().unwrap(),
+        source.revision().await.unwrap(),
         high,
         "ordinary observation cannot duplicate admitted inputs"
     );
@@ -135,7 +178,7 @@ async fn identical_sibling_native_ids_receive_distinct_sources_and_restart_repla
     let anchors = Anchors::new("session".into(), source.clone(), recorder.clone());
     let mut items = vec![user()];
     anchors.record(0, &items, None).await.unwrap();
-    let user_head = source.graph().unwrap().unwrap().selected_head;
+    let user_head = source.graph().await.unwrap().unwrap().selected_head;
     recorder
         .append("first".into(), json!({"phase":"started"}))
         .await
@@ -146,7 +189,7 @@ async fn identical_sibling_native_ids_receive_distinct_sources_and_restart_repla
         .unwrap();
     items.push(assistant("same", vec![]));
     anchors.record(0, &items, Some("first")).await.unwrap();
-    let first = selected(&source).unwrap().canonical;
+    let first = selected(&source).await.unwrap().canonical;
     recorder.select_parent(user_head).await.unwrap();
     recorder
         .append("second".into(), json!({"phase":"started"}))
@@ -157,11 +200,11 @@ async fn identical_sibling_native_ids_receive_distinct_sources_and_restart_repla
         .await
         .unwrap();
     anchors.record(0, &items, Some("second")).await.unwrap();
-    let second = selected(&source).unwrap().canonical;
+    let second = selected(&source).await.unwrap().canonical;
     let dto = super::super::super::view::messages(items.clone(), 0, "session");
     let native = dto[1]["id"].as_str().unwrap().to_owned();
     assert_ne!(first[&native], second[&native]);
-    let graph = source.graph().unwrap().unwrap();
+    let graph = source.graph().await.unwrap().unwrap();
     assert_eq!(
         graph.blocks.len(),
         3,
@@ -170,9 +213,9 @@ async fn identical_sibling_native_ids_receive_distinct_sources_and_restart_repla
     recorder.close().await.unwrap();
     let reopened = open_recorder(source.clone()).await;
     let restarted = Anchors::new("session".into(), source.clone(), reopened.clone());
-    let high = source.revision().unwrap();
+    let high = source.revision().await.unwrap();
     restarted.record(0, &items, None).await.unwrap();
-    assert_eq!(source.revision().unwrap(), high);
+    assert_eq!(source.revision().await.unwrap(), high);
     let mut projected = dto;
     restarted.annotate_messages(&mut projected).await.unwrap();
     assert_eq!(projected[1]["canonical_source_id"], second[&native]);
@@ -210,7 +253,7 @@ async fn tool_only_admission_binds_exact_producer_and_result_gets_its_own_row() 
         content: "result".into(),
     });
     anchors.record(0, &items, None).await.unwrap();
-    let page = source.query(0, None, 128).unwrap().unwrap();
+    let page = source.query(0, None, 128).await.unwrap().unwrap();
     let canonical: Vec<_> = page
         .records
         .iter()
@@ -252,25 +295,25 @@ async fn completion_stays_on_exact_admitted_occurrence_across_tool_result_retry_
     let anchors = Anchors::new("session".into(), source.clone(), recorder.clone());
     let mut items = vec![user()];
     anchors.observe(0, &items, None).await;
-    let root = source.graph().unwrap().unwrap().selected_head;
+    let root = source.graph().await.unwrap().unwrap().selected_head;
     items.push(assistant("", vec![call("tool")]));
     anchors
         .observe_response(0, &items, 1, Some("first"), Some(123))
         .await;
-    let before_tool = source.graph().unwrap().unwrap().selected_head;
-    let first_high = source.revision().unwrap();
+    let before_tool = source.graph().await.unwrap().unwrap().selected_head;
+    let first_high = source.revision().await.unwrap();
     // Duplicate and conflicting deliveries do not publish new records.
     anchors
         .observe_response(0, &items, 1, Some("first"), Some(124))
         .await;
-    assert_eq!(source.revision().unwrap(), first_high);
+    assert_eq!(source.revision().await.unwrap(), first_high);
     items.push(result("tool"));
     anchors.observe_tool_result(0, &items, 1, 0, 41, None).await;
     items.push(assistant("following tool", vec![]));
     anchors
         .observe_response(0, &items, 3, Some("second"), Some(345))
         .await;
-    let original = source.graph().unwrap().unwrap().selected_head;
+    let original = source.graph().await.unwrap().unwrap().selected_head;
     let view =
         |items: &[ContentItem]| super::super::super::view::messages(items.to_vec(), 0, "session");
     let mut messages = view(&items);
@@ -283,8 +326,8 @@ async fn completion_stays_on_exact_admitted_occurrence_across_tool_result_retry_
             .unwrap()
             .snapshot()
             .unwrap();
-    context.items = items.clone();
-    let fork = fork::remap(&selected(&source).unwrap(), "session", "fork", &context).unwrap();
+    context.items = items.clone().into();
+    let fork = fork::remap(&selected(&source).await.unwrap(), "session", "fork", &context).unwrap();
     assert_eq!(
         fork["mappings"][1]["message"]["response_completed_at_ms"],
         123
@@ -358,12 +401,12 @@ async fn executions_follow_exact_call_slots_and_survive_dormant_projection() {
     anchors
         .observe_tool_result(0, &items, 1, 0, 72, Some("waiting"))
         .await;
-    let high = source.revision().unwrap();
+    let high = source.revision().await.unwrap();
     anchors
         .observe_tool_result(0, &items, 1, 0, 72, Some("waiting"))
         .await;
     assert_eq!(
-        source.revision().unwrap(),
+        source.revision().await.unwrap(),
         high,
         "no extra record per result"
     );
@@ -375,7 +418,7 @@ async fn executions_follow_exact_call_slots_and_survive_dormant_projection() {
         .observe_tool_result(0, &items, 4, 0, 73, Some("interrupted"))
         .await;
     assert_eq!(serde_json::to_vec(&items).unwrap(), frozen);
-    let raw = source.query(0, None, 128).unwrap().unwrap();
+    let raw = source.query(0, None, 128).await.unwrap().unwrap();
     let last = &raw.records.last().unwrap().event["content"]["message"];
     assert_eq!(last["execution_id"], 73);
     assert_eq!(last["execution_session_id"], "session");
@@ -421,10 +464,10 @@ async fn nonmatching_and_legacy_results_do_not_acquire_an_execution() {
     anchors.record(0, &items, None).await.unwrap();
     items.push(result("match"));
     anchors.observe_tool_result(0, &items, 0, 1, 7, None).await;
-    assert!(source.graph().unwrap().unwrap().projection_incomplete);
-    let high = source.revision().unwrap();
+    assert!(source.graph().await.unwrap().unwrap().projection_incomplete);
+    let high = source.revision().await.unwrap();
     anchors.observe_tool_result(0, &items, 0, 0, 7, None).await;
-    assert_eq!(source.revision().unwrap(), high);
+    assert_eq!(source.revision().await.unwrap(), high);
     items.push(assistant("", vec![call("match")]));
     anchors.record(0, &items, None).await.unwrap();
     items.push(result("match"));
@@ -451,14 +494,14 @@ async fn sibling_results_are_selected_by_graph_and_fork_remap_drops_actionable_i
     let anchors = Anchors::new("session".into(), source.clone(), recorder.clone());
     let mut items = vec![user()];
     anchors.record(0, &items, None).await.unwrap();
-    let root = source.graph().unwrap().unwrap().selected_head;
+    let root = source.graph().await.unwrap().unwrap().selected_head;
     items.push(assistant("", vec![call("same")]));
     anchors.record(0, &items, None).await.unwrap();
     items.push(result("same"));
     anchors
         .observe_tool_result(0, &items, 1, 0, 81, Some("cancelled"))
         .await;
-    let first = source.graph().unwrap().unwrap().selected_head;
+    let first = source.graph().await.unwrap().unwrap().selected_head;
     let mut messages = super::super::super::view::messages(items.clone(), 0, "session");
     anchors.annotate_messages(&mut messages).await.unwrap();
     let first_source = messages[1]["canonical_source_id"].clone();
@@ -486,8 +529,8 @@ async fn sibling_results_are_selected_by_graph_and_fork_remap_drops_actionable_i
             .unwrap()
             .snapshot()
             .unwrap();
-    context.items = items.clone();
-    let remap = fork::remap(&selected(&source).unwrap(), "session", "fork", &context).unwrap();
+    context.items = items.clone().into();
+    let remap = fork::remap(&selected(&source).await.unwrap(), "session", "fork", &context).unwrap();
     assert!(
         remap["mappings"][1]["message"]["tool_calls"][0]
             .get("execution_id")
@@ -504,7 +547,7 @@ async fn sibling_results_are_selected_by_graph_and_fork_remap_drops_actionable_i
     child_recorder
         .append(
             "import".into(),
-            source.graph().unwrap().unwrap().import_event().unwrap(),
+            source.graph().await.unwrap().unwrap().import_event().unwrap(),
         )
         .await
         .unwrap();
@@ -546,8 +589,8 @@ async fn copied_context_ordinals_remap_nested_forks_without_duplicate_nodes() {
             .unwrap()
             .snapshot()
             .unwrap();
-    context.items = items.clone();
-    let original_selected = selected(&original).unwrap();
+    context.items = items.clone().into();
+    let original_selected = selected(&original).await.unwrap();
     let event = fork::remap(&original_selected, "original", "first-fork", &context).unwrap();
     assert_eq!(event["mappings"][0]["context_item_index"], 0);
     assert_eq!(event["mappings"][1]["context_item_index"], 1);
@@ -561,7 +604,7 @@ async fn copied_context_ordinals_remap_nested_forks_without_duplicate_nodes() {
     fork_recording
         .append(
             "import".into(),
-            original.graph().unwrap().unwrap().import_event().unwrap(),
+            original.graph().await.unwrap().unwrap().import_event().unwrap(),
         )
         .await
         .unwrap();
@@ -574,14 +617,14 @@ async fn copied_context_ordinals_remap_nested_forks_without_duplicate_nodes() {
         inherited.clone(),
         fork_recording.clone(),
     );
-    let before = inherited.revision().unwrap();
+    let before = inherited.revision().await.unwrap();
     fork_anchors.record(0, &items, None).await.unwrap();
     assert_eq!(
-        inherited.revision().unwrap(),
+        inherited.revision().await.unwrap(),
         before,
         "inherited rows must not be reallocated"
     );
-    let first_selected = selected(&inherited).unwrap();
+    let first_selected = selected(&inherited).await.unwrap();
     let nested = fork::remap(&first_selected, "first-fork", "nested-fork", &context).unwrap();
     assert_eq!(nested["mappings"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -616,7 +659,7 @@ async fn canonical_projection_failure_notifies_owner_and_persists_without_revoki
     anchors.observe(0, &[user()], None).await;
     assert_eq!(failures.lock().unwrap().len(), 1);
     assert!(!failures.lock().unwrap()[0].is_empty());
-    let page = source.query(0, None, 128).unwrap().unwrap();
+    let page = source.query(0, None, 128).await.unwrap().unwrap();
     assert!(
         page.records
             .iter()
@@ -626,7 +669,7 @@ async fn canonical_projection_failure_notifies_owner_and_persists_without_revoki
     // Ordinary later admission may still progress, but cannot certify that a
     // missing older row occupied its required chronological position.
     anchors.observe(0, &[user()], None).await;
-    let page = source.query(0, None, 128).unwrap().unwrap();
+    let page = source.query(0, None, 128).await.unwrap().unwrap();
     assert!(
         page.records
             .iter()

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { safeMermaid } from "./policy";
+import { LIMITS, safeMermaid } from "./policy";
 import { useVisualTheme } from "./theme";
 let queue: Promise<unknown> = Promise.resolve();
 let serial = 0;
@@ -17,7 +17,7 @@ export default function MermaidBlock({
   const [result, setResult] = useState<{
     source: string;
     theme: string;
-    svg?: string;
+    svg?: SVGSVGElement;
     failed?: boolean;
   } | null>(null);
   const host = useRef<HTMLDivElement>(null);
@@ -40,7 +40,7 @@ export default function MermaidBlock({
             theme: theme === "dark" ? "dark" : "neutral",
             fontFamily: "system-ui",
             htmlLabels: false,
-            maxTextSize: 12000,
+            maxTextSize: LIMITS.mermaidBytes,
             maxEdges: 240,
             flowchart: { htmlLabels: false },
             secure: [
@@ -49,13 +49,19 @@ export default function MermaidBlock({
               "maxTextSize",
               "maxEdges",
               "htmlLabels",
-              "flowchart",
+              "dompurifyConfig",
+              "dompurify",
+              "themeCSS",
+              "suppressErrorRendering",
               "theme",
               "fontFamily",
               "secure",
             ],
           });
-          if (!(await mermaid.parse(source, { suppressErrors: true })) || stale) {
+          if (
+            !(await mermaid.parse(source, { suppressErrors: true })) ||
+            stale
+          ) {
             if (!stale) setResult({ source, theme, failed: true });
             return;
           }
@@ -67,63 +73,13 @@ export default function MermaidBlock({
             if (!stale) setResult({ source, theme, failed: true });
             return;
           }
-          const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
-          if (
-            doc.querySelector(
-              "parsererror,script,foreignObject,a,image,iframe,object,embed,animate,set",
-            )
-          ) {
-            if (!stale) setResult({ source, theme, failed: true });
-            return;
-          }
-          for (const el of doc.querySelectorAll("*")) {
-            for (const attribute of [...el.attributes]) {
-              if (
-                attribute.name === "xmlns" ||
-                attribute.name === "xmlns:xlink"
-              )
-                continue;
-              if (
-                /^on|href|src/i.test(attribute.name) ||
-                /(?:https?:|data:|javascript:|@import|expression\s*\()/i.test(
-                  attribute.value,
-                )
-              ) {
-                if (!stale) setResult({ source, theme, failed: true });
-                return;
-              }
-              for (const match of attribute.value.matchAll(
-                /url\s*\(([^)]+)\)/gi,
-              ))
-                if (!/^['"]?#[\w-]+['"]?$/.test(match[1])) {
-                  if (!stale) setResult({ source, theme, failed: true });
-                  return;
-                }
-            }
-          }
-          for (const style of doc.querySelectorAll("style")) {
-            if (
-              /@import|https?:|data:|javascript:|expression\s*\(/i.test(
-                style.textContent ?? "",
-              )
-            ) {
-              if (!stale) setResult({ source, theme, failed: true });
-              return;
-            }
-            for (const match of (style.textContent ?? "").matchAll(
-              /url\s*\(([^)]+)\)/gi,
-            ))
-              if (!/^['"]?#[\w-]+['"]?$/.test(match[1])) {
-                if (!stale) setResult({ source, theme, failed: true });
-                return;
-              }
-          }
+          const graphic = readGraphic(svg);
           if (!stale)
-            setResult({
-              source,
-              theme,
-              svg: new XMLSerializer().serializeToString(doc.documentElement),
-            });
+            setResult(
+              graphic
+                ? { source, theme, svg: graphic }
+                : { source, theme, failed: true },
+            );
         } catch {
           if (!stale) setResult({ source, theme, failed: true });
         } finally {
@@ -137,13 +93,15 @@ export default function MermaidBlock({
   }, [source, theme, id]);
   const current =
     result?.source === source && result.theme === theme ? result : null;
+  useEffect(() => {
+    if (current?.svg) host.current?.replaceChildren(current.svg);
+  }, [current]);
   if (current?.svg) {
     return (
       <div
         ref={host}
         className="visual-mermaid"
         data-testid="mermaid-preview"
-        dangerouslySetInnerHTML={{ __html: current.svg }}
       />
     );
   }
@@ -161,4 +119,55 @@ export default function MermaidBlock({
       {fallback}
     </>
   );
+}
+
+// Strict Mermaid already applies DOMPurify. Parse its HTML serialization once
+// in an inert template (including xlink and journey XHTML), then adopt nodes
+// directly. Never reparse the checked tree or call diagram bindFunctions.
+function readGraphic(markup: string): SVGSVGElement | null {
+  const template = document.createElement("template");
+  template.innerHTML = markup;
+  const root = template.content.firstElementChild;
+  if (
+    !(root instanceof SVGSVGElement) ||
+    template.content.childElementCount !== 1
+  )
+    return null;
+  if (
+    root.querySelector(
+      "script,iframe,object,embed,animate,animateMotion,animateTransform,set,form,base,meta,link,template",
+    )
+  )
+    return null;
+  for (const el of [root, ...root.querySelectorAll("*")]) {
+    if (
+      el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+      !/^(div|span|p|br|b|i|strong|em|small|sub|sup|code|img|a|label|ul|ol|li|s|u|pre)$/.test(
+        el.localName,
+      )
+    )
+      return null;
+    for (const attr of [...el.attributes]) {
+      if (/^on/i.test(attr.localName)) return null;
+      if (!/^(href|src|srcset|action|formaction|srcdoc)$/i.test(attr.localName))
+        continue;
+      if (attr.value.startsWith("#") && attr.localName === "href") continue;
+      const image = el.localName === "image" || el.localName === "img";
+      if (
+        (!image && el.localName !== "a") ||
+        !/^(href|src)$/.test(attr.localName)
+      )
+        return null;
+      const url = URL.parse(attr.value, document.baseURI);
+      if (
+        !url ||
+        (!/^(https?:|ftp:)$/.test(url.protocol) &&
+          !(image && /^data:image\//i.test(attr.value)) &&
+          !(el.localName === "a" && /^(mailto:|tel:)$/.test(url.protocol)))
+      )
+        el.removeAttributeNode(attr);
+    }
+    if (el.localName === "a") el.setAttribute("rel", "noopener noreferrer");
+  }
+  return root;
 }

@@ -1,14 +1,17 @@
-//! Bounded per-session durable file, shared by every Journal storage mode.
-//! Replacement is written and synced before rename; memory advances only after
-//! commit, so a persistence failure never acknowledges an unrecorded result.
-use super::model::{CallRecord, Catalog, Durable, SecretOperation, identifier, invalid};
+//! Authoritative per-session client tool store backed by `AppStorage`
+//! (`client_catalogs`, `client_calls`, and `interaction_receipts` with `kind = "secret_op"`).
+use super::model::{CallRecord, CallStatus, Catalog, Durable, SecretOperation, identifier};
+use crate::storage::orchestrator::map_store_error;
+use crate::storage::app::AppStorage;
+use crate::storage::domain::ir::{ClientCallRow, ClientCatalogRow, InteractionReceiptRow};
 use microcrab_session::Error;
+use microcrab_storage::ir::{Digest32, OwnerScope};
+#[cfg(test)]
+use microcrab_storage::ir::{SessionScope, SessionStateKind};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum ClientToolWalEntry {
@@ -27,113 +30,380 @@ pub(super) enum ClientToolWalEntry {
     },
 }
 
-#[derive(Clone)]
-pub(super) struct Store {
-    path: PathBuf,
-    wal_path: PathBuf,
-}
-impl Store {
-    pub fn open(root: &Path, session_id: &str) -> Result<(Self, Durable), Error> {
-        identifier(session_id)?;
-        let sessions = root.join("sessions");
-        reject_symlink(&sessions)?;
-        let directory = sessions.join(session_id);
-        reject_symlink(&directory)?;
-        std::fs::create_dir_all(&directory)?;
-        let store = Self {
-            path: directory.join("client_tools.json"),
-            wal_path: directory.join("client_tools.wal"),
-        };
-        reject_symlink(&store.path)?;
-        let mut durable = match std::fs::File::open(&store.path) {
-            Ok(mut file) => {
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
-                decode(&bytes)?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Durable::default(),
-            Err(error) => return Err(error.into()),
-        };
-        let frames: Vec<ClientToolWalEntry> = crate::wal::read_frames(&store.wal_path)?;
-        if !frames.is_empty() {
-            let mut call_idx: HashMap<String, usize> = durable
-                .calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.invocation_id.clone(), i))
-                .collect();
-            let mut op_idx: HashMap<String, usize> = durable
-                .secret_operations
-                .iter()
-                .enumerate()
-                .map(|(i, o)| (o.operation_id.clone(), i))
-                .collect();
-            let mut apply_calls = |calls: Vec<CallRecord>| {
-                for call in calls {
-                    if let Some(&idx) = call_idx.get(&call.invocation_id) {
-                        durable.calls[idx] = call;
-                    } else {
-                        let idx = durable.calls.len();
-                        call_idx.insert(call.invocation_id.clone(), idx);
-                        durable.calls.push(call);
-                    }
-                }
-            };
-            let mut apply_op = |op: SecretOperation| {
-                if let Some(&idx) = op_idx.get(&op.operation_id) {
-                    durable.secret_operations[idx] = op;
-                } else {
-                    let idx = durable.secret_operations.len();
-                    op_idx.insert(op.operation_id.clone(), idx);
-                    durable.secret_operations.push(op);
-                }
-            };
-            for frame in frames {
-                match frame {
-                    ClientToolWalEntry::Catalogs {
-                        configured,
-                        staged,
-                        catalogs,
-                    } => {
-                        durable.configured = configured;
-                        durable.staged = staged;
-                        durable.catalogs = catalogs;
-                    }
-                    ClientToolWalEntry::Calls(calls) => apply_calls(calls),
-                    ClientToolWalEntry::SecretOp(op) => apply_op(op),
-                    ClientToolWalEntry::Batch { calls, secret_ops } => {
-                        apply_calls(calls);
-                        for op in secret_ops {
-                            apply_op(op);
-                        }
-                    }
-                }
-            }
-        }
-        Ok((store, durable))
-    }
-    pub fn commit_entry(&self, entry: &ClientToolWalEntry) -> Result<(), Error> {
-        reject_symlink(&self.path)?;
-        if self.path.is_dir() {
-            return Err(invalid("client tool store path cannot be a directory"));
-        }
-        if !self.path.try_exists()? {
-            microcrab_app_bootstrap::fs::write_atomic(&self.path, b"{\"catalogs\":[],\"calls\":[]}")?;
-        }
-        crate::wal::append_frame(&self.wal_path, entry)?;
-        Ok(())
-    }
-    pub async fn commit_entry_async(&self, entry: ClientToolWalEntry) -> Result<(), Error> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.commit_entry(&entry))
-            .await
-            .map_err(|_| invalid("client tool store worker failed"))?
+fn call_status_str(status: CallStatus) -> &'static str {
+    match status {
+        CallStatus::Pending => "pending",
+        CallStatus::Paused => "paused",
+        CallStatus::Completed => "completed",
+        CallStatus::Failed => "failed",
+        CallStatus::Interrupted => "interrupted",
+        CallStatus::Cancelled => "cancelled",
+        CallStatus::Deadline => "deadline",
     }
 }
 
-/// Decode only the current catalog schema. Historical failures leave the entire
-/// per-session store untouched; callers isolate that Session rather than dropping
-/// a catalog, replaying a call, or acknowledging replacement bytes.
+fn parse_digest(hex: &str) -> Digest32 {
+    Digest32::from_hex(hex).unwrap_or_else(|_| Digest32::of_bytes(hex.as_bytes()))
+}
+
+fn secret_status_rank(status: &str) -> u8 {
+    match status {
+        "committing" => 1,
+        "completed" | "failed" | "interrupted" => 2,
+        _ => 0,
+    }
+}
+
+pub(super) fn run_sync<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("sync bridge runtime");
+            rt.block_on(fut)
+        })
+        .join()
+        .expect("sync bridge worker")
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("sync bridge runtime");
+        rt.block_on(fut)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Store {
+    revisions: std::sync::Arc<tokio::sync::Mutex<BTreeMap<String,u64>>>,
+    storage: AppStorage,
+    owner: String,
+    session_id: String,
+    #[cfg(test)]
+    fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Store {
+    pub(super) fn from_storage(
+        storage: AppStorage,
+        owner: impl Into<String>,
+        session_id: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let session_id = session_id.into();
+        identifier(&session_id)?;
+        let owner = owner.into();
+        OwnerScope::new(&owner).map_err(map_store_error)?;
+        Ok(Self {
+            revisions: Default::default(),
+            storage,
+            owner,
+            session_id,
+            #[cfg(test)]
+            fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+
+    pub async fn open_with_storage(
+        storage: AppStorage,
+        owner: impl Into<String>,
+        session_id: &str,
+    ) -> Result<(Self, Durable), Error> {
+        let store = Self::from_storage(storage, owner, session_id)?;
+        let durable = store.load_durable().await?;
+        Ok((store, durable))
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_test_sqlite(root: &Path, session_id: &str) -> Result<AppStorage, Error> {
+        identifier(session_id)?;
+        std::fs::create_dir_all(root)?;
+        let db = root.join("client_tools_test.sqlite");
+        let storage = AppStorage::open_sqlite(&db, "client-tools-test", 1024 * 1024)
+            .map_err(map_store_error)?;
+        let scope = SessionScope {
+            owner: "owner".into(),
+            root_session: session_id.to_owned(),
+            session_id: session_id.to_owned(),
+            parent_session: None,
+            project_id: None,
+        };
+        let storage_c = storage.clone();
+        let owner = OwnerScope::new("owner").map_err(map_store_error)?;
+        let sid = session_id.to_owned();
+        run_sync(async move {
+            if storage_c
+                .backend()
+                .get_session(&owner, &sid)
+                .await
+                .map_err(map_store_error)?
+                .is_none()
+            {
+                storage_c
+                    .backend()
+                    .upsert_directory_session(
+                        scope,
+                        None,
+                        String::new(),
+                        None,
+                        false,
+                        SessionStateKind::Creating,
+                        true,
+                        0,
+                        0,
+                        b"{}".to_vec().into(),
+                        0,
+                        0,
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(storage)
+    }
+
+    #[cfg(test)]
+    pub fn open_readonly(root: &Path, session_id: &str) -> Result<(Self, Durable), Error> {
+        identifier(session_id)?;
+        let db = root.join("client_tools_test.sqlite");
+        let storage = AppStorage::open_sqlite_readonly(&db, "client-tools-test", 1024 * 1024)
+            .map_err(map_store_error)?;
+        let store = Self {
+            revisions: Default::default(),
+            storage,
+            owner: "owner".to_owned(),
+            session_id: session_id.to_owned(),
+            fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let store_c = store.clone();
+        let durable = run_sync(async move { store_c.load_durable().await })?;
+        Ok((store, durable))
+    }
+
+    #[cfg(test)]
+    pub fn open(root: &Path, session_id: &str) -> Result<(Self, Durable), Error> {
+        let storage = Self::open_test_sqlite(root, session_id)?;
+        let store = Self {
+            revisions: Default::default(),
+            storage,
+            owner: "owner".to_owned(),
+            session_id: session_id.to_owned(),
+            fail_writes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let store_c = store.clone();
+        let durable = run_sync(async move { store_c.load_durable().await })?;
+        Ok((store, durable))
+    }
+
+    pub(super) async fn load_durable(&self) -> Result<Durable, Error> {
+        let owner = OwnerScope::new(&self.owner).map_err(map_store_error)?;
+        let backend = self.storage.backend();
+        let catalog_rows = backend
+            .list_client_catalogs(&owner, &self.session_id)
+            .await
+            .map_err(map_store_error)?;
+        let mut durable = Durable::default();
+        for row in catalog_rows {
+            let catalog: Catalog = decode_catalog_bytes(&row.definitions_bytes, "catalogs")?;
+            if row.configured {
+                durable.configured = Some(catalog.clone());
+            }
+            if row.staged {
+                durable.staged = Some(catalog.clone());
+            }
+            if !durable
+                .catalogs
+                .iter()
+                .any(|c| c.epoch == catalog.epoch && c.digest == catalog.digest)
+            {
+                durable.catalogs.push(catalog);
+            }
+        }
+        let call_rows = backend
+            .list_client_calls(&owner, &self.session_id)
+            .await
+            .map_err(map_store_error)?;
+        let mut revisions = BTreeMap::new();
+        for row in call_rows {
+            let mut request: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&row.request_bytes)?;
+            let flags: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&row.flags_bytes)?;
+            request.extend(flags);
+            request.insert("status".into(), row.status.into());
+            if let Some(bytes) = row.outcome_bytes {
+                request.insert("result".into(), serde_json::from_slice(&bytes)?);
+            }
+            let call: CallRecord = serde_json::from_value(serde_json::Value::Object(request))?;
+            revisions.insert(row.invocation, row.rev);
+            durable.calls.push(call);
+        }
+        *self.revisions.lock().await = revisions;
+        let secret_rows = backend
+            .list_interaction_receipts(&owner, &self.session_id, Some("secret_operation"))
+            .await
+            .map_err(map_store_error)?;
+        let mut best: BTreeMap<String, SecretOperation> = BTreeMap::new();
+        for row in secret_rows {
+            {
+                let (id, _) = row.decision_id.rsplit_once(':').ok_or_else(|| Error::audit("invalid secret receipt identity"))?;
+                let op = SecretOperation {
+                    operation_id: id.into(),
+                    invocation_id: row.invocation.ok_or_else(|| Error::audit("missing secret invocation"))?,
+                    status: row.status,
+                };
+                let replace = best
+                    .get(&op.operation_id)
+                    .is_none_or(|prev| secret_status_rank(&op.status) >= secret_status_rank(&prev.status));
+                if replace {
+                    best.insert(op.operation_id.clone(), op);
+                }
+            }
+        }
+        durable.secret_operations = best.into_values().collect();
+        Ok(durable)
+    }
+
+    pub async fn commit_entry_async(&self, entry: ClientToolWalEntry) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected client tool store failure",
+            )));
+        }
+        let backend = self.storage.backend();
+        match entry {
+            ClientToolWalEntry::Catalogs {
+                configured,
+                staged,
+                catalogs,
+            } => {
+                let mut rows: BTreeMap<(u64, String), (Catalog, bool, bool)> = BTreeMap::new();
+                for cat in catalogs {
+                    rows.entry((cat.epoch, cat.digest.clone()))
+                        .or_insert((cat, false, false));
+                }
+                if let Some(cat) = configured {
+                    let e = rows
+                        .entry((cat.epoch, cat.digest.clone()))
+                        .or_insert((cat, false, false));
+                    e.1 = true;
+                }
+                if let Some(cat) = staged {
+                    let e = rows
+                        .entry((cat.epoch, cat.digest.clone()))
+                        .or_insert((cat, false, false));
+                    e.2 = true;
+                }
+                for (_, (cat, is_cfg, is_stg)) in rows {
+                    let bytes = serde_json::to_vec(&cat)?;
+                    backend
+                        .put_client_catalog(ClientCatalogRow {
+                            owner: self.owner.clone(),
+                            session_id: self.session_id.clone(),
+                            epoch: cat.epoch,
+                            digest: parse_digest(&cat.digest),
+                            definitions_bytes: bytes,
+                            configured: is_cfg,
+                            staged: is_stg,
+                        })
+                        .await
+                        .map_err(map_store_error)?;
+                }
+            }
+            ClientToolWalEntry::Calls(calls) => self.persist_batch(calls, Vec::new()).await?,
+            ClientToolWalEntry::SecretOp(op) => self.persist_batch(Vec::new(), vec![op]).await?,
+            ClientToolWalEntry::Batch { calls, secret_ops } => self.persist_batch(calls, secret_ops).await?,
+        }
+        Ok(())
+    }
+
+    async fn persist_batch(&self, calls: Vec<CallRecord>, secret_ops: Vec<SecretOperation>) -> Result<(), Error> {
+        let mut revisions = self.revisions.lock().await;
+        let mut changed = BTreeMap::new();
+        let mut rows = Vec::new();
+        for call in calls {
+            let raw = serde_json::to_value(&call)?;
+            let serde_json::Value::Object(object) = raw else {
+                return Err(Error::audit("invalid call record"));
+            };
+            // Canonical BTreeMap ordering avoids serde_json/preserve_order IndexMap
+            // swap_remove changing immutable request_bytes across Option transitions.
+            let mut request = BTreeMap::new();
+            let mut flags = BTreeMap::new();
+            for (key, value) in object {
+                match key.as_str() {
+                    "result" | "status" => {}
+                    "execution_id" | "settled_at_ms" | "error" | "failure" | "reclaimable"
+                    | "prepared" | "timeout_applied" | "history_anchor" | "blocking_mode"
+                    | "timeout_result" | "deadline_ms" | "responder_socket" => {
+                        flags.insert(key, value);
+                    }
+                    _ => {
+                        request.insert(key, value);
+                    }
+                }
+            }
+            let rev = revisions.get(&call.invocation_id).copied().unwrap_or(0)
+                .checked_add(1).ok_or_else(||Error::protocol("client revision exhausted"))?;
+            if changed.insert(call.invocation_id.clone(), rev).is_some() {
+                return Err(Error::protocol("duplicate invocation in batch"));
+            }
+            rows.push(ClientCallRow {
+                owner: self.owner.clone(), session_id: self.session_id.clone(),
+                invocation: call.invocation_id.clone(), epoch: call.epoch,
+                catalog: parse_digest(&call.catalog_digest), call_id: call.call_id.clone(),
+                attempt: call.invocation_id.clone(), status: call_status_str(call.status).into(),
+                rev, request_bytes: serde_json::to_vec(&request)?,
+                outcome_bytes: call.result.as_ref().map(serde_json::to_vec).transpose()?,
+                created_ms: call.created_at_ms, deadline_ms: call.deadline_ms,
+                settled_ms: call.settled_at_ms, flags_bytes: serde_json::to_vec(&flags)?,
+            });
+        }
+        let mut receipts = Vec::new();
+        for op in secret_ops {
+            let input_hash = Digest32::of_bytes(&serde_json::to_vec(&op)?);
+            receipts.push(InteractionReceiptRow {
+                owner: self.owner.clone(), session_id: self.session_id.clone(),
+                kind: "secret_operation".into(), decision_id: format!("{}:{}", op.operation_id, op.status),
+                invocation: Some(op.invocation_id), input_hash, status: op.status, outcome_bytes: None,
+            });
+        }
+        self.storage.backend().commit_client_batch(rows, receipts).await.map_err(map_store_error)?;
+        revisions.extend(changed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn commit_entry(&self, entry: &ClientToolWalEntry) -> Result<(), Error> {
+        let store = self.clone();
+        let entry = entry.clone();
+        run_sync(async move { store.commit_entry_async(entry).await })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn storage(&self) -> &AppStorage {
+        &self.storage
+    }
+}
+
+fn decode_catalog_bytes(bytes: &[u8], location: &str) -> Result<Catalog, Error> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| Error::Config(format!("client_catalogs.{location}: {error}").into()))?;
+    decode_catalog(&value, location)?;
+    serde_json::from_value(value)
+        .map_err(|error| Error::Config(format!("client_catalogs.{location}: {error}").into()))
+}
+
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Durable, Error> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| Error::Config(format!("client_tools.json: {error}").into()))?;
@@ -150,17 +420,21 @@ fn decode(bytes: &[u8]) -> Result<Durable, Error> {
     serde_json::from_value(value)
         .map_err(|error| Error::Config(format!("client_tools.json: {error}").into()))
 }
+
 fn decode_catalog(value: &serde_json::Value, location: &str) -> Result<(), Error> {
-    // Decode individual rules first so unknown legacy fields carry their exact
-    // frozen location instead of a blanket catalog/store error.
     if let Some(definitions) = value.get("definitions").and_then(|v| v.as_array()) {
         for (index, definition) in definitions.iter().enumerate() {
             if let Some(permissions) = definition.get("permissions").and_then(|v| v.as_array()) {
                 for (rule_index, permission) in permissions.iter().enumerate() {
                     serde_json::from_value::<microcrab_permission::Permission>(permission.clone())
-                        .map_err(|error| Error::Config(format!(
-                            "client_tools.json.{location}.definitions[{index}].permissions[{rule_index}]: {error}"
-                        ).into()))?;
+                        .map_err(|error| {
+                            Error::Config(
+                                format!(
+                                    "client_tools.json.{location}.definitions[{index}].permissions[{rule_index}]: {error}"
+                                )
+                                .into(),
+                            )
+                        })?;
                 }
             }
         }
@@ -171,17 +445,6 @@ fn decode_catalog(value: &serde_json::Value, location: &str) -> Result<(), Error
         Error::Config(format!("client_tools.json.{location}.definitions: {error}").into())
     })?;
     Ok(())
-}
-
-pub(super) fn reject_symlink(path: &Path) -> Result<(), Error> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if microcrab_app_bootstrap::fs::is_symlink_or_reparse(&metadata) => Err(invalid(
-            "client tool storage paths cannot be symbolic links",
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[cfg(test)]
@@ -205,22 +468,5 @@ mod tests {
         assert!(error.contains("catalogs[0].definitions[0].permissions[0]"));
         assert!(error.contains("capability"));
         assert!(decode(br#"{"catalogs":[],"calls":[]}"#).is_ok());
-    }
-
-    #[test]
-    fn incompatible_session_store_is_not_rewritten_and_does_not_poison_neighbor() {
-        let root = std::env::temp_dir().join(format!(
-            "microcrab-client-tools-history-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let directory = root.join("sessions").join("old-session");
-        std::fs::create_dir_all(&directory).unwrap();
-        let bytes = legacy_store();
-        let path = directory.join("client_tools.json");
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(Store::open(&root, "old-session").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert!(Store::open(&root, "healthy-session").is_ok());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

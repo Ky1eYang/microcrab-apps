@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
-test("server-owned Chat Only allocates no runtime, attach or detach route", async ({
+test("retired server-owned Chat Only binding is rejected without loading assets", async ({
   page,
 }) => {
   await page.route("**/server-host-fixture", (route) =>
@@ -32,30 +31,24 @@ test("server-owned Chat Only allocates no runtime, attach or detach route", asyn
         base: location.origin + "/",
         command: async (method: string) => {
           commands.push(method);
-          if (method !== "conversation.binding")
-            throw Error("No route allocation allowed");
-          return { ...scope, host_flavor: "chat_only", server_owned: true };
+          return { ...scope, host_flavor: "browser_sandbox", server_owned: true };
         },
       } as any,
       async () => {
         throw Error("No frame allowed");
       },
     );
-    const first = await client.connect("new-draft", "owner", "chat_only");
-    const second = await client.connect("new-draft", "owner", "chat_only");
-    await client.disconnect("new-draft");
-    return {
-      commands,
-      reused: first === second,
-      host: first.host,
-      serverOwned: first.serverOwned,
-    };
+    let rejected = false;
+    try {
+      await client.connect("new-draft", "owner", "browser_sandbox");
+    } catch {
+      rejected = true;
+    }
+    return { commands, rejected };
   });
   expect(result).toEqual({
     commands: ["conversation.binding"],
-    reused: true,
-    host: null,
-    serverOwned: true,
+    rejected: true,
   });
   expect(assets).toBe(0);
 });
@@ -63,30 +56,6 @@ test("server-owned Chat Only allocates no runtime, attach or detach route", asyn
 test("secondary Sandbox attachment has no route and explicit takeover preserves workspace identity", async ({
   page,
 }) => {
-  const source = `export const BrowserHost={async create(options){const f=window.__hostParticipant;const host={lease:'local-lease',async descriptor(){return {host_id:'same-workspace'}},async close(){f.closes++},async handle(){f.handles++}};f.identities.push([options.browserId,options.workspaceId]);return host}};`;
-  const hash = "b".repeat(64);
-  await page.route("**/browser-host/current.json", (route) =>
-    route.fulfill({
-      json: {
-        schema: 1,
-        kind: "browser-host",
-        wasmsh_version: "0.5.1",
-        hash,
-        entry: "supervisor.mjs",
-        base_url: `/browser-host/${hash}/`,
-        files: [
-          {
-            path: "supervisor.mjs",
-            size: Buffer.byteLength(source),
-            sha256: createHash("sha256").update(source).digest("hex"),
-          },
-        ],
-      },
-    }),
-  );
-  await page.route(`**/browser-host/${hash}/supervisor.mjs`, (route) =>
-    route.fulfill({ contentType: "text/javascript", body: source }),
-  );
   await page.route("**/participant-host-fixture", (route) =>
     route.fulfill({
       contentType: "text/html",
@@ -133,6 +102,22 @@ test("secondary Sandbox attachment has no route and explicit takeover preserves 
       } as any,
       async () => {
         throw Error("unexpected frame");
+      },
+      async (options: any) => {
+        f.identities.push([options.browserId, options.workspaceId]);
+        return {
+          lease: "local-lease",
+          async activate() {},
+          async descriptor() {
+            return { host_id: "same-workspace" };
+          },
+          async close() {
+            f.closes++;
+          },
+          async handle() {
+            f.handles++;
+          },
+        };
       },
     );
     const participant = await client.connect(
@@ -188,30 +173,6 @@ test("secondary Sandbox attachment has no route and explicit takeover preserves 
 test("retired participant cleanup cannot overwrite a replacement Sandbox route", async ({
   page,
 }) => {
-  const source = `export const BrowserHost={async create(){const f=window.__hostRace;const first=++f.created===1;return {lease:'lease',async descriptor(){return {host_id:'workspace'}},async close(){if(first){f.closing();await f.gate}},async handle(){}}}};`;
-  const hash = "c".repeat(64);
-  await page.route("**/browser-host/current.json", (route) =>
-    route.fulfill({
-      json: {
-        schema: 1,
-        kind: "browser-host",
-        wasmsh_version: "0.5.1",
-        hash,
-        entry: "supervisor.mjs",
-        base_url: `/browser-host/${hash}/`,
-        files: [
-          {
-            path: "supervisor.mjs",
-            size: Buffer.byteLength(source),
-            sha256: createHash("sha256").update(source).digest("hex"),
-          },
-        ],
-      },
-    }),
-  );
-  await page.route(`**/browser-host/${hash}/supervisor.mjs`, (route) =>
-    route.fulfill({ contentType: "text/javascript", body: source }),
-  );
   await page.route("**/participant-race-fixture", (route) =>
     route.fulfill({
       contentType: "text/html",
@@ -256,6 +217,24 @@ test("retired participant cleanup cannot overwrite a replacement Sandbox route",
         },
       } as any,
       async () => {},
+      async () => {
+        const f = (window as any).__hostRace;
+        const first = ++f.created === 1;
+        return {
+          lease: "lease",
+          async activate() {},
+          async descriptor() {
+            return { host_id: "workspace" };
+          },
+          async close() {
+            if (first) {
+              f.closing();
+              await f.gate;
+            }
+          },
+          async handle() {},
+        };
+      },
     );
     const stale = client.connect("sandbox", "owner", "browser_sandbox").then(
       () => false,

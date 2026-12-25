@@ -13,6 +13,8 @@ use std::{
 };
 use wasmparser::{ExternalKind, Parser, Payload, Validator, WasmFeatures};
 
+mod split;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const VERSION: &str = "0.5.1";
 const PYODIDE_VERSION: &str = "0.29.3";
@@ -53,6 +55,7 @@ pub(crate) fn help() {
         "cargo xtask browser-host --assets-dir PATH [--source-dir PATH] [--install-dir PATH]\n\
          Validate prepared, pinned local Pyodide/wasmsh assets and install the complete\n\
          browser Host under frontend/public/browser-host/<hash> plus current.json.\n\
+         Schema 2 candidates use a separate split/ directory under the install path.\n\
          Relative paths resolve from the workspace root. No downloads or builds."
     );
 }
@@ -82,7 +85,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
             _ => return Err(format!("unknown browser-host argument {arg:?}").into()),
         }
     }
-    Ok(Some(Options { assets: assets.ok_or("--assets-dir is required; prepare a pinned local custom wasmsh 0.5.1 Pyodide distribution first")?, source, install }))
+    Ok(Some(Options {
+        assets: assets.ok_or("--assets-dir is required; prepare pinned browser assets first")?,
+        source,
+        install,
+    }))
 }
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     let value = args
@@ -104,6 +111,12 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let assets = root.join(options.assets);
     let install = root.join(options.install);
     let artifact = prepare(&source, &assets)?;
+    // Until the consumer cutover, never replace the schema-1 current pointer.
+    let install = if artifact.split {
+        install.join("split")
+    } else {
+        install
+    };
     publish(&artifact, &install)?;
     println!(
         "installed browser Host {}",
@@ -113,6 +126,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 struct Artifact {
+    split: bool,
     files: BTreeMap<String, Vec<u8>>,
     hash: String,
     manifest: Vec<u8>,
@@ -120,8 +134,11 @@ struct Artifact {
 fn prepare(source: &Path, assets: &Path) -> Result<Artifact> {
     let pin_path = assets.join("browser-host-assets.json");
     let pins: Value = serde_json::from_slice(&fs::read(&pin_path).map_err(|e| format!(
-        "cannot read prepared local asset manifest {}: {e}; supply --assets-dir with custom wasmsh {VERSION} Pyodide assets and SHA-256 pins", pin_path.display()
+        "cannot read prepared local asset manifest {}: {e}; supply --assets-dir with prepared browser assets and SHA-256 pins", pin_path.display()
     ))?)?;
+    if pins["schema"] == 2 {
+        return split::prepare(assets, &pins);
+    }
     if pins["schema"] != 1 || pins["wasmsh_version"] != VERSION {
         return Err("asset manifest must pin schema 1 and wasmsh_version 0.5.1".into());
     }
@@ -221,6 +238,7 @@ fn prepare(source: &Path, assets: &Path) -> Result<Artifact> {
         "realm":"realm.html", "pyodide":"pyodide/pyodide.mjs", "files":records,
     })))?;
     Ok(Artifact {
+        split: false,
         files,
         hash,
         manifest,

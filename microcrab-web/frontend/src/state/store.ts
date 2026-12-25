@@ -31,7 +31,7 @@ import { advertisedFrameBytes } from "../client/socket/application-frames";
 import { hostReadiness, selectedProjectId } from "./host-readiness";
 import { isNativeStatistics } from "../client/statistics";
 import { t } from "../i18n";
-import type { ComposerImage } from "../client/types";
+import type { ComposerImage, SlashInvocationInput } from "../client/types";
 import { hostPreferenceScope } from "../client/host-locators";
 
 /** Visited sessions rendered from memory on return (v0.1.14 Q5). */
@@ -356,7 +356,6 @@ export class AppStore {
     }
     this.update({
       clientTools: binding,
-      permissionProposals: this.permissions.proposalProjection(),
       transcript: {
         ...this.state.transcript,
         pendingPermission: this.permissions.projection(),
@@ -1265,6 +1264,7 @@ export class AppStore {
             history: null,
             historyAvailable: null,
             travelFailure: null,
+            slashCatalog: [],
           });
         }
         this.memoryScope = ownerScope;
@@ -1444,6 +1444,7 @@ export class AppStore {
       policy: null,
       history: null,
       historyTruncated: false,
+      slashCatalog: [],
       capabilities: null,
       accountPreferences: null,
       projects: [],
@@ -1461,7 +1462,7 @@ export class AppStore {
       draftModel: null,
       userSessionDefaults: null,
       projectSessionDefaults: null,
-      draftWorkspace: { kind: "chat_only" },
+      draftWorkspace: { kind: "browser_sandbox" },
       draftText: "",
       attachments: [],
       inboxMutations: {},
@@ -2055,6 +2056,11 @@ export class AppStore {
       executionHistoryTruncated: snapshot.executions_truncated === true,
       statistics: snapshot.statistics ?? null,
       publicStateOmitted: snapshot.state_omitted === true,
+      slashCatalog: Array.isArray(snapshot.slash_catalog)
+        ? snapshot.slash_catalog
+        : this.state.sessionId === snapshot.session.id
+          ? this.state.slashCatalog
+          : [],
       selectedClientInvocationIds: (
         snapshot.client_tools as ClientCatalog | undefined
       )?.selected_invocation_ids,
@@ -2117,11 +2123,19 @@ export class AppStore {
     { snapshot: NativeSnapshot; transcript: Transcript }
   >();
   /** Unsent Home (new-conversation) composer draft retained across session switches. Memory only. */
-  private homeDraft: { composer: string; composerImages: ComposerImage[] } | null = null;
-  /** Per-session composer drafts, images included. Memory only. */
+  private homeDraft: {
+    composer: string;
+    composerImages: ComposerImage[];
+    composerSlashChips: SlashInvocationInput[];
+  } | null = null;
+  /** Per-session composer drafts, images and slash chips included. Memory only. */
   private drafts = new Map<
     string,
-    { composer: string; composerImages: ComposerImage[] }
+    {
+      composer: string;
+      composerImages: ComposerImage[];
+      composerSlashChips: SlashInvocationInput[];
+    }
   >();
   private cacheSession() {
     const current = this.subscription;
@@ -2154,7 +2168,11 @@ export class AppStore {
   private swapComposer(from: string | null, to: string | null) {
     ++this.draftEpoch;
     this.intakeCount = 0;
-    const hasDraft = !!(this.state.composer || this.state.composerImages.length);
+    const hasDraft = !!(
+      this.state.composer ||
+      this.state.composerImages.length ||
+      this.state.composerSlashChips.length
+    );
     if (from === null) {
       if (
         this.homeDraft &&
@@ -2167,12 +2185,14 @@ export class AppStore {
         ? {
             composer: this.state.composer,
             composerImages: this.state.composerImages,
+            composerSlashChips: this.state.composerSlashChips,
           }
         : null;
     } else if (hasDraft) {
       this.drafts.set(from, {
         composer: this.state.composer,
         composerImages: this.state.composerImages,
+        composerSlashChips: this.state.composerSlashChips,
       });
     } else {
       this.drafts.delete(from);
@@ -2185,6 +2205,7 @@ export class AppStore {
     this.update({
       composer: draft?.composer ?? "",
       composerImages: draft?.composerImages ?? [],
+      composerSlashChips: draft?.composerSlashChips ?? [],
       imageIntakePending: false,
     });
   }
@@ -2374,6 +2395,7 @@ export class AppStore {
           history: this.state.history,
           historyAvailable: this.state.historyAvailable,
           travelFailure: this.state.travelFailure,
+          slashCatalog: this.state.slashCatalog,
         },
       };
       // The outgoing subscription's events no longer describe the view.
@@ -2403,6 +2425,7 @@ export class AppStore {
         history: cached.snapshot.history,
         historyAvailable: cached.snapshot.history_available ?? null,
         travelFailure: cached.snapshot.travel_failure ?? null,
+        slashCatalog: cached.snapshot.slash_catalog ?? [],
       });
       this.recordFirstFrame(id, started, "cache");
     } else if (changing) this.cacheSession();
@@ -2624,7 +2647,7 @@ export class AppStore {
       }
       return;
     }
-    if (subscription.snapshot.session.host_flavor) {
+    if (subscription.snapshot.session.host_flavor === "browser_sandbox") {
       try {
         await this.host.connectBrowserConversation(id);
         const current = () => ticket === this.attaching && this.state.sessionId === id;
@@ -3034,12 +3057,6 @@ export class AppStore {
       case "permission.requested":
         this.permissions.onPermissionRequested(event.data.request);
         break;
-      case "permission.proposal.requested":
-        this.permissions.onProposalRequested(event.data.proposal);
-        break;
-      case "permission.proposal.settled":
-        this.permissions.onProposalSettled(event.data);
-        break;
       case "permission.settled":
         this.permissions.onPermissionSettled(event.data);
         break;
@@ -3157,6 +3174,7 @@ export class AppStore {
         this.inboxTurn.reconcileSubmission(event.data);
         break;
       case "model_observation":
+      case "control_model":
       case "display.unavailable":
       case "child.display.available":
       case "child.display.unavailable":
@@ -3174,6 +3192,13 @@ export class AppStore {
         break;
       case "host_detached":
         break;
+      case "session.slash_catalog_updated":
+        this.subscription.snapshot = {
+          ...this.subscription.snapshot,
+          slash_catalog: event.data.items,
+        };
+        this.update({ slashCatalog: event.data.items });
+        return true;
       default: {
         const unhandled: never = event;
         return unhandled;
@@ -3220,7 +3245,15 @@ export class AppStore {
       release,
     };
     this.interruptFence = fence;
-    this.update({ transcript: { ...transcript, interrupting: true } });
+    this.update({
+      transcript: {
+        ...transcript,
+        interrupting: true,
+        pendingSlashOps: [],
+        slashPending: false,
+        controlModelActivity: null,
+      },
+    });
     return fence;
   }
   private releaseInterrupt() {
@@ -3251,6 +3284,13 @@ export class AppStore {
         (fence.any || fence.operations.has(operation))
       );
     }
+    if (event.event === "control_model") {
+      const operation = data.operation_id ?? "";
+      return (
+        ["started", "reasoning_delta", "deciding"].includes(data.phase) &&
+        (fence.any || !operation || fence.operations.has(operation))
+      );
+    }
     if (event.event === "session" && data.status !== "running")
       queueMicrotask(
         () => this.interruptFence === fence && this.releaseInterrupt(),
@@ -3271,6 +3311,7 @@ export class AppStore {
       URL.revokeObjectURL(image.previewUrl);
     this.update({
       composer: "",
+      composerSlashChips: [],
       composerImages: [],
       imageIntakePending: false,
     });
@@ -3616,6 +3657,8 @@ export class AppStore {
       page: "home",
       sessionId: null,
       sessionAttachingId: null,
+      composerSlashChips: [],
+      slashCatalog: [],
       transcript: createTranscript(),
       policy: null,
       history: null,
@@ -3809,6 +3852,8 @@ export class AppStore {
       case "SelectPluginTab":
       case "Reconnect":
       case "SetComposer":
+      case "AddSlashChip":
+      case "RemoveSlashChip":
       case "PasteComposerImages":
         return true;
       default:
@@ -3866,11 +3911,6 @@ export class AppStore {
           return await this.roundLimits.reply(
             action.requestId,
             action.decision,
-          );
-        case "ReplyPermissionProposal":
-          return await this.permissions.replyProposal(
-            action.proposalId,
-            action.accept === true,
           );
         case "ReplyPermission":
           return await this.permissions.reply(
@@ -4259,7 +4299,7 @@ export class AppStore {
             draftModel: null,
             userSessionDefaults: null,
             projectSessionDefaults: null,
-            draftWorkspace: { kind: "chat_only" },
+            draftWorkspace: { kind: "browser_sandbox" },
             draftText: "",
             attachments: [],
           });
@@ -4567,6 +4607,21 @@ export class AppStore {
         case "SetComposer":
           this.update({ composer: String(action.value) });
           return;
+        case "AddSlashChip":
+          this.update({
+            composerSlashChips: [...state.composerSlashChips, action.chip].slice(
+              0,
+              32,
+            ),
+          });
+          return;
+        case "RemoveSlashChip":
+          this.update({
+            composerSlashChips: state.composerSlashChips.filter(
+              (_, index) => index !== action.index,
+            ),
+          });
+          return;
         case "PasteComposerImages":
           return await this.pasteImages(action.files ?? []);
         case "RemoveComposerImage": {
@@ -4709,8 +4764,8 @@ export class AppStore {
       reportDiagnostic("store", action.type, error);
       if (
         [
-          "ReplyPermissionProposal",
           "SettingsRequest",
+          "GetRequestAudit",
           "LoadSessionPermissions",
           "SaveSessionPermissions",
           "SshConfigHosts",

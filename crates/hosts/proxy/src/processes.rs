@@ -557,22 +557,18 @@ impl HostProxy {
     pub(crate) fn release_remote_process(&self, handle: ProcessHandle) -> Option<u64> {
         let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         let generation = route.as_ref()?.generation;
-        if let Some(entry) = self
+        let mut entries = self
             .processes
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&handle)
-        {
-            if !entry.release_pending() {
-                entry.release = Release::Requested;
-            }
-            entry
-                .changes
-                .send_modify(|value| *value = value.wrapping_add(1));
-        } else {
-            return None;
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = entries.get_mut(&handle)?;
+        if !entry.release_pending() {
+            entry.release = Release::Requested;
         }
+        entry
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
         Some(generation)
     }
     pub(crate) fn note_process_state(&self, id: ProcessHandle, state: &ProcessState) {

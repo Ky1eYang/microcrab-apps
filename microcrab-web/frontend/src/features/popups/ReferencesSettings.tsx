@@ -107,6 +107,7 @@ export function ReferencesSettings({ projectId }: { projectId: string }) {
       setError("");
       const next = (await request("project.references.set", {
         ref_ids: refIds,
+        operation_id: crypto.randomUUID(),
       })) as ReferencesSnapshot;
       if (ticket === generation.current) {
         setSnapshot(next);
@@ -182,6 +183,7 @@ export function ReferencesSettings({ projectId }: { projectId: string }) {
     setError("");
     try {
       const created = await store.api.libraryCreateJson(userId, {
+        operation_id: crypto.randomUUID(),
         title: title.trim() || undefined,
         target,
       });

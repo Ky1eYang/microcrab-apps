@@ -29,9 +29,6 @@ pub(in crate::manager) fn permission_validation(error: microcrab_permission::Val
             "Permission JSON pointer must be empty or start with /, contain at most 512 bytes and at most 32 segments"
         }
         "invalid JSON pointer escape" => "Permission JSON pointer permits only ~0 and ~1 escapes",
-        "invalid review model selection" => {
-            "Review model requires a nonempty provider_id (up to 256 bytes), model (up to 1024 bytes), and optional nonempty variant (up to 64 bytes), without control characters"
-        }
         "policy selector/rule count budget exceeded" => {
             "Permission policy exceeds 256 total rules or 128 bytes for agent or mode"
         }
@@ -79,14 +76,8 @@ fn permission_error(error: microcrab_session::policy::PermissionError) -> WireEr
             match reason {
                 "policy lock unavailable" => invalid("Permission policy lock is unavailable"),
                 "revision exhausted" => invalid("Permission revision counter is exhausted"),
-                "review target must be assembled and native policy is read-only" => {
-                    invalid("Review target must be assembled and native policy is read-only")
-                }
                 "native and provider policy is read-only; use Session mode selection" => {
                     invalid("Native and provider policy is read-only; use Session mode selection")
-                }
-                "review model changes require an assembled client" => {
-                    invalid("Review model changes require an assembled client")
                 }
                 _ => permission_validation(microcrab_permission::ValidationError(reason.into())),
             }
@@ -196,7 +187,6 @@ pub(super) async fn pending(
         mode: record.mode.clone().unwrap_or_default(),
         overrides: record.permissions.clone(),
         review: record.review,
-        review_model: record.review_model.clone(),
         ..Default::default()
     };
     if command.method == super::PERMISSION_SET {
@@ -206,19 +196,10 @@ pub(super) async fn pending(
         }
         config.overrides = params.overrides;
         config.review = params.review;
-        if let Some(selection) = params.review_model {
-            config.review_model = selection.map(normalize_review);
-        }
         microcrab_permission::validate(&config).map_err(permission_validation)?;
-        if let Some(selection) = &config.review_model {
-            super::super::providers::resolve(manager, owner, &microcrab_storage::ModelSelection {
-                provider_id: selection.provider_id.clone(), model: selection.model.clone(), variant: selection.variant.clone(),
-            }).await?;
-        }
         let revision = record.revision;
         record.permissions = config.overrides.clone();
         record.review = config.review;
-        record.review_model = config.review_model.clone();
         record.revision = revision.checked_add(1).ok_or_else(|| invalid("Session revision exhausted"))?;
         record.updated_at_ms = now().max(record.updated_at_ms);
         record = manager.directory.replace(owner, revision, record).await.map_err(safe)?;
@@ -229,14 +210,6 @@ pub(super) async fn pending(
         "agent_initialization_deferred":!interrupted, "agent_init_retry_required":interrupted}))
 }
 
-fn normalize_review(selection: microcrab_permission::ReviewModelSelection) -> microcrab_permission::ReviewModelSelection {
-    let normalized = super::super::model::normalize(microcrab_storage::ModelSelection {
-        provider_id: selection.provider_id, model: selection.model, variant: selection.variant,
-    });
-    microcrab_permission::ReviewModelSelection {
-        provider_id: normalized.provider_id, model: normalized.model, variant: normalized.variant,
-    }
-}
 pub(in crate::manager) async fn permission(
     manager: &Manager,
     managed: &Managed,
@@ -247,7 +220,7 @@ pub(in crate::manager) async fn permission(
         return Err(invalid("Permission overrides exceed 256 rules"));
     }
     let controller = managed.session.permission_controller();
-    let (old, old_review_client) = controller.review_binding().map_err(permission_error)?;
+    let old = controller.snapshot().map_err(permission_error)?;
     if old.revision != params.expected_revision {
         return Err(WireError::new(
             "revision_conflict",
@@ -257,34 +230,6 @@ pub(in crate::manager) async fn permission(
     let mut config = old.config.clone();
     config.overrides = params.overrides;
     config.review = params.review;
-    let mut review_client = old_review_client.clone();
-    if let Some(selection) = params.review_model {
-        config.review_model = selection.map(normalize_review);
-        microcrab_permission::validate(&config).map_err(permission_validation)?;
-        review_client = if let Some(selection) = config.review_model.as_ref() {
-            let (owner, session_id) = {
-                let record = managed.record.lock().await;
-                (record.owner.clone(), record.id.clone())
-            };
-            super::super::providers::resolve(
-                manager,
-                &owner,
-                &microcrab_storage::ModelSelection {
-                    provider_id: selection.provider_id.clone(),
-                    model: selection.model.clone(),
-                    variant: selection.variant.clone(),
-                },
-            )
-            .await?;
-            Some(
-                super::super::model::review_target(manager, &owner, &session_id, selection, managed.hub.clone())
-                    .await
-                    .map_err(safe)?,
-            )
-        } else {
-            None
-        };
-    }
     microcrab_permission::validate(&config).map_err(permission_validation)?;
     // Persist user configuration before it can authorize a later invocation.
     // Core catalog/mode changes may advance native policy while storage awaits;
@@ -294,7 +239,6 @@ pub(in crate::manager) async fn permission(
     let mut next = record.clone();
     next.permissions = config.overrides.clone();
     next.review = config.review;
-    next.review_model = config.review_model.clone();
     next.revision = revision
         .checked_add(1)
         .ok_or_else(|| invalid("Session revision exhausted"))?;
@@ -316,12 +260,10 @@ pub(in crate::manager) async fn permission(
         let mut current = controller.snapshot().map_err(permission_error)?;
         current.config.overrides = config.overrides.clone();
         current.config.review = config.review;
-        current.config.review_model = config.review_model.clone();
-        match managed.session.replace_permissions_with_review(
-            current.revision,
-            current.config,
-            review_client.clone(),
-        ) {
+        match managed
+            .session
+            .replace_permissions(current.revision, current.config)
+        {
             Ok(_) => {
                 applied = true;
                 break;

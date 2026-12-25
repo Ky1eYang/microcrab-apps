@@ -6,14 +6,11 @@ import { trapFocus } from "../../client/viewport";
 import type {
   PolicySnapshot,
   SessionPermissionConfig,
-  NativeModelSelection,
 } from "../../client/types";
 import { Icon, agentLabel } from "../shared";
-import { ModelCombobox } from "../ModelCombobox";
 import { Payload } from "../Payload";
 import {
   isRecord,
-  modelKey,
   parsePermissionDraft,
   resetSimpleRules,
   setSimpleToolRule,
@@ -86,7 +83,6 @@ export function SessionPermissionsDialog() {
     setPolicy(next);
     const config = {
       ...next.config,
-      review_model: next.config.review_model ?? null,
     };
     setDraft(config);
     setJson(JSON.stringify(config, null, 2));
@@ -257,27 +253,6 @@ export function SessionPermissionsDialog() {
     [currentMode?.compiled],
   );
   const modeIndex = modeNames.indexOf(mode);
-  const choices: { key: string; label: string; value: NativeModelSelection }[] =
-    [];
-  const seenChoices = new Set<string>();
-  for (const model of state.availableModels)
-    for (const variant of [null, ...model.variants]) {
-      const value = {
-        provider_id: model.providerId,
-        model: model.id,
-        ...(variant ? { variant } : {}),
-      };
-      const key = modelKey(value);
-      if (seenChoices.has(key)) continue;
-      seenChoices.add(key);
-      choices.push({
-        key,
-        label: `${model.name} · ${model.providerId}${variant ? ` · ${variant}` : ""}`,
-        value,
-      });
-    }
-  const selectedModel = modelKey(draft?.review_model);
-  const unmatchedModel = !!selectedModel && !seenChoices.has(selectedModel);
   const status = dialogStatus(pending, errorKind, saved);
   const errorSummary =
     errorKind === "conflict"
@@ -698,44 +673,6 @@ export function SessionPermissionsDialog() {
                   <p className="perm-help">
                     {t("sessionPermissions.reviewHelp")}
                   </p>
-                  <div className="perm-field">
-                    <label
-                      className="perm-field-label"
-                      htmlFor="session-permission-review-model"
-                    >
-                      {t("sessionPermissions.reviewModel")}
-                    </label>
-                    <ModelCombobox
-                      inputId="session-permission-review-model"
-                      describedBy="session-permission-model-help"
-                      label={t("sessionPermissions.reviewModel")}
-                      models={choices}
-                      value={draft.review_model ?? null}
-                      allowInherit={false}
-                      allowCurrent
-                      nullLabel={t("sessionPermissions.followMain")}
-                      disabled={busy || readonly}
-                      recentScope={
-                        state.authSession?.principal?.owner
-                          ? JSON.stringify([state.apiBase, state.authSession.principal.owner])
-                          : undefined
-                      }
-                      onChange={(value) =>
-                        change({ ...draft, review_model: value ?? null })
-                      }
-                    />
-                    <p
-                      className="perm-help"
-                      id="session-permission-model-help"
-                      data-unavailable={unmatchedModel || undefined}
-                    >
-                      {t(
-                        unmatchedModel
-                          ? "sessionPermissions.modelUnavailableHelp"
-                          : "sessionPermissions.modelHelp",
-                      )}
-                    </p>
-                  </div>
                 </section>
               )}
             </div>

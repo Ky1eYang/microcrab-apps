@@ -257,3 +257,42 @@ fn publication_is_idempotent_and_failed_candidate_retains_current() {
     fs::write(f.install.join(&a.hash).join("supervisor.mjs"), "tampered").unwrap();
     assert!(publish(&a, &f.install).is_err());
 }
+
+#[test]
+fn split_inventory_is_bound_to_reviewed_pins() -> Result<()> {
+    let fixture = Fixture::new();
+    let pins: Value = serde_json::from_str(include_str!(
+        "../../../../../crates/hosts/browser/split/pins.json"
+    ))?;
+    let mut substitute = pins.clone();
+    substitute["shell"] = json!(digest(b"replacement"));
+    let manifest = fixture.assets.join("browser-host-assets.json");
+    fs::write(&manifest, canonical_bytes(&substitute)?)?;
+    assert!(
+        prepare(&fixture.source, &fixture.assets)
+            .err()
+            .is_some_and(|e| e.to_string().contains("reviewed"))
+    );
+    fs::write(&manifest, canonical_bytes(&pins)?)?;
+    assert!(
+        prepare(&fixture.source, &fixture.assets)
+            .err()
+            .is_some_and(|e| e.to_string().contains("shell.wasm"))
+    );
+    let empty = fixture.root.join("split");
+    fs::create_dir(&empty)?;
+    fs::write(
+        empty.join("browser-host-assets.json"),
+        canonical_bytes(&pins)?,
+    )?;
+    for name in pins["python"].as_object().ok_or("missing pins")?.keys() {
+        fs::write(empty.join(name), b"incorrect")?;
+    }
+    fs::write(empty.join("shell.wasm"), b"replacement")?;
+    assert!(prepare(&fixture.source, &empty).err().is_some_and(|e| {
+        e.to_string()
+            .contains("SHA-256 mismatch for split asset shell.wasm")
+    }));
+    assert!(!fixture.install.exists());
+    Ok(())
+}

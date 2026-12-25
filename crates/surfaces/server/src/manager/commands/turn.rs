@@ -1,13 +1,13 @@
 //! Turn submission, retry, and pending inbox resume execution.
-use super::{INBOX_RESUME, TURN_RETRY};
+use super::super::{Managed, Manager, cancellation, display, now, safe, view};
 use super::params::{
     ResumePending, Retry, Submit, browser_input_resolver, copy_retry_link, hash, idle,
     operation_id, parse, reconcile, replay, serialization, validate_input,
 };
-use super::super::{Managed, Manager, cancellation, display, now, safe, view};
+use super::{INBOX_RESUME, TURN_RETRY};
 use microcrab_protocol::application::{Command, WireError};
 use microcrab_session::{Error, SessionEvent};
-use microcrab_storage::{OperationRecord, RECORD_VERSION};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 #[cfg(test)]
@@ -188,12 +188,27 @@ pub(super) async fn submit_with_sender(
     } else {
         match input {
             Some(input) => match resolver {
-                Some(resolver) => managed.session
-                    .stream_submission_with_settlement_and_important(input, operation.id.clone(), cancellation, resolver)
-                    .await,
-                None => managed.session
-                    .stream_submission_with_settlement(input, operation.id.clone(), cancellation)
-                    .await,
+                Some(resolver) => {
+                    managed
+                        .session
+                        .stream_submission_with_settlement_and_important(
+                            input,
+                            operation.id.clone(),
+                            cancellation,
+                            resolver,
+                        )
+                        .await
+                }
+                None => {
+                    managed
+                        .session
+                        .stream_submission_with_settlement(
+                            input,
+                            operation.id.clone(),
+                            cancellation,
+                        )
+                        .await
+                }
             },
             None => {
                 managed
@@ -203,6 +218,22 @@ pub(super) async fn submit_with_sender(
             }
         }
     };
+    settle_started_stream(manager, managed, operation, started, retry_link).await
+}
+
+pub(super) async fn settle_started_stream(
+    manager: &Manager,
+    managed: Arc<Managed>,
+    mut operation: OperationRecord,
+    started: Result<
+        (
+            microcrab_session::SessionStream,
+            microcrab_session::SettlementGuard,
+        ),
+        Error,
+    >,
+    retry_link: Option<Value>,
+) -> Result<Value, WireError> {
     let (stream, settlement_guard) = match started {
         Ok(stream) => stream,
         Err(error) => {
@@ -367,7 +398,7 @@ pub(super) async fn submit_with_sender(
                     serde_json::to_value(&journal_cursor)?,
                 );
             }
-            let settlement = microcrab_storage::directory::OperationSettlement {
+            let settlement = crate::storage::domain::directory::OperationSettlement {
                 expected_session_revision,
                 session: next,
                 expected_operation_revision: 0,

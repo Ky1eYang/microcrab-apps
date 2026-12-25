@@ -452,12 +452,8 @@ async fn legacy_owner_route_restore_requires_exact_stored_revision_and_credentia
         drop(managed);
         drop(manager);
 
-        let path = config.data_dir.join("sessions").join(&id);
-        let (journal, recover) =
-            CreatorJournal::open(path.to_str().unwrap(), id.clone(), true, true)
-                .await
-                .unwrap();
-        let recover = recover.unwrap();
+        let (storage, journal, recover) =
+            storage_fixture::reopen_journal(&config, "owner", &id).await;
         let epoch = recover.context.epoch;
         let pinned_key = if credential_changed {
             "synthetic-other-owner-key"
@@ -482,7 +478,7 @@ async fn legacy_owner_route_restore_requires_exact_stored_revision_and_credentia
             .await;
         journal.commit(recover).await.unwrap();
         let cursor = journal.cursor().await.unwrap();
-        journal.close().await.unwrap();
+        storage_fixture::close_journal(storage, journal).await;
 
         let reopened = self::manager(config).await;
         if revision_changed {
@@ -608,11 +604,8 @@ async fn unwitnessed_history_rebinds_current_config_with_new_live_epoch_only() {
     drop(managed);
     drop(manager);
     // Publish a synthetic old envelope after releasing the Session's writer.
-    let path = config.data_dir.join("sessions").join(&id);
-    let (journal, recover) = CreatorJournal::open(path.to_str().unwrap(), id.clone(), true, true)
-        .await
-        .unwrap();
-    let original = recover.unwrap();
+    let (storage, journal, original) =
+        storage_fixture::reopen_journal(&config, "owner", &id).await;
     let old_epoch = original.context.epoch;
     journal
         .prepare_model_route(selection("mixed", "wire", None), None)
@@ -620,7 +613,7 @@ async fn unwitnessed_history_rebinds_current_config_with_new_live_epoch_only() {
     journal.commit(original.clone()).await.unwrap();
     let historical_cursor = journal.cursor().await.unwrap();
     assert!(journal.restore_model_route().await.unwrap().2.is_none());
-    journal.close().await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let rebound = gateway_config(
         root.path(),
         &gateway,
@@ -737,6 +730,7 @@ async fn unfinished_retry_keeps_witnessed_route_then_applies_configured_cross_pr
             .contains("historical model wire route differs")
     );
     rejected.close().await.unwrap();
+    drop(rejected);
     let reopened = self::manager(config).await;
     let restored = reopened
         .active(reopened.record("owner", &id).await.unwrap(), true)

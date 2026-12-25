@@ -1,8 +1,52 @@
-import { ChatOnlyHostRuntime } from "./chat-only-host";
+import { executeHttpFetch } from "./http-transport";
 import type { ConversationHostFlavor } from "./types";
 import { diagnosticMessage, reportDiagnostic } from "./diagnostics";
 import { t } from "../i18n";
 import type { ApiClient } from "./api";
+
+// Web Locks serialize callbacks, but a Firefox tab can still see an older
+// localStorage snapshot. Allocate both IDs in one cross-tab IDB transaction.
+export async function browserHostIdentity(
+  backend: string,
+  owner: string,
+  conversationId: string,
+) {
+  const prefix = identityPrefix(backend, owner);
+  const browser = localStorage.getItem(prefix + ":browser");
+  const workspace = localStorage.getItem(prefix + ":" + conversationId);
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open("microcrab.browser-host.identity.v1", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("ids");
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+  try {
+    return await new Promise<{ browserId: string; workspaceId: string }>(
+      (resolve, reject) => {
+        const tx = db.transaction("ids", "readwrite");
+        const ids = tx.objectStore("ids");
+        function allocate(key: string[], seed: string | null) {
+          const get = ids.get(key);
+          const fresh = seed || crypto.randomUUID();
+          get.onsuccess = () => {
+            if (get.result === undefined) ids.add(fresh, key);
+          };
+          return () => get.result ?? fresh;
+        }
+        const browserId = allocate([backend, owner], browser);
+        const workspaceId = allocate([backend, owner, conversationId], workspace);
+        tx.oncomplete = () => resolve({ browserId: browserId(), workspaceId: workspaceId() });
+        tx.onabort = () => reject(tx.error ?? Error("Browser identity allocation aborted"));
+      },
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function identityPrefix(backend: string, owner: string) {
+  return `microcrab.browser-host.v1:${JSON.stringify([backend, owner])}`;
+}
 
 /** Bounded transport only: opaque payloads retain their exact route envelope.
  * Control may pass bulk chunks; each bulk producer awaits FIFO admission. */
@@ -86,49 +130,6 @@ interface Item {
   reject: (reason: unknown) => void;
 }
 
-function policyKey(base: string, owner: string) {
-  return `microcrab.browser-host-network.v1:${JSON.stringify([base, owner])}`;
-}
-export function browserHostOrigins(
-  base: string,
-  owner: string,
-): string[] | null {
-  const saved = localStorage.getItem(policyKey(base, owner));
-  if (saved === null) return null;
-  const values: unknown = JSON.parse(saved);
-  if (
-    !Array.isArray(values) ||
-    values.length > 32 ||
-    values.some((value) => typeof value !== "string")
-  )
-    throw Error(t("browserHost.networkInvalid"));
-  return values as string[];
-}
-export function resetBrowserHostOrigins(base: string, owner: string) {
-  if (!owner) throw Error(t("browserHost.authenticationRequired"));
-  localStorage.removeItem(policyKey(base, owner));
-}
-export function saveBrowserHostOrigins(
-  base: string,
-  owner: string,
-  text: string,
-) {
-  if (!owner) throw Error(t("browserHost.authenticationRequired"));
-  const origins = [...new Set(text.split(/\s+/).filter(Boolean))];
-  if (origins.length > 32) throw Error(t("browserHost.networkInvalid"));
-  for (const value of origins) {
-    const url = new URL(value);
-    if (
-      url.origin !== value ||
-      url.protocol !== "https:" ||
-      url.origin === new URL(base).origin ||
-      url.username ||
-      url.password
-    )
-      throw Error(t("browserHost.networkInvalid"));
-  }
-  localStorage.setItem(policyKey(base, owner), JSON.stringify(origins));
-}
 export interface ConversationScope {
   scope_version: 3;
   scope_kind: "conversation";
@@ -136,7 +137,19 @@ export interface ConversationScope {
   backend_id: string;
   conversation_id: string;
 }
+export interface BrowserSandboxOptions {
+  transport: typeof executeHttpFetch;
+  backend: string;
+  owner: string;
+  browserId: string;
+  workspaceId: string;
+  conversationId: string;
+  scope: ConversationScope;
+  onFrame(frame: unknown): void;
+}
+
 export interface BrowserRuntime {
+  activate?(): Promise<void>;
   lease: string;
   descriptor(): Promise<Record<string, unknown>>;
   handle(
@@ -154,6 +167,7 @@ interface BrowserConnection {
   generation: string | null;
   flavor: ConversationHostFlavor;
 }
+
 export class BrowserConversations {
   private hosts = new Map<string, BrowserConnection>();
   private connecting = new Map<
@@ -169,6 +183,7 @@ export class BrowserConversations {
   constructor(
     private api: ApiClient,
     private send: (frame: unknown) => Promise<void>,
+    private prepareSandbox?: (options: BrowserSandboxOptions) => Promise<BrowserRuntime>,
   ) {}
   async connect(
     conversationId: string,
@@ -221,16 +236,13 @@ export class BrowserConversations {
       epoch === this.epoch &&
       revision === (this.revisions.get(conversationId) ?? 0);
     if (!owner) throw Error(t("browserHost.authenticationRequired"));
-    const prefix = `microcrab.browser-host.v1:${JSON.stringify([this.api.base, owner])}`;
     let browserId: string, workspaceId: string;
     try {
-      browserId =
-        localStorage.getItem(prefix + ":browser") || crypto.randomUUID();
-      localStorage.setItem(prefix + ":browser", browserId);
-      workspaceId =
-        localStorage.getItem(prefix + ":" + conversationId) ||
-        crypto.randomUUID();
-      localStorage.setItem(prefix + ":" + conversationId, workspaceId);
+      ({ browserId, workspaceId } = await browserHostIdentity(
+        this.api.base,
+        owner,
+        conversationId,
+      ));
     } catch (error) {
       const failure = Error(
         `${t("browserHost.storageUnavailable")} ${diagnosticMessage(error)}`,
@@ -244,6 +256,7 @@ export class BrowserConversations {
       );
       throw failure;
     }
+    if (!current()) throw Error(t("browserHost.bindingChanged"));
     const binding = await this.api.command<
       ConversationScope & {
         host_flavor: ConversationHostFlavor;
@@ -264,93 +277,41 @@ export class BrowserConversations {
       scope.conversation_id !== conversationId
     )
       throw Error(t("browserHost.bindingChanged"));
-    if (server_owned === true) {
-      if (flavor !== "chat_only") throw Error(t("browserHost.bindingChanged"));
-      const connection: BrowserConnection = {
-        host: null,
-        scope,
-        flavor,
-        generation: null,
-        serverOwned: true,
-      };
-      this.hosts.set(conversationId, connection);
-      return connection;
-    }
+    if (server_owned === true) throw Error(t("browserHost.bindingChanged"));
     let frameOwner: BrowserConnection | undefined;
-    let host: BrowserRuntime;
-    if (flavor === "chat_only") {
-      host = new ChatOnlyHostRuntime(browserId, workspaceId);
-    } else {
-      const manifestUrl = new URL("/browser-host/current.json", location.origin);
-      const response = await fetch(manifestUrl, {
-        credentials: "include",
-        redirect: "error",
-        cache: "no-store",
-      });
-      if (!response.ok) {
-        const error = Error(
-          `${t("browserHost.artifactsMissing")} (HTTP ${response.status})`,
+    const options = {
+      backend: this.api.base,
+      owner,
+      browserId,
+      workspaceId,
+      conversationId,
+      scope,
+      onFrame: (frame: unknown) => {
+        const owner = frameOwner;
+        if (!owner || !current() || this.hosts.get(conversationId) !== owner)
+          return;
+        void this.emit(conversationId, owner, frame).catch(
+          (error: unknown) => {
+            if (this.hosts.get(conversationId) === owner) {
+              reportDiagnostic("browser_host", "emit", error);
+              void this.disconnect(conversationId, false);
+            }
+          },
         );
-        reportDiagnostic("browser_host", "manifest", error, response.status);
-        throw error;
-      }
-      const manifest = await response.json();
-      if (
-        manifest.schema !== 1 ||
-        manifest.kind !== "browser-host" ||
-        manifest.wasmsh_version !== "0.5.1" ||
-        !/^[a-f0-9]{64}$/.test(manifest.hash) ||
-        manifest.entry !== "supervisor.mjs" ||
-        manifest.base_url !== `/browser-host/${manifest.hash}/`
-      )
-        throw Error(t("browserHost.artifactsMissing"));
-      const entry = manifest.files?.find(
-        (file: { path: string }) => file.path === manifest.entry,
-      );
-      if (!entry) throw Error(t("browserHost.artifactsMissing"));
-      const entryUrl = new URL(
-        manifest.entry,
-        new URL(manifest.base_url, manifestUrl),
-      );
-      const source = await fetch(entryUrl, {
-        credentials: "include",
-        redirect: "error",
+      },
+    };
+    const prepare =
+      this.prepareSandbox ??
+      (async (opts: BrowserSandboxOptions) => {
+        const { prepareBrowserHost } = await import(
+          "../../../../crates/hosts/browser/split/start.mjs"
+        );
+        return prepareBrowserHost({
+          ...opts,
+          manifestUrl: new URL("/browser-host/split/current.json", location.origin).href,
+        }) as Promise<BrowserRuntime>;
       });
-      const bytes = await source.arrayBuffer();
-      const hash = Array.from(
-        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-        (byte) => byte.toString(16).padStart(2, "0"),
-      ).join("");
-      if (
-        !source.ok ||
-        hash !== entry.sha256 ||
-        bytes.byteLength !== entry.size
-      )
-        throw Error(t("browserHost.integrityFailed"));
-      const runtime = await import(/* @vite-ignore */ entryUrl.href);
-      host = await runtime.BrowserHost.create({
-        backend: this.api.base,
-        owner,
-        browserId,
-        workspaceId,
-        conversationId,
-        manifestUrl: manifestUrl.href,
-        allowedOrigins: browserHostOrigins(this.api.base, owner),
-        onFrame: (frame: unknown) => {
-          const owner = frameOwner;
-          if (!owner || !current() || this.hosts.get(conversationId) !== owner)
-            return;
-          void this.emit(conversationId, owner, frame).catch(
-            (error: unknown) => {
-              if (this.hosts.get(conversationId) === owner) {
-                reportDiagnostic("browser_host", "emit", error);
-                void this.disconnect(conversationId, false);
-              }
-            },
-          );
-        },
-      });
-    }
+    const host = await prepare({ ...options, transport: executeHttpFetch });
     if (!current()) {
       await host.close();
       throw Error(t("browserHost.bindingChanged"));
@@ -388,7 +349,11 @@ export class BrowserConversations {
         this.hosts.get(conversationId) !== connection ||
         !attached.ready ||
         attached.host_flavor !== flavor ||
-        attached.scope.binding_id !== scope.binding_id
+        attached.scope.binding_id !== scope.binding_id ||
+        attached.scope.backend_id !== scope.backend_id ||
+        attached.scope.conversation_id !== scope.conversation_id ||
+        attached.scope.scope_kind !== scope.scope_kind ||
+        attached.scope.scope_version !== scope.scope_version
       )
         throw Error(t("browserHost.bindingChanged"));
       if (attached.attached === false) {
@@ -408,6 +373,19 @@ export class BrowserConversations {
       }
       if (!attached.connection_generation)
         throw Error(t("browserHost.bindingChanged"));
+      if (host.activate) {
+        try {
+          await host.activate();
+        } catch (error) {
+          if (current() && this.hosts.get(conversationId) === connection)
+            await this.api
+              .command("conversation.detach", { conversation_id: conversationId })
+              .catch((cause: unknown) => reportDiagnostic("browser_host", "detach", cause));
+          throw error;
+        }
+        if (!current() || this.hosts.get(conversationId) !== connection)
+          throw Error(t("browserHost.bindingChanged"));
+      }
       connection.generation = attached.connection_generation;
       return connection;
     } catch (error) {
@@ -437,14 +415,26 @@ export class BrowserConversations {
     frame: unknown;
   }) {
     const connection = this.hosts.get(value.conversation_id);
-    if (
-      !connection?.host ||
-      connection.generation !== value.connection_generation
-    )
-      return;
+    if (!connection?.host || !value.connection_generation) return;
+    // The Server may request recovery, status and process inventory before
+    // replying to conversation.attach. Only the exact fresh lease may answer
+    // those read-only reconciliation frames; no effect is admitted here.
+    if (connection.generation === null && connection.host.activate) {
+      const frame = value.frame as {
+        lease_generation?: string;
+        kind?: string;
+        method?: { method?: string };
+      };
+      if (frame?.lease_generation !== connection.host.lease ||
+          !(frame.kind === "ping" ||
+            frame.kind === "status" ||
+            (frame.kind === "request" &&
+              (frame.method?.method === "recovery" ||
+                frame.method?.method === "process_inventory"))))
+        return;
+    } else if (connection.generation !== value.connection_generation) return;
     // The authenticated Server envelope owns routing. Preserve its exact token
     // on the reply instead of rebinding old work to a later generation.
-    connection.generation = value.connection_generation;
     void connection.host
       .handle(value.frame, connection.scope, (frame) =>
         this.emit(
@@ -480,5 +470,176 @@ export class BrowserConversations {
     await Promise.all(
       [...this.hosts.keys()].map((id) => this.disconnect(id, false)),
     );
+  }
+  async invalidateAllPython() {
+    await Promise.all(
+      [...this.hosts.values()].map((conn) =>
+        (conn.host as (BrowserRuntime & { invalidatePython?(): Promise<void> }) | null)?.invalidatePython?.() ?? Promise.resolve(),
+      ),
+    );
+  }
+  hasActiveConversation(): boolean {
+    return [...this.hosts.values()].some((conn) => !!conn.host);
+  }
+}
+
+export interface BrowserSandboxStats {
+  workspaceBytes: number;
+  workspaceCount: number;
+  workspaceRevision: number;
+  pyEnvBytes: number;
+  pyEnvCount: number;
+  pyEnvGeneration: number;
+  quota: number | null;
+  usage: number | null;
+  persisted: boolean | null;
+}
+
+async function openSharedScope(backend: string, owner: string) {
+  if (!owner) throw Error(t("browserHost.authenticationRequired"));
+  const { browserId } = await browserHostIdentity(backend, owner, "settings");
+  const { OpfsWorkspaceStore } = await import(
+    "../../../../crates/hosts/browser/split/opfs.mjs"
+  );
+  const scopeId = "00000000-0000-0000-0000-000000000000";
+  return OpfsWorkspaceStore.open({
+    backend,
+    owner,
+    browserId,
+    workspaceId: scopeId,
+    conversationId: scopeId,
+    scope: {
+      scope_version: 3,
+      scope_kind: "conversation",
+      backend_id: backend,
+      binding_id: scopeId,
+      conversation_id: scopeId,
+    },
+  });
+}
+
+export async function readBrowserSandboxStats(
+  backend: string,
+  owner: string,
+): Promise<BrowserSandboxStats> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return await store.stats();
+  } finally {
+    await store.close();
+  }
+}
+
+export async function exportBrowserWorkspaceZip(
+  backend: string,
+  owner: string,
+): Promise<Uint8Array> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return await store.exportZip();
+  } finally {
+    await store.close();
+  }
+}
+
+export interface BrowserWorkspaceEntry {
+  path: string;
+  kind: "file" | "directory";
+  size: number;
+  version: string;
+}
+
+export interface BrowserPyEnvPackage {
+  name: string;
+  version: string;
+  filename: string;
+  size: number;
+  abi: string;
+  sha256: string;
+}
+
+export interface BrowserPyEnvListing {
+  generation: number;
+  bytes: number;
+  count: number;
+  packages: BrowserPyEnvPackage[];
+}
+
+export async function listBrowserWorkspaceEntries(
+  backend: string,
+  owner: string,
+): Promise<{ revision: number; entries: BrowserWorkspaceEntry[] }> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return await store.listEntries();
+  } finally {
+    await store.close();
+  }
+}
+
+export async function readBrowserWorkspaceFile(
+  backend: string,
+  owner: string,
+  path: string,
+): Promise<{ path: string; kind: string; data: Uint8Array; version: string } | null> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return (await store.file(path)) ?? null;
+  } finally {
+    await store.close();
+  }
+}
+
+export async function uploadBrowserWorkspaceFile(
+  backend: string,
+  owner: string,
+  path: string,
+  data: Uint8Array,
+): Promise<{ path: string; bytes: number; version: string }> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return await store.uploadFile(path, data);
+  } finally {
+    await store.close();
+  }
+}
+
+export async function deleteBrowserWorkspaceEntry(
+  backend: string,
+  owner: string,
+  path: string,
+): Promise<void> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    await store.removeEntry(path);
+  } finally {
+    await store.close();
+  }
+}
+
+export async function listBrowserPyEnv(
+  backend: string,
+  owner: string,
+): Promise<BrowserPyEnvListing> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    return await store.listPyEnv();
+  } finally {
+    await store.close();
+  }
+}
+
+export async function runBrowserSandboxCleanup(
+  backend: string,
+  owner: string,
+  action: "workspace" | "python" | "full",
+): Promise<void> {
+  const store = await openSharedScope(backend, owner);
+  try {
+    if (action === "workspace") await store.clearWorkspace();
+    else if (action === "python") await store.clearPyEnv();
+    else await store.fullReset();
+  } finally {
+    await store.close();
   }
 }

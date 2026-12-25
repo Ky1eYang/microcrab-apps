@@ -28,7 +28,6 @@ use microcrab_session::{
         wasm::{WasmAgent, WasmLimits},
     },
 };
-use microcrab_storage::{Directory as _, FileDirectory, SessionRecord};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -66,42 +65,32 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn bridge_bin() -> PathBuf {
-    if let Some(path) = std::env::var_os("MICROCRAB_LOCAL_BRIDGE_BIN") {
-        return PathBuf::from(path);
-    }
-    let release =
-        PathBuf::from(r"E:\MicroCrab\target\root-build\integration\release\microcrab-host.exe");
-    if release.exists() {
-        return release;
-    }
-    PathBuf::from(r"E:\MicroCrab\target\root-build\integration\debug\microcrab-host.exe")
+    std::env::var_os("MICROCRAB_LOCAL_BRIDGE_BIN")
+        .map(PathBuf::from)
+        .expect("set MICROCRAB_LOCAL_BRIDGE_BIN to the isolated integration build")
 }
 
 fn coding_wasm_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("MICROCRAB_CODING_WASM") {
-        return PathBuf::from(path);
-    }
-    PathBuf::from(r"E:\MicroCrab\target\root-build\zig-agents\coding.component.wasm")
-}
-
-fn bench_output_path() -> PathBuf {
-    std::env::var_os("MICROCRAB_V0412_BENCH_OUT")
+    std::env::var_os("MICROCRAB_CODING_WASM")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"E:\MicroCrab\temp\v0.4.12-candidate\replay-metrics.json"))
+        .expect("set MICROCRAB_CODING_WASM to the maintained Coding component")
 }
 
 fn record_metric_section(section: &str, value: Value) {
+    let Some(path) = std::env::var_os("MICROCRAB_V0412_BENCH_OUT").map(PathBuf::from) else {
+        eprintln!("{section} {value}");
+        return;
+    };
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-    let path = bench_output_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).unwrap();
     }
-    let mut root: Value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    let mut root: Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).expect("valid replay metrics"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => panic!("read replay metrics: {error}"),
+    };
     root[section] = value;
     std::fs::write(&path, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
 }
@@ -784,7 +773,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
 
     let factory = NativeChildFactory::new(NativeDelegateConfig {
         children: children.clone(),
-        aggregate: UsageLedger::open(None).unwrap(),
+        aggregate: UsageLedger::memory().unwrap(),
         client: child_client.clone(),
         host: host.clone(),
         agent_binding: Some(coding.lifecycle()),
@@ -793,8 +782,7 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
         catalog: vec![coding_info.clone()],
         permissions: parent_ctrl.clone(),
         limits: Limits::default(),
-        directory: root.path().join("children"),
-        disk: false,
+        lineage: microcrab_creator::delegate::ParentLineageScope::ephemeral("parent"),
         system: None,
         auditors: None,
         journals: None,
@@ -1028,8 +1016,8 @@ async fn replay_2_parent_with_3_concurrent_coding_children_build_grants_live_edi
 }
 
 #[tokio::test]
-async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies() {
-    // 1. Live Local Bridge scaling comparison: N=50 vs N=4,096+ receipts at fixed active window
+async fn replay_3_bridge_process_and_policy_latencies_with_revision_fencing() {
+    // 1. Live Local Bridge scaling comparison: first write vs N=4,096+ receipts at fixed active window
     let ws = tempfile::tempdir().unwrap();
     let bridge_short = connect_bridge(ws.path(), 1).await;
     let short_write_start = Instant::now();
@@ -1105,77 +1093,11 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
     let _ = bridge_long.remote.release(&ctx, handle).await;
     drop(bridge_long);
 
-    // 2. Storage FileDirectory short (50) vs long (4,200) create & list scaling
-    let make_record = |id: String, ts: u64| SessionRecord {
-        version: microcrab_storage::RECORD_VERSION,
-        id,
-        owner: "owner".into(),
-        title: "Scale Test Session".into(),
-        project_id: None,
-        project_root: ws.path().display().to_string(),
-        agent: None,
-        mode: None,
-        model_selection: None,
-        auto_compaction: None,
-        prompt_config: None,
-        pending_resolution: None,
-        permissions: vec![],
-        review: false,
-        review_model: None,
-        revision: 0,
-        archived: false,
-        created_at_ms: ts,
-        updated_at_ms: ts,
-    };
-
-    let storage_dir = tempfile::tempdir().unwrap();
-    let short_dir = FileDirectory::open(storage_dir.path().join("dir-short"))
-        .await
-        .unwrap();
-    for i in 0..50usize {
-        short_dir
-            .create(make_record(format!("s-short-{i:04}"), 1700000000 + i as u64))
-            .await
-            .unwrap();
-    }
-    let t_s = Instant::now();
-    short_dir
-        .create(make_record("s-short-delta".into(), 1700009999))
-        .await
-        .unwrap();
-    let short_dir_create_us = t_s.elapsed().as_micros() as u64;
-    let t_ls = Instant::now();
-    let s_list = short_dir.list("owner").await.unwrap();
-    let short_dir_list_us = t_ls.elapsed().as_micros() as u64;
-    assert_eq!(s_list.len(), 51);
-    short_dir.close().await.unwrap();
-
-    let long_dir = FileDirectory::open(storage_dir.path().join("dir-long"))
-        .await
-        .unwrap();
-    for i in 0..4_200usize {
-        long_dir
-            .create(make_record(format!("s-long-{i:04}"), 1700000000 + i as u64))
-            .await
-            .unwrap();
-    }
-    let t_l = Instant::now();
-    long_dir
-        .create(make_record("s-long-delta".into(), 1700009999))
-        .await
-        .unwrap();
-    let long_dir_create_us = t_l.elapsed().as_micros() as u64;
-    let t_ll = Instant::now();
-    let l_list = long_dir.list("owner").await.unwrap();
-    let long_dir_list_us = t_ll.elapsed().as_micros() as u64;
-    assert_eq!(l_list.len(), 4_201);
-    long_dir.close().await.unwrap();
-
-    // 3. Server permission controller latency + stress (slow worker + cancellation + worker panic + sibling progress)
+    // Exercise the actual policy revision fence, including a stale retry.
     let approval_start = Instant::now();
     let ctrl = PermissionController::new(ReplayInteraction::new());
     let snap = ctrl.snapshot().unwrap();
-    ctrl.replace_child_policy(
+    let (applied, _) = ctrl.replace_child_policy(
         snap.revision,
         vec![Permission {
             agent: None,
@@ -1189,32 +1111,12 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
     .unwrap();
     let server_policy_update_us = approval_start.elapsed().as_micros() as u64;
 
-    let completed = Arc::new(AtomicUsize::new(0));
-    let cancel = CancellationToken::new();
-    let c1 = {
-        let completed = completed.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            completed.fetch_add(1, Ordering::AcqRel);
-        })
-    };
-    let c2_cancel = cancel.child_token();
-    let c2 = tokio::spawn(async move {
-        c2_cancel.cancelled().await;
-    });
-    let c3 = {
-        let completed = completed.clone();
-        tokio::spawn(async move {
-            completed.fetch_add(1, Ordering::AcqRel);
-        })
-    };
-    let panicked = tokio::spawn(async move {
-        panic!("simulated worker failure must stay isolated");
-    });
-    cancel.cancel();
-    let _ = tokio::join!(c1, c2, c3);
-    assert!(panicked.await.is_err());
-    assert_eq!(completed.load(Ordering::Acquire), 2);
+    assert_eq!(applied.revision, snap.revision + 1);
+    assert!(matches!(
+        ctrl.replace_child_policy(snap.revision, vec![], &[]),
+        Err(PermissionError::StalePolicy)
+    ));
+    assert_eq!(ctrl.snapshot().unwrap().revision, applied.revision);
 
     record_metric_section(
         "replay_3",
@@ -1222,14 +1124,74 @@ async fn replay_3_scaling_stress_backpressure_and_separate_component_latencies()
             "bridge_short_delta_write_us": short_bridge_delta_us,
             "bridge_long_4096_reopen_ms": long_bridge_reopen_ms,
             "bridge_long_4096_delta_write_us": long_bridge_delta_us,
-            "directory_short_50_create_us": short_dir_create_us,
-            "directory_short_50_list_us": short_dir_list_us,
-            "directory_long_4200_create_us": long_dir_create_us,
-            "directory_long_4200_list_us": long_dir_list_us,
             "server_policy_update_us": server_policy_update_us,
             "spawned_process_latency_us": spawned_process_latency_us,
-            "stress_cancellation_and_worker_panic_isolated": true,
-            "sibling_children_completed": completed.load(Ordering::Acquire),
         }),
     );
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn file_directory_create_list_and_reopen_at_50_and_4200_records() {
+    use microcrab_server::storage::{
+        orchestrator::directory::AppDirectory, app::AppStorage, content::DEFAULT_CHUNK_BYTES,
+    };
+    use microcrab_server::storage::domain::{Directory as _, SessionRecord};
+
+    let ws = tempfile::tempdir().unwrap();
+    let make_record = |id: String, ts: u64| SessionRecord {
+        version: microcrab_server::storage::domain::RECORD_VERSION,
+        id,
+        owner: "owner".into(),
+        title: "Scale Test Session".into(),
+        project_id: None,
+        project_root: ws.path().display().to_string(),
+        agent: None,
+        mode: None,
+        model_selection: None,
+        auto_compaction: None,
+        prompt_config: None,
+        pending_resolution: None,
+        permissions: vec![],
+        review: false,
+        revision: 0,
+        archived: false,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    };
+
+    for size in [50, 4_200] {
+        let root = ws.path().join(format!("dir-{size}"));
+        let open = || AppStorage::open_file(&root, "directory-replay", DEFAULT_CHUNK_BYTES).unwrap();
+        let store = open();
+        let directory = AppDirectory::new(store.clone());
+        for i in 0..size {
+            directory
+                .create(make_record(format!("s-{i:04}"), 1_700_000_000 + i as u64))
+                .await
+                .unwrap();
+        }
+        let delta = make_record("s-delta".into(), 1_700_009_999);
+        let started = Instant::now();
+        directory.create(delta.clone()).await.unwrap();
+        let create_us = started.elapsed().as_micros() as u64;
+        let started = Instant::now();
+        let records = directory.list("owner").await.unwrap();
+        let list_us = started.elapsed().as_micros() as u64;
+        assert_eq!(records.len(), size + 1);
+        assert_eq!(records.iter().filter(|record| **record == delta).count(), 1);
+        directory.close().await.unwrap();
+        store.drain().await.unwrap();
+        drop(directory);
+        drop(store);
+
+        let reopened = AppDirectory::new(open());
+        assert_eq!(reopened.get("owner", "s-delta").await.unwrap(), Some(delta));
+        assert!(reopened.get("other", "s-delta").await.unwrap().is_none());
+        assert_eq!(reopened.list("owner").await.unwrap().len(), size + 1);
+        record_metric_section(
+            &format!("directory_{size}"),
+            json!({ "create_us": create_us, "list_us": list_us }),
+        );
+    }
 }

@@ -25,10 +25,14 @@ fn config() -> AuthConfig {
 async fn development_selection_is_rejected_and_auth_router_has_no_mock_endpoints() {
     let mut selected = config();
     selected.dev_oidc = true;
-    assert!(matches!(
-        Auth::for_listener(selected, Some("127.0.0.1:19090".parse().unwrap())).await,
-        Err(AuthError::Configuration)
-    ));
+    assert_eq!(
+        Auth::for_listener(selected, Some("127.0.0.1:19090".parse().unwrap()))
+            .await
+            .err(),
+        Some(AuthError::ConfigurationReason(
+            "dev_oidc_requires_dev_feature"
+        ))
+    );
     use tower::ServiceExt;
     let response = router(Auth::new(config()).unwrap())
         .oneshot(
@@ -218,7 +222,10 @@ fn exact_origin_and_unambiguous_cookie_are_required() {
 fn insecure_nonlocal_endpoints_and_redirects_fail_at_startup() {
     let mut invalid = config();
     invalid.issuer = "http://issuer.example".into();
-    assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason("endpoint_url_invalid"))
+    );
     for redirect in [
         "//evil.invalid",
         "https://evil.invalid",
@@ -227,19 +234,27 @@ fn insecure_nonlocal_endpoints_and_redirects_fail_at_startup() {
     ] {
         let mut invalid = config();
         invalid.post_login_redirect = redirect.into();
-        assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+        assert_eq!(
+            Auth::new(invalid).err(),
+            Some(AuthError::ConfigurationReason(
+                "post_login_redirect_invalid"
+            ))
+        );
     }
     let mut invalid = config();
     invalid.allowed_origins = vec!["http://127.0.0.1:19090/".into()];
-    assert!(matches!(Auth::new(invalid), Err(AuthError::Configuration)));
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason("allowed_origins_invalid"))
+    );
     let mut invalid = config();
     invalid.jwt_secret = "short".into();
-    assert!(matches!(
-        Auth::new(invalid),
-        Err(AuthError::ConfigurationReason(
+    assert_eq!(
+        Auth::new(invalid).err(),
+        Some(AuthError::ConfigurationReason(
             "authentication jwt_secret must contain at least 32 bytes"
         ))
-    ));
+    );
 }
 #[tokio::test]
 async fn login_issues_pkce_nonce_and_browser_binding_but_wrong_binding_never_exchanges() {
@@ -450,4 +465,35 @@ async fn login_return_origin_validates_allowed_origins_and_cookie_samesite_polic
     let session_cookie = session_probe.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(session_cookie.contains("SameSite=None; Secure"));
     assert!(!session_cookie.contains("Partitioned"));
+}
+
+#[tokio::test]
+async fn external_token_endpoint_connection_failure_returns_unavailable() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut cfg = config();
+    cfg.issuer = format!("http://{addr}");
+    cfg.authorization_endpoint = Some(format!("http://{addr}/authorize"));
+    cfg.token_endpoint = Some(format!("http://{addr}/token"));
+    cfg.jwks_uri = Some(format!("http://{addr}/jwks"));
+    let mut auth = Auth::new(cfg).unwrap();
+    Arc::get_mut(&mut auth.inner).unwrap().http =
+        microcrab_generate_transport::http::client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+    let err = auth
+        .exchange("code".into(), "a".repeat(43), "nonce")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        AuthError::UnavailableReason("identity provider token endpoint connection failed")
+    );
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

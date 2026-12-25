@@ -1,6 +1,5 @@
 //! Real loopback provider requests verify routing independently of UI labels.
 #![cfg(feature = "storage-file")]
-mod chat_only_catalog;
 mod context_budget;
 mod display;
 mod gateway;

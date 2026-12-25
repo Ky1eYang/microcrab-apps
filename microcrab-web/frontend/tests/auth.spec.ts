@@ -1743,3 +1743,45 @@ test("backend storage failure keeps the current server and displays an error", a
   await expect(page.getByTestId("backend-status-banner")).toHaveAttribute("data-tone", "error");
   await expect(page.getByTestId("login-backend-toggle")).toContainText(new URL(page.url()).origin);
 });
+
+test("login page displays development exposure warning only when dev_oidc is active", async ({ page }) => {
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      status: 401,
+      json: { authenticated: false, dev_oidc: true, error: { code: "unauthenticated" } },
+    }),
+  );
+  await page.goto("/login?signed_out=1");
+  await expect(page.getByTestId("auth-dev-oidc-warning")).toBeVisible();
+
+  await page.unroute("**/api/auth/session");
+  await page.route("**/api/auth/session", (route) =>
+    route.fulfill({
+      status: 401,
+      json: { error: { code: "unauthenticated" } },
+    }),
+  );
+  await page.reload();
+  await expect(page.getByTestId("auth-login-submit")).toBeEnabled();
+  await expect(page.getByTestId("auth-dev-oidc-warning")).toHaveCount(0);
+});
+
+test("non-secure-context crypto helpers produce valid v4 UUIDs and NIST SHA-256 digests", async () => {
+  const { randomUuid, sha256HexSync } = await import("../src/client/crypto");
+  const id = randomUuid();
+  expect(id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  const enc = new TextEncoder();
+  expect(sha256HexSync(enc.encode(""))).toBe(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+  expect(sha256HexSync(enc.encode("abc"))).toBe(
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+  expect(
+    sha256HexSync(
+      enc.encode("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+    ),
+  ).toBe("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+});

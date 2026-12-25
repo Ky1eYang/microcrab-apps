@@ -3,7 +3,8 @@
 // reaches external origins, with bounded request and streamed response bytes.
 import { fault } from './workspace.mjs';
 export class Network {
-  constructor(origins = null, backendOrigin = location.origin) {
+  constructor(origins = null, backendOrigin = location.origin, transport = (url, init) => fetch(url, init)) {
+    this.transport = transport;
     this.backendOrigin = backendOrigin;
     this.origins = origins === null ? null : new Set(origins.map(value => {
       const url = new URL(value);
@@ -20,7 +21,7 @@ export class Network {
     if (value.body != null && (!(value.body instanceof Uint8Array) || value.body.byteLength > 1048576))
       throw fault('limit', 'HTTP request exceeds the Host byte limit');
     const url = new URL(value.url);
-    if ((this.origins !== null && !this.origins.has(url.origin)) || url.origin === this.backendOrigin || url.username || url.password || url.protocol !== 'https:')
+    if ((this.origins !== null && !this.origins.has(url.origin)) || url.origin === this.backendOrigin || url.origin === globalThis.location?.origin || url.username || url.password || url.protocol !== 'https:')
       throw fault('denied', 'Network destination is outside the Host ceiling');
     const method = String(value.method ?? 'GET');
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) || ['CONNECT', 'TRACE', 'TRACK'].includes(method.toUpperCase()))
@@ -44,20 +45,32 @@ export class Network {
     if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
     this.pending.add(controller);
     try {
-      const response = await fetch(url, { method, headers, body, signal: controller.signal, credentials: 'omit', redirect: 'error', mode: 'cors', referrerPolicy: 'no-referrer', cache: value.cache ?? 'no-store', integrity: value.integrity ?? '', keepalive: value.keepalive ?? false });
+      controller.signal.throwIfAborted();
+      const response = await this.transport(url, { method, headers, body, signal: controller.signal, credentials: 'omit', redirect: 'error', mode: 'cors', referrerPolicy: 'no-referrer', cache: value.cache ?? 'no-store', integrity: value.integrity ?? '', keepalive: value.keepalive ?? false });
+      if (response.redirected || ([301, 302, 303, 307, 308].includes(response.status) && response.headers.has('location'))) {
+        await response.body?.cancel();
+        throw fault('denied', 'Browser HTTP redirects are disallowed');
+      }
       const reader = response.body?.getReader(); let length = 0; const chunks = [];
+      const stop = () => { void reader.cancel().catch(() => {}); };
       if (reader) try {
+        controller.signal.addEventListener('abort', stop, { once: true });
+        if (controller.signal.aborted) stop();
         for (;;) {
           const { value: chunk, done } = await reader.read(); if (done) break;
           length += chunk.byteLength;
           if (length > 4 * 1024 * 1024) { await reader.cancel(); throw fault('limit', 'HTTP response exceeds the Host byte limit'); }
           chunks.push(chunk);
         }
-      } finally { reader.releaseLock(); }
+      } finally {
+        controller.signal.removeEventListener('abort', stop);
+        reader.releaseLock();
+      }
+      controller.signal.throwIfAborted();
       const data = new Uint8Array(length); let offset = 0;
       for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.byteLength; }
       const nullBody = method.toUpperCase() === 'HEAD' || [204, 205, 304].includes(response.status) || response.body === null;
-      return { status: response.status, statusText: response.statusText, url: response.url, redirected: response.redirected, type: response.type, headers: [...response.headers], body: nullBody ? null : data };
+      return { status: response.status, statusText: response.statusText, url: response.url || url.href, redirected: response.redirected, type: response.type, headers: [...response.headers].filter(([name]) => !/^set-cookie2?$/i.test(name)), body: nullBody ? null : data };
     } catch (error) {
       if (controller.signal.aborted) throw Object.assign(fault('cancelled', 'Browser HTTP cancelled by the request owner'), { name: 'AbortError' });
       throw error;

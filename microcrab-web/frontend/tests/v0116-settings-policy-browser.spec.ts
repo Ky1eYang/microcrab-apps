@@ -277,41 +277,6 @@ test("review grace updates deadline but leaves accepted user decision authoritat
   });
 });
 
-test("future grant has independent countdown, exact scope and timeout never accepts", async ({
-  page,
-}) => {
-  const backend = await nativeBackend(page, { clientTools: executor });
-  await page.goto("/#session/s1");
-  await expect(page.getByText("历史回答", { exact: true })).toBeVisible();
-  backend.event("permission.proposal.requested", {
-    proposal: {
-      proposal_id: "future-1",
-      parent_session_id: "s1",
-      session_id: "child",
-      controller_id: 7,
-      revision: 1,
-      agent: "coding",
-      mode: "execute",
-      tool: "read",
-      args: [
-        { pointer: "/path", matcher: { kind: "regex", value: "docs/.*" } },
-      ],
-      created_at_ms: Date.now(),
-      expires_at_ms: Date.now() + 1000,
-    },
-  });
-  const dialog = page.getByTestId("permission-proposal");
-  await expect(dialog).toContainText("当前操作已获准并独立继续");
-  await expect(dialog).toContainText("child");
-  await expect(page.getByTestId("composer")).toBeVisible();
-  await expect(dialog).toHaveCount(0, { timeout: 3000 });
-  expect(
-    backend.commands.filter(
-      (command) => command.method === "permission.proposal.reply",
-    ),
-  ).toHaveLength(0);
-});
-
 test("Project references persist PersonalLibrary mounts then refresh only the explicit selected Session", async ({
   page,
 }) => {

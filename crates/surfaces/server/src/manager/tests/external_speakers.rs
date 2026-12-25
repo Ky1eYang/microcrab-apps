@@ -532,6 +532,30 @@ async fn inbox_contract(storage: &str) {
     assert!(
         matches!(observed, Dialogue(row) if row.dialogue_id == receipt.dialogue_id && row.receipt.ordinal == receipt.receipt.ordinal)
     );
+    // A second POST sees a live inbox and a fresh durable key. The miss must
+    // only skip replay work, never speaker authentication or a later hit.
+    let next = uuid::Uuid::new_v4().to_string();
+    for (id, bearer) in [
+        (one.clone(), "b".repeat(43)),
+        (uuid::Uuid::new_v4().to_string(), key.clone()),
+    ] {
+        let error = manager
+            .external_inbox(id, bearer, next.clone(), Some("next".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "unauthenticated");
+    }
+    let accepted = manager
+        .external_inbox(one.clone(), key.clone(), next.clone(), Some("next".into()))
+        .await
+        .unwrap();
+    assert!(matches!(accepted, Dialogue(row)
+        if row.receipt.operation_id == next && row.receipt.ordinal > receipt.receipt.ordinal));
+    let conflict = manager
+        .external_inbox(one.clone(), key.clone(), next, Some("changed".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, "operation_conflict");
     let managed = manager
         .active(manager.record("owner", &one).await.unwrap(), true)
         .await
@@ -617,6 +641,100 @@ async fn external_speakers_file_inbox_revocation_and_dormant_receipts() {
 #[tokio::test]
 async fn external_speakers_sqlite_inbox_revocation_and_dormant_receipts() {
     inbox_contract("sqlite").await;
+}
+
+async fn inspect_before_consumption_ack(storage: &str) {
+    use super::super::{external_inbox::ExternalInboxReceipt::Dialogue, external_speakers::CredentialUse};
+    use microcrab_session::state::communication::inbox::{DeliveryStatus, DurableInbox};
+    use microcrab_storage::history::RestoreTarget;
+    use sha2::{Digest, Sha256};
+
+    let (manager, id, _) = fixture(storage).await;
+    let bearer = "a".repeat(43);
+    request(&manager, "project.external_speakers.set", None, json!({
+        "project_id": "project", "operation_id": uuid::Uuid::new_v4().to_string(),
+        "expected_revision": 0, "enabled": true,
+        "speakers": {"monitor": {"action": "set", "key":{"kind":"custom","value":bearer}}}
+    })).await.unwrap();
+    let canonical_id = uuid::Uuid::new_v4();
+    let alias = format!("{:08x}", canonical_id.as_fields().0);
+    let incarnation = {
+        let (record, _gate) = manager.lock_external_speaker_session(&id).await.unwrap();
+        let proof = manager
+            .external_speaker_credential_locked(&record, &bearer, CredentialUse::Observe)
+            .await.unwrap().unwrap();
+        let mut digest = Sha256::new();
+        digest.update(b"microcrab/external-dialogue-incarnation/v1\0");
+        digest.update(canonical_id.as_bytes());
+        digest.update(proof.witness());
+        format!("{:x}", digest.finalize())
+    };
+    let operation = uuid::Uuid::new_v4().to_string();
+    let source = json!({"external": {"identity": "monitor"}});
+    let speaker = json!({"identity": "monitor"});
+    let input = serde_json::to_vec(&(&source, "hello", Value::Null, &speaker)).unwrap();
+    let mut inbox: DurableInbox = serde_json::from_value(json!({
+        "revision":1, "next_ordinal":1,
+        "pending":[{"operation_id":operation, "ordinal":1, "body":"hello",
+                    "source":source, "speaker":speaker}],
+        "receipts":[{"receipt":{"operation_id":operation, "ordinal":1, "status":"queued"},
+                     "digest":format!("{:x}", Sha256::digest(input)),
+                     "dialogue":{"canonical_id":canonical_id.to_string(), "alias":alias,
+                                 "identity":"monitor", "incarnation_witness":incarnation}}]
+    })).unwrap();
+
+    // Stop between the selected Context commit and the independent inbox ACK.
+    let journal = microcrab_storage::history::RuntimeJournalBackend::new(
+        manager.storage.runtime_port(),
+        "owner",
+        &id,
+    );
+    let mut point = journal.restore(RestoreTarget::Head).await.unwrap();
+    let communication = point.checkpoint.recover.state.communication.as_mut().unwrap();
+    let agent = communication.identity.agent_id.clone();
+    let stored = json!({"session_id":id, "agent_id":agent, "inbox":inbox});
+    journal.store_inbox_bytes(agent.as_str(), serde_json::to_vec(&stored).unwrap()).await.unwrap();
+    let queued = journal.read_inbox_bytes(agent.as_str()).await.unwrap().unwrap();
+    inbox.pending.clear();
+    inbox.receipts[0].receipt.status = DeliveryStatus::Consumed;
+    communication.inbox = inbox;
+    let selected = journal.commit(Some(point.cursor), point.checkpoint).await.unwrap();
+
+    for body in [None, Some("hello".to_owned())] {
+        let receipt = manager.external_inbox(id.clone(), bearer.clone(), operation.clone(), body)
+            .await.unwrap();
+        assert!(matches!(receipt, Dialogue(row)
+            if row.dialogue_id == alias && row.receipt.status == DeliveryStatus::Consumed));
+    }
+    let reader = manager.external_reply_reader(id.clone(), bearer.clone(), alias).unwrap();
+    assert!(reader.observe(|snapshot| snapshot.consumed && snapshot.reply.is_none()).await.unwrap());
+    drop(reader);
+    assert_eq!(journal.read_inbox_bytes(agent.as_str()).await.unwrap().unwrap(), queued);
+    let mut point = journal.restore(RestoreTarget::Head).await.unwrap();
+    assert_eq!(point.cursor, selected);
+    assert!(manager.registry.lock().unwrap().is_empty());
+
+    // A conflicting witness must fail closed without activating or repairing.
+    point.checkpoint.recover.state.communication.as_mut().unwrap()
+        .inbox.receipts[0].digest = "0".repeat(64);
+    journal.commit(Some(point.cursor), point.checkpoint).await.unwrap();
+    let failure = manager.external_inbox(id, bearer, operation, None).await.unwrap_err();
+    assert_eq!(failure.code, "storage_unavailable");
+    assert_eq!(journal.read_inbox_bytes(agent.as_str()).await.unwrap().unwrap(), queued);
+    assert!(manager.registry.lock().unwrap().is_empty());
+    manager.close().await.unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn file_dormant_receipts_use_selected_consumption_before_inbox_ack() {
+    inspect_before_consumption_ack("file").await;
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_dormant_receipts_use_selected_consumption_before_inbox_ack() {
+    inspect_before_consumption_ack("sqlite").await;
 }
 
 #[cfg(feature = "storage-file")]

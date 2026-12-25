@@ -9,9 +9,7 @@
 use super::Manager;
 use async_trait::async_trait;
 use microcrab_session::Error;
-use microcrab_storage::{
-    Directory, OperationRecord, SessionRecord, directory::OperationSettlement,
-};
+use crate::storage::domain::{Directory, OperationRecord, SessionRecord, directory::OperationSettlement};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, mpsc};
@@ -198,7 +196,7 @@ impl Directory for WatchedDirectory {
     async fn list_entries(
         &self,
         owner: &str,
-    ) -> Result<Vec<microcrab_storage::directory::SessionEntry>, Error> {
+    ) -> Result<Vec<crate::storage::domain::directory::SessionEntry>, Error> {
         self.inner.list_entries(owner).await
     }
     async fn list(&self, owner: &str) -> Result<Vec<SessionRecord>, Error> {

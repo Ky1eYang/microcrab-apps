@@ -444,23 +444,14 @@ async fn recovered_round_defaults_upgrade_only_the_runtime_and_keep_custom_caps(
         manager.close().await.unwrap();
         drop(managed);
         drop(manager);
-        let directory = config.data_dir.join("sessions").join(&id);
-        let (journal, _) = microcrab_storage::CreatorJournal::open(
-            directory.to_str().unwrap(),
-            id.clone(),
-            true,
-            true,
-        )
-        .await
-        .unwrap();
+        let (storage, journal, _) =
+            storage_fixture::reopen_journal(&config, "owner", &id).await;
         journal.commit(historical).await.unwrap();
         let cursor = journal.cursor().await.unwrap();
-        journal.close().await.unwrap();
-        let node = directory
-            .join("journal/nodes")
-            .join(format!("{}.json", cursor.checkpoint_id));
-        let original_bytes = std::fs::read(&node).unwrap();
-        let manager = Manager::with_client(config, model.clone()).await.unwrap();
+        let original_bytes =
+            storage_fixture::stored_node(&storage, "owner", &id, &cursor.checkpoint_id).await;
+        storage_fixture::close_journal(storage, journal).await;
+        let manager = Manager::with_client(config.clone(), model.clone()).await.unwrap();
         let managed = manager
             .active(manager.record("owner", &id).await.unwrap(), true)
             .await
@@ -473,11 +464,14 @@ async fn recovered_round_defaults_upgrade_only_the_runtime_and_keep_custom_caps(
                 original
             }
         );
-        assert_eq!(std::fs::read(&node).unwrap(), original_bytes);
+        assert_eq!(
+            storage_fixture::stored_node(&manager.storage, "owner", &id, &cursor.checkpoint_id).await,
+            original_bytes
+        );
         let untouched = managed
             .journal
             .prepare_travel(microcrab_storage::Travel::To {
-                checkpoint_id: cursor.checkpoint_id,
+                checkpoint_id: cursor.checkpoint_id.clone(),
             })
             .await
             .unwrap();
@@ -485,6 +479,11 @@ async fn recovered_round_defaults_upgrade_only_the_runtime_and_keep_custom_caps(
         managed.journal.cancel_pending().await;
         assert_eq!(model.0.load(Ordering::SeqCst), 0);
         manager.close().await.unwrap();
-        assert_eq!(std::fs::read(&node).unwrap(), original_bytes);
+        drop(managed);
+        drop(manager);
+        assert_eq!(
+            storage_fixture::reopened_node(&config, "owner", &id, &cursor.checkpoint_id).await,
+            original_bytes
+        );
     }
 }

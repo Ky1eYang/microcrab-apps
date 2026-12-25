@@ -38,7 +38,7 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let (id, child) = reserve(&manager, &directory).await;
     let mut actual = Context::new(
         "private-system-marker".into(),
         vec![ToolDefinition {
@@ -69,7 +69,7 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
                 .collect(),
         })
         .unwrap();
-    let (writer, _) = CreatorJournal::open(child.to_str().unwrap(), id.clone(), true, false)
+    let (writer, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", &id, false)
         .await
         .unwrap();
     manager.child_journals.lock().unwrap().insert(
@@ -150,7 +150,7 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
     // Install an actual display graph so the early graph-return path must share
     // the same child fence, not trust a requested lineage as its authority.
     let source =
-        crate::manager::display::source(&manager.config, "owner", "parent", &id, child.clone());
+        crate::manager::display::source_with_storage(&manager.storage, "owner", "parent", &id);
     let recorder = microcrab_creator::display::DisplayRecorder::open(
         source.clone(),
         Arc::new(|_| json!({})),
@@ -178,7 +178,7 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
             .unwrap();
     }
     recorder.flush().await.unwrap();
-    assert!(source.graph_at(None).unwrap().unwrap().selection_known);
+    assert!(source.graph_at(None).await.unwrap().unwrap().selection_known);
     let graph = child_display(&manager, &id, &lineage).await;
     assert_eq!(graph["history_lineage"], lineage);
     assert!(
@@ -225,35 +225,14 @@ async fn typed_admission_child_projection_hides_only_synthetic_suffix_across_par
         .unwrap()
         .unwrap();
     assert_ne!(frozen.cursor, first_cursor);
-    let first_node: Value = serde_json::from_slice(
-        &std::fs::read(
-            child
-                .join("journal")
-                .join("nodes")
-                .join(format!("{}.json", first_cursor.checkpoint_id)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let expected_first: Value = serde_json::from_slice(&first_bytes).unwrap();
-    assert_eq!(first_node["version"], 6);
-    assert_eq!(first_node["payload"]["kind"], "epoch_baseline");
-    let baseline_hash = first_node["payload"]["digest"].as_str().unwrap();
-    let baseline_blob: Value = serde_json::from_slice(
-        &std::fs::read(
-            child
-                .join("journal")
-                .join("blobs")
-                .join(format!("{baseline_hash}.json")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(baseline_blob["state"], expected_first["state"]);
-    assert_eq!(
-        baseline_blob["context"]["items"],
-        expected_first["context"]["items"]
-    );
+    let first_node = microcrab_storage::load_history_point(
+        manager.storage.runtime_port(),
+        "owner",
+        &id,
+        microcrab_storage::ir::Digest32::from_hex(&first_cursor.checkpoint_id).unwrap(),
+    ).await.unwrap();
+    assert_eq!(serde_json::to_value(&first_node.checkpoint.recover).unwrap(),
+        serde_json::from_slice::<Value>(&first_bytes).unwrap());
     manager.child_journals.lock().unwrap().clear();
     let fallback = manager
         .inspect_child("owner", detail("parent", &id))
@@ -277,9 +256,9 @@ async fn runtime_child_append_keeps_shared_lineage_and_travel_revokes_it() {
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let (id, child) = reserve(&manager, &directory).await;
     let original = recover("first child input");
-    let writer = journal(&child, &id, original.clone()).await;
+    let writer = journal(&manager, &id, original.clone()).await;
     manager.child_journals.lock().unwrap().insert(
         ("owner".into(), "parent".into(), id.clone()),
         writer.clone(),

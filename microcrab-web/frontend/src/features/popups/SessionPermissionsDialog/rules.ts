@@ -1,5 +1,4 @@
 import type {
-  NativeModelSelection,
   PolicySnapshot,
   SessionPermissionConfig,
 } from "../../../client/types";
@@ -44,17 +43,6 @@ export function resetSimpleRules(
         ),
     ),
   };
-}
-export function modelKey(
-  selection: NativeModelSelection | null | undefined,
-): string {
-  return selection
-    ? JSON.stringify([
-        selection.provider_id,
-        selection.model,
-        selection.variant ?? null,
-      ])
-    : "";
 }
 export function parsePermissionDraft(text: string): SessionPermissionConfig {
   const value: unknown = JSON.parse(text);

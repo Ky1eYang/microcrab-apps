@@ -1,7 +1,7 @@
 //! One owner-scoped CAS record makes project edits and all sparse layers atomic on both backends.
 use super::model::Configuration;
 use microcrab_protocol::application::WireError;
-use microcrab_storage::configuration::Configuration as Storage;
+use crate::storage::domain::configuration::Configuration as Storage;
 
 const KIND: &str = "external_speakers";
 const OP_KIND: &str = "external_speakers_op";
@@ -147,7 +147,7 @@ pub(super) async fn retire_project(
     Ok(())
 }
 
-fn configuration_value(config: &Configuration) -> Result<serde_json::Value, WireError> {
+pub(super) fn configuration_value(config: &Configuration) -> Result<serde_json::Value, WireError> {
     serde_json::to_value(config).map_err(|_| {
         WireError::new(
             "serialization_error",

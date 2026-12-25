@@ -1,7 +1,6 @@
 //! Browser Conversations have no Project registry membership. Immutable owner,
 //! browser and workspace pins constrain every reconnect; socket generations own
 //! transient leases. Route replacement interrupts admission and never replays effects.
-mod server_host;
 use super::conversation_flavors::HostFlavor;
 use super::{Manager, bindings::Route, safe, unavailable};
 use crate::auth::Principal;
@@ -9,10 +8,9 @@ use microcrab_host_api::Host;
 use microcrab_host_protocol::{BindingScope, HostDescriptor, HostFrame};
 use microcrab_host_proxy::HostProxy;
 use microcrab_protocol::application::WireError;
-use microcrab_storage::execution::{ConversationBinding, ConversationGrant};
+use crate::storage::domain::execution::{ConversationBinding, ConversationGrant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use server_host::ServerHost;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::mpsc;
 
@@ -43,59 +41,13 @@ pub(crate) struct Attach {
     #[serde(default)]
     pub force_takeover: bool,
 }
-fn chat_only_descriptor(descriptor: &HostDescriptor) -> bool {
-    descriptor.platform == "browser"
-        && descriptor.workspace_root == "/chat"
-        && descriptor.info.capabilities.is_empty()
-        && descriptor.info.virtual_shell.is_none()
-        && descriptor.tool_capabilities.is_empty()
-        && descriptor.supported_primitives.is_empty()
+fn retired_chat_only_error() -> WireError {
+    WireError::new(
+        "unsupported_flavor",
+        "Chat Only is retired; projectless conversations use Browser Sandbox",
+    )
 }
 impl Manager {
-    /// Caller holds identity_gate. The grant and immutable flavor, not a socket,
-    /// authorize only this capability-empty compatibility descriptor.
-    async fn pin_chat_only(&self, grant: &ConversationGrant) -> Result<HostDescriptor, WireError> {
-        let descriptor = ServerHost::descriptor(grant)
-            .map_err(|_| WireError::new("invalid_host", "Chat Only descriptor encoding failed"))?;
-        let binding = ConversationBinding {
-            conversation_id: grant.conversation_id.clone(),
-            owner: grant.owner.clone(),
-            host_id: descriptor.host_id.clone(),
-            workspace_id: descriptor.workspace_id.clone(),
-            workspace_root: descriptor.workspace_root.clone(),
-            descriptor_digest: descriptor.descriptor_digest.clone(),
-        };
-        if self
-            .pins
-            .conversation(&grant.conversation_id)
-            .await
-            .map_err(safe)?
-            .is_some_and(|existing| existing != binding)
-        {
-            return Err(WireError::new(
-                "binding_mismatch",
-                "Chat Only execution identity is immutable",
-            ));
-        }
-        let workspace_key = microcrab_storage::history::content_hash(&json!([
-            binding.host_id,
-            binding.workspace_id
-        ]))
-        .map_err(safe)?;
-        self.pins
-            .pin_conversation_workspace(&workspace_key, &binding)
-            .await
-            .map_err(|_| {
-                WireError::new(
-                    "workspace_in_use",
-                    "Browser workspace belongs to another Conversation",
-                )
-            })?;
-        self.pins.pin_conversation(binding).await.map_err(|_| {
-            WireError::new("binding_mismatch", "Chat Only execution identity differs")
-        })?;
-        Ok(descriptor)
-    }
     pub(super) async fn conversation_scope(
         &self,
         owner: &str,
@@ -144,20 +96,22 @@ impl Manager {
         {
             return Err(unavailable());
         }
+        if params.host_flavor.is_some_and(HostFlavor::is_retired) {
+            return Err(retired_chat_only_error());
+        }
         let pinned = self
             .conversation_flavors
-            .get(owner, &params.conversation_id)
-            .or_else(|| existing.as_ref().map(|_| HostFlavor::BrowserSandbox));
-        let flavor = params
-            .host_flavor
-            .or(pinned)
-            .unwrap_or(HostFlavor::BrowserSandbox);
-        if pinned.is_some_and(|old| old != flavor) {
+            .get(owner, &params.conversation_id);
+        if pinned.is_some_and(HostFlavor::is_retired) {
+            return Err(retired_chat_only_error());
+        }
+        if existing.is_some() && pinned.is_none() {
             return Err(WireError::new(
                 "binding_mismatch",
-                "Conversation execution flavor is immutable",
+                "Conversation execution identity lacks positive browser evidence",
             ));
         }
+        let flavor = HostFlavor::BrowserSandbox;
         // Flavor is committed before the Core grant or any runtime preparation.
         // A crash in between is resumed with the sidecar's exact binding identity.
         let flavors = self.conversation_flavors.clone();
@@ -176,9 +130,6 @@ impl Manager {
             .pin_conversation_grant(grant)
             .await
             .map_err(safe)?;
-        if flavor == HostFlavor::ChatOnly {
-            self.pin_chat_only(&grant).await?;
-        }
         Ok(ConversationScope {
             scope: BindingScope::conversation(
                 grant.backend_id,
@@ -186,7 +137,7 @@ impl Manager {
                 grant.conversation_id,
             ),
             host_flavor: flavor,
-            server_owned: flavor == HostFlavor::ChatOnly,
+            server_owned: false,
         })
     }
     pub(crate) async fn allows_conversation(&self, principal: &Principal, id: &str) -> bool {
@@ -243,12 +194,20 @@ impl Manager {
                 "Browser or workspace differs from the Conversation grant",
             ));
         }
+        if params.host_flavor.is_some_and(HostFlavor::is_retired)
+            || params.descriptor.workspace_root == "/chat"
+        {
+            return Err(retired_chat_only_error());
+        }
         let flavors = self.conversation_flavors.clone();
         let flavor_grant = grant.clone();
         let flavor = tokio::task::spawn_blocking(move || flavors.resolve(&flavor_grant))
             .await
             .map_err(|_| WireError::new("storage_error", "Conversation flavor read worker failed"))?
             .map_err(safe)?;
+        if flavor.is_retired() {
+            return Err(retired_chat_only_error());
+        }
         if params
             .host_flavor
             .is_some_and(|requested| requested != flavor)
@@ -257,33 +216,6 @@ impl Manager {
                 "binding_mismatch",
                 "Conversation execution flavor is immutable",
             ));
-        }
-        if flavor == HostFlavor::ChatOnly && !chat_only_descriptor(&params.descriptor) {
-            return Err(WireError::new(
-                "binding_mismatch",
-                "Chat Only cannot advertise execution capabilities",
-            ));
-        }
-        if flavor == HostFlavor::ChatOnly {
-            let expected = self.pin_chat_only(&grant).await?;
-            if !microcrab_host_protocol::descriptor_matches_pin(
-                &params.descriptor,
-                &expected.descriptor_digest,
-            )
-            .map_err(|_| WireError::new("invalid_host", "Invalid browser Host descriptor"))?
-            {
-                return Err(WireError::new(
-                    "binding_mismatch",
-                    "Chat Only descriptor differs from its immutable pin",
-                ));
-            }
-            return Ok(json!({
-                "conversation_id":params.conversation_id,"host_flavor":flavor,
-                "attached":false,"server_owned":true,"role":"participant",
-                "connected":true,"ready":true,"reconciling":false,
-                "scope":BindingScope::conversation(grant.backend_id,grant.binding_id,grant.conversation_id),
-                "readiness":{"connected":true,"ready":true,"reconciling":false,"host_flavor":flavor,"server_owned":true}
-            }));
         }
         let scope =
             BindingScope::conversation(grant.backend_id, grant.binding_id, grant.conversation_id);
@@ -543,7 +475,15 @@ impl Manager {
         generation: u64,
         frame: HostFrame,
     ) -> Result<(), WireError> {
-        if !self.allows_conversation(principal, id).await {
+        if principal.expires_at <= super::now() / 1000
+            || !self
+                .pins
+                .conversation_grant(id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|grant| grant.owner == principal.owner)
+        {
             return Err(unavailable());
         }
         if !super::bindings::is_reply(&frame) {
@@ -607,34 +547,8 @@ impl Manager {
             .await
             .map_err(|_| WireError::new("storage_error", "Conversation flavor read worker failed"))?
             .map_err(safe)?;
-        if flavor == HostFlavor::ChatOnly {
-            let descriptor = ServerHost::descriptor(&grant).map_err(|_| {
-                WireError::new("invalid_host", "Chat Only descriptor encoding failed")
-            })?;
-            let binding = self
-                .pins
-                .conversation(id)
-                .await
-                .map_err(safe)?
-                .ok_or_else(|| {
-                    WireError::new("binding_mismatch", "Chat Only execution pin missing")
-                })?;
-            if binding.owner != grant.owner
-                || binding.conversation_id != grant.conversation_id
-                || binding.host_id != descriptor.host_id
-                || binding.workspace_id != descriptor.workspace_id
-                || binding.workspace_root != descriptor.workspace_root
-                || binding.descriptor_digest != descriptor.descriptor_digest
-            {
-                return Err(WireError::new(
-                    "binding_mismatch",
-                    "Chat Only execution pin differs",
-                ));
-            }
-            return self
-                .conversation_flavors
-                .chat_host(&grant, Arc::new(ServerHost::new(&descriptor)))
-                .map_err(safe);
+        if flavor.is_retired() {
+            return Err(retired_chat_only_error());
         }
         let routes = self.conversation_routes.lock().await;
         let route = routes.get(id).filter(|route| route.owner == owner);
@@ -658,14 +572,14 @@ impl Manager {
     }
     pub(super) async fn record_host(
         &self,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
     ) -> Result<Arc<dyn Host>, WireError> {
         match record.project_id.as_deref() {
             Some(project) => self.project_host(&record.owner, project).await,
             None => self.conversation_host(&record.owner, &record.id).await,
         }
     }
-    pub(super) fn record_allowed(&self, record: &microcrab_storage::SessionRecord) -> bool {
+    pub(super) fn record_allowed(&self, record: &crate::storage::domain::SessionRecord) -> bool {
         record
             .project_id
             .as_deref()

@@ -1,15 +1,17 @@
-//! Bounded creator-side projection of terminal upstream facts. It does not read
-//! historical audit/usage bodies and is not an authority for Session or billing.
+//! Bounded projection of terminal upstream facts. Only the worker reads pending
+//! Usage bodies. Reports read projected rows and never inspect raw auditor data.
 mod report;
 mod store;
 #[cfg(test)]
 mod tests;
 
+use crate::storage::usage_bridge::{Publication, UsageMetricsBridge};
 use microcrab_auditor::{
     AuditBody, AuditOutcome, Auditor, AuditorError, BoxFuture, HookContext, Injection,
 };
-use microcrab_protocol::{Moment, Usage};
 use microcrab_generate_transport::Protocol;
+use microcrab_protocol::{Moment, Usage};
+use microcrab_session::runtime::control_model::TerminalObservation;
 pub(crate) use report::{Filter, Range, Window};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,35 +87,96 @@ pub(crate) struct Terminal {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct Event {
-    event_id: Uuid,
-    ts_ms: u64,
-    request_id: Option<String>,
-    source: Source,
-    source_id: String,
-    source_label: Option<String>,
-    provider_id: Option<String>,
-    model: Option<String>,
-    protocol: Option<Protocol>,
-    outcome: Outcome,
-    status_code: Option<u16>,
-    latency_ms: Option<u64>,
-    ttft_ms: Option<u64>,
-    usage: Option<Counters>,
+pub(crate) struct Event {
+    pub(crate) event_id: Uuid,
+    pub(crate) ts_ms: u64,
+    pub(crate) request_id: Option<String>,
+    pub(crate) source: Source,
+    pub(crate) source_id: String,
+    pub(crate) source_label: Option<String>,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) protocol: Option<Protocol>,
+    pub(crate) outcome: Outcome,
+    pub(crate) status_code: Option<u16>,
+    pub(crate) latency_ms: Option<u64>,
+    pub(crate) ttft_ms: Option<u64>,
+    pub(crate) usage: Option<Counters>,
+}
+
+/// Dimension-only projection metadata stored in `stream_events.metrics`.
+/// Token counters live strictly in `stream_events.body` (single authority).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DimensionMetrics {
+    pub(crate) event_id: Uuid,
+    pub(crate) ts_ms: u64,
+    pub(crate) request_id: Option<String>,
+    pub(crate) source: Source,
+    pub(crate) source_id: String,
+    pub(crate) source_label: Option<String>,
+    pub(crate) provider_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) protocol: Option<Protocol>,
+    pub(crate) outcome: Outcome,
+    pub(crate) status_code: Option<u16>,
+    pub(crate) latency_ms: Option<u64>,
+    pub(crate) ttft_ms: Option<u64>,
+}
+
+impl From<&Event> for DimensionMetrics {
+    fn from(ev: &Event) -> Self {
+        Self {
+            event_id: ev.event_id,
+            ts_ms: ev.ts_ms,
+            request_id: ev.request_id.clone(),
+            source: ev.source,
+            source_id: ev.source_id.clone(),
+            source_label: ev.source_label.clone(),
+            provider_id: ev.provider_id.clone(),
+            model: ev.model.clone(),
+            protocol: ev.protocol,
+            outcome: ev.outcome,
+            status_code: ev.status_code,
+            latency_ms: ev.latency_ms,
+            ttft_ms: ev.ttft_ms,
+        }
+    }
+}
+
+impl DimensionMetrics {
+    pub(crate) fn into_event(self, usage: Option<Counters>) -> Event {
+        Event {
+            event_id: self.event_id,
+            ts_ms: self.ts_ms,
+            request_id: self.request_id,
+            source: self.source,
+            source_id: self.source_id,
+            source_label: self.source_label,
+            provider_id: self.provider_id,
+            model: self.model,
+            protocol: self.protocol,
+            outcome: self.outcome,
+            status_code: self.status_code,
+            latency_ms: self.latency_ms,
+            ttft_ms: self.ttft_ms,
+            usage,
+        }
+    }
 }
 
 /// Explicit allowlist: Core Usage also includes opaque provider_details.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct Counters {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    uncached_input_tokens: Option<u64>,
-    non_reasoning_output_tokens: Option<u64>,
-    total_tokens: Option<u64>,
-    samples: u64,
+pub(crate) struct Counters {
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) cache_read_tokens: Option<u64>,
+    pub(crate) cache_write_tokens: Option<u64>,
+    pub(crate) reasoning_tokens: Option<u64>,
+    pub(crate) uncached_input_tokens: Option<u64>,
+    pub(crate) non_reasoning_output_tokens: Option<u64>,
+    pub(crate) total_tokens: Option<u64>,
+    pub(crate) samples: u64,
 }
 impl From<&Usage> for Counters {
     fn from(value: &Usage) -> Self {
@@ -159,6 +222,21 @@ fn owner_key(owner: &str) -> String {
     format!("{:x}", Sha256::digest(owner.as_bytes()))
 }
 
+fn stable_event_id(source: Source, source_id: &str, request_id: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(match source {
+        Source::Session => b"session\0".as_slice(),
+        Source::Relay => b"relay\0".as_slice(),
+    });
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
 fn event(
     source: Source,
     source_id: &str,
@@ -168,12 +246,14 @@ fn event(
     terminal: &Terminal,
     counters: Option<&Usage>,
 ) -> Option<Event> {
+    let source_id = identifier(source_id)?;
+    let request_id = identifier(request_id)?;
     Some(Event {
-        event_id: Uuid::new_v4(),
+        event_id: stable_event_id(source, &source_id, &request_id),
         ts_ms: super::now(),
-        request_id: identifier(request_id),
+        request_id: Some(request_id),
         source,
-        source_id: identifier(source_id)?,
+        source_id,
         source_label,
         provider_id: identifier(&route.provider_id),
         model: identifier(&route.model),
@@ -223,26 +303,85 @@ impl Dashboard {
 /// forwarding keeps the existing Session/child audit and UsageLedger intact.
 #[derive(Clone)]
 pub(in crate::manager) struct SessionSink {
-    dashboard: Dashboard,
-    owner: Arc<str>,
     session_id: Arc<str>,
+    metrics_bridge: UsageMetricsBridge,
+    shared_role: bool,
 }
 
 impl SessionSink {
-    pub(super) fn new(dashboard: Dashboard, owner: &str, session_id: &str) -> Self {
+    pub(super) fn new(session_id: &str, metrics_bridge: UsageMetricsBridge) -> Self {
         Self {
-            dashboard,
-            owner: Arc::from(owner_key(owner)),
             session_id: Arc::from(session_id),
+            metrics_bridge,
+            shared_role: false,
         }
     }
 
     pub(super) fn for_session(&self, session_id: &str) -> Self {
-        Self {
-            dashboard: self.dashboard.clone(),
-            owner: self.owner.clone(),
-            session_id: Arc::from(session_id),
-        }
+        Self::new(session_id, self.metrics_bridge.clone())
+    }
+
+    pub(super) fn for_role(mut self) -> Self {
+        self.shared_role = true;
+        self
+    }
+
+    pub(super) fn observation(self, route: Model, rewritten: bool) -> TerminalObservation {
+        TerminalObservation::new(move |body| self.stage(&route, body, rewritten))
+    }
+
+    fn stage(&self, route: &Model, body: &AuditBody, rewritten: bool) -> Option<Publication> {
+        let request_id = body.call_id.clone()?;
+        let terminal = Terminal {
+            outcome: body.outcome?.into(),
+            status_code: body.response_status,
+            latency_ms: body.elapsed_ms,
+            ttft_ms: body.first_token_ms,
+            usage: None,
+        };
+        let ts_ms = body
+            .response_completed_at_ms
+            .or_else(|| {
+                body.started_at_unix_ms
+                    .zip(body.elapsed_ms)
+                    .and_then(|(start, elapsed)| start.checked_add(elapsed))
+            })
+            .unwrap_or_else(super::now);
+        // These are the exact coordinates used by UsageAuditor. Never pass
+        // provider bodies, counters or private configuration to the bridge.
+        let coordinates = serde_json::to_vec(&(
+            body.subagent.as_deref(),
+            body.epoch,
+            body.turn_id,
+            body.round,
+            body.call_id.as_deref(),
+            body.started_at_unix_ms,
+        ))
+        .expect("serializing a tuple of scalar audit coordinates cannot fail");
+        let origin = format!("{:x}", Sha256::digest(&coordinates));
+        let route = route.clone();
+        // Shared role clients may execute for a child. The canonical local
+        // ledger knows the actual session when it consumes this observation.
+        let fixed = (!self.shared_role).then_some(self.session_id.as_ref());
+        Some(self.metrics_bridge.stage(fixed, origin, move |session_id| {
+            let mut row = event(
+                Source::Session,
+                session_id,
+                None,
+                &request_id,
+                &route,
+                &terminal,
+                None,
+            )?;
+            row.ts_ms = ts_ms;
+            // A rewritten request may have changed the model and its rate.
+            if rewritten {
+                row.model = None;
+            }
+            serde_json::to_vec(&DimensionMetrics::from(&row))
+                .map_err(|_| tracing::warn!("Dashboard usage dimensions could not be encoded"))
+                .ok()
+        }))
     }
 
     pub(super) fn wrap<'a>(
@@ -270,44 +409,26 @@ impl Auditor for SessionAuditor<'_> {
         true
     }
     fn publish(&self, moment: Moment, body: AuditBody) {
-        if moment == Moment::RoundCompleted
-            && let Some((request_id, outcome)) = body.call_id.as_deref().zip(body.outcome)
-            && let Some(mut row) = event(
-                Source::Session,
-                &self.sink.session_id,
-                None,
-                request_id,
-                self.route,
-                &Terminal {
-                    outcome: outcome.into(),
-                    status_code: body.response_status,
-                    latency_ms: body.elapsed_ms,
-                    ttft_ms: body.first_token_ms,
-                    usage: None,
-                },
-                body.usage.as_ref(),
-            )
-        {
-            // A request rewrite can change its model; do not inspect either body
-            // or imply that an unverified model used the configured public rate.
-            if self.model_rewritten.swap(false, Ordering::AcqRel) {
-                row.model = None;
-            }
-            // Prefer the producer's certified terminal time (or measured elapsed
-            // time from the known start); otherwise use notification wall time.
-            row.ts_ms = body
-                .response_completed_at_ms
-                .or_else(|| {
-                    body.started_at_unix_ms
-                        .zip(body.elapsed_ms)
-                        .and_then(|(start, elapsed)| start.checked_add(elapsed))
-                })
-                .unwrap_or(row.ts_ms);
-            self.sink.dashboard.record(self.sink.owner.to_string(), row);
+        if !self.inner.is_enabled() {
+            return;
         }
-        if self.inner.is_enabled() {
+        if moment != Moment::RoundCompleted || body.call_id.is_none() || body.outcome.is_none() {
             self.inner.publish(moment, body);
+            return;
         }
+        let rewritten = self.model_rewritten.swap(false, Ordering::AcqRel);
+        if self.sink.shared_role
+            || body.subagent.as_deref() == Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT)
+        {
+            // A generated Decision can defer forwarding until response decoding.
+            self.sink
+                .clone()
+                .observation(self.route.clone(), rewritten)
+                .publish(body, |body| self.inner.publish(moment, body));
+            return;
+        }
+        let _publication = self.sink.stage(self.route, &body, rewritten);
+        self.inner.publish(moment, body);
     }
     fn intervene<'a>(
         &'a self,

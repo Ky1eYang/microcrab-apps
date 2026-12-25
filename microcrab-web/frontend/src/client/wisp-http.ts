@@ -2,7 +2,7 @@ import initialize, {
   EpoxyClient,
   EpoxyClientOptions,
 } from "@mercuryworkshop/epoxy-tls/minimal-epoxy-bundled";
-import type { PluginHttpFetchOptions } from "./plugin-network";
+import type { HttpTransportOptions } from "./http-transport";
 import { WISP_MAX_USERNAME_BYTES, type WispConfig } from "./wisp-config";
 
 const transportLimit = 4 * 1024 * 1024;
@@ -136,11 +136,11 @@ export async function testWispConnection(config: WispConfig, signal: AbortSignal
   }
 }
 
-/** Own one tunnel per request so aborting it cannot interrupt another plugin. */
+/** Own one tunnel per request so aborting it cannot interrupt another request. */
 export async function fetchThroughWisp(
   config: WispConfig,
   url: URL,
-  options: PluginHttpFetchOptions,
+  options: HttpTransportOptions,
 ): Promise<Response> {
   const { signal } = options;
   signal.throwIfAborted();
@@ -162,6 +162,13 @@ export async function fetchThroughWisp(
 
   const v2 = config.version === "2";
   const authExtension = authExtensionFor(config);
+  // Record only observed progress. A peer close during authentication does
+  // not establish whether the supplied password was incorrect.
+  let phase: WispStage | "request" | "response" = "upgrade";
+  const failure = (cause: unknown) => {
+    const stage = cause instanceof WispHandshakeError ? cause.stage : phase;
+    return Object.assign(Error(`Wisp failed during ${stage}`), { wispStage: stage });
+  };
   let socket: WebSocket | undefined;
   let client: EpoxyClient | undefined;
   const closeSocket = () => socket?.close();
@@ -204,11 +211,13 @@ export async function fetchThroughWisp(
                 try {
                   checkOpeningPacket(data, config.version);
                   receivedHandshake = true;
+                  if (!v2) phase = "request";
                 } catch (error) {
                   fail(error);
                   return;
                 }
               }
+              if (v2 && new Uint8Array(data)[0] === 3) phase = "request";
               controller.enqueue(data);
             };
             connection.onerror = () => fail(Error("Wisp connection failed"));
@@ -231,6 +240,7 @@ export async function fetchThroughWisp(
           if (authExtension && !sentHandshake) {
             frame = appendWispV2Extension(packet, authExtension);
             sentHandshake = true;
+            phase = "authentication";
           }
           if (
             connection.readyState !== WebSocket.OPEN ||
@@ -245,7 +255,10 @@ export async function fetchThroughWisp(
       });
       return new Promise<{ read: typeof read; write: typeof write }>(
         (resolve, reject) => {
-          connection.addEventListener("open", () => resolve({ read, write }), {
+          connection.addEventListener("open", () => {
+            phase = "negotiation";
+            resolve({ read, write });
+          }, {
             once: true,
           });
           connection.addEventListener(
@@ -274,8 +287,9 @@ export async function fetchThroughWisp(
       response.headers.has("location")
     ) {
       await response.body?.cancel();
-      throw Error("Plugin HTTP redirects are disallowed");
+      throw Error("HTTP redirects are disallowed");
     }
+    phase = "response";
     const headers = new Headers(response.headers);
     headers.delete("set-cookie");
     headers.delete("set-cookie2");
@@ -300,7 +314,7 @@ export async function fetchThroughWisp(
           } else controller.enqueue(chunk.value);
         } catch (error) {
           dispose();
-          controller.error(signal.aborted ? signal.reason : error);
+          controller.error(signal.aborted ? signal.reason : failure(error));
         }
       },
       async cancel(reason) {
@@ -315,6 +329,6 @@ export async function fetchThroughWisp(
   } catch (error) {
     dispose();
     signal.throwIfAborted();
-    throw error;
+    throw failure(error);
   }
 }

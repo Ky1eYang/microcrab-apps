@@ -1,3 +1,4 @@
+import { sha256Hex } from "./crypto";
 import { reportDiagnostic } from "./diagnostics";
 
 export type HostTerminalCode = "binding_mismatch" | "host_preflight_unsupported";
@@ -78,9 +79,7 @@ export async function prepareHostCandidate(
   const key = candidateKey(url, directory);
   let digest = candidates.get(key);
   if (!digest) {
-    digest = Array.from(new Uint8Array(await crypto.subtle.digest(
-      "SHA-256", new TextEncoder().encode(key),
-    )), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    digest = await sha256Hex(key);
     if (candidates.size >= 256) candidates.delete(candidates.keys().next().value!);
     candidates.set(key, digest);
   }

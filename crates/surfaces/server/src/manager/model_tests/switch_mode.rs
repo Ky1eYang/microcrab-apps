@@ -61,7 +61,7 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
         // The default Ask review shares the foreground provider. Let it defer
         // to the user, then hold the next foreground response for inspection.
         let review = json!({"choices":[{"message":{"role":"assistant",
-            "content":json!({"action":"ask","reason":"Await the user"}).to_string()},
+            "content":json!({"answers":{"action_review":{"type":"choice","selected":"ask_uncertain"}}}).to_string()},
             "finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
         let review_sent = Arc::new(tokio::sync::Notify::new());
         let sent = review_sent.clone();
@@ -129,6 +129,12 @@ async fn native_switch_mode_ask_updates_next_request_and_ordered_mode_only_when_
             assert!(review.get("tools").is_none());
             assert!(
                 review["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("microcrab-decision-generated/v1")
+            );
+            assert!(
+                review["messages"][1]["content"]
                     .as_str()
                     .unwrap()
                     .contains("switch_mode")
@@ -465,10 +471,11 @@ async fn switch_mode_restore_and_fork_preserve_selected_mode_and_old_catalog_unt
     let config = original.config.clone();
     let host = original.host.clone();
     original.close().await.unwrap();
-    let record = source.record.lock().await.clone();
-    let (journal, _) = original.inspect_journal(&record).await.unwrap();
+    drop(source);
+    drop(original);
+    let (storage, journal, _) = storage_fixture::reopen_journal(&config, "owner", &id).await;
     journal.commit(old.clone()).await.unwrap();
-    journal.close().await.unwrap();
+    storage_fixture::close_journal(storage, journal).await;
     let manager = Manager::with_host(config, host).await.unwrap();
     let saved = manager.record("owner", &id).await.unwrap();
     let source = crate::manager::agent_init::open_with_test_executor(&manager, &saved).await;

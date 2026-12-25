@@ -210,7 +210,7 @@ for (const initial of ["accepted", "missing", "late response", "late rejection",
       posts.push(body.operation_id);
       session.id = body.conversation_id;
       session.project_id = null;
-      session.host_flavor = "chat_only";
+      session.host_flavor = "browser_sandbox";
       if (initial === "lost receipt") {
         finish = () => route.fulfill({ status: 500, json: { error: {
           code: "storage_unavailable", message: "Acceptance write failed",
@@ -363,7 +363,7 @@ test(`lost Guest on Chat Only creation selects the persisted Session without sen
     created = route.request().postDataJSON().conversation_id;
     session.id = created;
     session.project_id = null;
-    session.host_flavor = "chat_only";
+    session.host_flavor = "browser_sandbox";
     session.agent_init_retry_required = !response.endsWith("before Resolve");
     session.agent_initialization_deferred = !session.agent_init_retry_required;
     session.accepts_user_input = false;
@@ -398,7 +398,7 @@ for (const timing of ["mounted", "before response", "after response", "Chat Only
     const session = backend.snapshot().session;
     if (chat) {
       session.project_id = null;
-      session.host_flavor = "chat_only";
+      session.host_flavor = "browser_sandbox";
     }
     const loseGuest = () => {
       session.agent_init_retry_required = true;

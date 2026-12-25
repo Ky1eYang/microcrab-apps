@@ -14,7 +14,7 @@ use microcrab_session::{
     ReferenceNodeKind, ReferencePayload, ReferenceProjection,
     state::reference::detect_mime_from_bytes,
 };
-use microcrab_storage::configuration::Configuration;
+use crate::storage::domain::configuration::Configuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

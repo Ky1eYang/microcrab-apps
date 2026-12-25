@@ -5,6 +5,7 @@ const FOREGROUND_METHODS = new Set([
   "turn.retry",
   "turn.inbox",
   "inbox.resume",
+  "session.slash",
 ]);
 
 /** Operation receipts own foreground settlement. Neither a Session status update

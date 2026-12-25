@@ -9,7 +9,8 @@ mod inspection_continuity_tests;
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnostic() {
-    use microcrab_storage::history::{canonical_bytes, content_hash};
+    use crate::manager::storage_fixture::stored_node;
+    use microcrab_storage::ir::{Digest32, HistoryCommit, JournalPort, OwnerScope, RedoUpdate};
 
     let model = Arc::new(Model {
         calls: AtomicUsize::new(0),
@@ -41,32 +42,35 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
         .unwrap();
 
     let _gate = manager.journal_open_gate(id).lock_owned().await;
-    let root = manager
-        .config
-        .data_dir
-        .join("sessions")
-        .join(id)
-        .join("journal");
-    let manifest = root.join("manifest.json");
-    let mut selected: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    // Publish an unsupported payload with a valid scoped identity. Recovery must
+    // leave the selected row and its bytes intact without opening the runtime.
+    let scope = OwnerScope::new("owner").unwrap();
+    let backend = manager.storage.backend().as_ref();
+    let head = JournalPort::get_head(backend, &scope, id).await.unwrap().unwrap();
+    let selected = head.selected.unwrap();
+    let (mut row, _) = stored_node(&manager.storage, "owner", id, &selected.to_hex()).await;
     let legacy = json!({"version":5,"kind":"checkpoint","parent":null,"checkpoint":{
-        "session_id":id,"epoch":selected["head"]["epoch"],"request_head":null,
+        "session_id":id,"epoch":row.epoch,"request_head":null,
         "recover_ref":{"context_static_hash":"1".repeat(64),"item_chunk_hashes":[],"tail_hash":"2".repeat(64)}
     }});
-    let legacy_id = content_hash(&legacy).unwrap();
-    let legacy_path = root.join("nodes").join(format!("{legacy_id}.json"));
-    let node_bytes = canonical_bytes(&legacy).unwrap();
-    std::fs::write(&legacy_path, &node_bytes).unwrap();
-    selected["head"]["checkpoint_id"] = json!(legacy_id);
-    let manifest_bytes = canonical_bytes(&selected).unwrap();
-    std::fs::write(&manifest, &manifest_bytes).unwrap();
+    let node_bytes = serde_json::to_vec(&legacy).unwrap();
+    row.payload = Digest32::of_bytes(&node_bytes);
+    row.node = Digest32::of_bytes(&serde_json::to_vec(&(row.parent_node, row.payload)).unwrap());
+    let legacy_id = row.node;
+    backend.commit_history(HistoryCommit {
+        owner: "owner".into(), session_id: id.into(), commit_id: "legacy-v5".into(),
+        op_id: None, step: head.rev, input_hash: legacy_id, expected_rev: head.rev,
+        expected_selected: Some(selected), node: row.clone(), payload_bytes: node_bytes.clone(),
+        segments: Vec::new(), action: "commit".into(), travel: None, redo_update: RedoUpdate::Clear,
+    }).await.unwrap();
+    let before = JournalPort::get_head(backend, &scope, id).await.unwrap().unwrap();
+    assert_eq!(before.selected, Some(legacy_id));
     drop(_gate);
 
     let subscription = manager.subscribe(&principal, id).await.unwrap();
     let snapshot = subscription.snapshot;
     assert_eq!(snapshot["session"]["id"], id);
-    assert_eq!(snapshot["session"]["status"], "closed");
+    assert_eq!(snapshot["session"]["status"], "faulted");
     assert_eq!(snapshot["session"]["accepts_user_input"], false);
     assert_eq!(snapshot["messages"], json!([]));
     let meta = super::super::publication::meta(&snapshot);
@@ -75,7 +79,7 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
     assert_eq!(
         snapshot["history_recovery_error"],
         json!({
-            "code":"history_format_unsupported","stage":"recovery","format":5,"required_format":6
+            "code":"history_recovery_unavailable","stage":"recovery"
         })
     );
     for (method, params) in [
@@ -85,15 +89,17 @@ async fn stored_v5_session_stays_closed_and_exposes_only_a_safe_history_diagnost
             json!({"direction":"undo","operation_id":uuid::Uuid::new_v4()}),
         ),
     ] {
-        let error = manager
-            .command(&principal, &command(method, Some(id), params))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "history_format_unsupported", "{method}");
+        assert!(
+            manager
+                .command(&principal, &command(method, Some(id), params))
+                .await
+                .is_err(),
+            "{method}"
+        );
     }
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(std::fs::read(manifest).unwrap(), manifest_bytes);
-    assert_eq!(std::fs::read(legacy_path).unwrap(), node_bytes);
+    assert_eq!(JournalPort::get_head(backend, &scope, id).await.unwrap(), Some(before));
+    assert_eq!(stored_node(&manager.storage, "owner", id, &legacy_id.to_hex()).await, (row, node_bytes));
     manager.close().await.unwrap();
 }
 

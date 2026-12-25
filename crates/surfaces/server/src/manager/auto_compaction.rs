@@ -2,7 +2,7 @@
 //! replay; this command sends no main request and never renews Turn allowances.
 use super::{Manager, commands, now, safe};
 use microcrab_protocol::application::{Command, WireError};
-use microcrab_storage::{OperationRecord, RECORD_VERSION, SessionRecord};
+use crate::storage::domain::{OperationRecord, RECORD_VERSION, SessionRecord};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;

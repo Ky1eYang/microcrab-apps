@@ -9,11 +9,14 @@ import { Payload } from "./Payload";
 import type { Block, HistoryPosition } from "../client/types";
 import { CommandError } from "../client/api";
 
-export function isAncestryBudgetError(error: unknown): boolean {
-  if (!(error instanceof CommandError)) return false;
-  if (error.code !== "audit_unavailable") return false;
+/** Retry only transient ancestry reads. Never change the selector or issue a model call. */
+export function auditRetryDelay(error: unknown, retryIndex: number) {
+  if (!(error instanceof CommandError) || error.code !== "audit_unavailable")
+    return undefined;
   const details = error.details as { category?: unknown } | undefined;
-  return details?.category === "budget";
+  if (details?.category !== "busy" && details?.category !== "budget")
+    return undefined;
+  return [600, 1200, 2400, 4000, 6000][retryIndex];
 }
 
 export function auditSelector(
@@ -70,6 +73,12 @@ export function historicalToolSchema(tools: unknown, name: string): unknown {
   return undefined;
 }
 export interface AuditAttempt {
+  decision?: {
+    backend: "native" | "generated";
+    model?: string | null;
+    question_ids: string[];
+    transport_outcome?: string | null;
+  };
   request_hash: string;
   sequence?: number;
   call_id?: string;
@@ -108,6 +117,10 @@ export interface AuditAttempt {
   started_at_ms?: number | null;
   ended_at_ms?: number | null;
 }
+export function decisionLabel(decision: NonNullable<AuditAttempt["decision"]>) {
+  return decision.backend === "native" ? "Native Decision" : "Generate2Decision";
+}
+
 export interface AuditScope {
   parentId: string;
   childId: string;
@@ -433,7 +446,6 @@ export function RequestAudit({
     const isCurrent = () => active && currentScope.current === key;
     setError("");
     if (!selector) return;
-    const delays = [600, 1200, 2400, 4000, 6000];
     const attemptLoad = (retryIndex: number) => {
       if (!isCurrent()) return;
       setLoading(true);
@@ -455,9 +467,10 @@ export function RequestAudit({
         })
         .catch((err: unknown) => {
           if (!isCurrent()) return;
-          if (isAncestryBudgetError(err) && retryIndex < delays.length) {
+          const delay = auditRetryDelay(err, retryIndex);
+          if (delay !== undefined) {
             setError(t("requestAudit.verifyingCheckpoints"));
-            timer = setTimeout(() => attemptLoad(retryIndex + 1), delays[retryIndex]);
+            timer = setTimeout(() => attemptLoad(retryIndex + 1), delay);
             return;
           }
           setError(String(err));
@@ -741,6 +754,20 @@ export function RequestAudit({
                 <dd>{auditLabel(attempt.request_hash)}</dd>
                 <dt>{t("requestAudit.meta.callId")}</dt>
                 <dd>{attempt.call_id ?? t("requestAudit.meta.notRecorded")}</dd>
+                {attempt.decision && (
+                  <>
+                    <dt>{t("requestAudit.meta.decision")}</dt>
+                    <dd>{decisionLabel(attempt.decision)}</dd>
+                    <dt>{t("requestAudit.meta.model")}</dt>
+                    <dd>{attempt.decision.model ?? t("requestAudit.meta.notRecorded")}</dd>
+                    <dt>{t("requestAudit.meta.questions")}</dt>
+                    <dd>{attempt.decision.question_ids.join(", ")}</dd>
+                    <dt>{t("requestAudit.meta.transport")}</dt>
+                    <dd>{attempt.decision.transport_outcome ?? t("requestAudit.meta.noOutcomeYet")}</dd>
+                    <dt>{t("requestAudit.meta.decisionResult")}</dt>
+                    <dd>{typeof attempt.outcome === "string" ? attempt.outcome : t("requestAudit.meta.noOutcomeYet")}</dd>
+                  </>
+                )}
                 <dt>{t("requestAudit.meta.parentRequestId")}</dt>
                 <dd>
                   {attempt.parent_request
@@ -771,7 +798,9 @@ export function RequestAudit({
                     ? t("requestAudit.meta.succeeded")
                     : attempt.completion === "failed"
                       ? t("requestAudit.meta.failed")
-                      : t("requestAudit.meta.noOutcomeYet")}
+                      : attempt.completion === "cancelled"
+                        ? t("requestAudit.meta.cancelled")
+                        : t("requestAudit.meta.noOutcomeYet")}
                 </dd>
                 <dt>{t("requestAudit.meta.source")}</dt>
                 <dd>{attempt.source ?? t("requestAudit.meta.notRecorded")}</dd>

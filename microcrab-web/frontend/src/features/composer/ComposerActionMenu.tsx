@@ -3,6 +3,8 @@ import { t } from "../../i18n";
 
 export type ComposerMenuAction = {
   id: string;
+  /** Canonical slash command name when `id` is namespaced (e.g. `agent:<name>`). */
+  commandName?: string;
   section: "add" | "command";
   label: string;
   description: string;
@@ -24,7 +26,7 @@ export function matchingComposerActions(
   return actions.filter(
     (action) =>
       action.section === "command" &&
-      (action.id.startsWith(q) ||
+      ((action.commandName ?? action.id).toLowerCase().startsWith(q) ||
         (action.hint ?? "").replace(/^\//, "").toLowerCase().startsWith(q)),
   );
 }

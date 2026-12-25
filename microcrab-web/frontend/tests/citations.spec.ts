@@ -231,13 +231,21 @@ test("binary downloads directly, text/markdown/code preview in lightbox with hea
       body: Buffer.from([0x00, 0x01, 0xff, 0xfe]),
     });
   });
+  const external = "https://external.invalid/eager.png";
+  await page.route(external, (route) => route.fulfill({ status: 403 }));
+  const requested = page.waitForRequest(external);
   await mount(
     page,
     "[bundle](bundle.bin) [report](report.txt) [notes](notes.md) [code](app.ts) ![picture](picture.any) ![external](https://external.invalid/eager.png)",
   );
   await expect(page.getByTestId("file-citation")).toHaveCount(5);
   expect(await page.evaluate(() => (window as any).citations.reads)).toBe(0);
-  await expect(page.locator("img")).toHaveCount(0);
+  await requested;
+  await expect(page.getByAltText("external")).toHaveAttribute("src", external);
+  await expect(page.getByRole("link", { name: "external" })).toHaveAttribute(
+    "href",
+    external,
+  );
 
   // Binary suffix still downloads directly without opening a preview dialog.
   const binDownload = page.waitForEvent("download");

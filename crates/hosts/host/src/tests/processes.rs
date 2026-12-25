@@ -419,7 +419,11 @@ async fn release_stops_running_job_and_stale_ids_cannot_find_another_process() {
     .unwrap();
     assert!(
         bridge
-            .owned_process(ProcessHandle(microcrab_host_api::HandleId(0)), &scope(), &lease)
+            .owned_process(
+                ProcessHandle(microcrab_host_api::HandleId(0)),
+                &scope(),
+                &lease
+            )
             .await
             .is_err()
     );
@@ -622,9 +626,11 @@ async fn raw_stream_read_is_bounded_and_scope_checked_without_consuming_foreign_
                 handle,
                 &foreign,
                 &lease,
-                false,
-                Some(0),
-                16,
+                crate::processes::ProcessStreamRead {
+                    stderr: false,
+                    offset: Some(0),
+                    max_bytes: 16,
+                },
                 &microcrab_host_api::OpContext::default()
             )
             .await
@@ -838,9 +844,16 @@ async fn process_spawn_executes_real_shell_and_respects_no_process() {
     }
     assert_eq!(String::from_utf8_lossy(&stdout), "OUT:bridge_ok");
     assert_eq!(String::from_utf8_lossy(&stderr), "ERR");
-    rpc(&bridge, &lease, HostRequest::ProcessKill { handle, force: true })
-        .await
-        .unwrap();
+    rpc(
+        &bridge,
+        &lease,
+        HostRequest::ProcessKill {
+            handle,
+            force: true,
+        },
+    )
+    .await
+    .unwrap();
     rpc(&bridge, &lease, HostRequest::ProcessRelease { handle })
         .await
         .unwrap();
@@ -867,8 +880,12 @@ async fn process_spawn_executes_real_shell_and_respects_no_process() {
             .iter()
             .any(|p| p == "shell.launch")
     );
-    let err = rpc(&restricted, &restricted_lease, HostRequest::ProcessSpawn(spec))
-        .await
-        .unwrap_err();
+    let err = rpc(
+        &restricted,
+        &restricted_lease,
+        HostRequest::ProcessSpawn(spec),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code, ErrorCode::Denied);
 }

@@ -134,7 +134,7 @@ impl ModelMetadata {
     }
     pub(super) fn enrich_statistics(
         &self,
-        record: &microcrab_storage::SessionRecord,
+        record: &crate::storage::domain::SessionRecord,
         config: &Config,
         value: &mut Value,
     ) {

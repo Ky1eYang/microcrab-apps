@@ -7,7 +7,8 @@ mod extra;
 use super::*;
 use crate::{config::Config, manager::Manager};
 use microcrab_session::{Journal, Limits, SessionState, context::Context};
-use microcrab_storage::{CreatorJournal, SessionRecord};
+use microcrab_storage::{CreatorJournal};
+use crate::storage::domain::{SessionRecord};
 use std::{collections::BTreeMap, sync::Arc};
 
 async fn fixture(root: &Path) -> Arc<Manager> {
@@ -29,7 +30,7 @@ async fn parent(manager: &Manager, id: &str) -> PathBuf {
     manager
         .directory
         .create(SessionRecord {
-            version: microcrab_storage::RECORD_VERSION,
+            version: crate::storage::domain::RECORD_VERSION,
             id: id.into(),
             owner: "owner".into(),
             project_id: Some("project".into()),
@@ -43,7 +44,6 @@ async fn parent(manager: &Manager, id: &str) -> PathBuf {
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,
@@ -74,10 +74,39 @@ fn recover(text: &str) -> Recover {
         agent: None,
     }
 }
-async fn journal(directory: &Path, id: &str, recover: Recover) -> CreatorJournal {
-    let (journal, _) = CreatorJournal::open(directory.to_str().unwrap(), id.into(), true, false)
+async fn register_child(manager: &Manager, owner: &str, parent: &str, id: &str) {
+    let owner_scope = microcrab_storage::ir::OwnerScope::new(owner).unwrap();
+    let parent_record = manager
+        .storage
+        .backend()
+        .get_session(&owner_scope, parent)
+        .await
+        .unwrap()
+        .expect("child fixture parent must be admitted in AppStorage");
+    manager
+        .storage
+        .backend()
+        .ensure_child_session(
+            microcrab_storage::ir::SessionScope {
+                owner: owner.into(),
+                root_session: parent_record.scope.root_session,
+                session_id: id.into(),
+                parent_session: Some(parent.into()),
+                project_id: parent_record.scope.project_id,
+            },
+            1,
+        )
         .await
         .unwrap();
+}
+async fn reserve(manager: &Manager, directory: &Path) -> (String, PathBuf) {
+    let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+    register_child(manager, "owner", "parent", &id).await;
+    let path = directory.join("subsessions").join(&id);
+    (id, path)
+}
+async fn journal(manager: &Manager, id: &str, recover: Recover) -> CreatorJournal {
+    let (journal, _) = CreatorJournal::open(manager.storage.runtime_port(), "owner", id, false).await.unwrap();
     journal.commit(recover).await.unwrap();
     journal
 }
@@ -129,11 +158,9 @@ fn files(root: &Path) -> BTreeMap<PathBuf, (u64, String)> {
     }
     found
 }
-async fn writer_remains_exclusive(directory: &Path) {
-    assert!(
-        matches!(microcrab_storage::history::FileJournal::open(directory).await,
-        Err(microcrab_session::Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
-    );
+async fn assert_head(manager: &Manager, id: &str, journal: &CreatorJournal) {
+    let point = manager.inspect_detached_head(id).await.unwrap().unwrap();
+    assert_eq!(point.cursor, journal.cursor().await.unwrap());
 }
 
 #[tokio::test]
@@ -142,10 +169,10 @@ async fn closed_and_active_writer_child_reads_preserve_history_and_parent_author
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
     let other = parent(&manager, "other").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
-    let child_journal = journal(&child, &id, recover("actual durable child message")).await;
+    let (id, _child) = reserve(&manager, &directory).await;
+    let child_journal = journal(&manager, &id, recover("actual durable child message")).await;
     // A writer remains open. Read-only inspection must neither conflict nor take ownership.
-    writer_remains_exclusive(&child).await;
+    assert_head(&manager, &id, &child_journal).await;
     let before = files(&directory);
     let result = manager
         .inspect_child("owner", detail("parent", &id))
@@ -171,7 +198,7 @@ async fn closed_and_active_writer_child_reads_preserve_history_and_parent_author
         "a directory from an unselected branch does not authorize resource reads"
     );
     assert!(!result.to_string().contains("private-system-marker"));
-    writer_remains_exclusive(&child).await;
+    assert_head(&manager, &id, &child_journal).await;
     assert_eq!(files(&directory), before);
     assert_eq!(
         manager
@@ -179,7 +206,8 @@ async fn closed_and_active_writer_child_reads_preserve_history_and_parent_author
             .await
             .unwrap_err()
             .code,
-        "not_found"
+        "not_found",
+        "owner-scoped lookup conceals the Session from other owners"
     );
     assert!(
         manager
@@ -225,8 +253,8 @@ async fn pending_corrupt_and_paginated_children_are_explicit_without_creating_hi
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (first, first_path) = microcrab_creator::paths::reserve_child(&directory).unwrap();
-    let (second, second_path) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let (first, first_path) = reserve(&manager, &directory).await;
+    let (second, _second_path) = reserve(&manager, &directory).await;
     let before = files(&directory);
     let result = manager
         .inspect_child("owner", detail("parent", &first))
@@ -262,9 +290,20 @@ async fn pending_corrupt_and_paginated_children_are_explicit_without_creating_hi
     assert_eq!(next["children"].as_array().unwrap().len(), 1);
     assert_ne!(page["children"][0]["id"], next["children"][0]["id"]);
     assert!(next["next_cursor"].is_null());
-    let journal = journal(&second_path, &second, recover("real message")).await;
-    journal.close().await.unwrap();
-    std::fs::write(second_path.join("journal/manifest.json"), b"corrupt").unwrap();
+    // Publish a well-framed but undecodable checkpoint through the selected backend.
+    use microcrab_storage::ir::*;
+    let bad = b"not a history frame".to_vec();
+    let digest = Digest32::of_bytes(&bad);
+    manager.storage.backend().commit_history(HistoryCommit {
+        owner:"owner".into(), session_id:second.clone(), commit_id:"broken".into(),
+        op_id:None, step:0, input_hash:digest, expected_rev:0, expected_selected:None,
+        node:HistoryNodeEntry {
+            owner:"owner".into(), session_id:second.clone(), node:digest, parent_node:None,
+            epoch:0, request_head:None, kind:HistoryNodeKind::EpochBaseline, payload:digest,
+            header_bytes:b"{}".to_vec(), replay_nodes:1, replay_bytes:bad.len() as u64,
+        },
+        segments:Vec::new(), payload_bytes:bad, action:"commit".into(), travel:None, redo_update:RedoUpdate::Clear,
+    }).await.unwrap();
     let unavailable = manager
         .inspect_child("owner", detail("parent", &second))
         .await
@@ -279,8 +318,8 @@ async fn completed_receipt_requires_canonical_delegate_tool_link_not_user_json()
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, child) = microcrab_creator::paths::reserve_child(&directory).unwrap();
-    let child_journal = journal(&child, &id, recover("child output")).await;
+    let (id, _child) = reserve(&manager, &directory).await;
+    let child_journal = journal(&manager, &id, recover("child output")).await;
     child_journal.close().await.unwrap();
     let receipt = json!({"child_id":id,"subagent":"researcher","outcome":{"status":"completed"},"usage":{"input_tokens":7},"tool_tasks":[]});
     let mut checkpoint = recover(&receipt.to_string());
@@ -313,7 +352,7 @@ async fn completed_receipt_requires_canonical_delegate_tool_link_not_user_json()
         call_id: "delegate-call".into(),
         content: receipt.to_string(),
     });
-    let parent_journal = journal(&directory, "parent", checkpoint).await;
+    let parent_journal = journal(&manager, "parent", checkpoint).await;
     parent_journal.close().await.unwrap();
     let result = manager
         .inspect_selected_child("owner", detail("parent", &id))
@@ -354,13 +393,36 @@ async fn sqlite_readonly_selected_checkpoint_does_not_create_or_modify_database(
     let root = tempfile::tempdir().unwrap();
     let database = root.path().join("history.sqlite");
     assert!(
-        microcrab_storage::history::SqliteJournal::inspect_head(&database, "child".into())
-            .await
-            .unwrap()
-            .is_none()
+        crate::storage::app::AppStorage::open_sqlite_readonly(&database, "ro-test", 1024 * 1024)
+            .is_err()
     );
     assert!(!database.exists());
-    let (journal, _) = CreatorJournal::open_sqlite(&database, "child".into(), false)
+    let app = crate::storage::app::AppStorage::open_sqlite(&database, "ro-test", 1024 * 1024)
+        .unwrap();
+    app.backend()
+        .upsert_directory_session(
+            microcrab_storage::ir::SessionScope {
+                owner: "owner".into(),
+                root_session: "child".into(),
+                session_id: "child".into(),
+                parent_session: None,
+                project_id: None,
+            },
+            None,
+            String::new(),
+            None,
+            false,
+            microcrab_storage::ir::SessionStateKind::Creating,
+            true,
+            0,
+            0,
+            b"{}".to_vec().into(),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    let (journal, _) = CreatorJournal::open(app.runtime_port(), "owner", "child", false)
         .await
         .unwrap();
     let expected_recover = recover("sqlite committed message");
@@ -369,29 +431,36 @@ async fn sqlite_readonly_selected_checkpoint_does_not_create_or_modify_database(
     journal.commit(expected_recover).await.unwrap();
     let expected_cursor = journal.cursor().await.unwrap();
     journal.close().await.unwrap();
+    drop(app);
     let before_database = file_digest(&database);
     let wal = root.path().join("history.sqlite-wal");
     let before_wal = wal.try_exists().unwrap().then(|| file_digest(&wal));
-    let selected =
-        microcrab_storage::history::SqliteJournal::inspect_head(&database, "child".into())
-            .await
-            .unwrap()
-            .unwrap();
+    let ro = crate::storage::app::AppStorage::open_sqlite_readonly(&database, "ro-test", 1024 * 1024)
+        .unwrap();
+    let ro_backend = microcrab_storage::history::RuntimeJournalBackend::new(
+        ro.runtime_port(),
+        "owner",
+        "child",
+    );
+    let selected = ro_backend
+        .restore(microcrab_storage::history::RestoreTarget::Head)
+        .await
+        .unwrap();
     assert_eq!(selected.cursor, expected_cursor);
     assert_eq!(
         microcrab_storage::history::content_hash(&selected.checkpoint.recover).unwrap(),
         expected_recover_hash
     );
-    let second = microcrab_storage::history::SqliteJournal::inspect_head(&database, "child".into())
+    let second = ro_backend
+        .restore(microcrab_storage::history::RestoreTarget::Head)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(second.cursor, expected_cursor);
     assert_eq!(
         microcrab_storage::history::content_hash(&second.checkpoint.recover).unwrap(),
         expected_recover_hash
     );
-    let messages = view::messages(selected.checkpoint.recover.context.items, 0, "child");
+    let messages = view::messages(selected.checkpoint.recover.context.items.to_vec(), 0, "child");
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["text"], "sqlite committed message");
     assert_eq!(file_digest(&database), before_database);
@@ -418,7 +487,7 @@ async fn child_history_preserves_recorded_positions_for_shared_chat_and_trajecto
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
-    let (id, path) = microcrab_creator::paths::reserve_child(&directory).unwrap();
+    let (id, _path) = reserve(&manager, &directory).await;
     let limits = Limits::default();
     let mut context = Context::new(
         "private-system-marker".into(),
@@ -460,7 +529,7 @@ async fn child_history_preserves_recorded_positions_for_shared_chat_and_trajecto
     let mut persisted_state = serde_json::to_value(&snapshot.state).unwrap();
     persisted_state["last_turn_id"] = json!(2);
     snapshot.state = serde_json::from_value(persisted_state).unwrap();
-    let child_writer = journal(&path, &id, snapshot).await;
+    let child_writer = journal(&manager, &id, snapshot).await;
     let result = manager
         .inspect_child("owner", detail("parent", &id))
         .await
@@ -471,40 +540,22 @@ async fn child_history_preserves_recorded_positions_for_shared_chat_and_trajecto
     }
     assert_eq!(result["messages"][2]["call_id"], "child-tool");
     assert_eq!(result["messages"][2]["tool_name"], "pwsh");
-    writer_remains_exclusive(&path).await;
+    assert_head(&manager, &id, &child_writer).await;
     drop(child_writer);
 }
 
 #[tokio::test]
 async fn child_inspection_lists_and_pages_beyond_4096_children() {
-    use sha2::Digest;
     let root = tempfile::tempdir().unwrap();
     let manager = fixture(root.path()).await;
     let directory = parent(&manager, "parent").await;
     let subsessions = directory.join("subsessions");
     std::fs::create_dir(&subsessions).unwrap();
 
-    // Seed 4,150 valid child IDs in .children.wal and materialize directories for the
-    // first/last slice so cursor paging crosses the retired 4,096 ceiling in O(log N + K).
-    let mut wal_bytes = Vec::new();
+    // Exercise the selected backend's child index, including the old 4,096 boundary.
     for i in 0..4150usize {
-        let id = format!("{i:016x}");
-        let child_dir = subsessions.join(&id);
-        std::fs::create_dir(&child_dir).unwrap();
-        if !(5..4140).contains(&i) {
-            let meta = json!({"version": 1, "session_id": id, "parent_session_id": "parent", "root_session_id": "parent"});
-            std::fs::write(child_dir.join("creator.json"), serde_json::to_vec(&meta).unwrap())
-                .unwrap();
-        }
-        let payload = serde_json::to_vec(&id).unwrap();
-        let len = (payload.len() as u64).to_le_bytes();
-        let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
-        wal_bytes.extend_from_slice(&len);
-        wal_bytes.extend_from_slice(&digest);
-        wal_bytes.extend_from_slice(&payload);
+        register_child(&manager, "owner", "parent", &format!("{i:016x}")).await;
     }
-    std::fs::write(subsessions.join(".children.wal"), &wal_bytes).unwrap();
-
     let first = manager
         .inspect_children(
             "owner",
@@ -537,13 +588,13 @@ async fn child_inspection_lists_and_pages_beyond_4096_children() {
 
     // Verify DetailQuery deserializes lineage and before_message_id cleanly and enforces lineage.
     let child_id = format!("{:016x}", 0);
-    let child_path = subsessions.join(&child_id);
+
     let mut snapshot = recover("child");
     let mut ctx = Context::new("sys".into(), vec![], Limits::default().max_context_bytes).unwrap();
     ctx.admit_user("m1", &json!({})).unwrap();
     ctx.admit_user("m2", &json!({})).unwrap();
     snapshot.context = ctx.snapshot().unwrap();
-    let _child_journal = journal(&child_path, &child_id, snapshot).await;
+    let _child_journal = journal(&manager, &child_id, snapshot).await;
 
     let initial = manager
         .inspect_child("owner", detail("parent", &child_id))

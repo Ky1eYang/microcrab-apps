@@ -216,7 +216,7 @@ impl Fixture {
         assert!(state.durable.calls[0].status.unsettled());
         assert!(state.writers.contains_key(&self.answer.invocation_id));
         assert!(state.implicit_buffers.contains(&self.answer.invocation_id));
-        let (_, disk) = Store::open(self.directory.path(), "deferred_session").unwrap();
+        let (_, disk) = Store::open_readonly(self.directory.path(), "deferred_session").unwrap();
         assert!(disk.calls[0].status.unsettled());
         assert!(
             !self
@@ -373,14 +373,7 @@ async fn actual_writer_finish_failure_is_propagated_without_settlement_or_lost_r
 #[tokio::test]
 async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wake() {
     let mut fixture = Fixture::new().await;
-    // Mark client_tools.wal read-only to fail WAL append while Store::open reads remain intact.
-    let wal_path = fixture
-        .directory
-        .path()
-        .join("sessions/deferred_session/client_tools.wal");
-    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&wal_path, perms).unwrap();
+    fixture.bridge.store.set_fail_writes(true);
     assert!(
         fixture
             .bridge
@@ -401,15 +394,7 @@ async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wa
     fixture.assert_one_framework_turn("succeeded").await;
     let output = fixture.output();
     assert_eq!(output, fixture.answer.result.as_ref().unwrap().to_string());
-    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o644);
-    }
-    #[cfg(not(unix))]
-    perms.set_readonly(false);
-    std::fs::set_permissions(&wal_path, perms).unwrap();
+    fixture.bridge.store.set_fail_writes(false);
     let mut conflict = fixture.answer.clone();
     conflict.result = Some(json!("different answer"));
     assert!(fixture.bridge.result("socket", &conflict).await.is_err());
@@ -421,7 +406,7 @@ async fn storage_failure_after_finish_retries_without_reappending_or_a_second_wa
     assert_eq!(settled.status, CallStatus::Completed);
     assert_eq!(fixture.output(), output);
     fixture.assert_no_framework_turn().await;
-    let (_, disk) = Store::open(fixture.directory.path(), "deferred_session").unwrap();
+    let (_, disk) = Store::open_readonly(fixture.directory.path(), "deferred_session").unwrap();
     assert_eq!(disk.calls[0], settled);
     assert!(
         fixture

@@ -93,9 +93,7 @@ async fn maintained_native_both_child_restores_via_manager_entry_without_replayi
 }
 
 #[cfg(feature = "storage-file")]
-#[allow(dead_code)]
-#[path = "../../../tests/support/typed_agent_fixture.rs"]
-mod typed_agent_fixture;
+use crate::manager::typed_agent_fixture;
 
 #[cfg(feature = "storage-file")]
 fn server_collab_component_bytes() -> Vec<u8> {
@@ -318,8 +316,27 @@ fn server_collab_component_bytes() -> Vec<u8> {
 }
 
 #[cfg(feature = "storage-file")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn server_parent_child_flow_delivers_collaboration_lifecycle_events() {
+#[test]
+fn server_parent_child_flow_delivers_collaboration_lifecycle_events() {
+    std::thread::Builder::new()
+        .name("server-child-lifecycle-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(server_parent_child_flow_delivers_collaboration_lifecycle_events_inner())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(feature = "storage-file")]
+async fn server_parent_child_flow_delivers_collaboration_lifecycle_events_inner() {
     struct ServerCollabClient(std::sync::atomic::AtomicBool);
     #[async_trait::async_trait]
     impl microcrab_session::Client for ServerCollabClient {

@@ -36,10 +36,7 @@ struct Owner {
     generation: String,
 }
 
-pub(crate) fn lease_context(
-    scope: &BindingScope,
-    base: &OpContext,
-) -> OpContext {
+pub(crate) fn lease_context(scope: &BindingScope, base: &OpContext) -> OpContext {
     OpContext {
         principal: lease_principal(scope),
         ..base.clone()
@@ -301,7 +298,9 @@ impl LeaseHandles {
         if owner.scope != *scope || owner.generation != generation {
             return Err(denied("list stream"));
         }
-        let (_, active) = entries.remove(&handle).ok_or_else(|| missing("list stream"))?;
+        let (_, active) = entries
+            .remove(&handle)
+            .ok_or_else(|| missing("list stream"))?;
         Ok(active)
     }
 
@@ -311,11 +310,18 @@ impl LeaseHandles {
             entries: &Mutex<HashMap<K, Owner>>,
             generation: &str,
         ) -> Vec<(K, Owner)> {
-            entries.lock().unwrap_or_else(|e| e.into_inner())
-                .extract_if(|_, owner| owner.generation == generation).collect()
+            entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extract_if(|_, owner| owner.generation == generation)
+                .collect()
         }
-        let list_streams: Vec<_> = self.list_streams.lock().unwrap_or_else(|e| e.into_inner())
-            .extract_if(|_, (owner, _)| owner.generation == generation).collect();
+        let list_streams: Vec<_> = self
+            .list_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_if(|_, (owner, _)| owner.generation == generation)
+            .collect();
         for (_, (_, active)) in list_streams {
             active.cancel.cancel();
         }

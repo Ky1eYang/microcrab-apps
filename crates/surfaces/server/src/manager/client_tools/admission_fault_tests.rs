@@ -39,11 +39,7 @@ async fn failed_store_ack_does_not_retain_private_dispatch_maps() {
         )
         .await
         .unwrap();
-    let store_path = directory
-        .path()
-        .join("sessions/admission_session/client_tools.json");
-    std::fs::remove_file(&store_path).unwrap();
-    std::fs::create_dir(&store_path).unwrap();
+    bridge.store.set_fail_writes(true);
     for ordinal in 0..3 {
         let registrations = bridge.registrations().await;
         let tool = match &registrations[0] {

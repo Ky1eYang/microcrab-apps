@@ -116,7 +116,6 @@ export const SESSION_METHODS = new Set([
   "inbox.remove",
   "inbox.resume",
   "permission.reply",
-  "permission.proposal.reply",
   "round_limit.reply",
   "client_tools.bind",
   "client_tools.result",
@@ -129,6 +128,7 @@ export const SESSION_METHODS = new Set([
   "client_tools.decision",
   "executions.read",
   "executions.cancel",
+  "session.slash",
 ]);
 
 export interface SessionTransport {
@@ -194,7 +194,6 @@ export const MUTATIONS = new Set([
   "session.variables.patch",
   "model.metadata.refresh",
   "permission.reply",
-  "permission.proposal.reply",
   "round_limit.reply",
   "session.create",
   "session.fork",
@@ -209,6 +208,7 @@ export const MUTATIONS = new Set([
   "turn.steer",
   "session.interrupt",
   "session.compact",
+  "session.slash",
   "session.retry_agent_init",
   "session.retry_auto_compaction",
   "history.travel",

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{config::Config, manager::Manager};
 use microcrab_creator::audit::{AuditStatus, EffectiveRequest, Recorder, RecorderOptions};
-use microcrab_storage::SessionRecord;
+use crate::storage::domain::SessionRecord;
 use serde_json::json;
 
 async fn fixture(root: &std::path::Path) -> Arc<Manager> {
@@ -43,7 +43,7 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
     let manager = fixture(root.path()).await;
     let id = "closed-audit";
     let record = SessionRecord {
-        version: microcrab_storage::RECORD_VERSION,
+        version: crate::storage::domain::RECORD_VERSION,
         id: id.into(),
         owner: "owner".into(),
         project_id: Some("project".into()),
@@ -57,15 +57,14 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
         pending_resolution: None,
         permissions: vec![],
         review: false,
-        review_model: None,
         revision: 0,
         archived: false,
         created_at_ms: 1,
         updated_at_ms: 1,
     };
     manager.directory.create(record).await.unwrap();
-    let directory = manager.config.data_dir.join("sessions").join(id);
-    let mut recorder = Recorder::open(&directory, RecorderOptions::default()).unwrap();
+    let source = source_with_storage(&manager.storage, "owner", id, id);
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
     let identity = recorder
         .effective(EffectiveRequest {
             call_id: "request-1".into(),
@@ -77,12 +76,13 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
             subagent: None,
             request_body: "effective-only".into(),
         })
+        .await
         .unwrap();
     let raw =
         ": exact retained comment \r\n\r\ndata: {\"content\":\"界\"}\r\n\r\ndata: [DONE]\r\n\r\n";
-    recorder.publish(json!({"call_id":"request-1","event":"request_prepared","sent_request":"{\"messages\":[]}"})).unwrap();
+    recorder.publish(json!({"call_id":"request-1","event":"request_prepared","sent_request":"{\"messages\":[]}"})).await.unwrap();
     recorder.publish(json!({"call_id":"request-1","event":"round_completed","outcome":"accepted",
-        "response":raw,"response_complete":true,"response_status":200,"response_content_type":"text/event-stream"})).unwrap();
+        "response":raw,"response_complete":true,"response_status":200,"response_content_type":"text/event-stream"})).await.unwrap();
     drop(recorder);
     let result = query(&manager, "owner", id, selector()).await.unwrap();
     assert_eq!(result.status, AuditStatus::Available);
@@ -108,8 +108,16 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
             .code,
         "not_found"
     );
-    let (child_id, child_path) = microcrab_creator::paths::reserve_child(&directory).unwrap();
-    let mut child_recorder = Recorder::open(child_path, RecorderOptions::default()).unwrap();
+    let child_id = "0123456789abcdef".to_owned();
+    manager.storage.backend().ensure_child_session(microcrab_storage::ir::SessionScope {
+        owner: "owner".into(),
+        root_session: id.into(),
+        session_id: child_id.clone(),
+        parent_session: Some(id.into()),
+        project_id: Some("project".into()),
+    }, 1).await.unwrap();
+    let child_source = source_with_storage(&manager.storage, "owner", id, &child_id);
+    let mut child_recorder = Recorder::open(child_source, RecorderOptions::default()).await.unwrap();
     let child_identity = child_recorder
         .effective(EffectiveRequest {
             call_id: "child-request".into(),
@@ -121,11 +129,12 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
             subagent: None,
             request_body: "effective".into(),
         })
+        .await
         .unwrap();
     let child_prefix = ": child only\r\n\r\ndata: {\"unclosed\":";
-    child_recorder.publish(json!({"call_id":"child-request","event":"request_prepared","sent_request":"{\"messages\":[]}"})).unwrap();
+    child_recorder.publish(json!({"call_id":"child-request","event":"request_prepared","sent_request":"{\"messages\":[]}"})).await.unwrap();
     child_recorder.publish(json!({"call_id":"child-request","event":"round_completed","outcome":"cancelled",
-        "response":child_prefix,"response_complete":false,"response_status":200,"response_content_type":"text/event-stream"})).unwrap();
+        "response":child_prefix,"response_complete":false,"response_status":200,"response_content_type":"text/event-stream"})).await.unwrap();
     drop(child_recorder);
     let mut child = selector();
     child.child_session_id = Some(child_id.clone());
@@ -168,7 +177,7 @@ async fn closed_audit_is_owner_isolated_without_host_activation_or_metadata_migr
 async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_rollback() {
     use microcrab_session::{Limits, Recover, SessionState, context::Context};
     use microcrab_storage::history::{
-        CreatorEnvelope, FileJournal, History, RestoreTarget, Travel,
+        CreatorEnvelope, RestoreTarget, Travel,
     };
     fn checkpoint(label: &str, request_head: Option<String>) -> CreatorEnvelope {
         let limits = Limits::default();
@@ -190,7 +199,7 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
             },
         }
     }
-    fn effective(
+    async fn effective(
         recorder: &mut Recorder,
         call: &str,
         head: &str,
@@ -208,13 +217,15 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
                 subagent: helper.then(|| "action_review".into()),
                 request_body: "{}".into(),
             })
+            .await
             .unwrap()
     }
-    fn stage(recorder: &mut Recorder, call: &str, head: &str) {
+    async fn stage(recorder: &mut Recorder, call: &str, head: &str) {
         recorder
             .publish(json!({"event":"tool_call","epoch":0,"turn_id":1,"round":1,
             "tool_call_id":call,"history_head":head,"started_at_unix_ms":10,
             "payload":{"name":"lookup"}}))
+            .await
             .unwrap();
     }
     let root = tempfile::tempdir().unwrap();
@@ -223,7 +234,7 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
     manager
         .directory
         .create(SessionRecord {
-            version: microcrab_storage::RECORD_VERSION,
+            version: crate::storage::domain::RECORD_VERSION,
             id: id.into(),
             owner: "owner".into(),
             project_id: Some("project".into()),
@@ -237,7 +248,6 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
             pending_resolution: None,
             permissions: vec![],
             review: false,
-            review_model: None,
             revision: 0,
             archived: false,
             created_at_ms: 1,
@@ -245,14 +255,18 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         })
         .await
         .unwrap();
-    let directory = manager.config.data_dir.join("sessions").join(id);
-    let journal = FileJournal::open(&directory).await.unwrap();
+    let source = source_with_storage(&manager.storage, "owner", id, id);
+    let journal = microcrab_storage::history::RuntimeJournalBackend::new(
+        manager.storage.runtime_port(),
+        "owner",
+        id,
+    );
     let a = journal
         .commit(None, checkpoint("root", None))
         .await
         .unwrap();
-    let mut recorder = Recorder::open(&directory, RecorderOptions::default()).unwrap();
-    let first = effective(&mut recorder, "main-first", &a.checkpoint_id, None, false);
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let first = effective(&mut recorder, "main-first", &a.checkpoint_id, None, false).await;
     let b = journal
         .commit(
             Some(a.clone()),
@@ -266,14 +280,16 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         &b.checkpoint_id,
         None,
         true,
-    );
+    )
+    .await;
     recorder
         .publish(
             json!({"call_id":"review-intermediate","event":"round_completed",
         "outcome":"accepted","response":{"content":"Allow","tool_calls":[]}}),
         )
+        .await
         .unwrap();
-    stage(&mut recorder, "intermediate-tool", &b.checkpoint_id);
+    stage(&mut recorder, "intermediate-tool", &b.checkpoint_id).await;
     let c = journal
         .commit(Some(b.clone()), checkpoint("next", Some(first.clone())))
         .await
@@ -284,13 +300,14 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         &c.checkpoint_id,
         Some(first.clone()),
         false,
-    );
-    let later = effective(&mut recorder, "review-later", &c.checkpoint_id, None, true);
+    )
+    .await;
+    let later = effective(&mut recorder, "review-later", &c.checkpoint_id, None, true).await;
     let d = journal
         .commit(Some(c), checkpoint("selected", Some(second.clone())))
         .await
         .unwrap();
-    journal
+    let returned_to_a = journal
         .move_head(
             d.clone(),
             a.clone(),
@@ -301,7 +318,7 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         .await
         .unwrap();
     let sibling = journal
-        .commit(Some(a.clone()), checkpoint("sibling", Some(first.clone())))
+        .commit(Some(returned_to_a), checkpoint("sibling", Some(first.clone())))
         .await
         .unwrap();
     effective(
@@ -310,16 +327,18 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         &sibling.checkpoint_id,
         Some(first.clone()),
         false,
-    );
+    )
+    .await;
     let excluded = effective(
         &mut recorder,
         "review-sibling",
         &sibling.checkpoint_id,
         None,
         true,
-    );
-    stage(&mut recorder, "sibling-tool", &sibling.checkpoint_id);
-    journal
+    )
+    .await;
+    stage(&mut recorder, "sibling-tool", &sibling.checkpoint_id).await;
+    let restored_d = journal
         .move_head(
             sibling,
             d.clone(),
@@ -330,8 +349,10 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         .await
         .unwrap();
     // The writer remains open: inspection must neither contend for it nor publish HEAD.
-    let audit_before = std::fs::read(directory.join("audit.jsonl")).unwrap();
-    let manifest_before = std::fs::read(directory.join("journal/manifest.json")).unwrap();
+    let audit_before = source.read_events_page(0, 1024).await.unwrap().unwrap_or_default();
+    assert_eq!(restored_d.checkpoint_id, d.checkpoint_id);
+    let manifest_before = journal.restore(RestoreTarget::Head).await.unwrap().cursor;
+    assert_eq!(manifest_before, restored_d);
     let mut internal = selector();
     internal.internal_assistants = true;
     let selected = query(&manager, "owner", id, internal).await.unwrap();
@@ -354,16 +375,12 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         Some("intermediate-tool")
     );
     assert_eq!(
-        std::fs::read(directory.join("journal/manifest.json")).unwrap(),
-        manifest_before
-    );
-    assert_eq!(
         journal.restore(RestoreTarget::Head).await.unwrap().cursor,
-        d
+        manifest_before
     );
     journal
         .move_head(
-            d,
+            restored_d,
             b.clone(),
             Travel::To {
                 checkpoint_id: b.checkpoint_id.clone(),
@@ -383,24 +400,28 @@ async fn internal_helpers_follow_verified_intermediate_checkpoints_and_selected_
         vec![retained.as_str()]
     );
     assert_eq!(rolled_back.stages.len(), 1);
-    assert_eq!(
-        std::fs::read(directory.join("audit.jsonl")).unwrap(),
-        audit_before
-    );
+    assert_eq!(source.read_events_page(0, 1024).await.unwrap().unwrap_or_default(), audit_before);
     assert!(manager.registry.lock().unwrap().is_empty());
     assert!(
-        FileJournal::inspect_ancestry(
-            &directory,
-            "foreign-session".into(),
-            b.checkpoint_id.clone()
+        microcrab_storage::inspect_request_heads(
+            manager.storage.runtime_port(),
+            "foreign-owner",
+            "foreign-session",
+            &b.checkpoint_id
         )
         .await
-        .is_err()
+        .is_err(),
+        "a missing scoped head cannot prove an empty ancestry"
     );
-    // Removing a retained parent must reject the whole query, never yield a partial branch.
-    let parent_path = directory
-        .join("journal/nodes")
-        .join(format!("{}.json", a.checkpoint_id));
+    // Corrupting a retained parent must reject the query, never yield a partial branch.
+    use microcrab_storage::ir::{Digest32, OwnerScope};
+    let parent = manager.storage.backend().get_node(
+        &OwnerScope::new("owner").unwrap(), id, Digest32::from_hex(&a.checkpoint_id).unwrap(),
+    ).await.unwrap().unwrap();
+    let parent_path = manager.config.data_dir.join("storage").join("contents")
+        .join(Digest32::of_bytes(b"owner").to_hex())
+        .join(Digest32::of_bytes(id.as_bytes()).to_hex())
+        .join(parent.payload.to_hex());
     let parent_bytes = std::fs::read(&parent_path).unwrap();
     std::fs::write(&parent_path, b"{}").unwrap();
     let mut internal = selector();

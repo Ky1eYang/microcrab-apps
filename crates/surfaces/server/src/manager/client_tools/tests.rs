@@ -151,25 +151,30 @@ async fn setup_definition(
     (directory, bridge, Arc::new(TextTool(tool)), bind)
 }
 async fn pending(bridge: &ClientTools) -> CallRecord {
-    // Cooperatively yield to the spawned tool without timers or arbitrary sleep.
-    for _ in 0..1000 {
-        if let Some(call) = bridge.snapshot().await.pending.first() {
-            return call.clone();
+    // Subscribe first so admission between the snapshot and the wait cannot be lost.
+    let mut changes = bridge.invocation_changes();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(call) = bridge.snapshot().await.pending.into_iter().next() {
+                return call;
+            }
+            changes.changed().await.expect("invocation channel closed");
         }
-        tokio::task::yield_now().await;
-    }
-    panic!("tool was not admitted");
+    })
+    .await
+    .expect("tool was not admitted within five seconds")
 }
 #[tokio::test]
 async fn fork_catalog_uses_frozen_selection_without_copying_or_mutating_lease() {
-    let (directory, bridge, _tool, bind) = setup(true).await;
+    let (_directory, bridge, _tool, bind) = setup(true).await;
     let old = definition(true);
     let copied = bridge
         .fork_catalog(std::slice::from_ref(&old.definition))
         .await
         .unwrap();
     assert_eq!(copied, vec![old.clone()]);
-    let fresh = ClientTools::open(directory.path(), "fork_session")
+    let fork_dir = tempfile::tempdir().unwrap();
+    let fresh = ClientTools::open(fork_dir.path(), "fork_session")
         .await
         .unwrap();
     fresh.register(copied, 0).await.unwrap();
@@ -345,10 +350,17 @@ async fn restart_interrupts_unsettled_records_and_retains_catalog() {
     assert_eq!(snapshot.calls[0].status, CallStatus::Interrupted);
     assert!(snapshot.pending.is_empty());
     // Keep the simulated old process from overwriting the restarted store.
-    bridge
-        .settle_all("old test process cleanup")
-        .await
-        .expect("cleanup");
+    assert!(
+        bridge
+            .settle_all("old test process cleanup")
+            .await
+            .is_err(),
+        "stale handle must not overwrite restarted client_calls revision"
+    );
+    assert_eq!(
+        restarted.snapshot().await.calls[0].status,
+        CallStatus::Interrupted
+    );
     assert!(task.await.expect("join").is_err());
 }
 #[tokio::test]
@@ -740,7 +752,7 @@ async fn prepared_null_fallback_commits_before_events_and_waiter_completion() {
     let root = directory.path().to_path_buf();
     bridge.set_observer(Arc::new(move |event| {
         let (_, durable) =
-            super::store::Store::open(&root, "parent_session").expect("committed file");
+            super::store::Store::open_readonly(&root, "parent_session").expect("committed file");
         assert_eq!(durable.calls.last().unwrap(), &event.call);
         events.lock().unwrap().push(event.phase);
     }));
@@ -946,7 +958,12 @@ async fn paused_calls_close_and_restart_as_unsettled_not_replayed() {
         recovered.snapshot().await.calls.last().unwrap().status,
         CallStatus::Interrupted
     );
-    bridge.settle_all("old process cleanup").await.unwrap();
+    // Stale old handle must be fenced out instead of overwriting the restarted row.
+    assert!(bridge.settle_all("old process cleanup").await.is_err());
+    assert_eq!(
+        recovered.snapshot().await.calls.last().unwrap().status,
+        CallStatus::Interrupted
+    );
     assert!(task.await.unwrap().is_err());
 }
 
