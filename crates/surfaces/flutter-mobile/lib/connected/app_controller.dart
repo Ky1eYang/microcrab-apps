@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../auth/cookie_extractor.dart';
 import '../auth/credential_store.dart';
 import '../auth/server_profile.dart';
+import 'android_sandbox_host.dart';
 import 'api_client.dart';
 import 'global_ws_client.dart';
 import 'models.dart';
@@ -154,8 +156,19 @@ class AppController extends ChangeNotifier {
     required this.cookieExtractor,
     HttpTransport Function()? httpTransportFactory,
     WsConnector? wsConnector,
+    this.sandboxBaseDir,
   })  : _httpTransportFactory = httpTransportFactory ?? (() => DartIoHttpTransport()),
         _wsConnector = wsConnector ?? DartIoWsConnector();
+
+  /// Overrides the app-private sandbox base directory (tests).
+  final Directory? sandboxBaseDir;
+  Directory? _sandboxBase;
+
+  Future<Directory> _sandboxBaseDirectory() async {
+    final override = sandboxBaseDir;
+    if (override != null) return override;
+    return _sandboxBase ??= await defaultSandboxBaseDir();
+  }
 
   static const draftNewSessionKey = '__draft_new__';
 
@@ -933,6 +946,13 @@ class AppController extends ChangeNotifier {
       await ws.connect();
       await ws.watchSessions();
       _globalReconnectAttempt = 0;
+      final selected = _selectedSessionId;
+      final selectedMeta = selected == null
+          ? null
+          : _sessions.where((s) => s.id == selected).firstOrNull;
+      if (selected != null && selectedMeta != null && selectedMeta.projectId == null) {
+        unawaited(_reattachSandbox(selected));
+      }
       _errors.remove(UiErrorScope.serverConnection);
     } catch (_) {
       if (identical(_globalWs, ws)) _globalWs = null;
@@ -1043,7 +1063,30 @@ class AppController extends ChangeNotifier {
     return selection;
   }
 
-  /// Creates a server-owned **Chat Only** session.
+  /// Re-attaches the local Android Sandbox host when reopening a sandbox
+  /// session created on this device. Sessions created on Web or another device
+  /// have no local workspace mapping and stay readable (history) or joinable
+  /// while their original host is online.
+  Future<void> _reattachSandbox(String sessionId) async {
+    try {
+      final base = await _sandboxBaseDirectory();
+      final identity = SandboxIdentityStore(base);
+      final workspaceId = await identity.workspaceFor(sessionId);
+      if (workspaceId == null) return;
+      final globalWs = await _ensureGlobalWsConnected();
+      if (globalWs.isSandboxAttached(sessionId)) return;
+      await globalWs.attachSandbox(
+        conversationId: sessionId,
+        browserId: await identity.browserId(),
+        workspaceId: workspaceId,
+        baseDir: base,
+      );
+    } catch (_) {
+      // History remains readable even if the sandbox host cannot re-attach.
+    }
+  }
+
+  /// Creates an **Android Sandbox** session (`host_flavor: browser_sandbox`).
   Future<NativeSession?> createChatOnlySession({
     String? title,
     String? agent,
@@ -1063,14 +1106,18 @@ class AppController extends ChangeNotifier {
     try {
       final globalWs = await _ensureGlobalWsConnected();
       final conversationId = generateUuidV4();
-      final browserId = await credentialStore.getOrCreateDeviceToken(profile.id, 'browser_id');
+      final base = await _sandboxBaseDirectory();
+      final identity = SandboxIdentityStore(base);
+      final browserId = await identity.browserId();
       final workspaceId = generateUuidV4();
 
       try {
-        await globalWs.bindChatOnlyConversation(
+        await identity.remember(conversationId, workspaceId);
+        await globalWs.attachSandbox(
           conversationId: conversationId,
           browserId: browserId,
           workspaceId: workspaceId,
+          baseDir: base,
         );
       } on ApiException {
         rethrow;
@@ -1104,7 +1151,7 @@ class AppController extends ChangeNotifier {
         _setUiError(
           UiErrorScope.composer,
           'Could not start chat: ${friendlyErrorMessage(e)}',
-          detail: 'Failed to create Chat Only session: ${e.code}: ${e.message}',
+          detail: 'Failed to create Android Sandbox session: ${e.code}: ${e.message}',
           sessionId: _selectedSessionId,
         );
       }
@@ -1274,6 +1321,10 @@ class AppController extends ChangeNotifier {
     // Activate/hydrate project (gRPC Host) session runtime via PUT /api/v1/sessions/{id}/runtime
     // before attaching WS, matching microcrab-web. If the host is offline, still connect WS
     // so history remains readable and surface an L3 notice.
+    if (meta != null && meta.projectId == null) {
+      unawaited(_reattachSandbox(sessionId));
+    }
+
     final client = _apiClient;
     if (client != null && meta != null && !meta.isChatOnly) {
       try {
@@ -1507,9 +1558,28 @@ class AppController extends ChangeNotifier {
     _failedSendText = null;
     _failedSendSessionId = null;
     await updateDraft(sessionId, '');
+    final slash = parseSlashCommand(text.trim());
     try {
-      await ws.submitTurn(text.trim());
+      if (slash != null) {
+        await ws.submitSlash(slash.command, slash.rawArgs);
+      } else {
+        await ws.submitTurn(text.trim());
+      }
     } catch (e) {
+      if (e is ApiException &&
+          (e.code == 'unsupported_slash_command' || e.code == 'unsupported_slash_batch')) {
+        await updateDraft(sessionId, text);
+        _setUiError(
+          UiErrorScope.composer,
+          e.code == 'unsupported_slash_batch'
+              ? 'This slash command cannot be combined with other commands or text.'
+              : 'Unsupported slash command. Type / to see available commands.',
+          detail: '${e.code}: ${e.message}',
+          sessionId: sessionId,
+        );
+        notifyListeners();
+        return;
+      }
       await updateDraft(sessionId, text);
       _failedSendText = text.trim();
       _failedSendSessionId = sessionId;
@@ -1726,4 +1796,20 @@ class AppController extends ChangeNotifier {
     _apiClient?.close();
     super.dispose();
   }
+}
+
+class SlashCommandInput {
+  const SlashCommandInput(this.command, this.rawArgs);
+  final String command;
+  final String rawArgs;
+}
+
+/// Parses a single leading slash command (`/name args`). Returns null for
+/// ordinary text or paths such as `/workspace/file`.
+SlashCommandInput? parseSlashCommand(String text) {
+  final trimmed = text.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  final match = RegExp(r'^/([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$').firstMatch(trimmed);
+  if (match == null) return null;
+  return SlashCommandInput(match.group(1)!, (match.group(2) ?? '').trim());
 }

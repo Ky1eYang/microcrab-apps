@@ -86,6 +86,8 @@ class SessionTranscriptState {
     this.hostDetached = false,
     this.needsResync = false,
     this.lastError,
+    this.slashCatalog = const [],
+    this.controlModel,
   });
 
   final String? sessionId;
@@ -104,6 +106,8 @@ class SessionTranscriptState {
   final bool hostDetached;
   final bool needsResync;
   final String? lastError;
+  final List<SlashCatalogEntry> slashCatalog;
+  final ControlModelActivity? controlModel;
 
   bool get hasPendingInteractions =>
       pendingPermissions.isNotEmpty ||
@@ -128,6 +132,9 @@ class SessionTranscriptState {
     bool? needsResync,
     String? lastError,
     bool clearError = false,
+    List<SlashCatalogEntry>? slashCatalog,
+    ControlModelActivity? controlModel,
+    bool clearControlModel = false,
   }) {
     return SessionTranscriptState(
       sessionId: sessionId ?? this.sessionId,
@@ -146,6 +153,8 @@ class SessionTranscriptState {
       hostDetached: hostDetached ?? this.hostDetached,
       needsResync: needsResync ?? this.needsResync,
       lastError: clearError ? null : (lastError ?? this.lastError),
+      slashCatalog: slashCatalog ?? this.slashCatalog,
+      controlModel: clearControlModel ? null : (controlModel ?? this.controlModel),
     );
   }
 }
@@ -247,7 +256,11 @@ class SessionStateReducer {
       }
     }
 
+    final catalog = _slashCatalogFrom(frame) ??
+        (meta is Map<String, dynamic> ? _slashCatalogFrom(meta) : null);
+
     return state.copyWith(
+      slashCatalog: catalog,
       sessionId: frame['session_id']?.toString() ?? state.sessionId,
       sessionMeta: sessionMeta,
       catalogDigest: catalogDigest,
@@ -440,6 +453,10 @@ class SessionStateReducer {
         return state.copyWith(hostDetached: !connected);
       case 'resync_required':
         return state.copyWith(needsResync: true);
+      case 'session.slash_catalog_updated':
+        return state.copyWith(slashCatalog: _slashCatalogFrom(data) ?? const []);
+      case 'control_model':
+        return _applyControlModel(state, data);
       default:
         return state;
     }
@@ -624,5 +641,142 @@ class SessionStateReducer {
       return data['history_lineage'].toString();
     }
     return null;
+  }
+}
+
+
+List<SlashCatalogEntry>? _slashCatalogFrom(Map<String, dynamic> json) {
+  final raw = json['slash_catalog'] ?? json['items'];
+  if (raw is! List) return null;
+  return raw
+      .whereType<Map>()
+      .map((e) => SlashCatalogEntry.fromJson(Map<String, dynamic>.from(e)))
+      .toList();
+}
+
+class SlashCatalogEntry {
+  const SlashCatalogEntry({
+    required this.name,
+    this.canonicalName,
+    this.owner = 'server',
+    this.description = '',
+    this.usage = '',
+    this.allowWhileBusy = false,
+  });
+
+  final String name;
+  final String? canonicalName;
+  final String owner;
+  final String description;
+  final String usage;
+  final bool allowWhileBusy;
+
+  factory SlashCatalogEntry.fromJson(Map<String, dynamic> json) => SlashCatalogEntry(
+        name: (json['name'] ?? '').toString(),
+        canonicalName: json['canonical_name']?.toString(),
+        owner: (json['owner'] ?? 'server').toString(),
+        description: (json['description'] ?? '').toString(),
+        usage: (json['usage'] ?? '').toString(),
+        allowWhileBusy: json['allow_while_busy'] == true,
+      );
+}
+
+class ControlModelActivity {
+  const ControlModelActivity({
+    required this.callId,
+    required this.phase,
+    this.kind = 'decision',
+    this.model,
+    this.thinking = '',
+    this.outcome,
+  });
+
+  final String callId;
+  /// started | reasoning_delta | deciding | settled | failed | cancelled
+  final String phase;
+  final String kind;
+  final String? model;
+  final String thinking;
+  final String? outcome;
+
+  bool get isActive => phase == 'started' || phase == 'reasoning_delta' || phase == 'deciding';
+
+  String get label {
+    switch (phase) {
+      case 'deciding':
+        return 'Deciding…';
+      case 'settled':
+        return outcome == null || outcome!.isEmpty ? 'Decision settled' : 'Decision: $outcome';
+      case 'failed':
+        return 'Decision failed';
+      case 'cancelled':
+        return 'Decision cancelled';
+      default:
+        return 'Control model thinking…';
+    }
+  }
+
+  ControlModelActivity copyWith({String? phase, String? thinking, String? outcome}) =>
+      ControlModelActivity(
+        callId: callId,
+        phase: phase ?? this.phase,
+        kind: kind,
+        model: model,
+        thinking: thinking ?? this.thinking,
+        outcome: outcome ?? this.outcome,
+      );
+}
+
+extension ControlModelReducer on SessionStateReducer {
+  SessionTranscriptState applyControlModelForTest(
+    SessionTranscriptState state,
+    Map<String, dynamic> data,
+  ) =>
+      _applyControlModel(state, data);
+}
+
+SessionTranscriptState _applyControlModel(
+  SessionTranscriptState state,
+  Map<String, dynamic> data,
+) {
+  final callId = data['call_id']?.toString() ?? '';
+  if (callId.isEmpty) return state;
+  final phase = data['phase']?.toString() ?? '';
+  final current = state.controlModel;
+  switch (phase) {
+    case 'started':
+      return state.copyWith(
+        controlModel: ControlModelActivity(
+          callId: callId,
+          phase: 'started',
+          kind: data['kind'] == 'generate' ? 'generate' : 'decision',
+          model: data['model']?.toString(),
+        ),
+      );
+    case 'reasoning_delta':
+      final chunk = data['text']?.toString() ?? '';
+      final base = current != null && current.callId == callId
+          ? current
+          : ControlModelActivity(callId: callId, phase: 'reasoning_delta');
+      var thinking = base.thinking + chunk;
+      if (thinking.length > 65536) thinking = thinking.substring(thinking.length - 65536);
+      return state.copyWith(
+        controlModel: base.copyWith(phase: 'reasoning_delta', thinking: thinking),
+      );
+    case 'deciding':
+      final base = current != null && current.callId == callId
+          ? current
+          : ControlModelActivity(callId: callId, phase: 'deciding');
+      return state.copyWith(controlModel: base.copyWith(phase: 'deciding'));
+    case 'settled':
+    case 'failed':
+    case 'cancelled':
+      if (current != null && current.callId != callId) return state;
+      final base = current ?? ControlModelActivity(callId: callId, phase: phase);
+      return state.copyWith(
+        controlModel: base.copyWith(phase: phase, outcome: data['outcome']?.toString()),
+      );
+    default:
+      return state;
   }
 }

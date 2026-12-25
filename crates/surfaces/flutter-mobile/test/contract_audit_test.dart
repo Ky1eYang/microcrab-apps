@@ -45,7 +45,7 @@ class _FakeWsConn implements WsConnection {
             'v': 1,
             'request_id': reqId,
             'ok': true,
-            'data': <String, dynamic>{'host_flavor': 'chat_only', 'server_owned': true},
+            'data': <String, dynamic>{'host_flavor': 'browser_sandbox', 'server_owned': true},
           }));
         }
       });
@@ -113,7 +113,7 @@ void main() {
                     'id': 's-1',
                     'title': 'LAN Chat',
                     'project_id': null,
-                    'host_flavor': 'chat_only',
+                    'host_flavor': 'browser_sandbox',
                     'status': 'idle',
                     'agent': 'coding',
                     'mode': null,

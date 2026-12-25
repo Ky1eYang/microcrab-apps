@@ -101,8 +101,8 @@ class _RunTargetSheetBody extends StatelessWidget {
                 _TargetOptionRow(
                   selected: currentProjectId == null,
                   enabled: !isExisting,
-                  title: 'Chat only',
-                  subtitle: 'General conversation without project directory access',
+                  title: 'Android Sandbox',
+                  subtitle: 'Runs commands and files inside this app private Android sandbox',
                   onTap: () {
                     controller.setDraftTarget(
                       draft.copyWith(

@@ -275,14 +275,14 @@ class _ChatPaneState extends State<ChatPane> {
 
   String _targetLabel(NativeSession? session) {
     if (session != null) {
-      if (session.isChatOnly) return 'Chat only';
+      if (session.isChatOnly) return 'Android Sandbox';
       final project = widget.controller.projects
           .where((p) => p.id == session.projectId)
           .firstOrNull;
       return project?.name ?? 'Project';
     }
     final pid = widget.controller.draftTarget.projectId;
-    if (pid == null) return 'Chat only';
+    if (pid == null) return 'Android Sandbox';
     final project = widget.controller.projects.where((p) => p.id == pid).firstOrNull;
     return project?.name ?? 'Project';
   }
@@ -592,6 +592,13 @@ class _ChatPaneState extends State<ChatPane> {
                   : _buildMessageStream(transcript, isRunning, metrics.contentMaxWidth, t),
             ),
 
+
+            _SlashSuggestionOverlay(
+              controller: _composerController,
+              catalog: transcript.slashCatalog,
+              maxWidth: metrics.contentMaxWidth,
+            ),
+
             Center(
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: metrics.contentMaxWidth),
@@ -751,6 +758,9 @@ class _ChatPaneState extends State<ChatPane> {
         Padding(
           padding: const EdgeInsets.only(top: 16),
           child: AssistantStatusLine(
+            label: transcript.controlModel?.isActive == true
+                ? transcript.controlModel!.label
+                : 'Thinking…',
             onTap: preview.hasReasoning ? () => _openTrace() : null,
           ),
         ),
@@ -886,7 +896,10 @@ class _ChatPaneState extends State<ChatPane> {
                                   color: t.surfaceRaised,
                                   shape: CircleBorder(side: BorderSide(color: t.hairline)),
                                   elevation: 0,
-                                  child: InkWell(
+                                  child: Semantics(
+                                    label: 'Scroll to bottom',
+                                    button: true,
+                                    child: InkWell(
                                     key: const Key('scroll-to-bottom-button'),
                                     onTap: () => _scrollToBottom(animate: true),
                                     customBorder: const CircleBorder(),
@@ -899,6 +912,7 @@ class _ChatPaneState extends State<ChatPane> {
                                         color: t.inkPrimary,
                                       ),
                                     ),
+                                  ),
                                   ),
                                 ),
                               ),
@@ -1200,6 +1214,92 @@ class _TurnTraceHint extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+
+/// Lightweight slash-command suggestions shown above the composer while the
+/// draft is a bare `/query`.
+class _SlashSuggestionOverlay extends StatelessWidget {
+  const _SlashSuggestionOverlay({
+    required this.controller,
+    required this.catalog,
+    required this.maxWidth,
+  });
+
+  final TextEditingController controller;
+  final List<SlashCatalogEntry> catalog;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = McThemeTokens.of(context);
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final match = RegExp(r'^/([^\s]*)$').firstMatch(value.text.trim());
+        if (match == null) return const SizedBox.shrink();
+        final query = match.group(1)!.toLowerCase();
+        final entries = catalog
+            .where((e) => e.name.toLowerCase().startsWith(query))
+            .take(6)
+            .toList();
+        if (entries.isEmpty) return const SizedBox.shrink();
+        return Center(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: Container(
+              key: const Key('slash-suggestion-overlay'),
+              margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              decoration: BoxDecoration(
+                color: t.surfaceRaised,
+                borderRadius: BorderRadius.circular(McRadius.md),
+                border: Border.all(color: t.hairline),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final entry in entries)
+                    InkWell(
+                      onTap: () {
+                        final text = '/${entry.name} ';
+                        controller.value = TextEditingValue(
+                          text: text,
+                          selection: TextSelection.collapsed(offset: text.length),
+                        );
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            Text(
+                              entry.usage.isNotEmpty ? entry.usage : '/${entry.name}',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: t.inkPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                entry.description,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12.5, color: t.inkSecondary),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

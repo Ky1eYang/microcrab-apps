@@ -211,7 +211,7 @@ class MicrocrabApiClient {
           id: createdId!,
           title: title ?? 'Chat',
           projectId: null,
-          hostFlavor: 'chat_only',
+          hostFlavor: 'browser_sandbox',
           status: 'idle',
         );
       }

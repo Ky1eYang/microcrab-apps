@@ -91,7 +91,7 @@ class _PermissionApprovalCardState extends State<PermissionApprovalCard> {
           Row(
             children: [
               Text(
-                widget.request.tool,
+                widget.request.displayTool,
                 style: TextStyle(
                   fontFamily: 'monospace',
                   fontFamilyFallback: kMonoFontFallback,

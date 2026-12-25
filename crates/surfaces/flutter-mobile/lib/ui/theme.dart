@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Current mobile app semantic version (kept in sync with pubspec.yaml).
-const String kAppVersion = '0.6.23';
+const String kAppVersion = '0.6.24';
 
 /// Spacing scale (dp).
 abstract final class McSpacing {

@@ -117,7 +117,7 @@ class _Server implements WsConnector {
           'request_id': reqId,
           'ok': true,
           'data': <String, dynamic>{
-            'host_flavor': 'chat_only',
+            'host_flavor': 'browser_sandbox',
             'server_owned': true,
           },
         }));
@@ -180,7 +180,7 @@ void main() {
               'id': b['conversation_id'],
               'title': 'New Chat',
               'project_id': null,
-              'host_flavor': 'chat_only',
+              'host_flavor': 'browser_sandbox',
               'status': 'idle',
             }),
           );

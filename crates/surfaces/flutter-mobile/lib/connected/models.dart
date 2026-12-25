@@ -403,10 +403,12 @@ class PermissionRequest {
     this.mode,
     this.summary,
     this.arguments,
+    this.subjectKind,
   });
 
   final String requestId;
   final String tool;
+  final String? subjectKind;
   final String? sessionId;
   final String? agent;
   final String? mode;
@@ -422,7 +424,16 @@ class PermissionRequest {
       mode: json['mode']?.toString(),
       summary: (json['summary'] ?? json['reason'] ?? json['description'])?.toString(),
       arguments: json['arguments'] ?? json['input'],
+      subjectKind: json['subject'] is Map ? (json['subject'] as Map)['kind']?.toString() : null,
     );
+  }
+
+  /// Display label; `agent_lifecycle` subjects are shown by subject when the
+  /// tool name is empty.
+  String get displayTool {
+    if (tool.isNotEmpty && tool != 'unknown_tool') return tool;
+    if (subjectKind == 'agent_lifecycle') return 'agent lifecycle';
+    return subjectKind ?? tool;
   }
 }
 
@@ -586,6 +597,7 @@ class ConversationBindingResult {
     required this.serverOwned,
     this.scopeVersion,
     this.scopeKind,
+    this.scope = const <String, dynamic>{},
   });
 
   final String conversationId;
@@ -593,6 +605,10 @@ class ConversationBindingResult {
   final bool serverOwned;
   final int? scopeVersion;
   final String? scopeKind;
+
+  /// Full conversation scope (`scope_version`, `scope_kind`, `binding_id`,
+  /// `backend_id`, `conversation_id`) used by `conversation_host` receipts.
+  final Map<String, dynamic> scope;
 
   factory ConversationBindingResult.fromJson(
     String conversationId,
@@ -602,10 +618,17 @@ class ConversationBindingResult {
     final scopeMap = scope is Map<String, dynamic> ? scope : const <String, dynamic>{};
     return ConversationBindingResult(
       conversationId: (json['conversation_id'] ?? conversationId).toString(),
-      hostFlavor: (json['host_flavor'] ?? 'chat_only').toString(),
+      hostFlavor: (json['host_flavor'] ?? 'browser_sandbox').toString(),
       serverOwned: json['server_owned'] == true,
       scopeVersion: (scopeMap['scope_version'] ?? json['scope_version']) as int?,
       scopeKind: (scopeMap['scope_kind'] ?? json['scope_kind'])?.toString(),
+      scope: <String, dynamic>{
+        'scope_version': scopeMap['scope_version'] ?? json['scope_version'] ?? 3,
+        'scope_kind': scopeMap['scope_kind'] ?? json['scope_kind'] ?? 'conversation',
+        'binding_id': scopeMap['binding_id'] ?? json['binding_id'],
+        'backend_id': scopeMap['backend_id'] ?? json['backend_id'],
+        'conversation_id': scopeMap['conversation_id'] ?? json['conversation_id'] ?? conversationId,
+      },
     );
   }
 }
@@ -842,6 +865,12 @@ class ModelChoice {
   final int? maxOutputTokens;
   final int? providerOutputTokenLimit;
 
+  /// Native Decision models cannot be selected as the main chat model.
+  bool get isDecisionModel {
+    final p = protocol?.toLowerCase();
+    return p == 'systemone' || p == 'openai-decision' || p == 'google-decision';
+  }
+
   bool get hasNonDefaultVariants {
     final cleaned = variants.where((v) => v.trim().isNotEmpty).toList();
     if (cleaned.isEmpty) return false;
@@ -1023,10 +1052,21 @@ class ExecutionSnapshotItem {
     this.arguments,
     this.argumentsAvailable = false,
     this.resultAvailable = false,
+    this.subjectKind,
   });
 
   final String executionId;
   final String tool;
+  final String? subjectKind;
+
+  /// TRACE-UX-1: empty tool names fall back to `subject.kind`, then `call_id`.
+  String get displayTool {
+    if (tool.trim().isNotEmpty) return tool;
+    final kind = subjectKind?.trim() ?? '';
+    if (kind.isNotEmpty) return kind;
+    final call = callId?.trim() ?? '';
+    return call.isNotEmpty ? call : 'tool';
+  }
   final String status;
   final String? sessionId;
   final String? callId;
@@ -1051,7 +1091,8 @@ class ExecutionSnapshotItem {
   factory ExecutionSnapshotItem.fromJson(Map<String, dynamic> json) {
     return ExecutionSnapshotItem(
       executionId: (json['execution_id'] ?? '').toString(),
-      tool: (json['tool'] ?? 'tool').toString(),
+      tool: (json['tool'] ?? '').toString(),
+      subjectKind: json['subject'] is Map ? (json['subject'] as Map)['kind']?.toString() : null,
       status: (json['status'] ?? 'running').toString().toLowerCase(),
       sessionId: json['session_id']?.toString(),
       callId: json['call_id']?.toString(),

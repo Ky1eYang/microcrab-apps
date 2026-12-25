@@ -96,6 +96,20 @@ class SessionWsClient {
     );
   }
 
+  /// Runs a slash command via `session.slash`.
+  Future<Map<String, dynamic>> submitSlash(
+    String command,
+    String rawArgs, {
+    String? operationId,
+  }) {
+    return sendCommand('session.slash', {
+      'operation_id': operationId ?? generateUuidV4(),
+      'commands': [
+        {'command': command, 'raw_args': rawArgs},
+      ],
+    });
+  }
+
   /// Cancels / interrupts the active turn via v0.6.19 `session.interrupt`.
   Future<Map<String, dynamic>> cancelTurn() {
     return sendCommand('session.interrupt', const <String, dynamic>{});

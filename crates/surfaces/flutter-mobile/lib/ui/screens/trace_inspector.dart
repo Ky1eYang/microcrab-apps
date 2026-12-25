@@ -788,7 +788,7 @@ class _ExecutionTraceRowState extends State<_ExecutionTraceRow> {
                       TextSpan(
                         children: [
                           TextSpan(
-                            text: item.tool,
+                            text: item.displayTool,
                             style: TextStyle(
                               fontSize: 13.5,
                               fontWeight: FontWeight.w500,

@@ -356,8 +356,8 @@ void main() {
     });
   });
 
-  group('Chat Only Creation Flow (conversation.binding + POST /api/v1/sessions)', () {
-    test('binds host_flavor: chat_only on /api/v1/ws then creates session with project_id: null', () async {
+  group('Android Sandbox Creation Flow (conversation.binding + conversation.attach + POST /api/v1/sessions)', () {
+    test('binds and attaches host_flavor: browser_sandbox on /api/v1/ws then creates session with project_id: null', () async {
       Map<String, dynamic>? createBody;
       final transport = FakeHttpTransport((req) async {
         if (req.uri.path == '/api/v1/identity') {
@@ -389,7 +389,7 @@ void main() {
               'id': createBody!['conversation_id'],
               'title': 'New Chat',
               'project_id': null,
-              'host_flavor': 'chat_only',
+              'host_flavor': 'browser_sandbox',
               'status': 'idle',
             }),
           );
@@ -410,16 +410,45 @@ void main() {
                   'data': {'subscription_id': 'sub-1', 'generation': '1', 'sequence': 0},
                 }));
           } else if (frame['method'] == 'conversation.binding') {
-            expect(frame['params']['host_flavor'], 'chat_only');
+            expect(frame['params']['host_flavor'], 'browser_sandbox');
             scheduleMicrotask(() => conn.pushServerFrame({
                   'type': 'result',
                   'v': 1,
                   'request_id': reqId,
                   'ok': true,
                   'data': {
-                    'host_flavor': 'chat_only',
-                    'server_owned': true,
-                    'scope': {'scope_version': 3, 'scope_kind': 'conversation'},
+                    'host_flavor': 'browser_sandbox',
+                    'server_owned': false,
+                    'scope_version': 3,
+                    'scope_kind': 'conversation',
+                    'binding_id': 'bind-1',
+                    'backend_id': 'backend-1',
+                    'conversation_id': frame['params']['conversation_id'],
+                  },
+                }));
+          } else if (frame['method'] == 'conversation.attach') {
+            final params = frame['params'] as Map<String, dynamic>;
+            expect(params['host_flavor'], 'browser_sandbox');
+            final desc = params['descriptor'] as Map<String, dynamic>;
+            expect(desc['protocol_version'], 2);
+            expect((desc['descriptor_digest'] as String).length, 64);
+            scheduleMicrotask(() => conn.pushServerFrame({
+                  'type': 'result',
+                  'v': 1,
+                  'request_id': reqId,
+                  'ok': true,
+                  'data': {
+                    'attached': true,
+                    'ready': true,
+                    'host_flavor': 'browser_sandbox',
+                    'connection_generation': '1',
+                    'scope': {
+                      'scope_version': 3,
+                      'scope_kind': 'conversation',
+                      'binding_id': 'bind-1',
+                      'backend_id': 'backend-1',
+                      'conversation_id': params['conversation_id'],
+                    },
                   },
                 }));
           }

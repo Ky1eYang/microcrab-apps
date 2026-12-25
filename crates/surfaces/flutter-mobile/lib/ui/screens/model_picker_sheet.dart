@@ -145,7 +145,7 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
     final isRunning = session?.isRunning ?? false;
     final isReadOnly = session != null && !controller.transcript.canInteract;
     final catalog = controller.modelCatalog;
-    final items = catalog?.items ?? const <ModelChoice>[];
+    final items = (catalog?.items ?? const <ModelChoice>[]).where((m) => !m.isDecisionModel).toList();
     final defaultSel = catalog?.defaultModelSelection;
 
     // Group items by provider_id preserving server order.
