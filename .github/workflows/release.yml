@@ -84,7 +84,7 @@ jobs:
     needs: [detect]
     if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_server == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -128,7 +128,9 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Build microcrab-server (production features, no dev OIDC)
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --release --locked --offline \
             --target "${{ matrix.target }}" \
             -p microcrab-server --bin microcrab-server \
@@ -174,7 +176,7 @@ jobs:
     needs: [detect]
     if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_host == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
@@ -292,11 +294,13 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
         with:
-          packages: "tools platform-tools build-tools;35.0.0 ndk;27.2.12479018"
+          packages: "platform-tools build-tools;35.0.0 ndk;27.2.12479018"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android, x86_64-linux-android
-      - uses: taiki-e/install-action@cargo-ndk
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/surfaces/flutter-mobile/native/android_l2_host
