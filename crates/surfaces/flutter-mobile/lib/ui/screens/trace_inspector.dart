@@ -438,9 +438,17 @@ class _TraceInspectorViewState extends State<TraceInspectorView> {
       });
     } catch (e) {
       if (!mounted) return;
+      final text = e.toString();
+      final unavailable = text.contains('audit_unavailable') ||
+          text.contains('audit query requires a position');
       setState(() {
         _loadingAudit = false;
-        _auditError = friendlyErrorMessage(e, fallback: 'Failed to load model requests.');
+        if (unavailable) {
+          _auditError = null;
+          _auditResponse = const AuditRequestsResponse(status: 'available', attempts: []);
+        } else {
+          _auditError = friendlyErrorMessage(e, fallback: 'Failed to load model requests.');
+        }
       });
     }
   }
@@ -605,6 +613,47 @@ class _TraceInspectorViewState extends State<TraceInspectorView> {
             controller: widget.scrollController,
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
             children: [
+              if (widget.controller.transcript.diagnosticEvents.isNotEmpty) ...[
+                _SectionTitle('Session diagnostics'),
+                const SizedBox(height: 6),
+                for (final diag in widget.controller.transcript.diagnosticEvents.reversed.take(15)) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: diag.isError ? t.danger.withValues(alpha: 0.08) : t.surface,
+                      borderRadius: BorderRadius.circular(McRadius.sm),
+                      border: Border.all(
+                        color: diag.isError ? t.danger.withValues(alpha: 0.35) : t.hairline,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${diag.summary} [${diag.kind}]',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: diag.isError ? t.danger : t.inkPrimary,
+                          ),
+                        ),
+                        if (diag.detail != null && diag.detail!.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            diag.detail!,
+                            style: TextStyle(fontSize: 12, color: t.inkSecondary),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                ],
+                const SizedBox(height: 6),
+                Divider(height: 1, color: t.hairline),
+                const SizedBox(height: 12),
+              ],
+
               // Section 1: Thinking
               _SectionTitle('Thinking'),
               const SizedBox(height: 6),
@@ -684,7 +733,7 @@ class _TraceInspectorViewState extends State<TraceInspectorView> {
                 Text(
                   _failedOnly
                       ? 'No failed model requests.'
-                      : 'No model requests recorded for this turn.',
+                      : 'No model requests recorded yet',
                   style: TextStyle(fontSize: 13, color: t.inkSecondary),
                 )
               else

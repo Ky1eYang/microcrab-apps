@@ -80,6 +80,20 @@ class _Server implements WsConnector {
       globalConns.add(conn);
     } else {
       sessionConns.add(conn);
+      if (uri.path.startsWith('/api/v1/sessions/')) {
+        final sid = uri.pathSegments[uri.pathSegments.length - 2];
+        Timer(
+          const Duration(milliseconds: 1),
+          () => conn.emit({
+            'v': 1,
+            'type': 'subscribed',
+            'session_id': sid,
+            'meta': {
+              'session': {'id': sid, 'status': 'idle'},
+            },
+          }),
+        );
+      }
     }
     return conn;
   }
@@ -231,6 +245,9 @@ void main() {
               'status': 'idle',
             }),
           );
+        }
+        if (method == 'PUT' && uri.path.endsWith('/runtime')) {
+          return const HttpResponseData(statusCode: 200, body: '{}');
         }
         return const HttpResponseData(statusCode: 404, body: '{}');
       });

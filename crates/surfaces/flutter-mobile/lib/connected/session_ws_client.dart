@@ -32,12 +32,14 @@ class SessionWsClient {
     SessionStateReducer? reducer,
     this.onStateChanged,
     this.onDisconnected,
+    SessionTranscriptState? initialState,
   })  : _connector = connector ?? DartIoWsConnector(profile: profile),
         _reducer = reducer ?? const SessionStateReducer(),
-        _state = SessionTranscriptState(
-          sessionId: sessionId,
-          historyLineage: initialHistoryLineage,
-        );
+        _state = initialState ??
+            SessionTranscriptState(
+              sessionId: sessionId,
+              historyLineage: initialHistoryLineage,
+            );
 
   final ServerProfile profile;
   /// Session cookie token, or null/empty for no-auth servers (no Cookie header).
@@ -58,10 +60,32 @@ class SessionWsClient {
   StreamSubscription<String>? _subscription;
   SessionTranscriptState _state;
   bool _boundClientTools = false;
+  // Completes once this connection's client_tools.bind has settled (or the
+  // server advertised no client-tool catalog, so no bind is needed). The
+  // Android Sandbox executor is only bound after this, so PUT /runtime must
+  // wait for it instead of racing into 400 executor_required.
+  final Completer<void> _clientToolsBindSettled = Completer<void>();
   int _lastAckedPreviewProgress = 0;
+  bool _disposed = false;
+  bool _closeHandled = false;
 
   SessionTranscriptState get state => _state;
   bool get isConnected => _connection != null;
+
+  /// Resolves when client_tools.bind has completed for this connection.
+  Future<void> get clientToolsBindSettled => _clientToolsBindSettled.future;
+
+  /// Clears a stale `hostDetached` flag on cached reducer state after the
+  /// Android Sandbox recovers so subsequent WS events do not re-assert it.
+  void clearHostDetached() {
+    if (_state.hostDetached) {
+      _state = _state.copyWith(hostDetached: false);
+    }
+  }
+
+  void _settleClientToolsBind() {
+    if (!_clientToolsBindSettled.isCompleted) _clientToolsBindSettled.complete();
+  }
 
   Future<void> connect() async {
     if (_connection != null) return;
@@ -76,8 +100,8 @@ class SessionWsClient {
     _connection = await _connector.connect(uri, headers: headers);
     _subscription = _connection!.incoming.listen(
       _onRawFrame,
-      onError: (_) => _handleClose('Session WebSocket error'),
-      onDone: () => _handleClose('Session WebSocket closed'),
+      onError: (Object error) => _handleClose('Session WebSocket error: $error'),
+      onDone: () => _handleClose('Session WebSocket closed unexpectedly'),
     );
   }
 
@@ -243,7 +267,17 @@ class SessionWsClient {
   }
 
   void _onRawFrame(String raw) {
-    final frame = _reassembler.pushFrame(raw);
+    final Map<String, dynamic>? frame;
+    try {
+      frame = _reassembler.pushFrame(raw);
+    } catch (e) {
+      _updateState(_reducer.applyMalformedRawFrame(
+        _state,
+        'Malformed session WebSocket frame',
+        e.toString(),
+      ));
+      return;
+    }
     if (frame == null) return;
 
     final type = frame['type']?.toString();
@@ -289,14 +323,19 @@ class SessionWsClient {
         next.catalogDigest != null &&
         next.catalogDigest!.isNotEmpty) {
       _boundClientTools = true;
-      unawaited(bindClientTools(next.catalogDigest!).catchError((Object e) {
+      unawaited(bindClientTools(next.catalogDigest!).then<void>((_) {
+        _settleClientToolsBind();
+      }).catchError((Object e) {
         final detail = e is ApiException ? '${e.code}: ${e.message}' : '$e';
         _updateState(_state.copyWith(
           canInteract: false,
           lastError: 'Client tools binding failed: $detail',
         ));
-        return const ClientToolBindResult(role: 'observer', canInteract: false);
+        _settleClientToolsBind();
       }));
+    } else if (type == 'subscribed' &&
+        (next.catalogDigest == null || next.catalogDigest!.isEmpty)) {
+      _settleClientToolsBind();
     }
   }
 
@@ -320,17 +359,34 @@ class SessionWsClient {
     onStateChanged?.call(next);
   }
 
+  void clearLastError() {
+    if (_state.lastError == null) return;
+    _updateState(_reducer.clearError(_state));
+  }
+
   void _handleClose(String reason) {
+    _settleClientToolsBind();
+    if (_closeHandled) return;
+    _closeHandled = true;
     final error = StateError(reason);
     for (final c in _pending.values) {
       if (!c.isCompleted) c.completeError(error);
     }
     _pending.clear();
     _connection = null;
-    onDisconnected?.call();
+    if (!_disposed) {
+      // Record unexpected disconnects even when idle and even if the client
+      // immediately auto-reconnects, so Trace diagnostics keep the drop.
+      _updateState(_reducer.applyTransportError(_state, reason));
+    }
+    if (!_disposed) {
+      onDisconnected?.call();
+    }
   }
 
   Future<void> dispose() async {
+    _disposed = true;
+    _settleClientToolsBind();
     await _subscription?.cancel();
     _subscription = null;
     final conn = _connection;

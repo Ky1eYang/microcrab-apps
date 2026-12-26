@@ -67,6 +67,23 @@ class LiveStreamingPreview {
   }
 }
 
+/// Diagnostic record for unknown events, malformed frames, turn errors, or transport drops.
+class SessionDiagnosticEvent {
+  const SessionDiagnosticEvent({
+    required this.kind,
+    required this.summary,
+    this.detail,
+    required this.timestampMs,
+    this.isError = false,
+  });
+
+  final String kind;
+  final String summary;
+  final String? detail;
+  final int timestampMs;
+  final bool isError;
+}
+
 /// Immutable snapshot of an active microcrab session transcript & interactive cards.
 class SessionTranscriptState {
   const SessionTranscriptState({
@@ -88,6 +105,9 @@ class SessionTranscriptState {
     this.lastError,
     this.slashCatalog = const [],
     this.controlModel,
+    this.diagnosticEvents = const [],
+    this.slashFeedback,
+    this.slashFeedbackSeq = 0,
   });
 
   final String? sessionId;
@@ -108,6 +128,17 @@ class SessionTranscriptState {
   final String? lastError;
   final List<SlashCatalogEntry> slashCatalog;
   final ControlModelActivity? controlModel;
+  final List<SessionDiagnosticEvent> diagnosticEvents;
+  /// Formatted feedback (e.g. "/goal: No active Coding goal.") from the latest
+  /// completed `session.slash` turn event.
+  final String? slashFeedback;
+  /// Monotonic counter incremented for every new [slashFeedback].
+  final int slashFeedbackSeq;
+
+  bool get hasActiveTurn =>
+      (sessionMeta?.isRunning ?? false) ||
+      !streamingPreview.isEmpty ||
+      (controlModel?.isActive ?? false);
 
   bool get hasPendingInteractions =>
       pendingPermissions.isNotEmpty ||
@@ -135,6 +166,9 @@ class SessionTranscriptState {
     List<SlashCatalogEntry>? slashCatalog,
     ControlModelActivity? controlModel,
     bool clearControlModel = false,
+    List<SessionDiagnosticEvent>? diagnosticEvents,
+    String? slashFeedback,
+    int? slashFeedbackSeq,
   }) {
     return SessionTranscriptState(
       sessionId: sessionId ?? this.sessionId,
@@ -155,6 +189,9 @@ class SessionTranscriptState {
       lastError: clearError ? null : (lastError ?? this.lastError),
       slashCatalog: slashCatalog ?? this.slashCatalog,
       controlModel: clearControlModel ? null : (controlModel ?? this.controlModel),
+      diagnosticEvents: diagnosticEvents ?? this.diagnosticEvents,
+      slashFeedback: slashFeedback ?? this.slashFeedback,
+      slashFeedbackSeq: slashFeedbackSeq ?? this.slashFeedbackSeq,
     );
   }
 }
@@ -167,24 +204,167 @@ class SessionStateReducer {
     SessionTranscriptState state,
     Map<String, dynamic> frame,
   ) {
-    final type = frame['type']?.toString();
+    try {
+      return _applyFrameInner(state, frame);
+    } catch (e) {
+      final type = frame['type']?.toString() ?? 'unknown';
+      final eventName = frame['event']?.toString();
+      final label = eventName != null && eventName.isNotEmpty ? '$type:$eventName' : type;
+      return applyMalformedRawFrame(
+        state,
+        'Malformed session frame ($label)',
+        e.toString(),
+      );
+    }
+  }
+
+  SessionTranscriptState _applyFrameInner(
+    SessionTranscriptState state,
+    Map<String, dynamic> frame,
+  ) {
+    final type = frame['type']?.toString() ?? '';
     if (type == 'subscribed') {
       return _applySubscribed(state, frame);
     }
     if (type == 'event') {
       final eventName = frame['event']?.toString() ?? '';
       final rawData = frame['data'];
-      final data = rawData is Map<String, dynamic> ? rawData : const <String, dynamic>{};
+      final data = rawData is Map
+          ? Map<String, dynamic>.from(rawData)
+          : const <String, dynamic>{};
       return _applyEvent(state, eventName, data);
     }
     if (type == 'error') {
-      final err = frame['error'];
-      final msg = err is Map<String, dynamic>
-          ? (err['message'] ?? err['code'] ?? 'Session socket error').toString()
-          : 'Session socket error';
-      return state.copyWith(lastError: msg);
+      final nested = frame['error'];
+      final nestedMap = nested is Map ? Map<String, dynamic>.from(nested) : null;
+      final code = (frame['code'] ?? nestedMap?['code'])?.toString().trim();
+      final message = (frame['message'] ?? nestedMap?['message'])?.toString().trim();
+      final extracted = _extractErrorMessage(frame);
+      String text;
+      if (message != null && message.isNotEmpty) {
+        text = (code != null && code.isNotEmpty && !message.contains(code))
+            ? '$message ($code)'
+            : message;
+      } else if (extracted != null) {
+        text = extracted;
+      } else if (code != null && code.isNotEmpty) {
+        text = code;
+      } else {
+        text = 'Session protocol error';
+      }
+      final summary = (code != null && code.isNotEmpty)
+          ? 'Protocol error $code'
+          : 'Protocol error';
+      return _settleWithError(
+        state,
+        kind: (code != null && code.isNotEmpty) ? code : 'protocol_error',
+        summary: summary,
+        message: text,
+      );
     }
-    return state;
+    if (type == 'result' || type == 'pong' || type == 'ack') {
+      return state;
+    }
+    final errMsg = _extractErrorMessage(frame);
+    final isError = errMsg != null || _looksLikeErrorName(type);
+    if (isError) {
+      final msg = errMsg ?? 'Unexpected server frame: ${type.isEmpty ? "unknown" : type}';
+      return _settleWithError(
+        state,
+        kind: 'unknown_frame',
+        summary: 'Unknown frame: ${type.isEmpty ? "unknown" : type}',
+        message: msg,
+      );
+    }
+    return _appendDiagnostic(
+      state,
+      SessionDiagnosticEvent(
+        kind: 'unknown_frame',
+        summary: 'Unknown frame type: ${type.isEmpty ? "unknown" : type}',
+        detail: frame.keys.take(12).join(', '),
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
+
+  /// Records a transport-level disconnect/error and settles any active turn so
+  /// the UI never remains stuck in a busy/thinking state.
+  SessionTranscriptState applyTransportError(
+    SessionTranscriptState state,
+    String reason,
+  ) {
+    final msg = reason.trim().isEmpty ? 'Session connection interrupted' : reason.trim();
+    return _settleWithError(
+      state,
+      kind: 'transport_error',
+      summary: 'Connection interrupted',
+      message: msg,
+    );
+  }
+
+  /// Records a malformed raw WS frame or reducer exception without crashing the
+  /// stream. Settles any active turn so the user can retry immediately.
+  SessionTranscriptState applyMalformedRawFrame(
+    SessionTranscriptState state,
+    String summary,
+    String detail,
+  ) {
+    final cleanDetail = detail.length > 320 ? '${detail.substring(0, 320)}…' : detail;
+    final msg = '$summary: $cleanDetail';
+    return _settleWithError(
+      state,
+      kind: 'malformed_frame',
+      summary: summary,
+      message: msg,
+      settleTurn: state.hasActiveTurn,
+    );
+  }
+
+  SessionTranscriptState clearError(SessionTranscriptState state) {
+    if (state.lastError == null) return state;
+    return state.copyWith(clearError: true);
+  }
+
+  SessionTranscriptState _appendDiagnostic(
+    SessionTranscriptState state,
+    SessionDiagnosticEvent event,
+  ) {
+    final next = [...state.diagnosticEvents, event];
+    final bounded = next.length > 50 ? next.sublist(next.length - 50) : next;
+    return state.copyWith(diagnosticEvents: bounded);
+  }
+
+  SessionTranscriptState _settleWithError(
+    SessionTranscriptState state, {
+    required String kind,
+    required String summary,
+    required String message,
+    bool settleTurn = true,
+  }) {
+    final diag = SessionDiagnosticEvent(
+      kind: kind,
+      summary: summary,
+      detail: message,
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      isError: true,
+    );
+    final nextDiagnostics = [...state.diagnosticEvents, diag];
+    final bounded = nextDiagnostics.length > 50
+        ? nextDiagnostics.sublist(nextDiagnostics.length - 50)
+        : nextDiagnostics;
+    final nextMeta = settleTurn && state.sessionMeta != null && state.sessionMeta!.isRunning
+        ? state.sessionMeta!.copyWith(status: 'idle')
+        : state.sessionMeta;
+    final nextControl = settleTurn && state.controlModel?.isActive == true
+        ? state.controlModel!.copyWith(phase: 'failed', outcome: message)
+        : state.controlModel;
+    return state.copyWith(
+      sessionMeta: nextMeta,
+      streamingPreview: settleTurn ? LiveStreamingPreview.empty : state.streamingPreview,
+      controlModel: nextControl,
+      lastError: message,
+      diagnosticEvents: bounded,
+    );
   }
 
   SessionTranscriptState applyBindResult(
@@ -257,10 +437,19 @@ class SessionStateReducer {
     }
 
     final catalog = _slashCatalogFrom(frame) ??
-        (meta is Map<String, dynamic> ? _slashCatalogFrom(meta) : null);
+        (meta is Map ? _slashCatalogFrom(Map<String, dynamic>.from(meta)) : null) ??
+        (meta is Map && meta['session'] is Map
+            ? _slashCatalogFrom(Map<String, dynamic>.from(meta['session'] as Map))
+            : null);
+
+    final incomingId = frame['session_id']?.toString() ?? state.sessionId;
+    final switched = state.sessionId != null &&
+        incomingId != null &&
+        incomingId != state.sessionId;
 
     return state.copyWith(
-      slashCatalog: catalog,
+      slashCatalog: catalog ?? state.slashCatalog,
+      diagnosticEvents: switched ? const <SessionDiagnosticEvent>[] : state.diagnosticEvents,
       sessionId: frame['session_id']?.toString() ?? state.sessionId,
       sessionMeta: sessionMeta,
       catalogDigest: catalogDigest,
@@ -298,22 +487,62 @@ class SessionStateReducer {
       case 'model_observation':
         return _applyModelObservation(state, data);
       case 'display.dirty':
+      case 'statistics.updated':
+      case 'audit.available':
         return state;
       case 'executions.updated':
         return state.copyWith(executionsVersion: state.executionsVersion + 1);
       case 'turn':
+        final slashFeedback = slashTurnFeedback(data);
+        if (slashFeedback != null) {
+          state = state.copyWith(
+            slashFeedback: slashFeedback,
+            slashFeedbackSeq: state.slashFeedbackSeq + 1,
+          );
+        }
         final turnStatus = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        if (turnStatus == 'failed' ||
+            turnStatus == 'error' ||
+            turnStatus == 'interrupted' ||
+            turnStatus == 'panic') {
+          final msg = _extractErrorMessage(data) ?? 'Turn $turnStatus';
+          return _settleWithError(
+            state,
+            kind: 'turn_error',
+            summary: 'Turn $turnStatus',
+            message: msg,
+          );
+        }
         if (turnStatus == 'completed' ||
-            turnStatus == 'failed' ||
             turnStatus == 'cancelled' ||
             turnStatus == 'stopped' ||
             turnStatus == 'idle') {
+          final nextMeta = state.sessionMeta != null && state.sessionMeta!.isRunning
+              ? state.sessionMeta!.copyWith(status: 'idle')
+              : state.sessionMeta;
+          // A turn that settled normally proves the Session is healthy again:
+          // drop a stale transient error banner and a stale host-detached notice.
           return state.copyWith(
+            sessionMeta: nextMeta,
             streamingPreview: LiveStreamingPreview.empty,
             clearControlModel: true,
+            clearError: turnStatus == 'completed',
+            hostDetached: turnStatus == 'completed' ? false : state.hostDetached,
           );
         }
         return state;
+      case 'turn.failed':
+      case 'session.error':
+      case 'model_error':
+      case 'provider_error':
+      case 'error':
+        final errMsg = _extractErrorMessage(data) ?? 'Session error ($eventName)';
+        return _settleWithError(
+          state,
+          kind: 'turn_error',
+          summary: eventName,
+          message: errMsg,
+        );
       case 'history.reset':
         final lineage = _extractLineage(data) ?? state.historyLineage;
         return state.copyWith(
@@ -328,6 +557,7 @@ class SessionStateReducer {
         final rawSession = data['session'] is Map<String, dynamic>
             ? data['session'] as Map<String, dynamic>
             : data;
+        final catalog = _slashCatalogFrom(data) ?? _slashCatalogFrom(rawSession);
         if (rawSession['id'] != null) {
           final nextMeta = NativeSession.fromJson(rawSession);
           final clearTerminalControl = !nextMeta.isRunning &&
@@ -335,11 +565,15 @@ class SessionStateReducer {
               !state.controlModel!.isActive;
           return state.copyWith(
             sessionMeta: nextMeta,
+            slashCatalog: catalog ?? state.slashCatalog,
             streamingPreview: nextMeta.isRunning
                 ? state.streamingPreview
                 : LiveStreamingPreview.empty,
             clearControlModel: clearTerminalControl,
           );
+        }
+        if (catalog != null) {
+          return state.copyWith(slashCatalog: catalog);
         }
         return state;
       case 'permission.requested':
@@ -449,16 +683,29 @@ class SessionStateReducer {
           settledInteractions: _appendSettled(state.settledInteractions, settled),
         );
       case 'client_tools.lease_changed':
-        final canInteract = data['can_interact'] as bool?;
+        final rawCanInteract = data['can_interact'];
+        final canInteract = rawCanInteract is bool ? rawCanInteract : null;
         final leaseId = data['lease_id']?.toString();
+        // The Android Sandbox executor re-binding after a detach means the
+        // local host is back.
+        final executorBack = data['executor_connected'] == true;
         return state.copyWith(
           canInteract: canInteract ?? state.canInteract,
           leaseId: leaseId ?? state.leaseId,
+          hostDetached: executorBack ? false : state.hostDetached,
         );
       case 'host_detached':
         return state.copyWith(hostDetached: true);
       case 'host_connection':
-        final connected = data['connected'] == true;
+        final readiness = data['readiness'];
+        final ready = readiness is Map && readiness['ready'] == true;
+        final stateName = data['state']?.toString();
+        if (stateName == 'detached') return state.copyWith(hostDetached: true);
+        final connected = data['connected'] == true ||
+            ready ||
+            stateName == 'connected' ||
+            stateName == 'ready' ||
+            stateName == 'attached';
         return state.copyWith(hostDetached: !connected);
       case 'resync_required':
         return state.copyWith(needsResync: true);
@@ -466,8 +713,45 @@ class SessionStateReducer {
         return state.copyWith(slashCatalog: _slashCatalogFrom(data) ?? const []);
       case 'control_model':
         return _applyControlModel(state, data);
-      default:
+      case 'compaction':
+      case 'sessions.changed':
+      case 'session.cleanup_failed':
+      case 'display.unavailable':
+      case 'child.display.available':
+      case 'child.display.unavailable':
+      case 'child.status':
+      case 'child.permission.updated':
+      case 'tool':
+        // Known server events that carry no separate mobile transcript state.
         return state;
+      default:
+        final errMsg = _extractErrorMessage(data);
+        final status = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+        final isError = errMsg != null ||
+            _looksLikeErrorName(eventName) ||
+            status == 'failed' ||
+            status == 'error' ||
+            status == 'panic' ||
+            status == 'faulted';
+        final label = eventName.isEmpty ? 'unnamed' : eventName;
+        if (isError) {
+          final msg = errMsg ?? 'Unexpected server event: $label';
+          return _settleWithError(
+            state,
+            kind: 'unknown_event',
+            summary: 'Unknown error event: $label',
+            message: msg,
+          );
+        }
+        return _appendDiagnostic(
+          state,
+          SessionDiagnosticEvent(
+            kind: 'unknown_event',
+            summary: 'Unknown event: $label',
+            detail: data.keys.take(12).join(', '),
+            timestampMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
     }
   }
 
@@ -655,7 +939,10 @@ class SessionStateReducer {
 
 
 List<SlashCatalogEntry>? _slashCatalogFrom(Map<String, dynamic> json) {
-  final raw = json['slash_catalog'] ?? json['items'];
+  dynamic raw = json['slash_catalog'] ?? json['items'] ?? json['commands'];
+  if (raw is Map) {
+    raw = raw['items'] ?? raw['commands'] ?? raw['slash_catalog'];
+  }
   if (raw is! List) return null;
   return raw
       .whereType<Map>()
@@ -782,10 +1069,143 @@ SessionTranscriptState _applyControlModel(
     case 'cancelled':
       if (current != null && current.callId != callId) return state;
       final base = current ?? ControlModelActivity(callId: callId, phase: phase);
+      final outcome = data['outcome']?.toString();
+      final errMsg = phase == 'failed'
+          ? (_extractErrorMessage(data) ?? (outcome != null && outcome.isNotEmpty ? outcome : null))
+          : null;
+      final nextDiagnostics = errMsg != null
+          ? [
+              ...state.diagnosticEvents,
+              SessionDiagnosticEvent(
+                kind: 'control_model_error',
+                summary: 'Control model failed',
+                detail: errMsg,
+                timestampMs: DateTime.now().millisecondsSinceEpoch,
+                isError: true,
+              ),
+            ]
+          : state.diagnosticEvents;
+      final bounded = nextDiagnostics.length > 50
+          ? nextDiagnostics.sublist(nextDiagnostics.length - 50)
+          : nextDiagnostics;
+      // Advisory control-model failures (e.g. goal_eval invalid_response) are
+      // recorded in Session diagnostics rather than raising a retryable turn banner.
       return state.copyWith(
-        controlModel: base.copyWith(phase: phase, outcome: data['outcome']?.toString()),
+        controlModel: base.copyWith(phase: phase, outcome: outcome),
+        diagnosticEvents: bounded,
       );
     default:
       return state;
   }
+}
+
+bool _looksLikeErrorName(String name) {
+  final lower = name.toLowerCase();
+  return lower.contains('error') ||
+      lower.contains('fail') ||
+      lower.contains('panic') ||
+      lower.contains('exception') ||
+      lower.contains('fault') ||
+      lower.contains('abort') ||
+      lower.contains('crash') ||
+      lower.contains('unsupported');
+}
+
+String? _extractErrorMessage(Map<String, dynamic> payload) {
+  String? formatErrorObj(dynamic raw) {
+    if (raw is String) {
+      final t = raw.trim();
+      return t.isEmpty ? null : t;
+    }
+    if (raw is Map) {
+      final code = raw['code']?.toString().trim();
+      final message = raw['message']?.toString().trim();
+      final reason = raw['reason']?.toString().trim();
+      final details = raw['details'];
+      final detailReason =
+          details is Map ? details['reason']?.toString().trim() : null;
+      final primary = (message != null && message.isNotEmpty)
+          ? message
+          : (reason != null && reason.isNotEmpty)
+              ? reason
+              : (detailReason != null && detailReason.isNotEmpty)
+                  ? detailReason
+                  : null;
+      if (primary != null) {
+        if (code != null && code.isNotEmpty && !primary.contains(code)) {
+          return '$primary ($code)';
+        }
+        return primary;
+      }
+      if (code != null && code.isNotEmpty) return code;
+    }
+    return null;
+  }
+
+  final direct = formatErrorObj(payload['error']);
+  if (direct != null) return direct;
+
+  final result = payload['result'];
+  if (result is Map) {
+    final resultErr = formatErrorObj(result['error']);
+    if (resultErr != null) return resultErr;
+    final resultErrVariant = formatErrorObj(result['Err']);
+    if (resultErrVariant != null) return resultErrVariant;
+  }
+
+  final status = (payload['status'] ?? payload['state'] ?? '').toString().toLowerCase();
+  if (status == 'failed' || status == 'error' || status == 'panic' || status == 'faulted') {
+    final fallback = formatErrorObj(payload);
+    if (fallback != null) return fallback;
+  }
+
+  final reason = payload['reason']?.toString().trim();
+  if (reason != null && reason.isNotEmpty && _looksLikeErrorName(reason)) {
+    return reason;
+  }
+  return null;
+}
+
+/// Extracts user-visible feedback from a completed `session.slash` turn event
+/// (`method: "session.slash"`, `status: "completed"`), mirroring microcrab-web
+/// `slashNoticeText`: only `slash.control_outputs` / `slash.output` entries that
+/// are ephemeral or rejected are shown. `result.content` is never used.
+String? slashTurnFeedback(Map<String, dynamic> data) {
+  if (data['method']?.toString() != 'session.slash') return null;
+  final status = (data['status'] ?? data['state'] ?? '').toString().toLowerCase();
+  if (status != 'completed') return null;
+  Map<String, dynamic>? asMap(Object? v) =>
+      v is Map ? Map<String, dynamic>.from(v) : null;
+  final result = asMap(data['result']) ?? const <String, dynamic>{};
+  final slash = asMap(result['slash']) ?? asMap(data['slash']);
+  if (slash == null) return null;
+  final command = (slash['command'] ?? data['command'] ?? '').toString().trim();
+  final batchRejected = slash['rejected'] == true;
+  String format(String cmd, String out) {
+    if (out.startsWith('/')) return out;
+    final name = cmd.isNotEmpty ? cmd : command;
+    return name.isEmpty ? out : '/$name: $out';
+  }
+
+  final lines = <String>[];
+  final outputs = slash['control_outputs'];
+  if (outputs is List) {
+    for (final item in outputs) {
+      final m = asMap(item);
+      if (m == null) continue;
+      final out = (m['output'] ?? '').toString().trim();
+      if (out.isEmpty) continue;
+      final visible =
+          m['visibility'] == 'ephemeral' || m['rejected'] == true || batchRejected;
+      if (!visible) continue;
+      lines.add(format((m['command'] ?? '').toString().trim(), out));
+    }
+  }
+  if (lines.isEmpty) {
+    final out = (slash['output'] ?? '').toString().trim();
+    final visible = slash['visibility'] == 'ephemeral' || batchRejected;
+    if (out.isNotEmpty && visible) lines.add(format('', out));
+  }
+  if (lines.isEmpty) return null;
+  return lines.join('\n');
 }

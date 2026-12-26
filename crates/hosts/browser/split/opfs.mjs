@@ -5,6 +5,54 @@ import { Workspace, MAX_FILE_BYTES, MAX_FILES, MAX_WORKSPACE_BYTES,
 import { sameScope } from '../browser/receipts.mjs';
 
 const owners = new Map();
+const LOCK_PREFIX = 'microcrab.browser-host.shared:';
+const TAKEOVER_CHANNEL = 'microcrab.browser-host.shared.v1';
+const tabId = globalThis.crypto?.randomUUID?.() ?? String(Math.random());
+const takeoverBusyWaiters = new Map();
+let takeoverChannel = null;
+function ensureTakeoverChannel() {
+  if (takeoverChannel || typeof BroadcastChannel !== 'function') return takeoverChannel;
+  try {
+    takeoverChannel = new BroadcastChannel(TAKEOVER_CHANNEL);
+    takeoverChannel.onmessage = ({ data }) => {
+      if (!data || data.sender === tabId || typeof data.key !== 'string') return;
+      if (data.type === 'takeover-busy') {
+        if (data.target !== tabId) return;
+        const waiters = takeoverBusyWaiters.get(data.key);
+        if (!waiters) return;
+        for (const notify of waiters) notify();
+        return;
+      }
+      if (data.type !== 'takeover') return;
+      const slot = owners.get(data.key);
+      if (!slot) return;
+      void slot.ready.then(owner => {
+        if (owners.get(data.key) !== slot) return;
+        if (owner.pending > 0 || owner.resetting || owner.shell || owner.activeRequests > 0) {
+          try {
+            takeoverChannel?.postMessage({
+              type: 'takeover-busy',
+              key: data.key,
+              sender: tabId,
+              target: data.sender,
+            });
+          } catch {}
+          return;
+        }
+        owner.epoch++;
+        owners.delete(data.key);
+        return Promise.allSettled([...owner.pools.values()].map(pool => pool.close()))
+          .finally(() => {
+            try { owner.db.close(); } catch {}
+            owner.release.resolve();
+          });
+      }).catch(() => {});
+    };
+  } catch {
+    takeoverChannel = null;
+  }
+  return takeoverChannel;
+}
 const objectName = /^blob-[a-f0-9-]{36}$/;
 const wheelName = /^pywhl-[a-f0-9-]{36}$/;
 const MAX_PY_ENV_BYTES = 128 * 1024 * 1024;
@@ -26,9 +74,9 @@ function target(input) {
   return path;
 }
 
-async function acquire(key) {
+async function requestSharedLock(lockName, options) {
   const ready = Promise.withResolvers(), release = Promise.withResolvers();
-  const held = navigator.locks.request('microcrab.browser-host.shared:' + key, { ifAvailable: true }, lock => {
+  const held = navigator.locks.request(lockName, options, lock => {
     if (!lock) {
       ready.reject(fault('conflict', 'sandbox_owned_by_another_tab'));
       return;
@@ -38,6 +86,47 @@ async function acquire(key) {
   });
   held.catch(ready.reject);
   await ready.promise;
+  return { held, release };
+}
+
+async function acquire(key, forceTakeover = false) {
+  ensureTakeoverChannel();
+  const lockName = LOCK_PREFIX + key;
+  let held, release;
+  try {
+    ({ held, release } = await requestSharedLock(lockName, { ifAvailable: true }));
+  } catch (error) {
+    if (!forceTakeover || error?.code !== 'conflict') throw error;
+    const ac = new AbortController();
+    let busy = false;
+    let timedOut = false;
+    const onBusy = () => {
+      busy = true;
+      ac.abort(fault('conflict', 'sandbox_owned_by_another_tab'));
+    };
+    let waiters = takeoverBusyWaiters.get(key);
+    if (!waiters) {
+      waiters = new Set();
+      takeoverBusyWaiters.set(key, waiters);
+    }
+    waiters.add(onBusy);
+    try { takeoverChannel?.postMessage({ type: 'takeover', key, sender: tabId }); } catch {}
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, 600);
+    try {
+      ({ held, release } = await requestSharedLock(lockName, { signal: ac.signal }));
+    } catch (waitError) {
+      if (busy) throw fault('conflict', 'sandbox_owned_by_another_tab');
+      if (!timedOut || waitError?.name !== 'AbortError') throw waitError;
+      ({ held, release } = await requestSharedLock(lockName, { steal: true }));
+    } finally {
+      clearTimeout(timer);
+      waiters.delete(onBusy);
+      if (waiters.size === 0) takeoverBusyWaiters.delete(key);
+    }
+  }
   let db;
   try {
     const opening = indexedDB.open('microcrab.browser-host.shared.v1', 2);
@@ -164,7 +253,7 @@ async function publish(store, snapshot, updates, state, receipt, output, signal)
 }
 
 export class OpfsWorkspaceStore {
-  static async open({ backend, owner, browserId, conversationId, workspaceId, scope }) {
+  static async open({ backend, owner, browserId, conversationId, workspaceId, scope, forceTakeover = false }) {
     if (!globalThis.indexedDB || !navigator.locks || !navigator.storage?.getDirectory)
       throw fault('unsupported', 'Shared workspace requires Web Locks, IndexedDB and OPFS');
     const identity = [backend, owner, browserId];
@@ -176,7 +265,7 @@ export class OpfsWorkspaceStore {
     const namespace = await digest(JSON.stringify([key, ...binding]));
     let slot = owners.get(key);
     if (!slot) {
-      slot = { ready: acquire(key), refs: 0 };
+      slot = { ready: acquire(key, forceTakeover), refs: 0 };
       owners.set(key, slot);
     }
     slot.refs++;
@@ -653,7 +742,7 @@ export class OpfsWorkspaceStore {
     } finally {
       this.owner.db.close();
       this.owner.release.resolve();
-      await this.owner.held;
+      await this.owner.held.catch(() => {});
     }
   }
 }

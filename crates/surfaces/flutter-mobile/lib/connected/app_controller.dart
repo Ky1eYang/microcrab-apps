@@ -121,6 +121,21 @@ class DraftRunTarget {
   }
 }
 
+const String kProjectHostOfflineMessage =
+    'Project host is offline/disconnected. Reconnect the gRPC host to continue this session.';
+
+bool _isHostOfflineError(ApiException e) {
+  final code = e.code.toLowerCase();
+  final message = e.message.toLowerCase();
+  return code.contains('host_detached') ||
+      code.contains('host_offline') ||
+      code.contains('host_unavailable') ||
+      message.contains('host_detached') ||
+      message.contains('host is disconnected') ||
+      message.contains('host detached') ||
+      message.contains('host is offline');
+}
+
 /// Converts raw exceptions (including ApiException) into concise, user-friendly
 /// messages without exposing raw `ApiException(...)` strings.
 String friendlyErrorMessage(Object error, {String? fallback}) {
@@ -234,7 +249,112 @@ class AppController extends ChangeNotifier {
   GlobalWsClient? _globalWs;
   SessionWsClient? _sessionWs;
   SessionTranscriptState _transcript = const SessionTranscriptState();
+  final Set<String> _runtimeOpenedSessions = <String>{};
+  // In-flight PUT /runtime per Session so concurrent calls share one request.
+  final Map<String, Future<void>> _runtimeOpenInFlight = <String, Future<void>>{};
+  // Session diagnostics kept per Session so WS reconnects preserve history.
+  final Map<String, List<SessionDiagnosticEvent>> _diagnosticsBySession =
+      <String, List<SessionDiagnosticEvent>>{};
+  // Last time the local Android Sandbox host answered a server `recovery` request.
+  final Map<String, int> _sandboxRecoveredAtMs = <String, int>{};
+  // Local slash command feedback kept per Session across WS state updates.
+  final Map<String, List<NativeMessage>> _slashNotices = <String, List<NativeMessage>>{};
+  int _slashNoticeSeq = 0;
+  final Map<String, int> _slashFeedbackSeen = <String, int>{};
+  final Map<String, String> _slashReceiptFeedback = <String, String>{};
+  final Map<String, String> _lastSlashCommand = <String, String>{};
+  final Set<String> _offlineProjectSessions = <String>{};
   SessionConnectionStatus _connectionStatus = SessionConnectionStatus.idle;
+
+  void _rememberDiagnostics(String sessionId, SessionTranscriptState state) {
+    if (state.sessionId != null && state.sessionId != sessionId) return;
+    final known = _diagnosticsBySession[sessionId] ?? const <SessionDiagnosticEvent>[];
+    if (state.diagnosticEvents.length >= known.length) {
+      _diagnosticsBySession[sessionId] = state.diagnosticEvents;
+    }
+  }
+
+  SessionTranscriptState _restoreDiagnostics(String sessionId, SessionTranscriptState state) {
+    final known = _diagnosticsBySession[sessionId];
+    if (known == null || known.isEmpty) return state;
+    String key(SessionDiagnosticEvent e) => '${e.timestampMs}|${e.kind}|${e.summary}|${e.detail}';
+    final present = state.diagnosticEvents.map(key).toSet();
+    final missing = known.where((e) => !present.contains(key(e))).toList();
+    if (missing.isEmpty) return state;
+    final merged = [...missing, ...state.diagnosticEvents]
+      ..sort((a, b) => a.timestampMs.compareTo(b.timestampMs));
+    final bounded = merged.length > 50 ? merged.sublist(merged.length - 50) : merged;
+    return state.copyWith(diagnosticEvents: bounded);
+  }
+
+  void _onSandboxRecovered(String sessionId) {
+    _sandboxRecoveredAtMs[sessionId] = DateTime.now().millisecondsSinceEpoch;
+    final ws = _sessionWs;
+    if (ws != null && ws.sessionId == sessionId) {
+      ws.clearHostDetached();
+    }
+    if (_selectedSessionId == sessionId && _transcript.hostDetached) {
+      _transcript = _transcript.copyWith(hostDetached: false);
+      notifyListeners();
+    }
+  }
+
+  bool _runtimeAlreadyOpen(String sessionId) =>
+      _runtimeOpenedSessions.contains(sessionId) &&
+      !(_transcript.sessionId == sessionId && _transcript.hostDetached) &&
+      !_offlineProjectSessions.contains(sessionId);
+
+  Future<void> _openRuntimeDeduped(MicrocrabApiClient client, String sessionId) {
+    final pending = _runtimeOpenInFlight[sessionId];
+    if (pending != null) return pending;
+    late final Future<void> future;
+    future = client.openSession(sessionId).whenComplete(() {
+      if (identical(_runtimeOpenInFlight[sessionId], future)) {
+        _runtimeOpenInFlight.remove(sessionId);
+      }
+    });
+    _runtimeOpenInFlight[sessionId] = future;
+    return future;
+  }
+
+  void _ingestSlashTurnFeedback(String sessionId, SessionTranscriptState next) {
+    if (next.sessionId != null && next.sessionId != sessionId) return;
+    final seen = _slashFeedbackSeen[sessionId] ?? 0;
+    if (next.slashFeedbackSeq <= seen) return;
+    _slashFeedbackSeen[sessionId] = next.slashFeedbackSeq;
+    var text = next.slashFeedback?.trim() ?? '';
+    if (text.isEmpty) return;
+    final command = _lastSlashCommand[sessionId];
+    if (!text.startsWith('/') && command != null && command.isNotEmpty) {
+      text = '/$command: $text';
+    }
+    final fromReceipt = _slashReceiptFeedback.remove(sessionId);
+    if (fromReceipt != null && fromReceipt == text) return;
+    _recordSlashNotice(sessionId, text);
+  }
+
+  SessionTranscriptState _withSlashNotices(SessionTranscriptState state) {
+    final id = state.sessionId ?? _selectedSessionId;
+    final notices = id == null ? null : _slashNotices[id];
+    if (notices == null || notices.isEmpty) return state;
+    final existing = state.messages.map((m) => m.id).toSet();
+    final extra = notices.where((n) => !existing.contains(n.id)).toList();
+    if (extra.isEmpty) return state;
+    return state.copyWith(messages: [...state.messages, ...extra]);
+  }
+
+  void _recordSlashNotice(String sessionId, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    _slashNoticeSeq++;
+    final list = _slashNotices.putIfAbsent(sessionId, () => <NativeMessage>[]);
+    list.add(NativeMessage(
+      id: 'local-slash-notice-$_slashNoticeSeq',
+      role: 'assistant',
+      text: trimmed,
+    ));
+    if (list.length > 20) list.removeRange(0, list.length - 20);
+  }
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
   Timer? _globalReconnectTimer;
@@ -294,7 +414,7 @@ class AppController extends ChangeNotifier {
   bool get busy => _busy;
   bool get creatingSession => _creatingSession || _sendingDraft;
   bool get isSessionSocketConnected => _sessionWs?.isConnected == true;
-  SessionTranscriptState get transcript => _transcript;
+  SessionTranscriptState get transcript => _withSlashNotices(_transcript);
   String? get failedSendText =>
       _failedSendSessionId == _selectedSessionId ? _failedSendText : null;
 
@@ -359,7 +479,16 @@ class AppController extends ChangeNotifier {
   }
 
   void clearUiError(UiErrorScope scope) {
-    if (_errors.remove(scope) != null) {
+    var changed = _errors.remove(scope) != null;
+    if (scope == UiErrorScope.sessionStream) {
+      if (_sessionWs != null) {
+        _sessionWs!.clearLastError();
+      } else if (_transcript.lastError != null) {
+        _transcript = _transcript.copyWith(clearError: true);
+        changed = true;
+      }
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -760,6 +889,15 @@ class AppController extends ChangeNotifier {
     _errors.clear();
     _failedSendText = null;
     _failedSendSessionId = null;
+    _runtimeOpenedSessions.clear();
+    _runtimeOpenInFlight.clear();
+    _diagnosticsBySession.clear();
+    _sandboxRecoveredAtMs.clear();
+    _slashNotices.clear();
+    _slashFeedbackSeen.clear();
+    _slashReceiptFeedback.clear();
+    _lastSlashCommand.clear();
+    _offlineProjectSessions.clear();
     _canReturnToWorkspace = false;
     _authErrorKind = null;
     _authErrorMessage = null;
@@ -1059,6 +1197,15 @@ class AppController extends ChangeNotifier {
       hostBackend: _hostBackend,
       onSessionsChanged: () => unawaited(refreshWorkspace()),
       onResyncRequired: () => unawaited(refreshWorkspace()),
+      onSandboxRecovered: _onSandboxRecovered,
+      onError: (msg) {
+        _setUiError(
+          UiErrorScope.sessionStream,
+          msg,
+          sessionId: _selectedSessionId,
+        );
+        notifyListeners();
+      },
       onDisconnected: () {
         if (_disposed || !identical(_globalWs, ws)) return;
         _globalWs = null;
@@ -1188,12 +1335,12 @@ class AppController extends ChangeNotifier {
   }
 
   /// Re-attaches the local Android Sandbox host when reopening a sandbox
-  /// session created on this device. Sessions created on Web or another device
-  /// have no local workspace mapping and stay readable (history) or joinable
-  /// while their original host is online.
-  Future<void> _reattachSandbox(String sessionId) async {
+  /// session created on this device. Returns `true` when this device owns a
+  /// local workspace mapping and the sandbox host is attached; foreign-device
+  /// and Web `browser_sandbox` sessions return `false` and stay read-only.
+  Future<bool> _reattachSandbox(String sessionId) async {
     final profile = _activeProfile;
-    if (profile == null || !canCreateAndroidSandbox) return;
+    if (profile == null || !canCreateAndroidSandbox) return false;
     try {
       final ownerId = _currentOwnerId;
       final base = await _sandboxBaseDirectory();
@@ -1203,9 +1350,9 @@ class AppController extends ChangeNotifier {
         ownerId: ownerId,
       );
       final workspaceId = await identity.workspaceFor(sessionId);
-      if (workspaceId == null) return;
+      if (workspaceId == null) return false;
       final globalWs = await _ensureGlobalWsConnected();
-      if (globalWs.isSandboxAttached(sessionId)) return;
+      if (globalWs.isSandboxAttached(sessionId)) return true;
       await globalWs.attachSandbox(
         profileId: profile.id,
         ownerId: ownerId,
@@ -1214,8 +1361,10 @@ class AppController extends ChangeNotifier {
         workspaceId: workspaceId,
         backend: _hostBackend,
       );
+      return true;
     } catch (_) {
       // History remains readable even if the sandbox host cannot re-attach.
+      return false;
     }
   }
 
@@ -1430,6 +1579,12 @@ class AppController extends ChangeNotifier {
         (sessionId == null || _sessionWs?.isConnected == true)) {
       return;
     }
+    if (sessionId != null) {
+      _rememberDiagnostics(
+        sessionId,
+        _transcript.sessionId == sessionId ? _transcript : const SessionTranscriptState(),
+      );
+    }
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _reconnectAttempt = 0;
@@ -1456,9 +1611,12 @@ class AppController extends ChangeNotifier {
     }
 
     final meta = _sessions.where((s) => s.id == sessionId).firstOrNull;
-    _transcript = SessionTranscriptState(
-      sessionId: sessionId,
-      sessionMeta: meta,
+    _transcript = _restoreDiagnostics(
+      sessionId,
+      SessionTranscriptState(
+        sessionId: sessionId,
+        sessionMeta: meta,
+      ),
     );
     _connectionStatus = SessionConnectionStatus.idle;
     notifyListeners();
@@ -1470,27 +1628,53 @@ class AppController extends ChangeNotifier {
     await previousWs?.dispose();
     if (_selectedSessionId != sessionId) return;
 
-    // Activate/hydrate project (gRPC Host) session runtime via PUT /api/v1/sessions/{id}/runtime
-    // before attaching WS, matching microcrab-web. If the host is offline, still connect WS
-    // so history remains readable and surface an L3 notice.
-    if (meta != null && meta.projectId == null) {
-      unawaited(_reattachSandbox(sessionId));
+    // Only locally owned Android Sandbox sessions and remote Project sessions
+    // open the runtime. Web `browser_sandbox` and foreign-device sandboxes
+    // remain read-only on mobile without triggering 409 host_detached.
+    var sandboxAttached = false;
+    final isLocalSandboxCandidate = meta != null && meta.isAndroidSandbox;
+    if (isLocalSandboxCandidate) {
+      sandboxAttached = await _reattachSandbox(sessionId);
+      if (_selectedSessionId != sessionId) return;
+      if (sandboxAttached) {
+        // The Android Sandbox executor is bound by client_tools.bind on the
+        // Session socket, so attach WS first and wait for bind to settle before
+        // PUT /runtime (otherwise the server answers 400 executor_required).
+        await _connectSessionWs(sessionId);
+        if (_selectedSessionId != sessionId) return;
+        await _waitForSandboxExecutorBind(sessionId);
+        if (_selectedSessionId != sessionId) return;
+      }
     }
 
+    final shouldOpenRuntime = meta != null &&
+        (meta.isProjectSession || (meta.isAndroidSandbox && sandboxAttached));
     final client = _apiClient;
-    if (client != null && meta != null && !meta.isChatOnly) {
+    if (client != null && shouldOpenRuntime && !_runtimeAlreadyOpen(sessionId)) {
       try {
-        await client.openSession(sessionId);
+        await _openRuntimeDeduped(client, sessionId);
+        _runtimeOpenedSessions.add(sessionId);
+        _offlineProjectSessions.remove(sessionId);
       } on ApiException catch (e) {
         if (_selectedSessionId != sessionId) return;
-        _setUiError(
-          UiErrorScope.sessionStream,
-          e.code.contains('offline') || e.code.contains('host')
-              ? 'Project host is offline — viewing history only.'
-              : 'Could not open project runtime: ${friendlyErrorMessage(e)}',
-          detail: e.message,
-          sessionId: sessionId,
-        );
+        if (meta.isProjectSession && _isHostOfflineError(e)) {
+          _offlineProjectSessions.add(sessionId);
+          _setUiError(
+            UiErrorScope.sessionStream,
+            kProjectHostOfflineMessage,
+            detail: '${e.code}: ${e.message}',
+            sessionId: sessionId,
+          );
+        } else {
+          _setUiError(
+            UiErrorScope.sessionStream,
+            meta.isProjectSession
+                ? 'Could not open project runtime: ${friendlyErrorMessage(e)}'
+                : 'Could not open Android Sandbox runtime: ${friendlyErrorMessage(e)}',
+            detail: '${e.code}: ${e.message}',
+            sessionId: sessionId,
+          );
+        }
         notifyListeners();
       } catch (_) {
         // Proceed to WS attach so transcript history is still readable.
@@ -1498,7 +1682,18 @@ class AppController extends ChangeNotifier {
       if (_selectedSessionId != sessionId) return;
     }
 
-    await _connectSessionWs(sessionId);
+    if (!sandboxAttached) await _connectSessionWs(sessionId);
+  }
+
+  /// Waits (bounded) until the Session socket has completed client_tools.bind.
+  Future<void> _waitForSandboxExecutorBind(String sessionId) async {
+    final ws = _sessionWs;
+    if (ws == null || ws.sessionId != sessionId || !ws.isConnected) return;
+    try {
+      await ws.clientToolsBindSettled.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // Fall through: PUT /runtime still runs and sendMessage retries it.
+    }
   }
 
   Future<void> _connectSessionWs(String sessionId) async {
@@ -1507,15 +1702,43 @@ class AppController extends ChangeNotifier {
     if (_selectedSessionId != sessionId) return;
 
     final clientId = await credentialStore.getOrCreateDeviceToken(profile.id, 'client_id');
-    final ws = SessionWsClient(
+    final previous = _sessionWs;
+    if (previous != null) {
+      _sessionWs = null;
+      _rememberDiagnostics(sessionId, previous.state);
+      unawaited(previous.dispose());
+    }
+    SessionTranscriptState? carry =
+        _transcript.sessionId == sessionId ? _transcript : null;
+    if (carry != null) carry = _restoreDiagnostics(sessionId, carry);
+    if (carry == null || carry.slashFeedbackSeq == 0) {
+      _slashFeedbackSeen.remove(sessionId);
+    }
+    late final SessionWsClient ws;
+    ws = SessionWsClient(
       profile: profile,
       sessionCookie: _sessionCookie,
       sessionId: sessionId,
       clientId: clientId,
       initialHistoryLineage: _transcript.historyLineage,
+      initialState: carry,
       connector: _createWsConnector(profile),
       onStateChanged: (next) {
-        _transcript = next;
+        if (_disposed || !identical(_sessionWs, ws)) return;
+        _ingestSlashTurnFeedback(sessionId, next);
+        var merged = _restoreDiagnostics(sessionId, next);
+        if (next.hostDetached) {
+          _runtimeOpenedSessions.remove(sessionId);
+          final recoveredAt = _sandboxRecoveredAtMs[sessionId];
+          if (recoveredAt != null &&
+              DateTime.now().millisecondsSinceEpoch - recoveredAt < 5000) {
+            merged = merged.copyWith(hostDetached: false);
+            ws.clearHostDetached();
+            _sandboxRecoveredAtMs.remove(sessionId);
+          }
+        }
+        _rememberDiagnostics(sessionId, merged);
+        _transcript = merged;
         if (next.sessionMeta != null) {
           _sessions = [
             for (final s in _sessions) s.id == next.sessionMeta!.id ? next.sessionMeta! : s,
@@ -1527,12 +1750,14 @@ class AppController extends ChangeNotifier {
             next.lastError!,
             sessionId: sessionId,
           );
-        } else {
+        } else if (!_offlineProjectSessions.contains(sessionId)) {
           _errors.remove(UiErrorScope.sessionStream);
         }
         notifyListeners();
       },
       onDisconnected: () {
+        if (_disposed || !identical(_sessionWs, ws)) return;
+        _rememberDiagnostics(sessionId, ws.state);
         if (_selectedSessionId != sessionId) return;
         _connectionStatus = SessionConnectionStatus.reconnecting;
         _setUiError(
@@ -1544,12 +1769,17 @@ class AppController extends ChangeNotifier {
       },
     );
     _sessionWs = ws;
+    if (carry != null && !identical(carry, _transcript) && _selectedSessionId == sessionId) {
+      _transcript = carry;
+    }
     try {
       await ws.connect();
       if (_selectedSessionId != sessionId) return;
       _reconnectAttempt = 0;
       _connectionStatus = SessionConnectionStatus.connected;
-      _errors.remove(UiErrorScope.sessionStream);
+      if (!_offlineProjectSessions.contains(sessionId)) {
+        _errors.remove(UiErrorScope.sessionStream);
+      }
       _errors.remove(UiErrorScope.serverConnection);
       notifyListeners();
     } catch (e) {
@@ -1681,16 +1911,66 @@ class AppController extends ChangeNotifier {
       return;
     }
     if (text.trim().isEmpty) return;
-    final activeMeta = selectedSession;
+    final activeMeta = selectedSession ?? _transcript.sessionMeta;
     final client = _apiClient;
-    if (client != null &&
-        activeMeta != null &&
-        !activeMeta.isChatOnly &&
-        activeMeta.status == 'closed') {
-      try {
-        await client.openSession(sessionId);
-      } catch (_) {
-        // Proceed; WS submit will report any host error cleanly.
+    if (client != null && activeMeta != null && activeMeta.requiresRuntimeOpen) {
+      var canOpen = activeMeta.isProjectSession;
+      if (activeMeta.isAndroidSandbox) {
+        canOpen = await _reattachSandbox(sessionId);
+        if (_selectedSessionId != sessionId) return;
+        if (canOpen && !_runtimeOpenedSessions.contains(sessionId)) {
+          await _waitForSandboxExecutorBind(sessionId);
+          if (_selectedSessionId != sessionId) return;
+        }
+      }
+      if (canOpen) {
+        // Draft-first creation already issued PUT /runtime after
+        // client_tools.bind; avoid repeating it while open and connected.
+        final alreadyOpen = _runtimeAlreadyOpen(sessionId) &&
+            _sessionWs != null &&
+            _sessionWs!.sessionId == sessionId &&
+            _sessionWs!.isConnected;
+        try {
+          if (!alreadyOpen) await _openRuntimeDeduped(client, sessionId);
+          _runtimeOpenedSessions.add(sessionId);
+          _offlineProjectSessions.remove(sessionId);
+        } on ApiException catch (e) {
+          final offline = activeMeta.isProjectSession &&
+              (_isHostOfflineError(e) ||
+                  activeMeta.hostConnected == false ||
+                  _transcript.hostDetached ||
+                  _offlineProjectSessions.contains(sessionId));
+          if (offline) {
+            _offlineProjectSessions.add(sessionId);
+            await updateDraft(sessionId, text);
+            _failedSendText = text.trim();
+            _failedSendSessionId = sessionId;
+            _setUiError(
+              UiErrorScope.composer,
+              kProjectHostOfflineMessage,
+              detail: '${e.code}: ${e.message}',
+              sessionId: sessionId,
+            );
+            notifyListeners();
+            return;
+          }
+        } catch (_) {
+          if (activeMeta.isProjectSession &&
+              (activeMeta.hostConnected == false ||
+                  _transcript.hostDetached ||
+                  _offlineProjectSessions.contains(sessionId))) {
+            await updateDraft(sessionId, text);
+            _failedSendText = text.trim();
+            _failedSendSessionId = sessionId;
+            _setUiError(
+              UiErrorScope.composer,
+              kProjectHostOfflineMessage,
+              sessionId: sessionId,
+            );
+            notifyListeners();
+            return;
+          }
+        }
       }
     }
     final ws = _sessionWs;
@@ -1741,7 +2021,19 @@ class AppController extends ChangeNotifier {
     await updateDraft(sessionId, '');
     try {
       if (slash != null) {
-        await ws.submitSlash(slash.command, slash.rawArgs, operationId: operationId);
+        _slashReceiptFeedback.remove(sessionId);
+        _lastSlashCommand[sessionId] = slash.command;
+        final slashResult = await ws.submitSlash(
+          slash.command,
+          slash.rawArgs,
+          operationId: operationId,
+        );
+        final feedback = formatSlashFeedback(slash.command, slashResult);
+        if (feedback != null) {
+          _slashReceiptFeedback[sessionId] = feedback;
+          _recordSlashNotice(sessionId, feedback);
+          if (_selectedSessionId == sessionId) notifyListeners();
+        }
       } else {
         await ws.submitTurn(trimmed, operationId: operationId);
       }
@@ -1767,9 +2059,19 @@ class AppController extends ChangeNotifier {
       _failedSendText = trimmed;
       _failedSendSessionId = sessionId;
       _failedSendOperationId = operationId;
+      final offlineProject = activeMeta != null &&
+          activeMeta.isProjectSession &&
+          (activeMeta.hostConnected == false ||
+              _transcript.hostDetached ||
+              _offlineProjectSessions.contains(sessionId) ||
+              (e is ApiException && _isHostOfflineError(e)));
+      final deferred = e is ApiException &&
+          (e.code == 'agent_init_deferred' || e.message.contains('agent_init_deferred'));
       _setUiError(
         UiErrorScope.composer,
-        'Couldn\'t send message. ${friendlyErrorMessage(e)}',
+        offlineProject && (deferred || (e is ApiException && _isHostOfflineError(e)))
+            ? kProjectHostOfflineMessage
+            : 'Couldn\'t send message. ${friendlyErrorMessage(e)}',
         detail: e.toString(),
         sessionId: sessionId,
       );
@@ -1932,6 +2234,15 @@ class AppController extends ChangeNotifier {
     _failedSendSessionId = null;
     _failedSendOperationId = null;
     _pendingOperations.clear();
+    _runtimeOpenedSessions.clear();
+    _runtimeOpenInFlight.clear();
+    _diagnosticsBySession.clear();
+    _sandboxRecoveredAtMs.clear();
+    _slashNotices.clear();
+    _slashFeedbackSeen.clear();
+    _slashReceiptFeedback.clear();
+    _lastSlashCommand.clear();
+    _offlineProjectSessions.clear();
     _canReturnToWorkspace = false;
     _authStage = AppAuthStage.signedOut;
     notifyListeners();
@@ -2002,4 +2313,50 @@ SlashCommandInput? parseSlashCommand(String text) {
   final match = RegExp(r'^/([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$').firstMatch(trimmed);
   if (match == null) return null;
   return SlashCommandInput(match.group(1)!, (match.group(2) ?? '').trim());
+}
+
+/// Extracts the user-visible output of a `session.slash` receipt, mirroring
+/// microcrab-web: ephemeral or rejected control outputs are shown as
+/// `/command: output`. Returns null when the command produced no direct output.
+String? formatSlashFeedback(String command, Map<String, dynamic> receipt) {
+  Map<String, dynamic>? asMap(Object? v) =>
+      v is Map ? Map<String, dynamic>.from(v) : null;
+  final result = asMap(receipt['result']) ?? receipt;
+  final slash = asMap(result['slash']) ?? asMap(receipt['slash']);
+  final lines = <String>[];
+  if (slash != null) {
+    final batchRejected = slash['rejected'] == true;
+    final outputs = slash['control_outputs'];
+    if (outputs is List) {
+      for (final item in outputs) {
+        final m = asMap(item);
+        if (m == null) continue;
+        final out = (m['output'] ?? '').toString().trim();
+        if (out.isEmpty) continue;
+        final visible = m['visibility'] == 'ephemeral' || m['rejected'] == true || batchRejected;
+        if (!visible) continue;
+        final cmd = (m['command'] ?? command).toString();
+        lines.add('/$cmd: $out');
+      }
+    }
+    if (lines.isEmpty) {
+      final out = (slash['output'] ?? '').toString().trim();
+      final visible = slash['visibility'] == 'ephemeral' || batchRejected;
+      if (out.isNotEmpty && visible) {
+        final cmd = (slash['command'] ?? command).toString();
+        lines.add(out.startsWith('/') ? out : '/$cmd: $out');
+      }
+    }
+  }
+  if (lines.isEmpty) {
+    for (final key in ['output', 'message']) {
+      final v = result[key];
+      if (v is String && v.trim().isNotEmpty) {
+        lines.add('/$command: ${v.trim()}');
+        break;
+      }
+    }
+  }
+  if (lines.isEmpty) return null;
+  return lines.join('\n');
 }

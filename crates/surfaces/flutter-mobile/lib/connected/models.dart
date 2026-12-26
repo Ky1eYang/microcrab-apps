@@ -188,6 +188,11 @@ class NativeSession {
   bool get isChatOnly => projectId == null;
   bool get isAndroidSandbox => hostFlavor == 'android_sandbox';
   bool get isBrowserSandbox => hostFlavor == 'browser_sandbox';
+  /// Project-backed sessions execute on a remote gRPC Host.
+  bool get isProjectSession => projectId != null && projectId!.isNotEmpty;
+  /// Whether this device may open the session runtime (`PUT /runtime`).
+  /// Remote Web `browser_sandbox` and retired `chat_only` sessions stay read-only.
+  bool get requiresRuntimeOpen => isProjectSession || isAndroidSandbox;
   bool get isRunning => status == 'running';
 
   String get displayTitle => title.trim().isEmpty ? 'Untitled session' : title.trim();

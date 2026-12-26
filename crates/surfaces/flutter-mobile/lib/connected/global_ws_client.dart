@@ -20,6 +20,8 @@ class GlobalWsClient {
     this.onSessionsChanged,
     this.onResyncRequired,
     this.onDisconnected,
+    this.onError,
+    this.onSandboxRecovered,
   })  : _connector = connector ?? DartIoWsConnector(profile: profile);
 
   final ServerProfile profile;
@@ -30,6 +32,10 @@ class GlobalWsClient {
   final void Function()? onSessionsChanged;
   final void Function()? onResyncRequired;
   final void Function()? onDisconnected;
+  final void Function(String message)? onError;
+  /// Called after the local Android Sandbox host answers a server `recovery`
+  /// request successfully, i.e. host reconciliation completed.
+  final void Function(String conversationId)? onSandboxRecovered;
 
   final WireFragmentReassembler _reassembler = WireFragmentReassembler();
   final WireFragmentSplitter _splitter = WireFragmentSplitter();
@@ -48,7 +54,7 @@ class GlobalWsClient {
     _connection = await _connector.connect(uri, headers: headers);
     _subscription = _connection!.incoming.listen(
       _onRawFrame,
-      onError: (_) => _failPending('Global WebSocket error'),
+      onError: (Object error) => _failPending('Global WebSocket error: $error'),
       onDone: () => _failPending('Global WebSocket closed'),
     );
   }
@@ -98,6 +104,7 @@ class GlobalWsClient {
       hostId: hostId,
       workspaceId: workspaceId,
       backend: backend ?? _hostBackend,
+      onDiagnostic: onError,
     );
     await host.prepare();
     final attachment = _SandboxAttachment(host: host, scope: binding.scope);
@@ -159,9 +166,22 @@ class GlobalWsClient {
     } else if (attachment.generation != generation) {
       return;
     }
-    unawaited(attachment.host.handle(body, attachment.scope, (reply) async {
-      sendHostFrame(id, generation, reply);
-    }));
+    final method = body['method'];
+    final isRecovery =
+        body['kind'] == 'request' && method is Map && method['method'] == 'recovery';
+    unawaited(attachment.host
+        .handle(body, attachment.scope, (reply) async {
+          sendHostFrame(id, generation, reply);
+          if (isRecovery &&
+              reply['kind'] == 'response' &&
+              reply['result'] is Map &&
+              (reply['result'] as Map).containsKey('Ok')) {
+            onSandboxRecovered?.call(id);
+          }
+        })
+        .catchError((Object e) {
+          onError?.call('Sandbox host error: $e');
+        }));
   }
 
   Future<Map<String, dynamic>> sendCommand(
@@ -192,7 +212,13 @@ class GlobalWsClient {
   }
 
   void _onRawFrame(String raw) {
-    final frame = _reassembler.pushFrame(raw);
+    final Map<String, dynamic>? frame;
+    try {
+      frame = _reassembler.pushFrame(raw);
+    } catch (e) {
+      onError?.call('Malformed global WebSocket frame: $e');
+      return;
+    }
     if (frame == null) return;
 
     if (frame['lane'] == 'conversation_host') {
@@ -218,6 +244,15 @@ class GlobalWsClient {
           kind: AuthFailureKind.serverError,
         ));
       }
+      return;
+    }
+
+    if (type == 'error') {
+      final err = frame['error'];
+      final msg = err is Map
+          ? (err['message'] ?? err['code'] ?? 'Global WebSocket error').toString()
+          : 'Global WebSocket error';
+      onError?.call(msg);
       return;
     }
 

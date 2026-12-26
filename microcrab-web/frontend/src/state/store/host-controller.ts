@@ -1603,7 +1603,30 @@ export class StoreHostController {
     }
   }
 
+  // Concurrent openers of the same Session (attachment activation and Host
+  // restoration) share one in-flight PUT /runtime instead of racing into
+  // 400 agent_init_pending.
+  private hostSessionOpens = new Map<string, Promise<NativeSnapshot | null>>();
+
   async openHostSession(
+    projectId: string | null,
+    sessionId: string,
+    current: () => boolean,
+  ): Promise<NativeSnapshot | null> {
+    const key = JSON.stringify([projectId, sessionId]);
+    const pending = this.hostSessionOpens.get(key);
+    if (pending) return pending;
+    const opening = this.openHostSessionOnce(projectId, sessionId, current).finally(
+      () => {
+        if (this.hostSessionOpens.get(key) === opening)
+          this.hostSessionOpens.delete(key);
+      },
+    );
+    this.hostSessionOpens.set(key, opening);
+    return opening;
+  }
+
+  private async openHostSessionOnce(
     projectId: string | null,
     sessionId: string,
     current: () => boolean,

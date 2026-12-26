@@ -176,7 +176,11 @@ function plainSummary(text: string) {
             "",
           )
           .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-          .replace(/[*_`~]+/g, "")
+          .replace(/[*`~]+/g, "")
+          // Underscores inside identifiers/filenames (tester_v1_sol.txt) are
+          // literal text; only emphasis delimiters at token boundaries go.
+          .replace(/(^|[^\p{L}\p{N}_])_+(?=[^\s_])/gu, "$1")
+          .replace(/([^\s_])_+(?=$|[^\p{L}\p{N}_])/gu, "$1")
           .replace(/^>\s?/, "")
           .trim(),
       )

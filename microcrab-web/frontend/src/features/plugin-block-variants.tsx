@@ -528,7 +528,12 @@ export function PluginBlockVariant({ block }: { block: FeatureBlock }) {
   const errors = Object.entries(answer?.errors ?? {}).filter(
     ([key]) => JSON.parse(key)[1] === block.id,
   );
-  if ((!variant || variant.status === "completed") && !errors.length)
+  if (
+    (!variant ||
+      variant.status === "completed" ||
+      (variant.status === "cancelled" && !variant.reason && !variant.error)) &&
+    !errors.length
+  )
     return null;
   return (
     <div

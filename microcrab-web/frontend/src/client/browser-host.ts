@@ -145,6 +145,7 @@ export interface BrowserSandboxOptions {
   workspaceId: string;
   conversationId: string;
   scope: ConversationScope;
+  forceTakeover?: boolean;
   onFrame(frame: unknown): void;
 }
 
@@ -286,6 +287,7 @@ export class BrowserConversations {
       workspaceId,
       conversationId,
       scope,
+      forceTakeover,
       onFrame: (frame: unknown) => {
         const owner = frameOwner;
         if (!owner || !current() || this.hosts.get(conversationId) !== owner)

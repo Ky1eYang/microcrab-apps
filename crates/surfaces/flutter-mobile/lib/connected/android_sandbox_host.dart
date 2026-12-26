@@ -269,6 +269,7 @@ class AndroidSandboxHost {
     required this.hostId,
     required this.workspaceId,
     AndroidHostBackend? backend,
+    this.onDiagnostic,
   })  : backend = backend ?? MethodChannelAndroidHostBackend(),
         lease = generateUuidV4(),
         bridgeInstanceId = generateUuidV4();
@@ -278,6 +279,7 @@ class AndroidSandboxHost {
   final String hostId;
   final String workspaceId;
   final AndroidHostBackend backend;
+  final void Function(String message)? onDiagnostic;
   final String lease;
   final String bridgeInstanceId;
 
@@ -461,6 +463,9 @@ class AndroidSandboxHost {
         await send(reply);
       }
     } on HostFault catch (e) {
+      if (e.code == 'unsupported_method') {
+        onDiagnostic?.call('Unsupported sandbox host method: ${e.message}');
+      }
       if (kind == 'request') {
         await send({
           'kind': 'response',
@@ -470,13 +475,15 @@ class AndroidSandboxHost {
         });
       }
     } catch (e) {
+      final msg = _bounded(e.toString());
+      onDiagnostic?.call('Sandbox host error: $msg');
       if (kind == 'request') {
         await send({
           'kind': 'response',
           'request_id': frame['request_id'],
           'operation_id': frame['operation_id'],
           'result': {
-            'Err': {'code': 'io', 'message': _bounded(e.toString())},
+            'Err': {'code': 'io', 'message': msg},
           },
         });
       }

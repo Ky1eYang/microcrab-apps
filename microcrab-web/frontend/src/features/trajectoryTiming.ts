@@ -122,6 +122,7 @@ export function timedTrajectoryBlocks(
     stream: "complete",
     position: { epoch: model.epoch, turn: model.turn!, round: model.round! },
     startedMs: model.started_at_ms,
+    endedMs: model.ended_at_ms,
     payload: {
       text: "",
       auditStatus: model.completion,

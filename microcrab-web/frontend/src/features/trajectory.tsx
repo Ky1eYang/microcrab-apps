@@ -1065,6 +1065,12 @@ export function TrajectoryView({
                             status={selected.status}
                             empty={t("trajectory.inspector.noContent")}
                           />
+                        ) : selected.kind === "model-request" ? (
+                          <RequestAudit
+                            block={selected.block as any}
+                            presentationScope={auditPresentationScope}
+                            metadata
+                          />
                         ) : (
                           <TrajectoryPreview
                             title={selected.label}
@@ -1080,7 +1086,16 @@ export function TrajectoryView({
                     </section>
                   </>
                 )}
-                {tab === "preview" && (
+                {tab === "preview" && selected.kind === "model-request" && (
+                  <div className="trajectory-scroll-area">
+                    <RequestAudit
+                      block={selected.block as any}
+                      presentationScope={auditPresentationScope}
+                      metadata
+                    />
+                  </div>
+                )}
+                {tab === "preview" && selected.kind !== "model-request" && (
                   <div className="trajectory-scroll-area">
                     <TrajectoryPreview
                       title={selected.label}
@@ -1092,7 +1107,16 @@ export function TrajectoryView({
                     />
                   </div>
                 )}
-                {tab === "raw" && (
+                {tab === "raw" && selected.kind === "model-request" && (
+                  <div className="trajectory-scroll-area">
+                    <RequestAudit
+                      block={selected.block as any}
+                      presentationScope={auditPresentationScope}
+                      metadata
+                    />
+                  </div>
+                )}
+                {tab === "raw" && selected.kind !== "model-request" && (
                   <div className="trajectory-scroll-area">
                     <Payload
                       variant="trajectory"

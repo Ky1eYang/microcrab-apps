@@ -197,6 +197,26 @@ function ConversationList({
     viewId,
   ]);
   const [historyChanged, setHistoryChanged] = useState(false);
+  // A history replacement caused by this view's own submission (for example a
+  // failed turn superseded by a retry after switching the model) is the
+  // continuation the user just asked for, not inspected content disappearing.
+  const ownSubmission = useRef(false);
+  const ownSubmissionActive = useRef(false);
+  // True once the submitted turn itself was observed running. The optimistic
+  // "submitting" row disappearing before the Session reports running must not
+  // end the own-submission window (a pending model change applies lineage
+  // history.reset about 1 s after submit, while the turn is running).
+  const ownSubmissionRan = useRef(false);
+  const ownSubmissionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearOwnSubmission = () => {
+    if (ownSubmissionTimer.current !== null) {
+      clearTimeout(ownSubmissionTimer.current);
+      ownSubmissionTimer.current = null;
+    }
+    ownSubmission.current = false;
+    ownSubmissionActive.current = false;
+    ownSubmissionRan.current = false;
+  };
   const previousViewScope = useRef(viewScopeKey);
   const resetHadHistory = useRef(false);
   const historyScopeKey = JSON.stringify([
@@ -214,6 +234,9 @@ function ConversationList({
     identities: new Map(
       blocks.map((block) => [block.id, presentationIdentity(block)]),
     ),
+    // Local optimistic submissions are not canonical history; a lineage reset
+    // while only they are visible cannot have removed anything the user read.
+    durable: blocks.some((block) => !block.temporary),
   });
   const priorPresentation = previousPresentation.current;
   const authorityReset =
@@ -231,7 +254,8 @@ function ConversationList({
   ) {
     // Activating an empty Session can change lineage before its first row.
     // Only a replaced transcript can invalidate an existing reading position.
-    resetHadHistory.current = priorPresentation.identities.size > 0;
+    resetHadHistory.current =
+      priorPresentation.identities.size > 0 && priorPresentation.durable;
     presentationRevision.current++;
   }
   const presentationScopeKey = JSON.stringify([
@@ -245,6 +269,7 @@ function ConversationList({
     identities: new Map(
       blocks.map((block) => [block.id, presentationIdentity(block)]),
     ),
+    durable: blocks.some((block) => !block.temporary),
   };
   const presentationScope = useRef(presentationScopeKey);
   const previousScrollTop = useRef(0);
@@ -470,11 +495,24 @@ function ConversationList({
     if (host) host.scrollTop = host.scrollHeight;
   };
   const submissionIntent = () => {
+    clearOwnSubmission();
+    ownSubmission.current = true;
+    ownSubmissionTimer.current = setTimeout(() => {
+      ownSubmissionTimer.current = null;
+      if (!ownSubmissionRan.current) clearOwnSubmission();
+    }, 8000);
     const revision = pauseRevision.current;
     const scope = historyScopeKey;
     return () => {
-      if (revision === pauseRevision.current && scope === historyScope.current)
+      if (
+        revision === pauseRevision.current &&
+        scope === historyScope.current
+      )
         resumeFollowing();
+      else if (ownSubmission.current) {
+        // The replacement landed before admission; follow the continuation.
+        resumeFollowing();
+      }
     };
   };
   const requestBottomFollow = () => {
@@ -968,7 +1006,10 @@ function ConversationList({
     readingAnchor.current = null;
     bottomIntentUntil.current = 0;
     jumping.current = false;
-    if (changedView || !hadHistory) {
+    if (changedView) {
+      clearOwnSubmission();
+    }
+    if (changedView || !hadHistory || ownSubmission.current) {
       setShowAll(false);
       following.current = true;
       setStick(true);
@@ -1039,6 +1080,46 @@ function ConversationList({
     historyWindow,
     state.viewMode,
   ]);
+  useEffect(() => {
+    if (!ownSubmission.current) return;
+    const pending = blocks.some(
+      (block) => block.temporary && block.submissionStatus === "submitting",
+    );
+    const uncertain = blocks.some(
+      (block) => block.temporary && block.submissionStatus === "unknown",
+    );
+    if (isBusy(transcript)) {
+      if (ownSubmissionTimer.current !== null) {
+        clearTimeout(ownSubmissionTimer.current);
+        ownSubmissionTimer.current = null;
+      }
+      ownSubmissionActive.current = true;
+      ownSubmissionRan.current = true;
+      return;
+    }
+    if (pending) {
+      ownSubmissionActive.current = true;
+      return;
+    }
+    if (uncertain && !ownSubmissionRan.current) {
+      clearOwnSubmission();
+      return;
+    }
+    if (ownSubmissionActive.current && ownSubmissionRan.current) {
+      // The submitted turn settled: the continuation window is over.
+      clearOwnSubmission();
+      setHistoryChanged(false);
+    }
+  }, [transcript, blocks]);
+  useEffect(
+    () => () => {
+      if (ownSubmissionTimer.current !== null) {
+        clearTimeout(ownSubmissionTimer.current);
+        ownSubmissionTimer.current = null;
+      }
+    },
+    [],
+  );
   const navigate = (index: number) => {
     readingAnchor.current = null;
     bottomIntentUntil.current = 0;

@@ -16,6 +16,22 @@ matching `## <unit> v<ver>` section (falling back to path-scoped Git commits if 
 
 ## Unreleased
 
+## server v0.7.3 (2026-12-26)
+
+- Updated pinned `microcrab-core` (`microcrab-generate-transport 0.7.2`, `microcrab-session 0.7.3`) for OpenAI Responses gateway SSE compatibility (reminted terminal item IDs and mislabeled `response.*` event headers) and superseding prepared retries when switching models after a failed turn.
+
+## mobile v0.6.26 (2026-12-26)
+
+- Added bounded 50-entry session diagnostics, unknown/malformed event handling, top-level WS `error` code/message reporting, and Trace `Session diagnostics` plus zero-turn `audit_unavailable` empty state.
+- Ordered `android_sandbox` `PUT /runtime` after `client_tools.bind`, deduplicated concurrent/re-entry runtime opens, preserved Web `browser_sandbox` and foreign-device sandboxes read-only, and added offline project host notices.
+- Added nested slash catalog parsing, ephemeral/rejected-only `session.slash` feedback (no `result.content` fallback), diagnostic-only advisory `control_model` failures, reconnect diagnostic retention, and `hostDetached` clearing on sandbox recovery.
+
+## web v0.7.2 (2026-12-26)
+
+- Rendered `RequestAudit` metadata and actual `ended_at_ms` durations for Trace `model-request` entries and preserved intra-word underscores in `plainSummary`.
+- Added durable-block and `ownSubmissionRan` guards preventing false `History changed` banners on first turns and model-switch `history.reset`, suppressed idle reasonless `cancelled` plugin variant badges, and deduplicated concurrent `openHostSession` (`PUT /runtime`) calls.
+- Added `BroadcastChannel` + Web Locks `{ steal: true }` OPFS Browser Sandbox takeover coordination (`microcrab-host-browser 0.6.21`, retaining pinned `shell.wasm` `445d1577...`).
+
 ## server v0.7.2 (2026-12-26)
 
 - Integrated A2A `0.3.0` external speaker endpoints, `HostFlavor::AndroidSandbox` session binding, and 30-table relational storage IR (`storage-file`, `storage-sqlite`, `storage-postgres`).

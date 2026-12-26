@@ -71,6 +71,20 @@ class _TestWsConnector implements WsConnector {
   Future<WsConnection> connect(Uri uri, {required Map<String, String> headers}) async {
     final conn = _TestWsConnection();
     byPath[uri.path] = conn;
+    if (uri.path.startsWith('/api/v1/sessions/')) {
+      final sid = uri.pathSegments[uri.pathSegments.length - 2];
+      Timer(
+        const Duration(milliseconds: 1),
+        () => conn.emit({
+          'v': 1,
+          'type': 'subscribed',
+          'session_id': sid,
+          'meta': {
+            'session': {'id': sid, 'status': 'idle'},
+          },
+        }),
+      );
+    }
     return conn;
   }
 }
