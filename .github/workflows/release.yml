@@ -99,10 +99,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
             archive: zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ""
-            archive: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -193,9 +189,6 @@ jobs:
             musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            musl: false
-          - os: macos-latest
-            target: aarch64-apple-darwin
             musl: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -288,7 +281,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -440,10 +433,12 @@ jobs:
       github.ref == 'refs/heads/main' &&
       needs.detect.result == 'success' &&
       needs.detect.outputs.any_release == 'true' &&
-      (needs.detect.outputs.release_server != 'true' || needs.build-server.result == 'success') &&
-      (needs.detect.outputs.release_host != 'true' || needs.build-host.result == 'success') &&
-      (needs.detect.outputs.release_mobile != 'true' || needs.build-mobile.result == 'success') &&
-      (needs.detect.outputs.release_web != 'true' || needs.build-web.result == 'success')
+      (
+        (needs.detect.outputs.release_server == 'true' && needs.build-server.result == 'success') ||
+        (needs.detect.outputs.release_host == 'true' && needs.build-host.result == 'success') ||
+        (needs.detect.outputs.release_mobile == 'true' && needs.build-mobile.result == 'success') ||
+        (needs.detect.outputs.release_web == 'true' && needs.build-web.result == 'success')
+      )
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -473,6 +468,10 @@ jobs:
           RELEASE_WEB: ${{ needs.detect.outputs.release_web }}
           WEB_VERSION: ${{ needs.detect.outputs.web_version }}
           WEB_TAG: ${{ needs.detect.outputs.web_tag }}
+          BUILD_SERVER_RESULT: ${{ needs.build-server.result }}
+          BUILD_HOST_RESULT: ${{ needs.build-host.result }}
+          BUILD_MOBILE_RESULT: ${{ needs.build-mobile.result }}
+          BUILD_WEB_RESULT: ${{ needs.build-web.result }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -586,36 +585,63 @@ jobs:
               "${upload_assets[@]}"
           }
 
+          incomplete=0
+
           if [ "$RELEASE_SERVER" = "true" ]; then
-            mapfile -t files < <(find collected/dist-server-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
-            publish_unit server microcrab-server "$SERVER_VERSION" "$SERVER_TAG" \
-              "microcrab-server v${SERVER_VERSION}" 4 \
-              "storage-file,storage-sqlite,storage-postgres,grpc,ssh (no dev OIDC)" \
-              "" "" "${files[@]}"
+            if [ "$BUILD_SERVER_RESULT" = "success" ]; then
+              mapfile -t files < <(find collected/dist-server-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+              publish_unit server microcrab-server "$SERVER_VERSION" "$SERVER_TAG" \
+                "microcrab-server v${SERVER_VERSION}" 3 \
+                "storage-file,storage-sqlite,storage-postgres,grpc,ssh (no dev OIDC)" \
+                "" "" "${files[@]}"
+            else
+              echo "::error::Skipping server (${SERVER_TAG}) release because build-server ended with result=${BUILD_SERVER_RESULT}"
+              incomplete=1
+            fi
           fi
 
           if [ "$RELEASE_HOST" = "true" ]; then
-            mapfile -t files < <(find collected/dist-host-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
-            publish_unit host microcrab-host "$HOST_VERSION" "$HOST_TAG" \
-              "microcrab-host v${HOST_VERSION}" 6 \
-              "both (ws,grpc); includes static linux musl builds" \
-              "" "" "${files[@]}"
+            if [ "$BUILD_HOST_RESULT" = "success" ]; then
+              mapfile -t files < <(find collected/dist-host-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+              publish_unit host microcrab-host "$HOST_VERSION" "$HOST_TAG" \
+                "microcrab-host v${HOST_VERSION}" 5 \
+                "both (ws,grpc); includes static linux musl builds" \
+                "" "" "${files[@]}"
+            else
+              echo "::error::Skipping host (${HOST_TAG}) release because build-host ended with result=${BUILD_HOST_RESULT}"
+              incomplete=1
+            fi
           fi
 
           if [ "$RELEASE_MOBILE" = "true" ]; then
-            mapfile -t files < <(find collected/dist-mobile-android -maxdepth 1 -type f -name '*.apk' | sort)
-            signing_mode=$(cat collected/dist-mobile-android/signing_mode.txt)
-            publish_unit mobile microcrab_mobile "$MOBILE_VERSION" "$MOBILE_TAG" \
-              "microcrab-mobile v${MOBILE_VERSION} (+${MOBILE_BUILD})" 1 \
-              "android_sandbox isolated L2 host (arm64-v8a,x86_64)" \
-              "$signing_mode" "" "${files[@]}"
+            if [ "$BUILD_MOBILE_RESULT" = "success" ]; then
+              mapfile -t files < <(find collected/dist-mobile-android -maxdepth 1 -type f -name '*.apk' | sort)
+              signing_mode=$(cat collected/dist-mobile-android/signing_mode.txt)
+              publish_unit mobile microcrab_mobile "$MOBILE_VERSION" "$MOBILE_TAG" \
+                "microcrab-mobile v${MOBILE_VERSION} (+${MOBILE_BUILD})" 1 \
+                "android_sandbox isolated L2 host (arm64-v8a,x86_64)" \
+                "$signing_mode" "" "${files[@]}"
+            else
+              echo "::error::Skipping mobile (${MOBILE_TAG}) release because build-mobile ended with result=${BUILD_MOBILE_RESULT}"
+              incomplete=1
+            fi
           fi
 
           if [ "$RELEASE_WEB" = "true" ]; then
-            mapfile -t files < <(find collected/dist-web -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
-            frontend_sha=$(cat collected/dist-web/frontend_sha256.txt)
-            publish_unit web microcrab-web "$WEB_VERSION" "$WEB_TAG" \
-              "microcrab-web v${WEB_VERSION}" 2 \
-              "pure Vite production bundle (no external Zig plugins)" \
-              "" "$frontend_sha" "${files[@]}"
+            if [ "$BUILD_WEB_RESULT" = "success" ]; then
+              mapfile -t files < <(find collected/dist-web -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+              frontend_sha=$(cat collected/dist-web/frontend_sha256.txt)
+              publish_unit web microcrab-web "$WEB_VERSION" "$WEB_TAG" \
+                "microcrab-web v${WEB_VERSION}" 2 \
+                "pure Vite production bundle (no external Zig plugins)" \
+                "" "$frontend_sha" "${files[@]}"
+            else
+              echo "::error::Skipping web (${WEB_TAG}) release because build-web ended with result=${BUILD_WEB_RESULT}"
+              incomplete=1
+            fi
+          fi
+
+          if [ "$incomplete" -ne 0 ]; then
+            echo "::error::One or more requested release units failed to build and were skipped; succeeded units have been published."
+            exit 1
           fi
