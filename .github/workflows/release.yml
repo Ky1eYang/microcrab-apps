@@ -1,0 +1,617 @@
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/surfaces/server/Cargo.toml"
+      - "crates/hosts/host/Cargo.toml"
+      - "crates/surfaces/flutter-mobile/pubspec.yaml"
+      - "microcrab-web/frontend/package.json"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/changelog.py"
+  workflow_dispatch:
+    inputs:
+      components:
+        description: "Optional 'all' or comma-separated subset (server,host,mobile,web); empty compares against HEAD~1"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build, validate & preview release notes without pushing tags or creating GitHub Releases"
+        type: boolean
+        default: false
+
+concurrency:
+  group: apps-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    name: Detect Bumped Release Units
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      any_release: ${{ steps.detect.outputs.any_release }}
+      core_rev: ${{ steps.detect.outputs.core_rev }}
+      mobile_build: ${{ steps.detect.outputs.mobile_build }}
+      release_server: ${{ steps.detect.outputs.release_server }}
+      server_version: ${{ steps.detect.outputs.server_version }}
+      server_tag: ${{ steps.detect.outputs.server_tag }}
+      release_host: ${{ steps.detect.outputs.release_host }}
+      host_version: ${{ steps.detect.outputs.host_version }}
+      host_tag: ${{ steps.detect.outputs.host_tag }}
+      release_mobile: ${{ steps.detect.outputs.release_mobile }}
+      mobile_version: ${{ steps.detect.outputs.mobile_version }}
+      mobile_tag: ${{ steps.detect.outputs.mobile_tag }}
+      release_web: ${{ steps.detect.outputs.release_web }}
+      web_version: ${{ steps.detect.outputs.web_version }}
+      web_tag: ${{ steps.detect.outputs.web_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate manifests & rolling CHANGELOG window
+        run: python3 .github/scripts/changelog.py check
+      - name: Detect bumped units & missing tags
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_COMPONENTS: ${{ inputs.components }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(detect --event-name "$EVENT_NAME" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$BEFORE_SHA" ]; then
+            args+=(--before "$BEFORE_SHA")
+          fi
+          if [ -n "$INPUT_COMPONENTS" ]; then
+            args+=(--components "$INPUT_COMPONENTS")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 .github/scripts/changelog.py "${args[@]}"
+
+  build-server:
+    name: Build Server (${{ matrix.target }})
+    needs: [detect]
+    if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_server == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux SQLite libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Expose rust-lld and short target dir on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lld = Get-ChildItem -Path (rustc --print sysroot) -Filter "rust-lld.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $lld) { throw "rust-lld.exe not found in Rust sysroot" }
+          (Split-Path -Parent $lld) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_TARGET_DIR=C:\t" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VCPKGRS_DISABLE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server-${{ matrix.target }}
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Build microcrab-server (production features, no dev OIDC)
+        run: |
+          cargo build --release --locked --offline \
+            --target "${{ matrix.target }}" \
+            -p microcrab-server --bin microcrab-server \
+            --no-default-features \
+            --features storage-file,storage-sqlite,storage-postgres,grpc,ssh
+      - name: Package Server archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.detect.outputs.server_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stem="microcrab-server-v${VERSION}-${TARGET}"
+          stage="$RUNNER_TEMP/$stem"
+          mkdir -p "$stage" out
+          cp "target/${TARGET}/release/microcrab-server" "$stage/microcrab-server"
+          chmod 755 "$stage/microcrab-server"
+          cp config.example.jsonc README.md LICENSE "$stage/"
+          tar -C "$RUNNER_TEMP" -czf "out/${stem}.tar.gz" "$stem"
+      - name: Package Server archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.detect.outputs.server_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stem = "microcrab-server-v$env:VERSION-$env:TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $stem
+          New-Item -ItemType Directory -Force -Path $stage, "out" | Out-Null
+          Copy-Item "C:\t\$env:TARGET\release\microcrab-server.exe" (Join-Path $stage "microcrab-server.exe")
+          Copy-Item "config.example.jsonc", "README.md", "LICENSE" $stage
+          Compress-Archive -Path $stage -DestinationPath "out\$stem.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-server-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-host:
+    name: Build Host (${{ matrix.target }})
+    needs: [detect]
+    if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_host == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            musl: false
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            musl: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            musl: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain (static Linux host)
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools file
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Expose rust-lld and short target dir on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lld = Get-ChildItem -Path (rustc --print sysroot) -Filter "rust-lld.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $lld) { throw "rust-lld.exe not found in Rust sysroot" }
+          (Split-Path -Parent $lld) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_TARGET_DIR=C:\t" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host-${{ matrix.target }}
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Build microcrab-host (default ws + grpc carriers)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
+            target_upper=$(echo "$target_env" | tr '[:lower:]' '[:upper:]')
+            export "CC_${target_env}=musl-gcc"
+            export "CARGO_TARGET_${target_upper}_LINKER=musl-gcc"
+          fi
+          cargo build --release --locked --offline \
+            --target "${{ matrix.target }}" \
+            -p microcrab-host --bin microcrab-host
+      - name: Verify static linkage (musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/microcrab-host"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; then
+            echo "::error::Expected statically linked musl binary"
+            ldd "$bin" || true
+            exit 1
+          fi
+      - name: Package Host archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.detect.outputs.host_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stem="microcrab-host-v${VERSION}-${TARGET}"
+          stage="$RUNNER_TEMP/$stem"
+          mkdir -p "$stage" out
+          cp "target/${TARGET}/release/microcrab-host" "$stage/microcrab-host"
+          chmod 755 "$stage/microcrab-host"
+          cp README.md LICENSE "$stage/"
+          tar -C "$RUNNER_TEMP" -czf "out/${stem}.tar.gz" "$stem"
+      - name: Package Host archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.detect.outputs.host_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $stem = "microcrab-host-v$env:VERSION-$env:TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $stem
+          New-Item -ItemType Directory -Force -Path $stage, "out" | Out-Null
+          Copy-Item "C:\t\$env:TARGET\release\microcrab-host.exe" (Join-Path $stage "microcrab-host.exe")
+          Copy-Item "README.md", "LICENSE" $stage
+          Compress-Archive -Path $stage -DestinationPath "out\$stem.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-host-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-mobile:
+    name: Build Mobile Android APK
+    needs: [detect]
+    if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "tools platform-tools build-tools;35.0.0 ndk;27.2.12479018"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: taiki-e/install-action@cargo-ndk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/surfaces/flutter-mobile/native/android_l2_host
+          key: android-l2-host
+      - name: Test & cross-compile android_l2_host JNI libraries
+        working-directory: crates/surfaces/flutter-mobile/native/android_l2_host
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/27.2.12479018"
+          cargo fetch --locked
+          cargo test --locked --offline --lib -- --test-threads=1
+          cargo ndk -t arm64-v8a -t x86_64 --platform 29 \
+            -o ../../android/app/src/main/jniLibs \
+            build --release --locked --offline
+          ls -lh ../../android/app/src/main/jniLibs/arm64-v8a/libmicrocrab_android_l2.so
+          ls -lh ../../android/app/src/main/jniLibs/x86_64/libmicrocrab_android_l2.so
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Verify Flutter tests & build release APK
+        working-directory: crates/surfaces/flutter-mobile
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          flutter analyze
+          flutter test
+          flutter build apk --release
+      - name: Verify bundled JNI libraries and sign APK
+        working-directory: crates/surfaces/flutter-mobile
+        env:
+          VERSION: ${{ needs.detect.outputs.mobile_version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          apk="build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$apk"
+          unzip -l "$apk" | grep -q "lib/arm64-v8a/libmicrocrab_android_l2.so"
+          unzip -l "$apk" | grep -q "lib/x86_64/libmicrocrab_android_l2.so"
+
+          bt_dir=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          zipalign="$bt_dir/zipalign"
+          apksigner="$bt_dir/apksigner"
+
+          mkdir -p "$RUNNER_TEMP/mobile-out"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            ks="$RUNNER_TEMP/release.keystore"
+            trap 'rm -f "$ks"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ks"
+            aligned="$RUNNER_TEMP/aligned.apk"
+            out_apk="$RUNNER_TEMP/mobile-out/microcrab-mobile-v${VERSION}-android.apk"
+            "$zipalign" -p -f 4 "$apk" "$aligned"
+            "$apksigner" sign \
+              --ks "$ks" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "$out_apk" \
+              "$aligned"
+            "$apksigner" verify --verbose "$out_apk"
+            printf 'keystore' > "$RUNNER_TEMP/mobile-out/signing_mode.txt"
+          else
+            out_apk="$RUNNER_TEMP/mobile-out/microcrab-mobile-v${VERSION}-android-debug-signed.apk"
+            cp "$apk" "$out_apk"
+            "$apksigner" verify --verbose "$out_apk"
+            printf 'debug-fallback' > "$RUNNER_TEMP/mobile-out/signing_mode.txt"
+            echo "::notice::Android release signing secrets are not configured; retaining debug-signed APK."
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-mobile-android
+          path: ${{ runner.temp }}/mobile-out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-web:
+    name: Build microcrab-web Bundle
+    needs: [detect]
+    if: github.ref == 'refs/heads/main' && needs.detect.outputs.release_web == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: microcrab-web/frontend/package-lock.json
+      - name: Install, verify & build pure Vite frontend
+        working-directory: microcrab-web/frontend
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run check
+          npm run check:arch
+          npm run lint
+          npm_config_offline=true npm run build
+      - name: Package web distribution archives
+        env:
+          VERSION: ${{ needs.detect.outputs.web_version }}
+        run: |
+          set -euo pipefail
+          dist="microcrab-web/frontend/dist"
+          test -f "$dist/index.html"
+          mkdir -p out
+          python3 - "$dist/index.html" "out/frontend_sha256.txt" <<'PY'
+          import re, sys
+          from pathlib import Path
+          html = Path(sys.argv[1]).read_text(encoding="utf-8")
+          m = re.search(r'<meta name="microcrab-frontend-sha256" content="([0-9a-f]{64})"', html)
+          if not m:
+              raise SystemExit("Missing microcrab-frontend-sha256 meta tag in dist/index.html")
+          Path(sys.argv[2]).write_text(m.group(1), encoding="utf-8")
+          PY
+          stem="microcrab-web-v${VERSION}"
+          stage="$RUNNER_TEMP/$stem"
+          mkdir -p "$stage"
+          cp -a "$dist/." "$stage/"
+          cp microcrab-web/README.md LICENSE "$stage/"
+          tar -C "$RUNNER_TEMP" -czf "out/${stem}.tar.gz" "$stem"
+          (cd "$RUNNER_TEMP" && zip -qr "$GITHUB_WORKSPACE/out/${stem}.zip" "$stem")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-web
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-releases:
+    name: Tag & Publish Independent Releases
+    needs: [detect, build-server, build-host, build-mobile, build-web]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect.result == 'success' &&
+      needs.detect.outputs.any_release == 'true' &&
+      (needs.detect.outputs.release_server != 'true' || needs.build-server.result == 'success') &&
+      (needs.detect.outputs.release_host != 'true' || needs.build-host.result == 'success') &&
+      (needs.detect.outputs.release_mobile != 'true' || needs.build-mobile.result == 'success') &&
+      (needs.detect.outputs.release_web != 'true' || needs.build-web.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: collected
+          pattern: dist-*
+      - name: Generate checksums, manifests, notes & publish releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          CORE_REV: ${{ needs.detect.outputs.core_rev }}
+          MOBILE_BUILD: ${{ needs.detect.outputs.mobile_build }}
+          RELEASE_SERVER: ${{ needs.detect.outputs.release_server }}
+          SERVER_VERSION: ${{ needs.detect.outputs.server_version }}
+          SERVER_TAG: ${{ needs.detect.outputs.server_tag }}
+          RELEASE_HOST: ${{ needs.detect.outputs.release_host }}
+          HOST_VERSION: ${{ needs.detect.outputs.host_version }}
+          HOST_TAG: ${{ needs.detect.outputs.host_tag }}
+          RELEASE_MOBILE: ${{ needs.detect.outputs.release_mobile }}
+          MOBILE_VERSION: ${{ needs.detect.outputs.mobile_version }}
+          MOBILE_TAG: ${{ needs.detect.outputs.mobile_tag }}
+          RELEASE_WEB: ${{ needs.detect.outputs.release_web }}
+          WEB_VERSION: ${{ needs.detect.outputs.web_version }}
+          WEB_TAG: ${{ needs.detect.outputs.web_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          commit_sha=$(git rev-parse HEAD)
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          publish_unit() {
+            local unit="$1"
+            local package="$2"
+            local version="$3"
+            local tag="$4"
+            local title="$5"
+            local expected_count="$6"
+            local features="$7"
+            local signing="${8:-}"
+            local frontend_sha="${9:-}"
+            shift 9
+            local artifact_files=("$@")
+
+            if [ "${#artifact_files[@]}" -ne "$expected_count" ]; then
+              echo "::error::Expected ${expected_count} files for ${unit}, found ${#artifact_files[@]}"
+              exit 1
+            fi
+
+            local stage="$RUNNER_TEMP/release-${unit}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            local basenames=()
+            for f in "${artifact_files[@]}"; do
+              cp "$f" "$stage/"
+              basenames+=("$(basename "$f")")
+            done
+
+            local sums_file="$stage/${tag}-SHA256SUMS.txt"
+            local manifest_file="$stage/${tag}-manifest.json"
+            local notes_file="$stage/${tag}-notes.md"
+
+            (cd "$stage" && sha256sum -- "${basenames[@]}" > "${tag}-SHA256SUMS.txt")
+
+            python3 - "$unit" "$package" "$version" "$tag" "$commit_sha" "$CORE_REV" "$features" "$signing" "$frontend_sha" "$built_at" "$sums_file" "$manifest_file" "$stage" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          unit, package, version, tag, commit_sha, core_rev, features, signing, frontend_sha, built_at, sums_file, manifest_file, stage = sys.argv[1:]
+          stage_path = Path(stage)
+          artifacts = []
+          for p in sorted(stage_path.iterdir()):
+              if not p.is_file() or p.name in (Path(sums_file).name, Path(manifest_file).name) or p.name.endswith("-notes.md"):
+                  continue
+              data = p.read_bytes()
+              artifacts.append({
+                  "name": p.name,
+                  "bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              })
+          meta = {
+              "unit": unit,
+              "package": package,
+              "version": version,
+              "tag": tag,
+              "commit": commit_sha,
+              "core_rev": core_rev,
+              "features": features,
+              "built_at_utc": built_at,
+              "sha256sums_file": sums_file,
+              "artifacts": artifacts,
+          }
+          if signing:
+              meta["signing"] = signing
+          if frontend_sha:
+              meta["frontend_sha256"] = frontend_sha
+          Path(manifest_file).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          PY
+
+            python3 .github/scripts/changelog.py extract \
+              --unit "$unit" \
+              --version "$version" \
+              --metadata-json "$manifest_file" \
+              --output "$notes_file"
+
+            {
+              echo "### ${title} (\`${tag}\`)"
+              echo
+              cat "$notes_file"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY-RUN: skipping tag push and GitHub Release creation for ${tag}"
+              return 0
+            fi
+
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "Tag ${tag} already exists on origin; skipping release creation."
+              return 0
+            fi
+
+            git tag -a "$tag" -m "$title"
+            git push origin "refs/tags/${tag}"
+
+            local upload_assets=("$manifest_file" "$sums_file")
+            for f in "${artifact_files[@]}"; do
+              upload_assets+=("$stage/$(basename "$f")")
+            done
+            gh release create "$tag" \
+              --repo "${{ github.repository }}" \
+              --verify-tag \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              "${upload_assets[@]}"
+          }
+
+          if [ "$RELEASE_SERVER" = "true" ]; then
+            mapfile -t files < <(find collected/dist-server-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+            publish_unit server microcrab-server "$SERVER_VERSION" "$SERVER_TAG" \
+              "microcrab-server v${SERVER_VERSION}" 4 \
+              "storage-file,storage-sqlite,storage-postgres,grpc,ssh (no dev OIDC)" \
+              "" "" "${files[@]}"
+          fi
+
+          if [ "$RELEASE_HOST" = "true" ]; then
+            mapfile -t files < <(find collected/dist-host-* -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+            publish_unit host microcrab-host "$HOST_VERSION" "$HOST_TAG" \
+              "microcrab-host v${HOST_VERSION}" 6 \
+              "both (ws,grpc); includes static linux musl builds" \
+              "" "" "${files[@]}"
+          fi
+
+          if [ "$RELEASE_MOBILE" = "true" ]; then
+            mapfile -t files < <(find collected/dist-mobile-android -maxdepth 1 -type f -name '*.apk' | sort)
+            signing_mode=$(cat collected/dist-mobile-android/signing_mode.txt)
+            publish_unit mobile microcrab_mobile "$MOBILE_VERSION" "$MOBILE_TAG" \
+              "microcrab-mobile v${MOBILE_VERSION} (+${MOBILE_BUILD})" 1 \
+              "android_sandbox isolated L2 host (arm64-v8a,x86_64)" \
+              "$signing_mode" "" "${files[@]}"
+          fi
+
+          if [ "$RELEASE_WEB" = "true" ]; then
+            mapfile -t files < <(find collected/dist-web -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort)
+            frontend_sha=$(cat collected/dist-web/frontend_sha256.txt)
+            publish_unit web microcrab-web "$WEB_VERSION" "$WEB_TAG" \
+              "microcrab-web v${WEB_VERSION}" 2 \
+              "pure Vite production bundle (no external Zig plugins)" \
+              "" "$frontend_sha" "${files[@]}"
+          fi
