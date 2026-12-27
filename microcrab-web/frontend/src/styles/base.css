@@ -6,10 +6,6 @@
   display: none !important;
 }
 
-html {
-  scrollbar-gutter: stable;
-}
-
 html,
 body,
 #main {

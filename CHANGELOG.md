@@ -16,6 +16,10 @@ matching `## <unit> v<ver>` section (falling back to path-scoped Git commits if 
 
 ## Unreleased
 
+## web v0.7.4 (2026-12-28)
+
+- Removed root `html { scrollbar-gutter: stable }` clipping against `100dvw` app shells (`.shell`, `.sb-dashboard-root` switched to `width: 100%`) so translucent panel scrollbars stay unclipped and visible while scrolling across viewport, fractional-DPI, and zoom scales (`261227-6`).
+
 ## web v0.7.3 (2026-12-27)
 
 - Redesigned the composer Context Window Token Usage popover (`context-usage.ts`, `ContextUsagePanel.tsx`) to estimate per-category context token breakdown from byte shares via largest-remainder allocation, display occupancy water-level badges and remaining window capacity, and summarize session totals (`261227-5`).

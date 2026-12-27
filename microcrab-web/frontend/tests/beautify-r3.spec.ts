@@ -4,6 +4,8 @@ import { nativeBackend } from "./native-fixture";
 import { connectHostUI } from "./host-fixture";
 import { richMessages, RICH_TITLE } from "./beautify-data";
 
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
+
 async function session(page: Page) {
   const backend = await nativeBackend(page);
   backend.snapshot().messages = structuredClone(richMessages);
@@ -273,4 +275,140 @@ test("former text glyphs are aria-hidden icons and names keep their text", async
   );
   await expect(active.locator("svg.glyph-icon")).toHaveCount(1);
   await expect(active.locator(".picker-project-status svg")).toHaveCount(1);
+});
+
+test("conversation transcript scrollbar stays unclipped and visibly renders while scrolling across viewport scales", async ({
+  page,
+}) => {
+  const backend = await nativeBackend(page);
+  backend.snapshot().messages = [
+    {
+      id: "scroll-user",
+      role: "user",
+      text: "Long conversation",
+      parts: [],
+      tool_calls: [],
+    },
+    {
+      id: "scroll-assistant",
+      role: "assistant",
+      text: Array.from(
+        { length: 120 },
+        (_, index) => `Paragraph ${index}. Long enough to overflow every tested viewport scale.`,
+      ).join("\n\n"),
+      parts: [],
+      tool_calls: [],
+    },
+  ];
+  await page.goto("/#session/s1");
+  await connectHostUI(page);
+  const transcript = page.locator("#conversation-transcript");
+  await expect(transcript).toBeVisible();
+
+  const cases = [
+    { width: 390, height: 844, theme: "dark" },
+    { width: 768, height: 900, theme: "light" },
+    { width: 900, height: 800, theme: "dark" },
+    { width: 1280, height: 720, theme: "dark" },
+    { width: 1280, height: 720, theme: "light" },
+    { width: 1536, height: 864, theme: "dark" },
+    { width: 1920, height: 1080, theme: "light" },
+  ] as const;
+
+  for (const { width, height, theme } of cases) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate((nextTheme) => {
+      document.documentElement.setAttribute("data-theme", nextTheme);
+      const scroller = document.getElementById("conversation-transcript");
+      if (scroller) scroller.scrollTop = 0;
+    }, theme);
+
+    const bounds = await page.evaluate(() => {
+      const docEl = document.documentElement;
+      const scroller = document.getElementById("conversation-transcript")!;
+      const rect = scroller.getBoundingClientRect();
+      return {
+        scrollWidth: docEl.scrollWidth,
+        offsetWidth: docEl.offsetWidth,
+        clientWidth: docEl.clientWidth,
+        scrollerRight: rect.right,
+        scrollerTop: rect.top,
+        scrollerHeight: rect.height,
+        scrollerLeft: rect.left,
+        scrollerWidth: rect.width,
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+      };
+    });
+    expect(bounds.scrollWidth, `${width}x${height} ${theme} scrollWidth`).toBeLessThanOrEqual(
+      bounds.offsetWidth,
+    );
+    expect(bounds.offsetWidth, `${width}x${height} ${theme} offsetWidth`).toBe(
+      bounds.clientWidth,
+    );
+    expect(
+      Math.round(bounds.scrollerRight),
+      `${width}x${height} ${theme} scrollerRight`,
+    ).toBeLessThanOrEqual(bounds.offsetWidth);
+    expect(bounds.scrollHeight).toBeGreaterThan(bounds.clientHeight);
+
+    await page.mouse.move(
+      bounds.scrollerLeft + bounds.scrollerWidth / 2,
+      bounds.scrollerTop + Math.min(bounds.scrollerHeight / 2, 240),
+    );
+    await page.mouse.wheel(0, 260);
+    await expect
+      .poll(() => transcript.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+
+    const png = await page.screenshot();
+    const base64 = png.toString("base64");
+    const thumbRows = await page.evaluate(
+      async ({ data, right, top, height: h }) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${data}`;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext("2d")!;
+        ctx.drawImage(img, 0, 0);
+        const bgPx = ctx.getImageData(
+          Math.floor(right - 1),
+          Math.floor(top + 5),
+          1,
+          1,
+        ).data;
+        const stripX = Math.max(0, Math.floor(right - 12));
+        const stripW = Math.max(1, Math.min(12, canvas.width - stripX));
+        const startY = Math.max(0, Math.floor(top + 4));
+        const endY = Math.min(canvas.height - 4, Math.floor(top + h - 4));
+        let rows = 0;
+        for (let y = startY; y < endY; y++) {
+          const row = ctx.getImageData(stripX, y, stripW, 1).data;
+          for (let x = 0; x < stripW; x++) {
+            const diff =
+              Math.abs(row[x * 4] - bgPx[0]) +
+              Math.abs(row[x * 4 + 1] - bgPx[1]) +
+              Math.abs(row[x * 4 + 2] - bgPx[2]);
+            if (diff >= 18) {
+              rows++;
+              break;
+            }
+          }
+        }
+        return rows;
+      },
+      {
+        data: base64,
+        right: bounds.scrollerRight,
+        top: bounds.scrollerTop,
+        height: bounds.scrollerHeight,
+      },
+    );
+    expect(
+      thumbRows,
+      `${width}x${height} ${theme} visible scrollbar thumb rows`,
+    ).toBeGreaterThanOrEqual(12);
+  }
 });
