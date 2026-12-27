@@ -264,6 +264,10 @@ fn split_inventory_is_bound_to_reviewed_pins() -> Result<()> {
     let pins: Value = serde_json::from_str(include_str!(
         "../../../../../crates/hosts/browser/split/pins.json"
     ))?;
+    let shell_pins = pins["shell"].as_array().ok_or("expected shell pin array")?;
+    assert_eq!(shell_pins.len(), 2);
+    assert!(shell_pins.iter().any(|v| v == "445d15773acd8d60829fc47d7f3fb2d5e90ab48b9230535b67021c02b0c40044"));
+    assert!(shell_pins.iter().any(|v| v == "6b934310a6f8a2800ead829be1537f99e4daf84b938fcf07b17fefafe89a1f01"));
     let mut substitute = pins.clone();
     substitute["shell"] = json!(digest(b"replacement"));
     let manifest = fixture.assets.join("browser-host-assets.json");

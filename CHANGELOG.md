@@ -16,6 +16,11 @@ matching `## <unit> v<ver>` section (falling back to path-scoped Git commits if 
 
 ## Unreleased
 
+## web v0.7.3 (2026-12-27)
+
+- Redesigned the composer Context Window Token Usage popover (`context-usage.ts`, `ContextUsagePanel.tsx`) to estimate per-category context token breakdown from byte shares via largest-remainder allocation, display occupancy water-level badges and remaining window capacity, and summarize session totals (`261227-5`).
+- Added cross-host `rustc 1.100.1` reviewed `shell.wasm` pins (Windows and Linux) and `rust-src` sysroot path remapping in `prepare.mjs` and `microcrab-xtask` (`microcrab-host-browser 0.6.22`, `microcrab-xtask 0.6.21`, `261227-4`).
+
 ## server v0.7.3 (2026-12-26)
 
 - Updated pinned `microcrab-core` (`microcrab-generate-transport 0.7.2`, `microcrab-session 0.7.3`) for OpenAI Responses gateway SSE compatibility (reminted terminal item IDs and mislabeled `response.*` event headers) and superseding prepared retries when switching models after a failed turn.

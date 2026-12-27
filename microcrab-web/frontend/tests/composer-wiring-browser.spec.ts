@@ -1187,21 +1187,21 @@ test("statistics distinguish unknown token occupancy from real measured bytes", 
   });
   await expect(page.getByTestId("statistics-usage")).toContainText("上下文 —");
   await page.getByTestId("statistics-usage").click();
-  await expect(page.locator("#statistics-usage-details")).toContainText(
-    "123 B / 1,000 B",
-  );
-  await expect(page.locator("#statistics-usage-details")).toContainText(
-    "900 tok",
-  );
+  // Stale for a reason other than context_changed_since_request: no usable
+  // measurement, so no token estimate is shown (boundary 1).
+  const staleDetails = page.locator("#statistics-usage-details");
+  await expect(staleDetails).toHaveAttribute("aria-label", "上下文窗口");
+  await expect(staleDetails.locator(".ctx-bar-empty")).toHaveCount(1);
+  await expect(staleDetails).not.toContainText("900");
+  await expect(staleDetails).not.toContainText("123");
+  await expect(staleDetails).not.toContainText("~");
+  await expect(staleDetails).not.toContainText("上次请求后有变动");
   await expect(page.locator("#statistics-usage-details")).not.toContainText(
     "计量范围",
   );
   await expect(page.locator("#statistics-usage-details")).not.toContainText(
     "上次请求实测",
   );
-  await expect(
-    page.locator("#statistics-usage-details .statistics-help").last(),
-  ).toHaveAttribute("title", /上次请求实测/);
   await expect(page.locator("#statistics-usage-details")).not.toContainText(
     "context_changed",
   );
@@ -1286,9 +1286,13 @@ test("Context percentage uses current measured tokens and never byte ratios", as
     );
   }
   await page.getByTestId("statistics-usage").click();
-  await expect(page.locator("#statistics-usage-details")).toContainText(
-    "请求输入 token",
-  );
+  const unavailable = page.locator("#statistics-usage-details");
+  await expect(unavailable).toContainText("暂无可用的上下文用量");
+  await expect(
+    unavailable.locator(".ctx-window-limit .ctx-num"),
+  ).toHaveAttribute("title", "1,000");
+  await expect(unavailable).not.toContainText("200");
+  await expect(unavailable).not.toContainText("~");
   await page.evaluate(() => {
     const h = (window as any).h;
     h.store.update({
@@ -1337,17 +1341,31 @@ test("context overview keeps cache hit and exact consumption buckets together", 
   const overview = page.locator("#statistics-usage-details");
   await expect(overview).toHaveAttribute("role", "dialog");
   await expect(overview.locator(".dock-popover-header")).toContainText(
-    "1,123 tok",
+    "上下文窗口",
   );
-  const row = (label: string) =>
-    overview
-      .locator(".dock-stat-row")
-      .filter({ has: page.locator(".dock-stat-label", { hasText: label }) });
-  await expect(row("缓存命中率")).toContainText("75.0%");
-  await expect(row("非缓存输入 token")).toContainText("200");
-  await expect(row("缓存读取")).toContainText("750");
-  await expect(row("缓存写入")).toContainText("50");
-  await expect(row("输出（含推理）")).toContainText("123");
+  await expect(overview.locator(".dock-popover-header")).not.toContainText(
+    "tok",
+  );
+  // Context section: measured 200 of 1,000 tokens, no category bytes.
+  await expect(overview.locator(".ctx-main-value")).toHaveText("200 / 1k");
+  await expect(overview.locator(".ctx-occupancy")).toHaveText("20.0%");
+  await expect(overview.locator(".ctx-remaining")).toHaveText("剩余 800 · 80.0%");
+  await expect(overview).toContainText("暂无上下文构成数据");
+  const session = overview.getByTestId("ctx-session");
+  await expect(session.locator(".ctx-section-title")).toHaveText(
+    "会话累计 · 含子会话",
+  );
+  const cell = (label: string) =>
+    session.locator(".ctx-session-cell").filter({
+      has: page.locator(".ctx-session-label", { hasText: label }),
+    });
+  await expect(cell("缓存命中率")).toContainText("75.0%");
+  await expect(cell("累计输入")).toContainText("1,000");
+  await expect(cell("累计输出")).toContainText("123");
+  await expect(cell("累计总量")).toContainText("1,123");
+  await expect(overview).not.toContainText("非缓存输入");
+  await expect(overview).not.toContainText("缓存读取");
+  await expect(overview).not.toContainText(" B");
   await page.keyboard.press("Escape");
   await expect(overview).toHaveCount(0);
   await expect(trigger).toBeFocused();
@@ -1384,17 +1402,18 @@ test("Google-style usage without cache metadata still displays inclusive input a
   await expect(trigger).toContainText("上下文 —");
   await trigger.click();
   const overview = page.locator("#statistics-usage-details");
-  const row = (label: string) =>
-    overview
-      .locator(".dock-stat-row")
-      .filter({ has: page.locator(".dock-stat-label", { hasText: label }) });
-  await expect(row("输入（含缓存）")).toContainText("3,891");
-  await expect(row("输出（含推理）")).toContainText("311");
-  await expect(overview.locator(".dock-popover-header")).toContainText(
-    "4,202 tok",
-  );
-  await expect(row("缓存命中率")).toContainText("-");
-  await expect(row("非缓存输入 token")).toContainText("-");
+  const cell = (label: string) =>
+    overview.locator(".ctx-session-cell").filter({
+      has: page.locator(".ctx-session-label", { hasText: label }),
+    });
+  await expect(cell("累计输入")).toContainText("3,891");
+  await expect(cell("累计输出")).toContainText("311");
+  await expect(cell("累计总量")).toContainText("4,202");
+  // Unknown values render as an em dash, never 0.
+  await expect(cell("缓存命中率").locator(".ctx-session-value")).toHaveText("—");
+  // Stale without the context_changed_since_request reason: no measurement.
+  await expect(overview).toContainText("暂无可用的上下文用量");
+  await expect(overview).not.toContainText("~");
   await expect(overview).not.toContainText("NaN");
 });
 
@@ -1478,7 +1497,12 @@ test("activity renders actual generation measurements and Context shows only mai
   await page.keyboard.press("Escape");
   await page.getByTestId("statistics-usage").click();
   const context = page.locator("#statistics-usage-details");
-  await expect(context).toContainText("250 B");
+  // No measured prompt tokens: category bytes are never shown as bytes or
+  // turned into estimated tokens.
+  await expect(context).not.toContainText("250");
+  await expect(context).not.toContainText(" B");
+  await expect(context).not.toContainText("~");
+  await expect(context).toContainText("暂无可用的上下文用量");
   await expect(context).toContainText("缓存命中率");
   await expect(context).toContainText("50.0%");
   await expect(context).not.toContainText("fingerprint");

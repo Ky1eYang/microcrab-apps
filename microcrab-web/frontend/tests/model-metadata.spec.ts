@@ -520,10 +520,10 @@ test("catalog capacity survives bootstrap and refresh before any model request",
   await expect(usage).toContainText("上下文 —");
   await usage.click();
   const details = page.locator("#statistics-usage-details");
-  const windowRow = details
-    .locator(".dock-stat-row")
-    .filter({ hasText: "模型上下文窗口 token" });
-  await expect(windowRow).toContainText("500,000");
+  // No model request yet: boundary 1 shows the catalog window limit.
+  const windowRow = details.locator(".ctx-window-limit .ctx-num");
+  await expect(windowRow).toHaveText("500k");
+  await expect(windowRow).toHaveAttribute("title", "500,000");
   await expect(usage).not.toContainText("%");
   await page.keyboard.press("Escape");
   await page.locator(".composer-model-pill").click();
@@ -536,7 +536,8 @@ test("catalog capacity survives bootstrap and refresh before any model request",
     .first()
     .click();
   await usage.click();
-  await expect(windowRow).toContainText("400,000");
-  await expect(windowRow).not.toContainText("999");
+  await expect(windowRow).toHaveText("400k");
+  await expect(windowRow).toHaveAttribute("title", "400,000");
+  await expect(windowRow).not.toHaveAttribute("title", "999");
   await expect(usage).not.toContainText("%");
 });

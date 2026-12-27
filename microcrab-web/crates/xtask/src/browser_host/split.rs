@@ -9,11 +9,28 @@ const PY_WORKER: &[u8] = include_bytes!("../../../../../crates/hosts/browser/spl
 const WORKER: &[u8] = include_bytes!("../../../../../crates/hosts/browser/split/shell-worker.mjs");
 const REALM: &[u8] = include_bytes!("../../../../../crates/hosts/browser/browser/realm.html");
 
+fn matches_pin(actual: &str, hash: &Value) -> bool {
+    let valid = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    };
+    match hash {
+        Value::String(s) => valid(s) && s == actual,
+        Value::Array(list) => {
+            !list.is_empty()
+                && list.iter().all(|v| v.as_str().is_some_and(valid))
+                && list.iter().any(|v| v.as_str() == Some(actual))
+        }
+        _ => false,
+    }
+}
+
 fn pinned(dir: &Path, name: &str, hash: &Value) -> Result<Vec<u8>> {
     safe_relative(name)?;
     reject_symlink_path(dir, name)?;
     let bytes = fs::read(dir.join(name))?;
-    if bytes.is_empty() || hash.as_str() != Some(&digest(&bytes)) {
+    if bytes.is_empty() || !matches_pin(&digest(&bytes), hash) {
         return Err(format!("SHA-256 mismatch for split asset {name}").into());
     }
     Ok(bytes)

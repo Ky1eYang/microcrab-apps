@@ -47,8 +47,10 @@ Review any change of bytes before updating the pins.
 ## Reproduce and verify
 
 Use Node 24, Git, tar, Rust 1.100.1 with the wasm32-unknown-unknown target
-and a new build directory. Run from the superproject. The reference build
-used Windows x86-64. Other hosts must produce the same digest to stage.
+and a new build directory. Run from the superproject. `pins.json` records the
+reviewed `rustc 1.100.1` `shell.wasm` digests for both Windows x86-64
+(`445d1577…`) and Linux x86-64 (`6b934310…`); builds on other hosts must match
+one of those reviewed digests to stage.
 Only explicit dependency setup may append `--fetch` to the first command.
 All regular builds use the locked offline Cargo graph.
 
@@ -62,7 +64,7 @@ node microcrab-apps/microcrab-web/frontend/scripts/python-and-cleanup-fixture.mj
 ```
 
 The isolated recipe builds the patched crates beneath the wrapper workspace
-to keep Cargo package identities relative. It remaps build and registry paths,
+to keep Cargo package identities relative. It remaps build, sysroot (`rust-src`) and registry paths,
 uses the [release profile](adapter/Cargo.toml.in), and transforms only
 `broker.invoke` with Asyncify. Never select a different output on hash failure.
 Review `licenses.json` in the build directory. It stays outside the served set.

@@ -8,13 +8,19 @@ export function OverviewPopover({
   children,
   titleValue,
   testId,
+  variant,
+  heading,
 }: {
   id: string;
   title: string;
   trigger: ReactNode;
   children: ReactNode;
-  titleValue?: string;
+  titleValue?: ReactNode;
   testId?: string;
+  /** "usage" renders the redesigned context-window usage layout. */
+  variant?: "usage";
+  /** Visible title override; the dialog keeps `title` as its accessible name. */
+  heading?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -57,10 +63,12 @@ export function OverviewPopover({
           id={`${id}-details`}
           role="dialog"
           aria-label={title}
-          className="dock-popover-card composer-stats-popover"
+          className={`dock-popover-card composer-stats-popover${
+            variant === "usage" ? " composer-usage-popover" : ""
+          }`}
         >
           <div className="dock-popover-header">
-            <span>{title}</span>
+            <span>{heading ?? title}</span>
             {titleValue != null && <span>{titleValue}</span>}
           </div>
           <div className="dock-popover-rows">{children}</div>

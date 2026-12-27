@@ -257,3 +257,14 @@
     --plugin-focus: Highlight;
   }
 }
+
+/* Context usage popover segment palette: aliases only, no literal colours. */
+:root,
+[data-theme] {
+  --ctx-seg-system: var(--chart-2);
+  --ctx-seg-tools: var(--chart-3);
+  --ctx-seg-conversation: var(--chart-1);
+  --ctx-seg-tool-results: var(--chart-4);
+  --ctx-seg-framing: var(--chart-6);
+  --ctx-track: var(--bg-muted);
+}

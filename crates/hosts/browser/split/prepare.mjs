@@ -17,7 +17,8 @@ const run = (cwd, tool, args, options = {}) =>
 function checked(path, expected) {
   const bytes = readFileSync(path);
   const hash = createHash('sha256').update(bytes).digest('hex');
-  if (hash !== expected) throw Error('SHA-256 mismatch for ' + path + ': ' + hash);
+  const allowed = Array.isArray(expected) ? expected : [expected];
+  if (!allowed.includes(hash)) throw Error('SHA-256 mismatch for ' + path + ': ' + hash);
   return bytes;
 }
 
@@ -36,7 +37,9 @@ const rustc = args => execFileSync('rustc', args, {encoding: 'utf8'}).trim();
 const version = rustc(['-vV']);
 if (!version.startsWith('rustc 1.100.1 ')) throw Error('Expected rustc 1.100.1, got ' + version);
 const host = version.match(/^host: (.+)$/m)[1].trim();
-const bin = join(rustc(['--print', 'sysroot']), 'lib', 'rustlib', host, 'bin');
+const commit = version.match(/^commit-hash: ([0-9a-f]{40})$/m)[1];
+const sysroot = rustc(['--print', 'sysroot']);
+const bin = join(sysroot, 'lib', 'rustlib', host, 'bin');
 if (process.argv[4] === '--fetch') run(adapter, 'cargo', ['fetch','--locked','--target',target]);
 const metadata = JSON.parse(run(adapter, 'cargo',
   ['metadata', '--locked', '--offline', '--filter-platform', target, '--format-version', '1'],
@@ -50,11 +53,15 @@ for (const [name, , license] of inventory) {
 }
 writeFileSync(join(work, 'licenses.json'), JSON.stringify(inventory, null, 2));
 checked(join(work, 'licenses.json'), pins.licenses);
-// Panic locations otherwise embed the build directory and private Cargo home.
+// Panic locations otherwise embed the build directory, rust-src sysroot and private Cargo home.
 const registry = new Set(metadata.packages.filter(p => p.source)
   .map(p => dirname(dirname(p.manifest_path))));
-const flags = ['--remap-path-prefix=' + work + '=/build',
-  ...Array.from(registry, path => '--remap-path-prefix=' + path + '=/registry')];
+const flags = [
+  '--remap-path-prefix=' + work + '=/build',
+  '--remap-path-prefix=' + join(sysroot, 'lib', 'rustlib', 'src', 'rust') + '=/rustc/' + commit,
+  '--remap-path-prefix=' + sysroot + '=/sysroot',
+  ...Array.from(registry, path => '--remap-path-prefix=' + path + '=/registry'),
+];
 run(adapter, 'cargo', ['build','--locked','--offline','--release','--target',target],
   {env: {...process.env, PATH: bin + delimiter + process.env.PATH, CARGO_ENCODED_RUSTFLAGS: flags.join('\x1f')}});
 run(work, 'tar', ['-xzf','binaryen-132.0.0.tgz','package/bin/wasm-opt','package/bin/package.json','package/package.json']);
