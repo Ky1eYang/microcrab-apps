@@ -211,7 +211,7 @@ function SessionRow({
             disabled={!canFork}
             onClick={() => act("ForkSession")}
           >
-            <Icon name="compact" size={14} />
+            <Icon name="fork" size={14} />
             <span>{t("rail.fork")}</span>
           </button>
           <button

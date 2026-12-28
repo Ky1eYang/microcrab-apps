@@ -270,12 +270,13 @@ pub(in crate::manager) async fn query_cached(
                     format!("Display graph records could not be decoded: {cause}"),
                 )
             })?;
-        let mut resolved = Vec::with_capacity(records.len());
-        for record in records {
-            let inherited = record.event["phase"] == "fork_record";
-            let mut record = resolve_fork_record(manager, owner, record).await?;
-            completions.sanitize(&mut record, &actual, inherited);
-            resolved.push(record);
+        let inherited_flags: Vec<bool> = records
+            .iter()
+            .map(|record| record.event["phase"] == "fork_record")
+            .collect();
+        let mut resolved = resolve_fork_records_batch(manager, owner, records).await?;
+        for (record, inherited) in resolved.iter_mut().zip(inherited_flags) {
+            completions.sanitize(record, &actual, inherited);
         }
         if completions.has_legacy() {
             let head = if let Some(point) = &child_point {
@@ -853,6 +854,152 @@ pub(super) async fn resolve_fork_record(
     }
     record.event = event;
     Ok(record)
+}
+
+/// Batch-resolve immutable fork pointers, checking owner authorization and
+/// filesystem scope once per distinct source Session per hop while preserving
+/// exact `source_record_hash` and `source_attempt_id` verification on every row.
+pub(super) async fn resolve_fork_records_batch(
+    manager: &Manager,
+    owner: &str,
+    records: Vec<ArchiveRecord>,
+) -> Result<Vec<ArchiveRecord>, WireError> {
+    if records.is_empty() {
+        return Ok(records);
+    }
+    let mut results: Vec<ArchiveRecord> = records;
+    let mut visited: Vec<HashSet<(String, u64)>> = vec![HashSet::new(); results.len()];
+    let mut verified_sources: HashMap<String, microcrab_storage::display::DisplayArchive> =
+        HashMap::new();
+    let sessions_root = manager.config.data_dir.join("sessions");
+
+    struct ForkPointer {
+        idx: usize,
+        sequence: u64,
+        high: u64,
+        expected_hash: String,
+        expected_attempt: String,
+    }
+
+    loop {
+        let mut active_by_source: HashMap<String, Vec<ForkPointer>> = HashMap::new();
+        for (idx, record) in results.iter().enumerate() {
+            let event = &record.event;
+            if event["phase"] != "fork_record" {
+                continue;
+            }
+            let id = event["source_session_id"]
+                .as_str()
+                .filter(|id| crate::config::valid_id(id))
+                .ok_or_else(|| error("Invalid display fork source"))?
+                .to_owned();
+            let sequence = event["source_sequence"]
+                .as_u64()
+                .filter(|sequence| *sequence > 0)
+                .ok_or_else(|| error("Invalid display fork cursor"))?;
+            let high = event["source_high_water"]
+                .as_u64()
+                .filter(|high| *high >= sequence)
+                .ok_or_else(|| error("Invalid display fork boundary"))?;
+            let expected_hash = event["source_record_hash"]
+                .as_str()
+                .ok_or_else(|| error("Display fork source integrity mismatch"))?
+                .to_owned();
+            let expected_attempt = event["source_attempt_id"]
+                .as_str()
+                .ok_or_else(|| error("Display fork source integrity mismatch"))?
+                .to_owned();
+            if !visited[idx].insert((id.clone(), sequence)) {
+                return Err(error("Display fork reference cycle"));
+            }
+            active_by_source.entry(id).or_default().push(ForkPointer {
+                idx,
+                sequence,
+                high,
+                expected_hash,
+                expected_attempt,
+            });
+        }
+        if active_by_source.is_empty() {
+            break;
+        }
+        for (id, mut items) in active_by_source {
+            let source = if let Some(cached) = verified_sources.get(&id) {
+                cached.clone()
+            } else {
+                let source_record = manager
+                    .directory
+                    .get(owner, &id)
+                    .await
+                    .map_err(super::super::safe)?
+                    .ok_or_else(|| error("Display fork source missing"))?;
+                if !manager.project_visible(&source_record).await {
+                    return Err(super::super::unavailable());
+                }
+                let sessions = sessions_root.clone();
+                let checked_id = id.clone();
+                let checked_directory = sessions.join(&id);
+                tokio::task::spawn_blocking(move || {
+                    check_scope(&sessions, &checked_id, None, &checked_directory, false)
+                })
+                .await
+                .map_err(|_| error("Display fork scope worker failed"))??;
+                let source = source_with_storage(&manager.storage, owner, &id, &id);
+                verified_sources.insert(id.clone(), source.clone());
+                source
+            };
+            items.sort_unstable_by_key(|item| item.sequence);
+            let mut pos = 0;
+            while pos < items.len() {
+                let start_seq = items[pos].sequence;
+                let mut end_pos = pos;
+                let mut max_high = items[pos].high;
+                while end_pos + 1 < items.len() {
+                    let next_seq = items[end_pos + 1].sequence;
+                    let span = next_seq.saturating_sub(start_seq) + 1;
+                    let gap = next_seq.saturating_sub(items[end_pos].sequence);
+                    if span > 128 || gap > 64 {
+                        break;
+                    }
+                    end_pos += 1;
+                    max_high = max_high.max(items[end_pos].high);
+                }
+                let upper_seq = items[end_pos].sequence.min(max_high);
+                let mut fetched: HashMap<u64, ArchiveRecord> = HashMap::new();
+                let mut after = start_seq - 1;
+                while after < upper_seq {
+                    let page = source
+                        .query(after, Some(upper_seq), 128)
+                        .await
+                        .map_err(|_| error("Display fork source unavailable"))?
+                        .ok_or_else(|| error("Display fork source record missing"))?;
+                    if page.records.is_empty() {
+                        break;
+                    }
+                    for row in page.records {
+                        after = row.sequence;
+                        fetched.insert(row.sequence, row);
+                    }
+                    if page.next_cursor.is_none() {
+                        break;
+                    }
+                }
+                for item in &items[pos..=end_pos] {
+                    let original = fetched
+                        .get(&item.sequence)
+                        .ok_or_else(|| error("Display fork source record missing"))?;
+                    let hash = microcrab_storage::history::content_hash(original)
+                        .map_err(|_| error("Display fork source integrity unavailable"))?;
+                    if hash != item.expected_hash || original.attempt_id != item.expected_attempt {
+                        return Err(error("Display fork source integrity mismatch"));
+                    }
+                    results[item.idx].event = original.event.clone();
+                }
+                pos = end_pos + 1;
+            }
+        }
+    }
+    Ok(results)
 }
 
 /// An owner-visible Directory record does not grant authority over a linked

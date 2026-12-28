@@ -425,6 +425,7 @@ export function ActionBar({
   pending = false,
   answerAdmitted = false,
   user = false,
+  forkTargetId,
   revertId,
   retryId,
   tokens,
@@ -438,14 +439,25 @@ export function ActionBar({
   pending?: boolean;
   answerAdmitted?: boolean;
   user?: boolean;
+  forkTargetId?: string;
   revertId?: string;
   retryId?: string;
   tokens?: ReturnType<typeof answerTokenUsage>;
 }) {
   const dispatch = useAppDispatch();
-  const selected = useAppSelector((state) =>
-    JSON.stringify({
+  const selected = useAppSelector((state) => {
+    const active = state.sessions.find((item) => item.id === state.sessionId);
+    const checkpointId = (state.history as { checkpoint_id?: string } | null)
+      ?.checkpoint_id;
+    return JSON.stringify({
       capabilities: state.capabilities,
+      sessionId: state.sessionId,
+      sessionParentId: active?.parentID ?? null,
+      sessionArchived: active?.archived === true,
+      hostFlavor: active?.hostFlavor ?? null,
+      forkPending: state.forkPending,
+      forkUnknown: state.sessionId ? !!state.forkUnknown?.[state.sessionId] : false,
+      checkpointId: checkpointId ?? null,
       sessionStatus: state.transcript.sessionStatus,
       inboxActive: state.transcript.inboxActive,
       agentInitRetryRequired: state.agentInitRetryRequired,
@@ -456,8 +468,8 @@ export function ActionBar({
       isCreatingSession: state.isCreatingSession,
       historyAvailable: state.historyAvailable,
       resolvedLocale: state.resolvedLocale,
-    }),
-  );
+    });
+  });
   const state = useMemo(() => JSON.parse(selected), [selected]);
   const [copied, setCopied] = useState(false);
   // Only user input retains the existing browser mount-time fallback.
@@ -509,8 +521,43 @@ export function ActionBar({
             className={copied ? "check-icon" : "copy-icon"}
           />
         </button>
-        {!!pluginActions?.length && (
-          <ActionMenu key={pluginActionScope} items={pluginActions} />
+        {forkTargetId && (
+          <button
+            className="action-icon-btn action-fork-btn"
+            title={
+              state.forkUnknown
+                ? t("rail.forkUnknown")
+                : t("message.forkTurn")
+            }
+            aria-label={
+              state.forkUnknown
+                ? t("rail.forkUnknown")
+                : t("message.forkTurn")
+            }
+            data-testid="fork-turn-block"
+            data-message-id={forkTargetId}
+            disabled={
+              !state.sessionId ||
+              !!state.sessionParentId ||
+              !state.capabilities?.methods.includes("session.fork") ||
+              !!state.forkPending ||
+              state.forkUnknown ||
+              state.isCreatingSession ||
+              state.historyMutationPending ||
+              state.sessionArchived ||
+              state.hostFlavor === "android_sandbox"
+            }
+            onClick={() =>
+              dispatch({
+                type: "ForkSession",
+                value: state.sessionId,
+                targetMessageId: forkTargetId,
+                expectedCheckpointId: state.checkpointId ?? undefined,
+              })
+            }
+          >
+            <Icon name="fork" />
+          </button>
         )}
         {revertId && (
           <button
@@ -541,6 +588,9 @@ export function ActionBar({
           </button>
         )}
         {retryId && <RetryButton retryId={retryId} />}
+        {!!pluginActions?.length && (
+          <ActionMenu key={pluginActionScope} items={pluginActions} />
+        )}
       </div>
       <div className="action-trailing-info">
         {tokens && (

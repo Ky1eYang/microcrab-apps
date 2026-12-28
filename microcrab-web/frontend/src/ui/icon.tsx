@@ -60,6 +60,16 @@ const shapes = new Map<string, ReactNode>([
     </>,
   ],
   [
+    "fork",
+    <>
+      <circle cx="12" cy="18" r="2.5" />
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="18" cy="6" r="2.5" />
+      <path d="M18 8.5v1a3 3 0 0 1-3 3H9a3 3 0 0 1-3-3v-1" />
+      <path d="M12 12.5v3" />
+    </>,
+  ],
+  [
     "copy",
     <>
       <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />

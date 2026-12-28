@@ -319,20 +319,54 @@ impl Manager {
         response: &mut Value,
     ) -> Result<(), WireError> {
         let mut rows = Vec::with_capacity(read.records.len());
-        for sequence in &read.records {
-            let row = source
-                .query(sequence - 1, Some(*sequence), 1)
-                .await
-                .map_err(super::super::safe)?
-                .and_then(|page| page.records.into_iter().next())
-                .ok_or_else(stale)?;
-            rows.push(row);
+        let mut sorted = read.records.clone();
+        sorted.sort_unstable();
+        let wanted: std::collections::HashSet<u64> = read.records.iter().copied().collect();
+        let mut fetched: std::collections::HashMap<u64, microcrab_storage::display::ArchiveRecord> =
+            std::collections::HashMap::with_capacity(read.records.len());
+        let mut pos = 0;
+        while pos < sorted.len() {
+            let start = sorted[pos];
+            let mut end_pos = pos;
+            while end_pos + 1 < sorted.len() {
+                let next = sorted[end_pos + 1];
+                if next.saturating_sub(start) + 1 > 128 || next.saturating_sub(sorted[end_pos]) > 64
+                {
+                    break;
+                }
+                end_pos += 1;
+            }
+            let upper = sorted[end_pos];
+            let mut after = start - 1;
+            while after < upper {
+                let page = source
+                    .query(after, Some(upper), 128)
+                    .await
+                    .map_err(super::super::safe)?
+                    .ok_or_else(stale)?;
+                if page.records.is_empty() {
+                    break;
+                }
+                for row in page.records {
+                    after = row.sequence;
+                    if wanted.contains(&row.sequence) {
+                        fetched.insert(row.sequence, row);
+                    }
+                }
+                if page.next_cursor.is_none() {
+                    break;
+                }
+            }
+            pos = end_pos + 1;
         }
+        for sequence in &read.records {
+            rows.push(fetched.remove(sequence).ok_or_else(stale)?);
+        }
+        let originals = query::resolve_fork_records_batch(self, owner, rows).await?;
         let mut text = String::new();
         let mut stamp = Value::Null;
         let mut record = read.record;
-        for pointer in rows {
-            let original = query::resolve_fork_record(self, owner, pointer).await?;
+        for original in originals {
             let offset = read.offset + text.len() as u64;
             let start = original.event["display_block"]["content_offset"]
                 .as_u64()

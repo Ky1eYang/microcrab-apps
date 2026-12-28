@@ -1233,6 +1233,7 @@
   "subagent.open": "展开阅读",
   "message.copyPrompt": "复制提问",
   "message.copyAnswer": "复制回答",
+  "message.forkTurn": "从此轮结束处分叉",
   "message.answerInProgress": "正在生成回答",
   "message.answerTimeUnknown": "时间未知",
   "conversation.noPromptText": "（无提问文本）",

@@ -33,6 +33,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 const DEFAULT_WRITER_QUEUE_CAP: usize = 256;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_READER_POOL_CAP: usize = 8;
 
 type WriteTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -56,6 +57,7 @@ pub struct SqliteStorageInstance {
     writer_epoch: u64,
     writer: Option<mpsc::SyncSender<WriterCmd>>,
     readers: Arc<Semaphore>,
+    reader_pool: Arc<std::sync::Mutex<Vec<Connection>>>,
     // A queued task keeps its read guard until the writer has finished.
     shutdown: Arc<RwLock<Option<Shutdown>>>,
 }
@@ -116,7 +118,10 @@ impl SqliteStorageInstance {
             read_only: false,
             writer_epoch,
             writer: Some(tx),
-            readers: Arc::new(Semaphore::new(8)),
+            readers: Arc::new(Semaphore::new(DEFAULT_READER_POOL_CAP)),
+            reader_pool: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+                DEFAULT_READER_POOL_CAP,
+            ))),
             shutdown: Arc::new(RwLock::new(None)),
         })
     }
@@ -160,7 +165,10 @@ impl SqliteStorageInstance {
             read_only: true,
             writer_epoch,
             writer: None,
-            readers: Arc::new(Semaphore::new(8)),
+            readers: Arc::new(Semaphore::new(DEFAULT_READER_POOL_CAP)),
+            reader_pool: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+                DEFAULT_READER_POOL_CAP,
+            ))),
             shutdown: Arc::new(RwLock::new(None)),
         })
     }
@@ -262,16 +270,38 @@ impl SqliteStorageInstance {
             return Err(StoreError::Unavailable("sqlite instance drained".into()));
         }
         let path = self.db_path.clone();
+        let pool = self.reader_pool.clone();
         tokio::task::spawn_blocking(move || {
             // Return the slot before releasing the admission guard observed by drain.
             let _lifetime = (permit, admission);
-            let conn = Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| StoreError::Unavailable(format!("open snapshot reader failed: {e}")))?;
-            configure_connection(&conn, true)?;
-            f(&conn)
+            let conn = match pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                Some(conn) => conn,
+                None => {
+                    let conn = Connection::open_with_flags(
+                        &path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(|e| {
+                        StoreError::Unavailable(format!("open snapshot reader failed: {e}"))
+                    })?;
+                    configure_connection(&conn, true)?;
+                    conn.pragma_update(None, "query_only", "ON")
+                        .map_err(map_sql_err)?;
+                    conn
+                }
+            };
+            let result = f(&conn);
+            let reusable = !matches!(
+                &result,
+                Err(StoreError::Unavailable(_) | StoreError::Corrupt(_))
+            );
+            if reusable {
+                let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() < DEFAULT_READER_POOL_CAP {
+                    idle.push(conn);
+                }
+            }
+            result
         })
         .await
         .map_err(|e| StoreError::Unavailable(format!("reader task failed: {e}")))?
@@ -605,6 +635,10 @@ impl InstanceAuthority for SqliteStorageInstance {
 
     async fn drain(&self) -> StoreResult<()> {
         let mut shutdown = self.shutdown.write().await;
+        // Close all idle pooled reader connections once in-flight readers have exited.
+        let pooled =
+            std::mem::take(&mut *self.reader_pool.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(pooled);
         // Keep the ACK in the instance if a caller cancels while the writer is closing.
         let state = shutdown.get_or_insert_with(|| {
             let Some(writer) = &self.writer else {
@@ -708,6 +742,36 @@ impl ContentPort for SqliteStorageInstance {
         let cap = self.frame_cap;
         self.run_read(move |conn| read_content_conn(conn, &domain, digest, cap))
             .await
+    }
+
+    async fn get_bytes_batch(
+        &self,
+        domain: &ContentDomain,
+        digests: &[Digest32],
+    ) -> StoreResult<std::collections::HashMap<Digest32, Vec<u8>>> {
+        if digests.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let domain = domain.clone();
+        domain.validate()?;
+        let cap = self.frame_cap;
+        let mut unique = Vec::with_capacity(digests.len());
+        let mut seen = std::collections::HashSet::with_capacity(digests.len());
+        for &d in digests {
+            if seen.insert(d) {
+                unique.push(d);
+            }
+        }
+        self.run_read(move |conn| {
+            let mut out = std::collections::HashMap::with_capacity(unique.len());
+            for digest in unique {
+                if let Some(bytes) = read_content_conn(conn, &domain, digest, cap)? {
+                    out.insert(digest, bytes);
+                }
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn chunk_count(

@@ -728,9 +728,288 @@ impl DialogueReplyPort for SqliteStorageInstance {
     }
 }
 
+struct EventWrite {
+    key: StreamKey,
+    expected_seq: u64,
+    origin: String,
+    input_hash: Digest32,
+    body_bytes: Vec<u8>,
+    extra_blobs: Vec<Vec<u8>>,
+    event_kind: String,
+    prev_hash: Option<Digest32>,
+    record_hash: Option<Digest32>,
+    attempt: Option<String>,
+    occurred_ms: u64,
+    metrics_bytes: Option<Vec<u8>>,
+    display_blocks: Vec<DisplayBlockEntry>,
+    display_links: Vec<DisplayLinkEntry>,
+    checkpoint_bytes: Option<Vec<u8>>,
+}
+
+fn append_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cap: usize,
+    item: EventWrite,
+) -> StoreResult<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>> {
+    let EventWrite {
+        key,
+        expected_seq,
+        origin,
+        input_hash,
+        body_bytes,
+        extra_blobs,
+        event_kind,
+        prev_hash,
+        record_hash,
+        attempt,
+        occurred_ms,
+        metrics_bytes,
+        display_blocks,
+        display_links,
+        checkpoint_bytes,
+    } = item;
+    require_live_session_tx(tx, &key.owner, &key.session_id, true)?;
+    key.validate_display(attempt.as_deref(), &display_blocks, &display_links)?;
+    let kind_s = stream_kind_str(key.kind);
+
+    let existing = tx
+        .prepare_cached(
+            "SELECT seq, input, body, event_kind, prev_hash, record_hash, attempt, occurred, metrics FROM stream_events WHERE owner = ?1 AND sid = ?2 AND kind = ?3 AND ledger = ?4 AND origin = ?5",
+        )
+        .map_err(map_sql_err)?
+        .query_row(
+            params![key.owner, key.session_id, kind_s, key.ledger, origin],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Option<Vec<u8>>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<Vec<u8>>>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if let Some((seq, inp, body, ek, ph, rh, att, occ, met)) = existing {
+        if inp.as_slice() != input_hash.as_bytes() || ek != event_kind {
+            return Err(StoreError::Conflict(
+                "stream origin bound to different input/event_kind".into(),
+            ));
+        }
+        let head = load_stream_head(tx, &key)?
+            .ok_or_else(|| StoreError::Corrupt("event without stream head".into()))?;
+        return Ok(CommitOutcome {
+            value: (
+                head,
+                StreamEventEntry {
+                    key,
+                    seq: seq as u64,
+                    origin,
+                    input_hash,
+                    body: decode_digest32(body)?,
+                    event_kind: ek,
+                    prev_hash: ph.map(decode_digest32).transpose()?,
+                    record_hash: rh.map(decode_digest32).transpose()?,
+                    epoch: None,
+                    turn_no: None,
+                    round_no: None,
+                    call_id: None,
+                    request_hash: None,
+                    attempt: att,
+                    occurred_ms: occ as u64,
+                    metrics_bytes: met,
+                },
+            ),
+            replayed: true,
+            writes: WriteCounts::zero(),
+        });
+    }
+
+    let prior = load_stream_head(tx, &key)?;
+    let cur_seq = prior.as_ref().map_or(0, |h| h.seq);
+    if cur_seq != expected_seq {
+        return Err(StoreError::Conflict(format!(
+            "stale stream seq: expected {expected_seq}, actual {cur_seq}"
+        )));
+    }
+    let mut writes = WriteCounts::zero();
+    let domain = ContentDomain::Session {
+        owner: key.owner.clone(),
+        session_id: key.session_id.clone(),
+    };
+    let body = put_content_tx(tx, &domain, &body_bytes, cap, &mut writes)?.digest;
+    for blob in &extra_blobs {
+        let _ = put_content_tx(tx, &domain, blob, cap, &mut writes)?;
+    }
+    let has_new_checkpoint = checkpoint_bytes.is_some();
+    let checkpoint = match checkpoint_bytes {
+        Some(b) => Some(put_content_tx(tx, &domain, &b, cap, &mut writes)?.digest),
+        None => prior.as_ref().and_then(|h| h.checkpoint),
+    };
+    let next_seq = cur_seq + 1;
+    let next_chain = record_hash.or_else(|| prior.as_ref().and_then(|h| h.chain));
+    let next_cp_seq = if has_new_checkpoint && key.kind == StreamKind::Display {
+        Some(next_seq)
+    } else {
+        prior.as_ref().and_then(|h| h.checkpoint_seq)
+    };
+    let dash_through = prior.as_ref().and_then(|h| h.dashboard_through);
+
+    if prior.is_some() {
+        tx.prepare_cached(
+            "UPDATE streams SET seq = ?1, chain = ?2, checkpoint_seq = ?3, checkpoint = ?4 WHERE owner = ?5 AND sid = ?6 AND kind = ?7 AND ledger = ?8",
+        )
+        .map_err(map_sql_err)?
+        .execute(params![
+            next_seq as i64,
+            next_chain.map(|d| d.0.to_vec()),
+            next_cp_seq.map(|v| v as i64),
+            checkpoint.map(|d| d.0.to_vec()),
+            key.owner,
+            key.session_id,
+            kind_s,
+            key.ledger
+        ])
+        .map_err(map_sql_err)?;
+        writes.rows_updated += 1;
+    } else {
+        tx.prepare_cached(
+            "INSERT INTO streams(owner, sid, kind, ledger, seq, chain, checkpoint_seq, checkpoint, dashboard_through) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+        )
+        .map_err(map_sql_err)?
+        .execute(params![
+            key.owner,
+            key.session_id,
+            kind_s,
+            key.ledger,
+            next_seq as i64,
+            next_chain.map(|d| d.0.to_vec()),
+            next_cp_seq.map(|v| v as i64),
+            checkpoint.map(|d| d.0.to_vec()),
+        ])
+        .map_err(map_sql_err)?;
+        writes.rows_inserted += 1;
+    }
+    tx.prepare_cached(
+        "INSERT INTO stream_events(owner, sid, kind, ledger, seq, origin, input, body, event_kind, prev_hash, record_hash, attempt, occurred, metrics) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )
+    .map_err(map_sql_err)?
+    .execute(params![
+        key.owner,
+        key.session_id,
+        kind_s,
+        key.ledger,
+        next_seq as i64,
+        origin,
+        input_hash.as_bytes().as_slice(),
+        body.as_bytes().as_slice(),
+        event_kind,
+        prev_hash.map(|d| d.0.to_vec()),
+        record_hash.map(|d| d.0.to_vec()),
+        attempt,
+        occurred_ms as i64,
+        metrics_bytes,
+    ])
+    .map_err(map_sql_err)?;
+    writes.rows_inserted += 1;
+
+    if key.kind == StreamKind::Display {
+        for b in display_blocks {
+            tx.prepare_cached(
+                "INSERT INTO display_blocks(owner, sid, block, parent_block, block_type, content_ref, content_bytes, seq, occurred, attempt, stream_key, origin_scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(owner, sid, block) DO UPDATE SET parent_block=excluded.parent_block, block_type=excluded.block_type, content_ref=excluded.content_ref, content_bytes=excluded.content_bytes, seq=excluded.seq, occurred=excluded.occurred, attempt=excluded.attempt, stream_key=excluded.stream_key, origin_scope=excluded.origin_scope",
+            )
+            .map_err(map_sql_err)?
+            .execute(params![
+                b.owner,
+                b.session_id,
+                b.block_id,
+                b.parent_block,
+                b.block_type,
+                b.content_ref,
+                b.content_bytes as i64,
+                b.seq as i64,
+                b.occurred_ms as i64,
+                b.attempt,
+                b.stream_key,
+                b.origin_scope,
+            ])
+            .map_err(map_sql_err)?;
+            writes.rows_inserted += 1;
+        }
+        for l in display_links {
+            if l.kind == DisplayLinkKind::SelectionIntent
+                && l.intent_bytes.is_none()
+                && l.target.is_none()
+            {
+                tx.prepare_cached(
+                    "DELETE FROM display_links WHERE owner=?1 AND sid=?2 AND kind='selection_intent' AND link_key=?3",
+                )
+                .map_err(map_sql_err)?
+                .execute(params![key.owner, key.session_id, l.link_key])
+                .map_err(map_sql_err)?;
+                continue;
+            }
+            tx.prepare_cached(
+                "INSERT INTO display_links(owner, sid, kind, link_key, target, intent) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(owner, sid, kind, link_key) DO UPDATE SET target=excluded.target, intent=excluded.intent",
+            )
+            .map_err(map_sql_err)?
+            .execute(params![
+                l.owner,
+                l.session_id,
+                display_link_kind_str(l.kind),
+                l.link_key,
+                l.target,
+                l.intent_bytes,
+            ])
+            .map_err(map_sql_err)?;
+            writes.rows_inserted += 1;
+        }
+    }
+
+    Ok(CommitOutcome {
+        value: (
+            StreamHeadEntry {
+                key: key.clone(),
+                seq: next_seq,
+                chain: next_chain,
+                checkpoint_seq: next_cp_seq,
+                checkpoint,
+                dashboard_through: dash_through,
+            },
+            StreamEventEntry {
+                key,
+                seq: next_seq,
+                origin,
+                input_hash,
+                body,
+                event_kind,
+                prev_hash,
+                record_hash,
+                epoch: None,
+                turn_no: None,
+                round_no: None,
+                call_id: None,
+                request_hash: None,
+                attempt,
+                occurred_ms,
+                metrics_bytes,
+            },
+        ),
+        replayed: false,
+        writes,
+    })
+}
+
 impl SqliteStorageInstance {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn append_event_with_blobs(
+    async fn append_event_with_blobs(
         &self,
         key: StreamKey,
         expected_seq: u64,
@@ -750,231 +1029,26 @@ impl SqliteStorageInstance {
     ) -> StoreResult<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>> {
         key.validate()?;
         validate_id("origin", &origin)?;
-        let body_bytes = body_bytes.to_vec();
+        let item = EventWrite {
+            key,
+            expected_seq,
+            origin,
+            input_hash,
+            body_bytes: body_bytes.to_vec(),
+            extra_blobs,
+            event_kind,
+            prev_hash,
+            record_hash,
+            attempt,
+            occurred_ms,
+            metrics_bytes,
+            display_blocks,
+            display_links,
+            checkpoint_bytes,
+        };
         let cap = self.frame_cap();
-        self.run_write(move |tx| {
-            require_live_session_tx(tx, &key.owner, &key.session_id, true)?;
-            key.validate_display(attempt.as_deref(), &display_blocks, &display_links)?;
-            let kind_s = stream_kind_str(key.kind);
-
-            let existing = tx
-                .query_row(
-                    "SELECT seq, input, body, event_kind, prev_hash, record_hash, attempt, occurred, metrics FROM stream_events WHERE owner = ?1 AND sid = ?2 AND kind = ?3 AND ledger = ?4 AND origin = ?5",
-                    params![key.owner, key.session_id, kind_s, key.ledger, origin],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, Vec<u8>>(1)?,
-                            r.get::<_, Vec<u8>>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, Option<Vec<u8>>>(4)?,
-                            r.get::<_, Option<Vec<u8>>>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, i64>(7)?,
-                            r.get::<_, Option<Vec<u8>>>(8)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(map_sql_err)?;
-            if let Some((seq, inp, body, ek, ph, rh, att, occ, met)) = existing {
-                if inp.as_slice() != input_hash.as_bytes() || ek != event_kind {
-                    return Err(StoreError::Conflict(
-                        "stream origin bound to different input/event_kind".into(),
-                    ));
-                }
-                let head = load_stream_head(tx, &key)?
-                    .ok_or_else(|| StoreError::Corrupt("event without stream head".into()))?;
-                return Ok(CommitOutcome {
-                    value: (
-                        head,
-                        StreamEventEntry {
-                            key,
-                            seq: seq as u64,
-                            origin,
-                            input_hash,
-                            body: decode_digest32(body)?,
-                            event_kind: ek,
-                            prev_hash: ph.map(decode_digest32).transpose()?,
-                            record_hash: rh.map(decode_digest32).transpose()?,
-                            epoch: None,
-                            turn_no: None,
-                            round_no: None,
-                            call_id: None,
-                            request_hash: None,
-                            attempt: att,
-                            occurred_ms: occ as u64,
-                            metrics_bytes: met,
-                        },
-                    ),
-                    replayed: true,
-                    writes: WriteCounts::zero(),
-                });
-            }
-
-            let prior = load_stream_head(tx, &key)?;
-            let cur_seq = prior.as_ref().map_or(0, |h| h.seq);
-            if cur_seq != expected_seq {
-                return Err(StoreError::Conflict(format!(
-                    "stale stream seq: expected {expected_seq}, actual {cur_seq}"
-                )));
-            }
-            let mut writes = WriteCounts::zero();
-            let domain = ContentDomain::Session {
-                owner: key.owner.clone(),
-                session_id: key.session_id.clone(),
-            };
-            let body = put_content_tx(tx, &domain, &body_bytes, cap, &mut writes)?.digest;
-            for blob in &extra_blobs {
-                let _ = put_content_tx(tx, &domain, blob, cap, &mut writes)?;
-            }
-            let checkpoint = match checkpoint_bytes {
-                Some(b) => Some(put_content_tx(tx, &domain, &b, cap, &mut writes)?.digest),
-                None => prior.as_ref().and_then(|h| h.checkpoint),
-            };
-            let next_seq = cur_seq + 1;
-            let next_chain = record_hash.or_else(|| prior.as_ref().and_then(|h| h.chain));
-            let next_cp_seq = if checkpoint.is_some() && key.kind == StreamKind::Display {
-                Some(next_seq)
-            } else {
-                prior.as_ref().and_then(|h| h.checkpoint_seq)
-            };
-            let dash_through = prior.as_ref().and_then(|h| h.dashboard_through);
-
-            if prior.is_some() {
-                tx.execute(
-                    "UPDATE streams SET seq = ?1, chain = ?2, checkpoint_seq = ?3, checkpoint = ?4 WHERE owner = ?5 AND sid = ?6 AND kind = ?7 AND ledger = ?8",
-                    params![
-                        next_seq as i64,
-                        next_chain.map(|d| d.0.to_vec()),
-                        next_cp_seq.map(|v| v as i64),
-                        checkpoint.map(|d| d.0.to_vec()),
-                        key.owner,
-                        key.session_id,
-                        kind_s,
-                        key.ledger
-                    ],
-                )
-                .map_err(map_sql_err)?;
-                writes.rows_updated += 1;
-            } else {
-                tx.execute(
-                    "INSERT INTO streams(owner, sid, kind, ledger, seq, chain, checkpoint_seq, checkpoint, dashboard_through) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
-                    params![
-                        key.owner,
-                        key.session_id,
-                        kind_s,
-                        key.ledger,
-                        next_seq as i64,
-                        next_chain.map(|d| d.0.to_vec()),
-                        next_cp_seq.map(|v| v as i64),
-                        checkpoint.map(|d| d.0.to_vec()),
-                    ],
-                )
-                .map_err(map_sql_err)?;
-                writes.rows_inserted += 1;
-            }
-            tx.execute(
-                "INSERT INTO stream_events(owner, sid, kind, ledger, seq, origin, input, body, event_kind, prev_hash, record_hash, attempt, occurred, metrics) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    key.owner,
-                    key.session_id,
-                    kind_s,
-                    key.ledger,
-                    next_seq as i64,
-                    origin,
-                    input_hash.as_bytes().as_slice(),
-                    body.as_bytes().as_slice(),
-                    event_kind,
-                    prev_hash.map(|d| d.0.to_vec()),
-                    record_hash.map(|d| d.0.to_vec()),
-                    attempt,
-                    occurred_ms as i64,
-                    metrics_bytes,
-                ],
-            )
-            .map_err(map_sql_err)?;
-            writes.rows_inserted += 1;
-
-            if key.kind == StreamKind::Display {
-                for b in display_blocks {
-                    tx.execute(
-                        "INSERT INTO display_blocks(owner, sid, block, parent_block, block_type, content_ref, content_bytes, seq, occurred, attempt, stream_key, origin_scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                         ON CONFLICT(owner, sid, block) DO UPDATE SET parent_block=excluded.parent_block, block_type=excluded.block_type, content_ref=excluded.content_ref, content_bytes=excluded.content_bytes, seq=excluded.seq, occurred=excluded.occurred, attempt=excluded.attempt, stream_key=excluded.stream_key, origin_scope=excluded.origin_scope",
-                        params![
-                            b.owner,
-                            b.session_id,
-                            b.block_id,
-                            b.parent_block,
-                            b.block_type,
-                            b.content_ref,
-                            b.content_bytes as i64,
-                            b.seq as i64,
-                            b.occurred_ms as i64,
-                            b.attempt,
-                            b.stream_key,
-                            b.origin_scope,
-                        ],
-                    )
-                    .map_err(map_sql_err)?;
-                    writes.rows_inserted += 1;
-                }
-                for l in display_links {
-                if l.kind == DisplayLinkKind::SelectionIntent && l.intent_bytes.is_none() && l.target.is_none() {
-                    tx.execute("DELETE FROM display_links WHERE owner=?1 AND sid=?2 AND kind='selection_intent' AND link_key=?3", params![key.owner, key.session_id, l.link_key]).map_err(map_sql_err)?;
-                    continue;
-                }
-                    tx.execute(
-                        "INSERT INTO display_links(owner, sid, kind, link_key, target, intent) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(owner, sid, kind, link_key) DO UPDATE SET target=excluded.target, intent=excluded.intent",
-                        params![
-                            l.owner,
-                            l.session_id,
-                            display_link_kind_str(l.kind),
-                            l.link_key,
-                            l.target,
-                            l.intent_bytes,
-                        ],
-                    )
-                    .map_err(map_sql_err)?;
-                    writes.rows_inserted += 1;
-                }
-            }
-
-            Ok(CommitOutcome {
-                value: (
-                    StreamHeadEntry {
-                        key: key.clone(),
-                        seq: next_seq,
-                        chain: next_chain,
-                        checkpoint_seq: next_cp_seq,
-                        checkpoint,
-                        dashboard_through: dash_through,
-                    },
-                    StreamEventEntry {
-                        key,
-                        seq: next_seq,
-                        origin,
-                        input_hash,
-                        body,
-                        event_kind,
-                        prev_hash,
-                        record_hash,
-                        epoch: None,
-                        turn_no: None,
-                        round_no: None,
-                        call_id: None,
-                        request_hash: None,
-                        attempt,
-                        occurred_ms,
-                        metrics_bytes,
-                    },
-                ),
-                replayed: false,
-                writes,
-            })
-        })
-        .await
+        self.run_write(move |tx| append_event_tx(tx, cap, item))
+            .await
     }
 }
 
@@ -1254,6 +1328,57 @@ impl StreamPort for SqliteStorageInstance {
             fields.links,
             fields.checkpoint,
         )
+        .await
+    }
+
+    async fn append_segmented_events_batch(
+        &self,
+        events: Vec<microcrab_storage::ir::OwnedSegmentedEvent>,
+    ) -> StoreResult<Vec<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>>> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::with_capacity(events.len());
+        for event in events {
+            let microcrab_storage::ir::OwnedSegmentedEvent {
+                key,
+                expected_seq,
+                origin,
+                input_hash,
+                envelope_bytes,
+                extra_blobs,
+                occurred_ms,
+                details,
+            } = event;
+            key.validate()?;
+            validate_id("origin", &origin)?;
+            let fields = details.for_stream(key.kind, input_hash)?;
+            items.push(EventWrite {
+                key,
+                expected_seq,
+                origin,
+                input_hash,
+                body_bytes: envelope_bytes,
+                extra_blobs,
+                event_kind: fields.event_kind,
+                prev_hash: fields.prev_hash,
+                record_hash: fields.record_hash,
+                attempt: fields.attempt,
+                occurred_ms,
+                metrics_bytes: None,
+                display_blocks: fields.blocks,
+                display_links: fields.links,
+                checkpoint_bytes: fields.checkpoint,
+            });
+        }
+        let cap = self.frame_cap();
+        self.run_write(move |tx| {
+            let mut outcomes = Vec::with_capacity(items.len());
+            for item in items {
+                outcomes.push(append_event_tx(tx, cap, item)?);
+            }
+            Ok(outcomes)
+        })
         .await
     }
 

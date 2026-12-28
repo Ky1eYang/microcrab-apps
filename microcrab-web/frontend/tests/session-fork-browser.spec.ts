@@ -234,3 +234,121 @@ test("confirmed allocation survives failed target attach and own-history availab
     travels: 1,
   });
 });
+
+test("completed turn card exposes fork button while busy and sends target_message_id without expected_revision", async ({
+  page,
+}) => {
+  const backend = await nativeBackend(page, { extraMethods: ["session.fork"] });
+  const snap = backend.snapshot();
+  snap.session.status = "running";
+  snap.history = { checkpoint_id: "cp-head-1" };
+  snap.messages = [
+    { id: "u1", role: "user", text: "第一轮提问", parts: [], tool_calls: [] },
+    {
+      id: "a1",
+      role: "assistant",
+      text: "第一轮完成回答",
+      parts: [],
+      tool_calls: [],
+      response_admission: "admitted",
+    } as any,
+    { id: "u2", role: "user", text: "第二轮提问", parts: [], tool_calls: [] },
+    {
+      id: "a2",
+      role: "assistant",
+      text: "第二轮完成回答",
+      parts: [],
+      tool_calls: [],
+      response_admission: "admitted",
+    } as any,
+  ];
+  const forks: any[] = [];
+  await page.route("**/api/v1/sessions/s1/fork", async (route) => {
+    const body = route.request().postDataJSON();
+    forks.push(body);
+    await route.fulfill({
+      json: {
+        ...snap.session,
+        id: `fork-${forks.length}`,
+        title: `原生会话 (${forks.length + 1})`,
+        status: "idle",
+        revision: 0,
+      },
+    });
+  });
+  await page.goto("/#/session/s1");
+  await expect(page.getByText("第一轮完成回答", { exact: true })).toBeVisible();
+  const turnButtons = page.getByTestId("fork-turn-block");
+  await expect(turnButtons).toHaveCount(2);
+  await expect(turnButtons.first()).toHaveAttribute("data-message-id", "a1");
+  await expect(turnButtons.first()).toBeEnabled();
+  await page.getByText("第一轮完成回答", { exact: true }).hover();
+  await turnButtons.first().click();
+  await expect.poll(() => forks.length).toBe(1);
+  expect(forks[0]).toEqual({
+    operation_id: expect.any(String),
+    target_message_id: "a1",
+    expected_checkpoint_id: "cp-head-1",
+  });
+  expect(forks[0].expected_revision).toBeUndefined();
+});
+
+test("distinct turn cards keep separate forkTargets keys when attach fails", async ({
+  page,
+}) => {
+  const backend = await nativeBackend(page);
+  await page.goto("/");
+  const result = await page.evaluate(async (snapshot) => {
+    const { AppStore } = await import("/src/state/store.ts");
+    const store: any = new AppStore();
+    store.update({
+      sessionId: "s1",
+      connection: "ws",
+      authSession: { authenticated: true },
+      capabilities: { methods: ["session.fork"] },
+    });
+    store.subscription = { snapshot };
+    store.snapshot({ ...snapshot, session: { ...snapshot.session, status: "running" } });
+    const calls: any[] = [];
+    store.api.request = async (method: string, params: any) => {
+      if (method === "session.fork") {
+        calls.push(params);
+        return {
+          ...snapshot.session,
+          id: `fork-${params.target_message_id}`,
+          status: "idle",
+        };
+      }
+      throw Error(`Unexpected method ${method}`);
+    };
+    store.attach = async () => {
+      throw Error("attach failed");
+    };
+    await store
+      .dispatch({
+        type: "ForkSession",
+        value: "s1",
+        targetMessageId: "a1",
+        expectedCheckpointId: "cp-1",
+      })
+      .catch(() => {});
+    await store
+      .dispatch({
+        type: "ForkSession",
+        value: "s1",
+        targetMessageId: "a2",
+        expectedCheckpointId: "cp-1",
+      })
+      .catch(() => {});
+    const targets = { ...store.state.forkTargets };
+    store.stop();
+    return { callCount: calls.length, targets };
+  }, backend.snapshot());
+  expect(result).toEqual({
+    callCount: 2,
+    targets: {
+      "s1:a1": "fork-a1",
+      "s1:a2": "fork-a2",
+    },
+  });
+});
