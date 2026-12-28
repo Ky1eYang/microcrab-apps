@@ -506,35 +506,41 @@ export async function handleSecondaryDispatch(
     }
     case "ForkSession": {
       const id = String(action.value ?? "");
+      const targetMessageId = action.targetMessageId;
+      const expectedCheckpointId = action.expectedCheckpointId;
+      const isTurnFork = !!targetMessageId;
+      const targetKey = targetMessageId ? `${id}:${targetMessageId}` : id;
       const source = state.sessions.find((item) => item.id === id);
       if (state.forkPending) return { handled: true };
       if (state.forkUnknown?.[id])
         throw Error(t("error.fork.unknownRefresh"));
-      if (
+      const baseBlocked =
         !source ||
         source.parentID ||
         source.archived ||
         id !== state.sessionId ||
+        !state.authSession?.authenticated ||
+        state.isCreatingSession ||
+        state.historyMutationPending;
+      const latestOnlyBlocked =
         ctx.getSubscription()?.snapshot.session.id !== id ||
         state.connection !== "ws" ||
-        !state.authSession?.authenticated ||
         state.agentInitRetryRequired ||
         state.transcript.sessionStatus !== "idle" ||
-        state.isCreatingSession ||
         state.compactInflight ||
         state.modeSelectionPending ||
-        state.modelSelectionPending
-      )
+        state.modelSelectionPending;
+      if (baseBlocked || (!isTurnFork && latestOnlyBlocked))
         throw Error(t("error.fork.requireReadySource"));
       const cycle = ctx.getLifecycle();
-      const knownTarget = state.forkTargets?.[id];
+      const knownTarget = state.forkTargets?.[targetKey];
       if (knownTarget) {
         ctx.update({ forkPending: id, menuSession: null });
         try {
           await ctx.attach(knownTarget);
           if (cycle !== ctx.getLifecycle()) return { handled: true };
           const targets = { ...ctx.getState().forkTargets };
-          delete targets[id];
+          delete targets[targetKey];
           ctx.update({ forkTargets: targets });
         } finally {
           if (cycle === ctx.getLifecycle()) ctx.update({ forkPending: null });
@@ -572,7 +578,11 @@ export async function handleSecondaryDispatch(
           "session.fork",
           {
             operation_id: operationId,
-            expected_revision: source.revision,
+            ...(isTurnFork ? {} : { expected_revision: source.revision }),
+            ...(targetMessageId ? { target_message_id: targetMessageId } : {}),
+            ...(expectedCheckpointId
+              ? { expected_checkpoint_id: expectedCheckpointId }
+              : {}),
             ...(conversationId ? { conversation_id: conversationId } : {}),
           },
           id,
@@ -606,7 +616,7 @@ export async function handleSecondaryDispatch(
       ctx.upsert(target);
       ctx.update({
         sessions: [...ctx.getState().sessions],
-        forkTargets: { ...ctx.getState().forkTargets, [id]: target.id },
+        forkTargets: { ...ctx.getState().forkTargets, [targetKey]: target.id },
       });
       try {
         if (route !== ctx.getAttaching() || ctx.getState().sessionId !== id)
@@ -616,7 +626,7 @@ export async function handleSecondaryDispatch(
         await ctx.attach(target.id);
         if (cycle !== ctx.getLifecycle()) return { handled: true };
         const targets = { ...ctx.getState().forkTargets };
-        delete targets[id];
+        delete targets[targetKey];
         ctx.update({ forkTargets: targets });
       } finally {
         if (cycle === ctx.getLifecycle()) ctx.update({ forkPending: null });

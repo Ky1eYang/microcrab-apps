@@ -9,12 +9,22 @@ mod tests;
 /// The wire order is the immutable parent chain, never timestamps or model rounds.
 /// All nodes remain in storage; this envelope exposes only the selected branch.
 pub(super) fn envelope(graph: &DisplayGraph) -> Result<Value, Error> {
+    envelope_for_head(
+        graph,
+        graph
+            .selection_known
+            .then_some(graph.selected_head.as_deref())
+            .flatten(),
+    )
+}
+
+pub(super) fn envelope_for_head(
+    graph: &DisplayGraph,
+    selected_head: Option<&str>,
+) -> Result<Value, Error> {
     let mut nodes = Vec::new();
     let mut visited = HashSet::new();
-    let mut cursor = graph
-        .selection_known
-        .then_some(graph.selected_head.as_deref())
-        .flatten();
+    let mut cursor = selected_head;
     while let Some(id) = cursor {
         if !visited.insert(id.to_owned()) {
             return Err(Error::audit("Display selected ancestry contains a cycle"));
@@ -28,7 +38,7 @@ pub(super) fn envelope(graph: &DisplayGraph) -> Result<Value, Error> {
     }
     nodes.reverse();
     Ok(
-        json!({"selected_head":if graph.selection_known { graph.selected_head.clone() } else { None },"selection_known":graph.selection_known,"revision":graph.high_water,
+        json!({"selected_head":selected_head,"selection_known":graph.selection_known,"revision":graph.high_water,
         "nodes":nodes,"complete":graph.selection_known && graph.legacy_content_records == 0 && graph.pending_selection.is_none() && !graph.projection_incomplete}),
     )
 }

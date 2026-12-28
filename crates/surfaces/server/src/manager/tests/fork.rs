@@ -288,3 +288,159 @@ async fn fork_revision_and_closed_source_rejections_create_no_destination() {
     assert_eq!(manager.directory.list("owner").await.unwrap().len(), 1);
     manager.close().await.unwrap();
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_historical_turn_fork_works_while_dormant_or_busy_and_numbers_default_title() {
+    let model = fork_model();
+    let (manager, _root) = manager(model.clone(), "sqlite").await;
+    let created = commands::create(
+        &manager,
+        "owner",
+        &command(
+            "session.create",
+            None,
+            json!({
+                "project_id":"project",
+                "title":"History source",
+                "operation_id":uuid::Uuid::new_v4().to_string(),
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let source_id = created["id"].as_str().unwrap().to_owned();
+    let source = manager
+        .active(manager.record("owner", &source_id).await.unwrap(), true)
+        .await
+        .unwrap();
+
+    // Commit Turn 1 and capture its settled assistant message id + checkpoint id.
+    source.session.submit("Turn 1 prompt").await.unwrap();
+    manager.refresh(&source).await.unwrap();
+    let turn1_cursor = source.journal.cursor().await.unwrap();
+    let turn1_context = serde_json::to_value(source.session.context_snapshot().unwrap()).unwrap();
+    let turn1_msg_id = source.hub.snapshot()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let turn1_high = source.hub.display_high_water();
+    // Ensure a display_checkpoint exists for turn 1 (commit observer normally does this).
+    if turn1_high > 0 {
+        let archive = super::super::display::source_with_storage(
+            &manager.storage,
+            "owner",
+            &source_id,
+            &source_id,
+        );
+        let graph = archive.graph_at(Some(turn1_high)).await.unwrap().unwrap();
+        assert!(
+            graph.checkpoint_head(&turn1_cursor.checkpoint_id).is_some(),
+            "expected display_checkpoint recorded for Turn 1"
+        );
+    }
+
+    // Advance source with Turn 2 so Turn 1 is strictly historical.
+    source.session.submit("Turn 2 prompt").await.unwrap();
+    manager.refresh(&source).await.unwrap();
+    let turn2_cursor = source.journal.cursor().await.unwrap();
+    let turn2_context = serde_json::to_value(source.session.context_snapshot().unwrap()).unwrap();
+
+    // 1. Historical Turn-end fork while source is BUSY running a newer operation.
+    let busy_op_id = uuid::Uuid::new_v4().to_string();
+    source.hub.set_operation(Some(busy_op_id));
+
+    let fork_busy_cmd = command(
+        "session.fork",
+        Some(&source_id),
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "target_message_id": turn1_msg_id,
+            "expected_checkpoint_id": turn2_cursor.checkpoint_id,
+        }),
+    );
+    let forked_busy = super::super::fork::execute(&manager, "owner", &fork_busy_cmd)
+        .await
+        .unwrap();
+    let forked_busy_id = forked_busy["id"].as_str().unwrap().to_owned();
+    assert_eq!(forked_busy["title"], "History source (2)");
+    source.hub.set_operation(None);
+
+    let dest_busy = manager
+        .active(
+            manager.record("owner", &forked_busy_id).await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(dest_busy.session.context_snapshot().unwrap()).unwrap(),
+        turn1_context
+    );
+    assert!(dest_busy.session.executions().snapshot().is_empty());
+    assert!(!dest_busy.session.has_continuation());
+    assert_eq!(source.journal.cursor().await.as_ref(), Some(&turn2_cursor));
+    assert_eq!(
+        serde_json::to_value(source.session.context_snapshot().unwrap()).unwrap(),
+        turn2_context
+    );
+
+    // 2. Stale expected_checkpoint_id fails closed with history_conflict.
+    let stale_cmd = command(
+        "session.fork",
+        Some(&source_id),
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "target_message_id": turn1_msg_id,
+            "expected_checkpoint_id": "b".repeat(64),
+        }),
+    );
+    assert_eq!(
+        super::super::fork::execute(&manager, "owner", &stale_cmd)
+            .await
+            .unwrap_err()
+            .code,
+        "history_conflict"
+    );
+
+    // 3. Historical Turn-end fork while source is DORMANT/CLOSED (fresh manager).
+    let config = manager.config.clone();
+    manager.close().await.unwrap();
+    drop(dest_busy);
+    drop(source);
+    drop(manager);
+
+    let reopened = Manager::with_client(config, model).await.unwrap();
+    let fork_dormant_cmd = command(
+        "session.fork",
+        Some(&source_id),
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "target_message_id": turn1_msg_id,
+            "expected_checkpoint_id": turn2_cursor.checkpoint_id,
+        }),
+    );
+    let forked_dormant = super::super::fork::execute(&reopened, "owner", &fork_dormant_cmd)
+        .await
+        .unwrap();
+    assert_eq!(forked_dormant["title"], "History source (3)");
+    let forked_dormant_id = forked_dormant["id"].as_str().unwrap().to_owned();
+    let dest_dormant = reopened
+        .active(
+            reopened.record("owner", &forked_dormant_id).await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(dest_dormant.session.context_snapshot().unwrap()).unwrap(),
+        turn1_context
+    );
+    reopened.close().await.unwrap();
+}

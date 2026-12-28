@@ -18,7 +18,7 @@ pub(in crate::manager) use completion::project as project_legacy_attempts;
 pub(in crate::manager) use completion::{LegacyCompletions, project_legacy_completion};
 #[cfg(test)]
 mod tests;
-pub(in crate::manager) use fork::fork_remap_event;
+pub(super) use fork::remap_selected;
 
 pub(in crate::manager) struct Anchors {
     session_id: String,
@@ -33,7 +33,7 @@ pub(in crate::manager) struct Anchors {
     failure: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
     failure_reported: std::sync::atomic::AtomicBool,
 }
-struct Selected {
+pub(in crate::manager::display) struct Selected {
     canonical: HashMap<String, String>,
     submissions: HashMap<String, String>,
     producer_blocks: HashMap<String, Vec<(String, String)>>,
@@ -881,16 +881,45 @@ impl Index {
         }
         Ok(())
     }
+    pub(super) fn observe_record(
+        &mut self,
+        record: &microcrab_storage::display::ArchiveRecord,
+    ) -> Result<(), String> {
+        self.graph.apply(record).map_err(|e| e.to_string())?;
+        if record.event["phase"] == "display_fork_remap"
+            && record.event["target_session_id"].as_str() != Some(self.session.as_str())
+        {
+            return Ok(());
+        }
+        self.completion_index
+            .observe(record, &self.graph, &self.canonical_blocks);
+        self.certificate(&record.event)
+    }
+    pub(super) fn take_remaps(&mut self) -> HashMap<String, (String, Vec<String>)> {
+        std::mem::take(&mut self.remaps)
+    }
+    pub(super) fn extend_remaps(&mut self, remaps: HashMap<String, (String, Vec<String>)>) {
+        self.remaps.extend(remaps);
+    }
+    pub(super) fn apply_certificate(&mut self, event: &Value) -> Result<(), String> {
+        self.certificate(event)
+    }
+    pub(super) fn selected_at(&self, head: Option<&str>) -> Result<Selected, String> {
+        self.selected_from_head(head)
+    }
     fn selected(&self) -> Result<Selected, String> {
+        self.selected_from_head(self.graph.selected_head.as_deref())
+    }
+    fn selected_from_head(&self, start_head: Option<&str>) -> Result<Selected, String> {
         let mut ancestry = HashMap::<String, usize>::new();
         let mut canonical = HashMap::new();
         let mut placements = HashMap::<String, Vec<String>>::new();
         let mut execution_candidates = Vec::new();
         let mut producer_blocks = HashMap::<String, Vec<(String, String)>>::new();
-        let mut head = self.graph.selected_head.as_ref();
+        let mut head = start_head;
         while let Some(id) = head {
             let position = ancestry.len();
-            if ancestry.insert(id.clone(), position).is_some() {
+            if ancestry.insert(id.to_owned(), position).is_some() {
                 return Err("display ancestry cycle".into());
             }
             let block = self
@@ -901,7 +930,7 @@ impl Index {
             producer_blocks
                 .entry(block.attempt_id.clone())
                 .or_default()
-                .push((id.clone(), block.block_type.clone()));
+                .push((id.to_owned(), block.block_type.clone()));
             if let Some((native, source)) = self.canonical_blocks.get(id) {
                 if let Some(execution) = self.execution_blocks.get(id) {
                     execution_candidates.push((native, source, position, execution));
@@ -909,21 +938,21 @@ impl Index {
                 placements
                     .entry(native.clone())
                     .or_default()
-                    .push(id.clone());
+                    .push(id.to_owned());
                 canonical
                     .entry(native.clone())
                     .or_insert_with(|| source.clone());
             }
             if let Some((native, source)) = self.bindings.get(&block.attempt_id) {
                 let placements = placements.entry(native.clone()).or_default();
-                if placements.last() != Some(id) {
-                    placements.push(id.clone());
+                if placements.last().map(String::as_str) != Some(id) {
+                    placements.push(id.to_owned());
                 }
                 canonical
                     .entry(native.clone())
                     .or_insert_with(|| source.clone());
             }
-            head = block.parent_block_id.as_ref();
+            head = block.parent_block_id.as_deref();
         }
         for blocks in producer_blocks.values_mut() {
             blocks.reverse();

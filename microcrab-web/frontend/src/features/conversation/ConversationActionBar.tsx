@@ -81,6 +81,23 @@ export function ConversationActionBar({
     : [...blocks].reverse().find(
         (block) => block.role === "assistant" && block.responseAdmission != null,
       );
+  const lastSettled =
+    !user && !readOnly && !pending && !blocks.some((block) => !!block.payload.failure)
+      ? [...blocks]
+          .reverse()
+          .find(
+            (block) =>
+              !block.temporary &&
+              !block.preview &&
+              !block.payload.failure &&
+              !["error", "cancelled", "stopped"].includes(block.stream ?? "") &&
+              !!block.messageId &&
+              block.role !== "user" &&
+              (block.responseAdmission === "admitted" ||
+                block.role === "assistant" ||
+                block.kind === "tool"),
+          )
+      : undefined;
   return (
     <ActionBar
       user={user}
@@ -96,6 +113,7 @@ export function ConversationActionBar({
           ? (first.startedMs ?? first.endedMs)
           : response?.responseCompletedAtMs
       }
+      forkTargetId={lastSettled?.messageId}
       revertId={
         user &&
         isDirectUserSource(first.payload.source) &&

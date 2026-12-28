@@ -1,70 +1,15 @@
 //! Fork correspondence is certified at the actual immutable Context copy. Equal
 //! text, hashes, rounds and provider request bodies never select a source row.
 use super::*;
-use crate::manager::Manager;
-use microcrab_protocol::application::WireError;
 use microcrab_session::context::ContextSnapshot;
 
-pub(in crate::manager) async fn fork_remap_event(
-    manager: &Manager,
-    owner: &str,
+pub(in crate::manager::display) fn remap_selected(
+    selected: &Selected,
     source_id: &str,
     target_id: &str,
     context: &ContextSnapshot,
-) -> Result<Value, WireError> {
-    let source = super::super::source_with_storage(&manager.storage, owner, source_id, source_id);
-    let (mut index, pointers) = async {
-        let mut index = Index::new(&source);
-        if source
-            .revision()
-            .await
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            return Ok::<_, String>((index, vec![]));
-        }
-        index.refresh(&source).await?;
-        let mut pointers = Vec::new();
-        let mut after = 0;
-        while after < index.graph.high_water {
-            let page = source
-                .query(after, Some(index.graph.high_water), 128)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("fork canonical source disappeared")?;
-            if page.records.is_empty() {
-                return Err("fork canonical scan made no progress".into());
-            }
-            after = page
-                .records
-                .last()
-                .ok_or("fork canonical page empty")?
-                .sequence;
-            pointers.extend(
-                page.records
-                    .into_iter()
-                    .filter(|row| row.event["phase"] == "fork_record"),
-            );
-        }
-        Ok((index, pointers))
-    }
-    .await
-    .map_err(|error| super::super::error(&format!("Fork canonical worker failed: {error}")))?;
-    // The current source Session's direct remaps supersede inherited remaps of
-    // the same source UUID. Resolve pointers through the existing authenticated,
-    // scope-checked and hash-verified reader, including arbitrarily nested forks.
-    let local_remaps = std::mem::take(&mut index.remaps);
-    for pointer in pointers {
-        let resolved = super::super::query::resolve_fork_record(manager, owner, pointer).await?;
-        index
-            .certificate(&resolved.event)
-            .map_err(|error| super::super::error(&error))?;
-    }
-    index.remaps.extend(local_remaps);
-    let selected = index
-        .selected()
-        .map_err(|error| super::super::error(&error))?;
-    remap(&selected, source_id, target_id, context).map_err(|error| super::super::error(&error))
+) -> Result<Value, String> {
+    remap(selected, source_id, target_id, context)
 }
 
 pub(super) fn remap(

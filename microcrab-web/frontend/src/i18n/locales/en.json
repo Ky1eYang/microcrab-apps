@@ -1233,6 +1233,7 @@
   "subagent.open": "Open",
   "message.copyPrompt": "Copy prompt",
   "message.copyAnswer": "Copy answer",
+  "message.forkTurn": "Fork from end of this turn",
   "message.answerInProgress": "Answer in progress",
   "message.answerTimeUnknown": "Time unknown",
   "conversation.noPromptText": "(No prompt text)",

@@ -1708,7 +1708,12 @@ export type AppAction =
       overrides: Permission[];
       review: boolean;
     }
-  | { type: "ForkSession"; value: string }
+  | {
+      type: "ForkSession";
+      value: string;
+      targetMessageId?: string;
+      expectedCheckpointId?: string;
+    }
   | { type: "RevertTurn"; value?: string }
   | { type: "RetryTurn"; value?: string }
   | { type: "HistoryUndo" }

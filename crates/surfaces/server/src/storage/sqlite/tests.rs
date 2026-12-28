@@ -294,3 +294,345 @@ async fn durable_reopen_aba_persistent_redo_and_o1_inbox() {
     assert!(op.binding.session_id.is_none());
     s2.drain().await.expect("drain 2");
 }
+
+#[tokio::test]
+async fn reader_pool_reuses_connections_allows_wal_checkpoint_and_batches_content_and_events() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("pool.sqlite");
+    let store = SqliteStorageInstance::open(&db, "ns-pool", 1024).expect("open");
+    let owner = OwnerScope::new("alice").expect("owner");
+    admit_ready(&store, "alice", "s1", "op-1").await;
+
+    // Concurrent reads reuse pooled read-only connections.
+    let mut joins = Vec::new();
+    for _ in 0..24 {
+        let s = store.clone();
+        let o = owner.clone();
+        joins.push(tokio::spawn(async move {
+            s.get_session(&o, "s1")
+                .await
+                .expect("read")
+                .expect("exists")
+        }));
+    }
+    for j in joins {
+        assert_eq!(j.await.expect("join").state, SessionStateKind::Ready);
+    }
+    let pooled_after_reads = store.reader_pool.lock().unwrap().len();
+    assert!(
+        (1..=DEFAULT_READER_POOL_CAP).contains(&pooled_after_reads),
+        "expected bounded pooled readers, got {pooled_after_reads}"
+    );
+
+    // WAL checkpoint is not starved while pooled readers are idle.
+    // Run on a standalone autocommit connection (SQLite forbids wal_checkpoint
+    // inside an active write transaction).
+    let ckpt_conn = Connection::open(&db).expect("open checkpoint conn");
+    let checkpoint_busy: i64 = ckpt_conn
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(0))
+        .expect("wal checkpoint");
+    drop(ckpt_conn);
+    assert_eq!(
+        checkpoint_busy, 0,
+        "idle pooled readers must not block WAL checkpoint"
+    );
+
+    // ContentPort::get_bytes_batch returns exact bytes keyed by digest.
+    let domain = ContentDomain::Session {
+        owner: "alice".into(),
+        session_id: "s1".into(),
+    };
+    let a = store
+        .put_bytes(&domain, b"alpha")
+        .await
+        .expect("put a")
+        .value
+        .digest;
+    let b = store
+        .put_bytes(&domain, b"beta")
+        .await
+        .expect("put b")
+        .value
+        .digest;
+    let missing = Digest32::of_bytes(b"missing");
+    let batch = store
+        .get_bytes_batch(&domain, &[b, missing, a, b])
+        .await
+        .expect("get_bytes_batch");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch.get(&a), Some(&b"alpha".to_vec()));
+    assert_eq!(batch.get(&b), Some(&b"beta".to_vec()));
+    assert!(!batch.contains_key(&missing));
+
+    // StreamPort::append_segmented_events_batch commits atomically and only
+    // advances checkpoint_seq when checkpoint_bytes is Some.
+    let key = StreamKey {
+        owner: "alice".into(),
+        session_id: "s1".into(),
+        kind: StreamKind::Display,
+        ledger: String::new(),
+    };
+    let make_event = |seq: u64, with_cp: bool| {
+        let body = format!(
+            r#"{{"sequence":{seq},"attempt_id":"a1","event":{{"phase":"reasoning_delta","text":"c{seq}"}}}}"#
+        );
+        let details = EventDetails::Display {
+            attempt: Some("a1".into()),
+            blocks: vec![],
+            links: vec![],
+            checkpoint: with_cp.then(|| format!(r#"{{"meta":{{"sequence":{seq}}}}}"#).into_bytes()),
+        };
+        OwnedSegmentedEvent {
+            key: key.clone(),
+            expected_seq: seq - 1,
+            origin: format!("origin-{seq}"),
+            input_hash: Digest32::of_bytes(body.as_bytes()),
+            envelope_bytes: body.into_bytes(),
+            extra_blobs: vec![],
+            occurred_ms: seq,
+            details,
+        }
+    };
+    let outcomes = store
+        .append_segmented_events_batch(vec![
+            make_event(1, false),
+            make_event(2, true),
+            make_event(3, false),
+        ])
+        .await
+        .expect("append batch");
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].value.0.checkpoint_seq, None);
+    assert_eq!(outcomes[1].value.0.checkpoint_seq, Some(2));
+    assert_eq!(
+        outcomes[2].value.0.checkpoint_seq,
+        Some(2),
+        "checkpoint_seq must not advance when checkpoint_bytes is None"
+    );
+
+    // drain() closes pooled readers cleanly.
+    store.drain().await.expect("drain");
+    assert_eq!(store.reader_pool.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn display_6000_events_checkpoint_graph_open_and_query_stay_fast() {
+    use microcrab_creator::display::DisplayRecorder;
+    use microcrab_storage::display::{ArchiveRecord, DisplayArchive, DisplayScope};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("perf6k.sqlite");
+    let store = Arc::new(SqliteStorageInstance::open(&db, "ns-perf", 16 * 1024).expect("open"));
+    admit_ready(&store, "alice", "s1", "op-1").await;
+
+    let archive = DisplayArchive::new(store.clone(), DisplayScope::new("alice", "s1", "s1"));
+    let mut writer = archive.open().await.expect("open writer");
+    let mut scratch = writer.graph().clone();
+    let total = 6_000u64;
+    let start_write = std::time::Instant::now();
+    let mut seq = 0u64;
+    let mut offset = 0u64;
+    while seq < total {
+        let batch_start = seq;
+        let mut batch = Vec::with_capacity(512);
+        let end = (seq + 512).min(total);
+        for next in (seq + 1)..=end {
+            let text = format!("tok-{next} ");
+            let mut rec = ArchiveRecord {
+                sequence: next,
+                attempt_id: "a1".into(),
+                event: serde_json::json!({
+                    "phase": "reasoning_delta",
+                    "display_graph_version": 1,
+                    "text": text,
+                    "stream_offset": offset,
+                }),
+            };
+            offset += rec.event["text"].as_str().unwrap().len() as u64;
+            scratch.decorate(&mut rec, next).expect("decorate");
+            scratch.apply(&rec).expect("apply");
+            batch.push(rec);
+        }
+        writer
+            .append_batch(batch_start, &batch)
+            .await
+            .expect("append_batch");
+        seq = end;
+    }
+    writer.flush().await.expect("flush");
+    let write_elapsed = start_write.elapsed();
+
+    let start_graph = std::time::Instant::now();
+    let graph = archive
+        .graph_at(Some(total))
+        .await
+        .expect("graph_at")
+        .expect("graph exists");
+    let graph_elapsed = start_graph.elapsed();
+    assert_eq!(graph.high_water, total);
+    assert_eq!(graph.selected_head, scratch.selected_head);
+    assert!(graph.open_offsets().is_some());
+
+    let start_open = std::time::Instant::now();
+    let recorder = DisplayRecorder::open(
+        archive.clone(),
+        Arc::new(|_| serde_json::json!({})),
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    )
+    .await
+    .expect("cold open");
+    let open_elapsed = start_open.elapsed();
+    recorder.flush().await.expect("flush");
+    assert_eq!(archive.revision().await.expect("rev"), Some(total));
+
+    let start_query = std::time::Instant::now();
+    let page = archive
+        .query(0, Some(total), 128)
+        .await
+        .expect("query")
+        .expect("page");
+    let query_elapsed = start_query.elapsed();
+    assert_eq!(page.records.len(), 128);
+
+    assert!(
+        graph_elapsed.as_secs_f64() < 1.0
+            && open_elapsed.as_secs_f64() < 1.0
+            && query_elapsed.as_secs_f64() < 1.0,
+        "expected sub-second ops on 6000 events: write={write_elapsed:?} graph={graph_elapsed:?} open={open_elapsed:?} query={query_elapsed:?}"
+    );
+    store.drain().await.expect("drain");
+}
+
+#[tokio::test]
+#[ignore = "requires MC_BENCH_DB env var pointing to an isolated DB copy"]
+async fn bench_live_db_copy() {
+    use microcrab_creator::display::DisplayRecorder;
+    use microcrab_storage::display::{ArchiveRecord, DisplayArchive, DisplayScope};
+
+    let db_path = std::env::var("MC_BENCH_DB").expect("MC_BENCH_DB required");
+    let namespace = std::env::var("MC_BENCH_NS").unwrap_or_else(|_| "default".into());
+    let owner = std::env::var("MC_BENCH_OWNER").unwrap_or_else(|_| "local".into());
+    let store = Arc::new(
+        SqliteStorageInstance::open_default(&db_path, &namespace).expect("open bench copy"),
+    );
+
+    for sid in [
+        "49c2e72c-aa41-47f7-a3be-89624c55966d",
+        "6e8c5c81-0dff-4cde-98c6-d5ecbade36d3",
+    ] {
+        let archive = DisplayArchive::new(store.clone(), DisplayScope::new(&owner, sid, sid));
+        let rev = archive.revision().await.expect("rev");
+        let Some(high) = rev else {
+            println!("BENCH sid={sid} missing");
+            continue;
+        };
+
+        let t0 = std::time::Instant::now();
+        let graph = match archive.graph_at(None).await {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                println!("BENCH sid={sid} graph_at returned None");
+                continue;
+            }
+            Err(e) => {
+                panic!("graph_at sid={sid} failed: {e:?}");
+            }
+        };
+        let graph_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let recorder = match DisplayRecorder::open(
+            archive.clone(),
+            Arc::new(|_| serde_json::json!({})),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                panic!("cold open sid={sid} failed: {e:?}");
+            }
+        };
+        let open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let _ = recorder.close().await;
+
+        let t2 = std::time::Instant::now();
+        let page = archive
+            .query(0, Some(high), 128)
+            .await
+            .expect("query")
+            .expect("page");
+        let query_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = std::time::Instant::now();
+        let mut cursor = 0u64;
+        let mut total_rows = 0u64;
+        while cursor < high {
+            let p = archive
+                .query(cursor, Some(high), 128)
+                .await
+                .expect("scan")
+                .expect("page");
+            if p.records.is_empty() {
+                break;
+            }
+            cursor = p.records.last().unwrap().sequence;
+            total_rows += p.records.len() as u64;
+            if p.next_cursor.is_none() {
+                break;
+            }
+        }
+        let full_scan_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH sid={sid} high={high} blocks={} checkpoints={} open_offsets_present={} page_len={} total_rows={total_rows} graph_ms={graph_ms:.2} open_ms={open_ms:.2} query128_ms={query_ms:.2} full_scan_ms={full_scan_ms:.2}",
+            graph.blocks.len(),
+            graph.checkpoints.len(),
+            graph.open_offsets().is_some(),
+            page.records.len(),
+        );
+
+        // Also benchmark batched write of 6,094 synthetic fork_record rows into a fresh temp session.
+        if sid == "49c2e72c-aa41-47f7-a3be-89624c55966d" {
+            let target_sid = "bench-fork-target-00000000000000";
+            admit_ready(&store, &owner, target_sid, "bench-fork-op").await;
+            let dst = DisplayArchive::new(
+                store.clone(),
+                DisplayScope::new(&owner, target_sid, target_sid),
+            );
+            let mut writer = dst.open().await.expect("open dst");
+            let tw = std::time::Instant::now();
+            let total = 6_094u64;
+            let mut seq = 0u64;
+            while seq < total {
+                let start = seq;
+                let end = (seq + 512).min(total);
+                let batch: Vec<ArchiveRecord> = ((seq + 1)..=end)
+                    .map(|n| ArchiveRecord {
+                        sequence: n,
+                        attempt_id: "bench-a".into(),
+                        event: serde_json::json!({
+                            "phase": "fork_record",
+                            "display_graph_version": 1,
+                            "source_session_id": sid,
+                            "source_sequence": n,
+                            "source_high_water": high,
+                            "source_attempt_id": "bench-a",
+                        }),
+                    })
+                    .collect();
+                writer
+                    .append_batch(start, &batch)
+                    .await
+                    .expect("append_batch");
+                seq = end;
+            }
+            writer.flush().await.expect("flush dst");
+            let batch_write_ms = tw.elapsed().as_secs_f64() * 1000.0;
+            println!("BENCH batched_fork_write rows={total} batch_write_ms={batch_write_ms:.2}");
+        }
+    }
+    store.drain().await.expect("drain");
+}
