@@ -151,24 +151,29 @@ fn client_tools_and_decisions_cross_8192_and_32mib() {
             .commit_entry(&ClientToolWalEntry::Calls(batch))
             .unwrap();
     }
-    let db_path = root.path().join("client_tools_test.sqlite");
-    let db_len = std::fs::metadata(&db_path).unwrap().len();
-    let conn =
-        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let logical_bytes: i64 = conn
-        .query_row("SELECT COALESCE(SUM(length), 0) FROM contents", [], |r| {
-            r.get(0)
-        })
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let db_path = root.path().join("client_tools_test.sqlite");
+        let db_len = std::fs::metadata(&db_path).unwrap().len();
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
         .unwrap();
-    assert!(
-        logical_bytes as u64 > 32 * 1024 * 1024,
-        "logical stored bytes must exceed 32 MiB, got {logical_bytes}"
-    );
-    assert!(
-        db_len < 32 * 1024 * 1024,
-        "Storage v3 compression should keep 32+ MiB of compressible calls under 32 MiB on disk, got {db_len}"
-    );
+        let logical_bytes: i64 = conn
+            .query_row("SELECT COALESCE(SUM(length), 0) FROM contents", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            logical_bytes as u64 > 32 * 1024 * 1024,
+            "logical stored bytes must exceed 32 MiB, got {logical_bytes}"
+        );
+        assert!(
+            db_len < 32 * 1024 * 1024,
+            "Storage v3 compression should keep 32+ MiB of compressible calls under 32 MiB on disk, got {db_len}"
+        );
+    }
     let (_, reloaded) = Store::open_readonly(root.path(), "sess-large").unwrap();
     assert_eq!(reloaded.calls.len(), 8200);
     assert_eq!(reloaded.calls[8199].invocation_id, "inv-8199");

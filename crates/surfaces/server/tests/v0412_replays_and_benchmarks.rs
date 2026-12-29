@@ -401,7 +401,7 @@ async fn replay_1_live_bridge_4096_incident_reconcile_cleanup_restart_and_irreco
         .remote
         .write(
             WriteRequest {
-                path: PathBuf::from("pre-incident.txt"),
+                path: "pre-incident.txt".into(),
                 content: "initial".into(),
                 precondition: WritePrecondition::Missing,
             },
@@ -425,7 +425,7 @@ async fn replay_1_live_bridge_4096_incident_reconcile_cleanup_restart_and_irreco
         .remote
         .write(
             WriteRequest {
-                path: PathBuf::from("post-4096.txt"),
+                path: "post-4096.txt".into(),
                 content: "admitted past 4096".into(),
                 precondition: WritePrecondition::Missing,
             },
@@ -447,7 +447,7 @@ async fn replay_1_live_bridge_4096_incident_reconcile_cleanup_restart_and_irreco
         .remote
         .write(
             WriteRequest {
-                path: PathBuf::from("post-restart.txt"),
+                path: "post-restart.txt".into(),
                 content: "clean after restart".into(),
                 precondition: WritePrecondition::Missing,
             },
@@ -1048,7 +1048,7 @@ async fn replay_3_bridge_process_and_policy_latencies_with_revision_fencing() {
         .remote
         .write(
             WriteRequest {
-                path: PathBuf::from("scale-short.txt"),
+                path: "scale-short.txt".into(),
                 content: "delta-short".into(),
                 precondition: WritePrecondition::Missing,
             },
@@ -1077,7 +1077,7 @@ async fn replay_3_bridge_process_and_policy_latencies_with_revision_fencing() {
         .remote
         .write(
             WriteRequest {
-                path: PathBuf::from("scale-long.txt"),
+                path: "scale-long.txt".into(),
                 content: "delta-long".into(),
                 precondition: WritePrecondition::Missing,
             },
