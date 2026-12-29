@@ -387,6 +387,23 @@ export function ToolAccordionGroup({
         : "conversation.toolCount",
     { count: tools.length },
   );
+  const previewNames: string[] = [];
+  if (!expanded) {
+    const activeNames = tools
+      .filter((b) => isActiveToolStatus(toolDisplayStatus(b.tool?.status)))
+      .map((b) => b.tool?.name?.trim() || "")
+      .filter(Boolean);
+    const source = activeNames.length
+      ? activeNames
+      : tools.map((b) => b.tool?.name?.trim() || "").filter(Boolean);
+    for (const name of source) {
+      if (!previewNames.includes(name)) previewNames.push(name);
+    }
+  }
+  const previewLabel = previewNames.length
+    ? previewNames.slice(0, 3).join(", ") +
+      (previewNames.length > 3 ? ` +${previewNames.length - 3}` : "")
+    : "";
   return (
     <div
       ref={group}
@@ -402,6 +419,11 @@ export function ToolAccordionGroup({
       >
         <span className="group-header-left">
           <span className="tool-group-title tool-group-seg">{title}</span>
+          {previewLabel && (
+            <span className="tool-group-preview" aria-hidden="true">
+              {previewLabel}
+            </span>
+          )}
           {glyphs.length > 0 && (
             <span
               className="tool-group-glyphs"

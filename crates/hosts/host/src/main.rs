@@ -11,8 +11,42 @@ const LOG_CONFIG: LogConfig = LogConfig {
     console: ConsoleSink::Stderr,
 };
 
-#[tokio::main]
-async fn main() {
+const HOST_WORKER_THREADS_ENV: &str = "MICROCRAB_HOST_WORKER_THREADS";
+
+fn resolve_worker_threads(env_val: Option<&str>, available: usize) -> usize {
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = raw.parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.clamp(1, 16);
+    }
+    available.clamp(2, 4)
+}
+
+fn main() {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    let workers = resolve_worker_threads(
+        std::env::var(HOST_WORKER_THREADS_ENV).ok().as_deref(),
+        available,
+    );
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("Local host bridge runtime initialization failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let mut logging_guard = None;
     if let Err(error) = run(&mut logging_guard).await {
         let category = error
@@ -302,4 +336,21 @@ async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_worker_threads;
+
+    #[test]
+    fn host_worker_threads_clamps_default_and_env_overrides() {
+        assert_eq!(resolve_worker_threads(None, 1), 2);
+        assert_eq!(resolve_worker_threads(None, 3), 3);
+        assert_eq!(resolve_worker_threads(None, 24), 4);
+        assert_eq!(resolve_worker_threads(Some("1"), 24), 1);
+        assert_eq!(resolve_worker_threads(Some("8"), 24), 8);
+        assert_eq!(resolve_worker_threads(Some("99"), 24), 16);
+        assert_eq!(resolve_worker_threads(Some("0"), 24), 4);
+        assert_eq!(resolve_worker_threads(Some("bad"), 24), 4);
+    }
 }

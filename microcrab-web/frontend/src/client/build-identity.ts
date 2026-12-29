@@ -1,7 +1,10 @@
 declare const __MICROCRAB_FRONTEND_VERSION__: string;
 declare const __MICROCRAB_DISABLE_PLUGINS__: boolean;
 
-export const frontendVersion = __MICROCRAB_FRONTEND_VERSION__;
+export const frontendVersion =
+  typeof __MICROCRAB_FRONTEND_VERSION__ !== "undefined"
+    ? __MICROCRAB_FRONTEND_VERSION__
+    : "0.0.0";
 export const pluginsDisabled =
   typeof __MICROCRAB_DISABLE_PLUGINS__ !== "undefined" &&
   __MICROCRAB_DISABLE_PLUGINS__;

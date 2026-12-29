@@ -18,8 +18,40 @@ const DEFAULT_LOG_FILTER: &str = "microcrab_server=info,microcrab_session::runti
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER: &str = "microcrab_server=info,microcrab_session::runtime::wasm=error";
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+const WORKER_THREADS_ENV: &str = "MICROCRAB_WORKER_THREADS";
+
+fn resolve_worker_threads(env_val: Option<&str>, available: usize) -> usize {
+    if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = raw.parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.clamp(1, 64);
+    }
+    available.clamp(2, 8)
+}
+
+fn main() -> std::process::ExitCode {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    let workers =
+        resolve_worker_threads(std::env::var(WORKER_THREADS_ENV).ok().as_deref(), available);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("server runtime initialization failed: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> std::process::ExitCode {
     let mut flush = None;
     let result = run(&mut flush).await;
     let failed = result.is_err();
@@ -283,5 +315,17 @@ mod tests {
             }
         ));
         assert!(parse_cli_args(["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn worker_threads_clamps_default_and_env_overrides() {
+        assert_eq!(resolve_worker_threads(None, 1), 2);
+        assert_eq!(resolve_worker_threads(None, 4), 4);
+        assert_eq!(resolve_worker_threads(None, 24), 8);
+        assert_eq!(resolve_worker_threads(Some("6"), 24), 6);
+        assert_eq!(resolve_worker_threads(Some("128"), 24), 64);
+        assert_eq!(resolve_worker_threads(Some("0"), 24), 8);
+        assert_eq!(resolve_worker_threads(Some("invalid"), 24), 8);
+        assert_eq!(resolve_worker_threads(Some("  "), 16), 8);
     }
 }

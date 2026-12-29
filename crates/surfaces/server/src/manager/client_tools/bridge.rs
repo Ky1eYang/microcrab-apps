@@ -334,6 +334,22 @@ impl ClientTools {
             call.execution_id = None;
         }
     }
+    pub(in crate::manager) fn has_active_work(&self) -> bool {
+        let Ok(state) = self.state.try_lock() else {
+            return true;
+        };
+        state.lease.is_some()
+            || !state.execution_idle()
+            || !state.participants.is_empty()
+            || !state.waiters.is_empty()
+            || !state.interaction_workers.is_empty()
+            || !state.buffered.is_empty()
+            || !state.deferred_completions.is_empty()
+            || !state.cancellations.is_empty()
+            || !state.private_arguments.is_empty()
+            || !state.redactions.is_empty()
+            || !state.redaction_streams.is_empty()
+    }
     pub(crate) fn record_decision(&self, kind: &str, id: &str, value: &Value) -> Result<(), Error> {
         self.decisions.record(kind, id, value)
     }

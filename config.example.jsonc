@@ -27,6 +27,9 @@
   "frontend_dir": "public",
   // Concurrent active Sessions, 1..4096. This is not the stored-session count.
   "max_active_sessions": 64,
+  // Idle timeout (seconds) before an unfenced dormant Session releases its WASM/actor runtime.
+  // Omit for 600s default; set null or 0 to disable timer-driven hibernation.
+  "idle_session_timeout_secs": 600,
 
   "auth": {
     // External OpenID Connect is the normal deployment mode (no dev feature).

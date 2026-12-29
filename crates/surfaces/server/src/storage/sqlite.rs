@@ -16,7 +16,10 @@ pub mod owner;
 mod tests;
 
 mod recovery;
-use super::content::{ContentAssembly, DEFAULT_CHUNK_BYTES, checked_chunk_count, prepare_content};
+use super::content::{
+    ContentAssembly, DEFAULT_CHUNK_BYTES, MAX_ENCODED_FRAME_OVERHEAD, checked_chunk_count,
+    prepare_content,
+};
 use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
 use crate::storage::domain::directory::DirectoryPort;
 use crate::storage::sql::codecs::parse_session_state;
@@ -34,6 +37,13 @@ use tokio::sync::{RwLock, Semaphore};
 const DEFAULT_WRITER_QUEUE_CAP: usize = 256;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READER_POOL_CAP: usize = 8;
+const WAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
+const WRITER_CACHE_KIB: i64 = -16384;
+const READER_CACHE_KIB: i64 = -4096;
+const MAINT_WRITE_INTERVAL: u32 = 8;
+const FORCE_MAINT_WRITE_INTERVAL: u32 = 256;
+const MAINT_VACUUM_PAGES: i64 = 64;
+const DRAIN_VACUUM_PAGES: i64 = 256;
 
 type WriteTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -94,14 +104,33 @@ impl SqliteStorageInstance {
         let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, true)?;
         configure_connection(&conn, false)?;
 
+        let wal_path = {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push("-wal");
+            PathBuf::from(os)
+        };
         let (tx, rx) = mpsc::sync_channel::<WriterCmd>(DEFAULT_WRITER_QUEUE_CAP);
         thread::Builder::new()
             .name("microcrab-sqlite-writer".into())
             .spawn(move || {
+                let mut writes_since_maint: u32 = 0;
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        WriterCmd::Exec(job) => job(&mut conn),
+                        WriterCmd::Exec(job) => {
+                            job(&mut conn);
+                            writes_since_maint = writes_since_maint.saturating_add(1);
+                            if writes_since_maint.is_multiple_of(MAINT_WRITE_INTERVAL) {
+                                let wal_bytes =
+                                    std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+                                let over_limit = wal_bytes > WAL_SIZE_LIMIT_BYTES as u64;
+                                if over_limit || writes_since_maint >= FORCE_MAINT_WRITE_INTERVAL {
+                                    best_effort_maintain(&conn, &wal_path, false);
+                                    writes_since_maint = 0;
+                                }
+                            }
+                        }
                         WriterCmd::Shutdown(done) => {
+                            best_effort_maintain(&conn, &wal_path, true);
                             drop(conn);
                             let _ = done.send(());
                             return;
@@ -179,6 +208,52 @@ impl SqliteStorageInstance {
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn checkpoint_truncate(&self) -> StoreResult<()> {
+        if self.read_only {
+            return Err(StoreError::DeniedScope(
+                "read-only inspection handle cannot checkpoint WAL".into(),
+            ));
+        }
+        let Some(tx_chan) = self.writer.clone() else {
+            return Err(StoreError::Unavailable("sqlite writer closed".into()));
+        };
+        let admission = self.shutdown.clone().read_owned().await;
+        if admission.is_some() {
+            return Err(StoreError::Unavailable("sqlite instance drained".into()));
+        }
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let task: WriteTask = Box::new(move |conn| {
+            let _admission = admission;
+            let res = (|| {
+                // Reclaim free pages BEFORE truncating WAL so vacuum writes are checkpointed too.
+                conn.execute_batch(&format!("PRAGMA incremental_vacuum({DRAIN_VACUUM_PAGES});"))
+                    .map_err(map_sql_err)?;
+                let (busy, log, checkpointed): (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .map_err(map_sql_err)?;
+                if busy != 0 {
+                    tracing::warn!(
+                        busy,
+                        log,
+                        checkpointed,
+                        "sqlite wal_checkpoint(TRUNCATE) did not finish cleanly"
+                    );
+                }
+                Ok(())
+            })();
+            let _ = resp_tx.send(res);
+        });
+        tx_chan
+            .try_send(WriterCmd::Exec(task))
+            .map_err(|_| StoreError::Unavailable("sqlite writer queue unavailable".into()))?;
+        resp_rx
+            .await
+            .map_err(|_| StoreError::Unknown("sqlite writer dropped checkpoint response".into()))?
     }
 
     pub(crate) async fn run_write<T, F>(&self, f: F) -> StoreResult<T>
@@ -313,13 +388,71 @@ fn configure_connection(conn: &Connection, read_only: bool) -> StoreResult<()> {
         .map_err(map_sql_err)?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(map_sql_err)?;
-    if !read_only {
+    if read_only {
+        conn.pragma_update(None, "cache_size", READER_CACHE_KIB)
+            .map_err(map_sql_err)?;
+    } else {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(map_sql_err)?;
+        // Durability contract (docs/architecture/ownership.md): keep FULL synchronous in WAL mode.
         conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(map_sql_err)?;
+        conn.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT_BYTES)
+            .map_err(map_sql_err)?;
+        conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)
             .map_err(map_sql_err)?;
     }
     Ok(())
+}
+
+/// Best-effort WAL checkpoint and incremental vacuum on the writer thread.
+/// Never fails committed writes; brief busy_timeout prevents blocking foreground work.
+fn best_effort_maintain(conn: &Connection, wal_path: &Path, is_shutdown: bool) {
+    if is_shutdown {
+        // Vacuum BEFORE checkpointing so freed-page writes are included in the final TRUNCATE.
+        let _ = conn.execute_batch(&format!("PRAGMA incremental_vacuum({DRAIN_VACUUM_PAGES});"));
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((busy, log, checkpointed)) if busy != 0 => {
+                tracing::debug!(
+                    busy,
+                    log,
+                    checkpointed,
+                    "shutdown sqlite wal_checkpoint(TRUNCATE) blocked by reader"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "shutdown sqlite wal_checkpoint(TRUNCATE) failed");
+            }
+            Ok(_) => {}
+        }
+        return;
+    }
+    let _ = conn.execute_batch(&format!("PRAGMA incremental_vacuum({MAINT_VACUUM_PAGES});"));
+    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    });
+    let wal_bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+    if wal_bytes > WAL_SIZE_LIMIT_BYTES as u64 {
+        let _ = conn.busy_timeout(Duration::from_millis(50));
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        let _ = conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+    }
 }
 
 fn bootstrap_or_verify(
@@ -349,6 +482,9 @@ fn bootstrap_or_verify(
                 "empty database cannot be opened read-only without schema".into(),
             ));
         }
+        // Enable incremental auto_vacuum before creating the first table on fresh DBs.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(map_sql_err)?;
         let ddl = render_ddl(Engine::Sqlite);
         let tx = conn.transaction().map_err(map_sql_err)?;
         tx.execute_batch(&ddl).map_err(map_sql_err)?;
@@ -366,6 +502,22 @@ fn bootstrap_or_verify(
         return Err(StoreError::Unsupported(
             "incompatible or mixed sqlite schema; refusing before any write".into(),
         ));
+    }
+
+    // Check store_meta.format BEFORE full DDL comparison so legacy v2 databases fail closed
+    // with an actionable upgrade/reset message without touching a single byte of the file.
+    if let Ok(Some(format)) = conn
+        .query_row(
+            "SELECT format FROM store_meta WHERE singleton = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        && format != SCHEMA_FORMAT_VERSION
+    {
+        return Err(StoreError::Unsupported(format!(
+            "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} SQLite store before starting microcrab-server)"
+        )));
     }
 
     // Compare the engine-normalized definitions, including checks and partial
@@ -405,7 +557,7 @@ fn bootstrap_or_verify(
     };
     if format != SCHEMA_FORMAT_VERSION {
         return Err(StoreError::Unsupported(format!(
-            "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION}"
+            "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} SQLite store before starting microcrab-server)"
         )));
     }
     if ns != expected_namespace {
@@ -524,7 +676,7 @@ pub(crate) fn put_content_tx(
             scope,
             prepared.digest.as_slice(),
             prepared.length,
-            prepared.inline_bytes,
+            prepared.inline_bytes.as_deref(),
             chunk_count
         ],
     )
@@ -532,7 +684,7 @@ pub(crate) fn put_content_tx(
     for (idx, chunk) in prepared.chunks.iter().enumerate() {
         tx.execute(
             "INSERT INTO content_chunks(owner, scope, digest, ordinal, chunk) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![owner, scope, prepared.digest.as_slice(), idx as i64, *chunk],
+            params![owner, scope, prepared.digest.as_slice(), idx as i64, chunk.as_slice()],
         )
         .map_err(map_sql_err)?;
     }
@@ -571,7 +723,7 @@ pub(crate) fn read_content_conn(
             domain.owner(),
             domain.scope_key(),
             digest.as_bytes().as_slice(),
-            i64::try_from(frame_cap).unwrap_or(i64::MAX)
+            i64::try_from(frame_cap.saturating_add(MAX_ENCODED_FRAME_OVERHEAD)).unwrap_or(i64::MAX)
         ])
         .map_err(map_sql_err)?;
     let mut assembly = None;

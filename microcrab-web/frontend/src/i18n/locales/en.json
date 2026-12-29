@@ -1,7 +1,8 @@
 {
   "references.copyServerChecksum": "Copy full Server SHA-256",
   "wisp.title": "Plugin network",
-  "wisp.help": "Choose the transport for authorized plugin HTTP and SSE requests. These settings stay in this browser.",
+  "wisp.help": "Choose the transport for authorized plugins and Browser Sandbox networking. These settings stay in this browser.",
+  "wisp.openBoundaryHint": "When Wisp is enabled, Browser Sandbox has full HTTP/HTTPS (redirects, cookies, custom headers, up to 32 MiB responses) and raw TCP/TLS access via Wisp without browser egress restrictions. Access control is enforced by your Wisp server.",
   "wisp.endpoint": "Wisp server URL",
   "wisp.version": "Plugin network transport",
   "wisp.browser": "Browser",
@@ -555,7 +556,7 @@
   "browserSandbox.workspaceConfirmDelete": "Permanently delete {path} (directories include all descendants). Continue?",
   "browserSandbox.workspaceDeleted": "Deleted {path}.",
   "browserSandbox.workspaceNotFound": "Entry was not found or was already removed.",
-  "browserSandbox.pythonIntro": "Inspect persisted Python wheel packages for this account. Bundled packaging 24.2, micropip 0.11.0, and numpy 2.2.5 load on demand.",
+  "browserSandbox.pythonIntro": "Inspect persisted Python packages (wheels and shared libraries) for this account and configure package sources. Bundled packaging 24.2, micropip 0.11.0, and numpy 2.2.5 load on demand.",
   "browserSandbox.pythonGeneration": "Generation",
   "browserSandbox.pythonEmpty": "No extra Python packages have been persisted yet.",
   "browserSandbox.coreDbWarning": "Core sandbox database. Deleting it directly may break active tab leases or OPFS references. Prefer Full reset in Sandbox Overview.",
@@ -2566,5 +2567,16 @@
   "backendServer.unreachable": "Unable to reach backend: {detail}",
   "backendServer.saved": "Using backend {origin}.",
   "backendServer.resetDone": "Reset to default backend {origin}.",
-  "backendServer.applyLogin": "Use this server"
+  "backendServer.applyLogin": "Use this server",
+  "browserSandbox.repoTitle": "Package repositories",
+  "browserSandbox.repoHint": "Configure Pyodide mirror, optional lockfile URL, and PyPI JSON/Simple index for pip install and in-Python micropip/loadPackage. Changes apply on the next invocation.",
+  "browserSandbox.repoPyodideUrl": "Pyodide base URL",
+  "browserSandbox.repoLockfileUrl": "Custom pyodide-lock.json URL (optional)",
+  "browserSandbox.repoLockfilePlaceholder": "Leave blank to use bundled Pyodide 0.29.3 lockfile",
+  "browserSandbox.repoPypiUrl": "PyPI index URL (JSON or PEP 503 Simple)",
+  "browserSandbox.repoSave": "Save repositories",
+  "browserSandbox.repoReset": "Reset defaults",
+  "browserSandbox.repoSaved": "Package repository settings saved.",
+  "browserSandbox.repoResetDone": "Package repository settings reset to defaults.",
+  "browserSandbox.pythonSharedLib": "shared library"
 }

@@ -8,7 +8,7 @@ import { useApp, useAppStore } from "../../state";
 import { Icon, agentLabel } from "../shared";
 import { trapFocus, useNarrowViewport } from "../../client/viewport";
 import { hostLocator, hostPreferenceScope } from "../../client/host-locators";
-import { hostReason, hostStatusLabel } from "./RemoteConnectDialog";
+import { hostReason, hostStatusLabel } from "./host-labels";
 import { hostReadiness } from "../../state/host-readiness";
 import { t } from "../../i18n";
 import type { AgentInfo, NativeProject } from "../../client/types";

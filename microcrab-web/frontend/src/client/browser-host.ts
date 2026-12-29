@@ -1,4 +1,6 @@
-import { executeHttpFetch } from "./http-transport";
+import { executeHttpFetch, isWispConfigured } from "./http-transport";
+import { readPythonRepoConfig, type PythonRepoConfig } from "./python-repo-config";
+import { createWispTcpSession, type WispTcpSession } from "./wisp-tcp";
 import type { BrowserHostFlavor } from "./types";
 import { diagnosticMessage, reportDiagnostic } from "./diagnostics";
 import { t } from "../i18n";
@@ -139,6 +141,9 @@ export interface ConversationScope {
 }
 export interface BrowserSandboxOptions {
   transport: typeof executeHttpFetch;
+  isWisp?: () => boolean;
+  openTcpSession?: (signal?: AbortSignal) => WispTcpSession | null;
+  readPythonRepoConfig?: () => PythonRepoConfig;
   backend: string;
   owner: string;
   browserId: string;
@@ -191,6 +196,7 @@ export class BrowserConversations {
     owner: string,
     flavor: BrowserHostFlavor,
     forceTakeover = false,
+    reconnect = false,
   ) {
     const pinned = this.flavors.get(conversationId);
     if (pinned && (pinned.owner !== owner || pinned.flavor !== flavor))
@@ -199,10 +205,12 @@ export class BrowserConversations {
     const current = this.hosts.get(conversationId);
     if (
       !forceTakeover &&
+      !reconnect &&
       (current?.generation || current?.serverOwned || current?.participant)
     )
       return current;
     if (forceTakeover && current) await this.disconnect(conversationId, false);
+    else if (reconnect && current) await this.disconnect(conversationId, true);
     const inFlight = this.connecting.get(conversationId);
     if (inFlight) return inFlight;
     const pending = this.open(
@@ -313,7 +321,13 @@ export class BrowserConversations {
           manifestUrl: new URL("/browser-host/split/current.json", location.origin).href,
         }) as Promise<BrowserRuntime>;
       });
-    const host = await prepare({ ...options, transport: executeHttpFetch });
+    const host = await prepare({
+      ...options,
+      transport: executeHttpFetch,
+      isWisp: isWispConfigured,
+      openTcpSession: createWispTcpSession,
+      readPythonRepoConfig,
+    });
     if (!current()) {
       await host.close();
       throw Error(t("browserHost.bindingChanged"));
@@ -339,6 +353,7 @@ export class BrowserConversations {
         server_owned?: boolean;
         ready: boolean;
         host_flavor: BrowserHostFlavor;
+        reconciliation_error?: { code?: string; message?: string } | null;
       }>("conversation.attach", {
         conversation_id: conversationId,
         descriptor,
@@ -349,7 +364,6 @@ export class BrowserConversations {
       if (
         !current() ||
         this.hosts.get(conversationId) !== connection ||
-        !attached.ready ||
         attached.host_flavor !== flavor ||
         attached.scope.binding_id !== scope.binding_id ||
         attached.scope.backend_id !== scope.backend_id ||
@@ -358,6 +372,11 @@ export class BrowserConversations {
         attached.scope.scope_version !== scope.scope_version
       )
         throw Error(t("browserHost.bindingChanged"));
+      if (!attached.ready) {
+        if (attached.attached !== false && attached.reconciliation_error?.message)
+          throw Error(attached.reconciliation_error.message);
+        throw Error(t("browserHost.bindingChanged"));
+      }
       if (attached.attached === false) {
         await host.close();
         if (!current() || this.hosts.get(conversationId) !== connection)
@@ -558,6 +577,7 @@ export interface BrowserPyEnvPackage {
   size: number;
   abi: string;
   sha256: string;
+  kind?: "wheel" | "shared_library";
 }
 
 export interface BrowserPyEnvListing {

@@ -1,10 +1,14 @@
-import { useApp } from "../state";
+import { useAppFields } from "../state";
 import { t } from "../i18n";
 import { Icon } from "./shared";
 
 /** One command row in the conversation; successful settlement is the durable summary row. */
 export function CompactionCommand() {
-  const { state } = useApp();
+  const { state } = useAppFields([
+    "compactOperation",
+    "sessionId",
+    "resolvedLocale",
+  ]);
   const operation = state.compactOperation;
   if (
     !operation ||

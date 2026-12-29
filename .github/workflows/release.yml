@@ -223,7 +223,7 @@ jobs:
             export "CC_${target_env}=musl-gcc"
             export "CARGO_TARGET_${target_upper}_LINKER=musl-gcc"
           fi
-          cargo build --release --locked --offline \
+          cargo build --profile release-host --locked --offline \
             --target "${{ matrix.target }}" \
             -p microcrab-host --bin microcrab-host
       - name: Verify static linkage (musl)
@@ -231,7 +231,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/microcrab-host"
+          bin="target/${{ matrix.target }}/release-host/microcrab-host"
           file "$bin"
           if ldd "$bin" 2>&1 | grep -qvE "not a dynamic executable|statically linked"; then
             echo "::error::Expected statically linked musl binary"
@@ -249,7 +249,7 @@ jobs:
           stem="microcrab-host-v${VERSION}-${TARGET}"
           stage="$RUNNER_TEMP/$stem"
           mkdir -p "$stage" out
-          cp "target/${TARGET}/release/microcrab-host" "$stage/microcrab-host"
+          cp "target/${TARGET}/release-host/microcrab-host" "$stage/microcrab-host"
           chmod 755 "$stage/microcrab-host"
           cp README.md LICENSE "$stage/"
           tar -C "$RUNNER_TEMP" -czf "out/${stem}.tar.gz" "$stem"
@@ -263,7 +263,7 @@ jobs:
           $stem = "microcrab-host-v$env:VERSION-$env:TARGET"
           $stage = Join-Path $env:RUNNER_TEMP $stem
           New-Item -ItemType Directory -Force -Path $stage, "out" | Out-Null
-          Copy-Item "C:\t\$env:TARGET\release\microcrab-host.exe" (Join-Path $stage "microcrab-host.exe")
+          Copy-Item "C:\t\$env:TARGET\release-host\microcrab-host.exe" (Join-Path $stage "microcrab-host.exe")
           Copy-Item "README.md", "LICENSE" $stage
           Compress-Archive -Path $stage -DestinationPath "out\$stem.zip" -Force
       - uses: actions/upload-artifact@v4

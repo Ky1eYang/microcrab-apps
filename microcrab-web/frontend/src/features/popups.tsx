@@ -1,13 +1,31 @@
+import { Suspense, lazy } from "react";
 import { useAppFields } from "../state";
 import { t } from "../i18n";
 import { ModalOverlay } from "../ui/Dialog";
 import { Icon } from "./shared";
-import { SettingsDialog } from "./popups/SettingsDialog";
-import { RemoteConnectDialog } from "./popups/RemoteConnectDialog";
-import { SearchDialog, ModelDialog } from "./popups/SearchDialog";
-import { SessionPermissionsDialog } from "./popups/SessionPermissionsDialog";
-import { ProjectSettingsDialog } from "./popups/ProjectSettingsDialog";
-import { TeamworkSettingsDialog } from "./popups/TeamworkSettingsDialog";
+
+const SettingsDialog = lazy(() =>
+  import("./popups/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
+);
+const RemoteConnectDialog = lazy(() =>
+  import("./popups/RemoteConnectDialog").then((m) => ({ default: m.RemoteConnectDialog })),
+);
+const SearchDialog = lazy(() =>
+  import("./popups/SearchDialog").then((m) => ({ default: m.SearchDialog })),
+);
+const ModelDialog = lazy(() =>
+  import("./popups/SearchDialog").then((m) => ({ default: m.ModelDialog })),
+);
+const SessionPermissionsDialog = lazy(() =>
+  import("./popups/SessionPermissionsDialog").then((m) => ({ default: m.SessionPermissionsDialog })),
+);
+const ProjectSettingsDialog = lazy(() =>
+  import("./popups/ProjectSettingsDialog").then((m) => ({ default: m.ProjectSettingsDialog })),
+);
+const TeamworkSettingsDialog = lazy(() =>
+  import("./popups/TeamworkSettingsDialog").then((m) => ({ default: m.TeamworkSettingsDialog })),
+);
+
 export function PopupView() {
   const { state, dispatch } = useAppFields([
     "popup",
@@ -16,19 +34,50 @@ export function PopupView() {
   ]);
   const p = state.popup;
   if (p.type === "none") return null;
-  if (p.type === "settings") return <SettingsDialog />;
+  if (p.type === "settings")
+    return (
+      <Suspense fallback={null}>
+        <SettingsDialog />
+      </Suspense>
+    );
   if (p.type === "sessionPermissions")
-    return <SessionPermissionsDialog key={`${p.sessionId}:${p.requestId}`} />;
-  if (p.type === "projectSettings") return <ProjectSettingsDialog />;
-  if (p.type === "teamworkSettings") return <TeamworkSettingsDialog />;
+    return (
+      <Suspense fallback={null}>
+        <SessionPermissionsDialog key={`${p.sessionId}:${p.requestId}`} />
+      </Suspense>
+    );
+  if (p.type === "projectSettings")
+    return (
+      <Suspense fallback={null}>
+        <ProjectSettingsDialog />
+      </Suspense>
+    );
+  if (p.type === "teamworkSettings")
+    return (
+      <Suspense fallback={null}>
+        <TeamworkSettingsDialog />
+      </Suspense>
+    );
   if (p.type === "remoteConnect" || p.type === "createProject")
     return (
-      <RemoteConnectDialog
-        key={`${p.type}:${p.type === "remoteConnect" ? p.projectId : ""}`}
-      />
+      <Suspense fallback={null}>
+        <RemoteConnectDialog
+          key={`${p.type}:${p.type === "remoteConnect" ? p.projectId : ""}`}
+        />
+      </Suspense>
     );
-  if (p.type === "search") return <SearchDialog />;
-  if (p.type === "modelSelect") return <ModelDialog />;
+  if (p.type === "search")
+    return (
+      <Suspense fallback={null}>
+        <SearchDialog />
+      </Suspense>
+    );
+  if (p.type === "modelSelect")
+    return (
+      <Suspense fallback={null}>
+        <ModelDialog />
+      </Suspense>
+    );
   if (p.type === "subagentDetail") return null;
   const projectDelete = p.type === "deleteProject",
     projectRename = p.type === "renameProject",
@@ -93,6 +142,7 @@ export function PopupView() {
             dispatch({ type: "SetPopupTitle", value: event.target.value })
           }
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter") dispatch({ type: "ConfirmPopup" });
             else if (event.key === "Escape") dispatch({ type: "DismissPopup" });
           }}

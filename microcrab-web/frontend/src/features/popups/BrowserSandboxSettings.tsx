@@ -13,6 +13,13 @@ import {
   type BrowserWorkspaceEntry,
 } from "../../client/browser-host";
 import { readWispConfig } from "../../client/wisp-config";
+import {
+  DEFAULT_PYODIDE_BASE_URL,
+  DEFAULT_PYPI_INDEX_URL,
+  readPythonRepoConfig,
+  resetPythonRepoConfig,
+  savePythonRepoConfig,
+} from "../../client/python-repo-config";
 import { t } from "../../i18n";
 import { useApp } from "../../state";
 
@@ -612,6 +619,12 @@ function PythonEnvPanel({
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [initialRepo] = useState(readPythonRepoConfig);
+  const [pyodideBaseUrl, setPyodideBaseUrl] = useState(initialRepo.pyodideBaseUrl);
+  const [lockfileUrl, setLockfileUrl] = useState(initialRepo.lockfileUrl ?? "");
+  const [pypiIndexUrl, setPypiIndexUrl] = useState(initialRepo.pypiIndexUrl);
+  const [repoError, setRepoError] = useState("");
+  const [repoStatus, setRepoStatus] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -625,6 +638,33 @@ function PythonEnvPanel({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const handleSaveRepo = () => {
+    setRepoError("");
+    setRepoStatus("");
+    try {
+      const saved = savePythonRepoConfig({
+        pyodideBaseUrl,
+        lockfileUrl: lockfileUrl.trim() || null,
+        pypiIndexUrl,
+      });
+      setPyodideBaseUrl(saved.pyodideBaseUrl);
+      setLockfileUrl(saved.lockfileUrl ?? "");
+      setPypiIndexUrl(saved.pypiIndexUrl);
+      setRepoStatus(t("browserSandbox.repoSaved"));
+    } catch (cause) {
+      setRepoError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const handleResetRepo = () => {
+    const defaults = resetPythonRepoConfig();
+    setPyodideBaseUrl(defaults.pyodideBaseUrl);
+    setLockfileUrl("");
+    setPypiIndexUrl(defaults.pypiIndexUrl);
+    setRepoError("");
+    setRepoStatus(t("browserSandbox.repoResetDone"));
+  };
 
   const handleReset = async () => {
     setBusy(true);
@@ -647,6 +687,83 @@ function PythonEnvPanel({
       <div className="settings-card-title">{t("browserSandbox.tab.python")}</div>
       <div className="settings-input-hint">{t("browserSandbox.pythonIntro")}</div>
       <div className="settings-form-group">
+        <div className="settings-row">
+          <div className="settings-row-label">{t("browserSandbox.repoTitle")}</div>
+          <div className="settings-row-sub">{t("browserSandbox.repoHint")}</div>
+        </div>
+        <label className="settings-field">
+          <span className="settings-row-label">{t("browserSandbox.repoPyodideUrl")}</span>
+          <input
+            type="url"
+            className="settings-input"
+            data-testid="python-repo-pyodide-url"
+            placeholder={DEFAULT_PYODIDE_BASE_URL}
+            value={pyodideBaseUrl}
+            onChange={(event) => {
+              setPyodideBaseUrl(event.target.value);
+              setRepoError("");
+              setRepoStatus("");
+            }}
+          />
+        </label>
+        <label className="settings-field">
+          <span className="settings-row-label">{t("browserSandbox.repoLockfileUrl")}</span>
+          <input
+            type="url"
+            className="settings-input"
+            data-testid="python-repo-lockfile-url"
+            placeholder={t("browserSandbox.repoLockfilePlaceholder")}
+            value={lockfileUrl}
+            onChange={(event) => {
+              setLockfileUrl(event.target.value);
+              setRepoError("");
+              setRepoStatus("");
+            }}
+          />
+        </label>
+        <label className="settings-field">
+          <span className="settings-row-label">{t("browserSandbox.repoPypiUrl")}</span>
+          <input
+            type="url"
+            className="settings-input"
+            data-testid="python-repo-pypi-url"
+            placeholder={DEFAULT_PYPI_INDEX_URL}
+            value={pypiIndexUrl}
+            onChange={(event) => {
+              setPypiIndexUrl(event.target.value);
+              setRepoError("");
+              setRepoStatus("");
+            }}
+          />
+        </label>
+        {repoError && (
+          <p role="alert" className="settings-field-error">
+            {repoError}
+          </p>
+        )}
+        {repoStatus && (
+          <div className="settings-feedback-banner" data-tone="success" role="status">
+            {repoStatus}
+          </div>
+        )}
+        <div className="settings-actions-row">
+          <button
+            type="button"
+            className="ghost-btn"
+            data-testid="python-repo-save"
+            onClick={handleSaveRepo}
+          >
+            {t("browserSandbox.repoSave")}
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            data-testid="python-repo-reset"
+            onClick={handleResetRepo}
+          >
+            {t("browserSandbox.repoReset")}
+          </button>
+        </div>
         <div className="settings-row">
           <div className="settings-row-label">{t("browserSandbox.pythonGeneration")}</div>
           <div className="settings-row-sub mono">{listing ? String(listing.generation) : "—"}</div>
@@ -709,6 +826,9 @@ function PythonEnvPanel({
                     {pkg.name}=={pkg.version}
                   </div>
                   <div className="sandbox-entry-meta">
+                    {pkg.kind === "shared_library" && (
+                      <span className="badge">{t("browserSandbox.pythonSharedLib")}</span>
+                    )}
                     <span>{pkg.abi || "py3-none-any"}</span>
                     <span>{formatBytes(pkg.size)}</span>
                     <span className="mono">{shortDigest(pkg.sha256)}</span>

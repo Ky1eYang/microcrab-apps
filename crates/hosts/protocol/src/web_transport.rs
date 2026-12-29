@@ -1,6 +1,7 @@
 //! Ephemeral, non-replayable native requests. These are not mutation receipts:
 //! identities and text must never be written to receipt storage. Carriers must
 //! retire an ambiguously affected connection, not retry it or transfer ownership.
+use alloc::string::{String, ToString};
 use crate::{ErrorCode, HostCause, ProjectScope, WireError};
 use microcrab_host_api::web_transport::{
     ConnectionOwner, ConnectionScope, EndpointKind, WEB_MAX_BUDGET_MS, WEB_MAX_HTTP_BODY_BYTES,
@@ -8,7 +9,7 @@ use microcrab_host_api::web_transport::{
     WebTransportResult, validate_endpoint_shape, validate_limit,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use core::fmt;
 
 /// Version 1 is an opt-in, lease-local proof, never a descriptor pin.
 pub const WEB_TRANSPORT_V1: u32 = 1;

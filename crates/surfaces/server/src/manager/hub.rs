@@ -235,6 +235,7 @@ pub(crate) struct Hub {
     state: Mutex<State>,
     reliable: broadcast::Sender<Notification>,
     preview: broadcast::Sender<Notification>,
+    external_subscribers: Arc<std::sync::atomic::AtomicUsize>,
     turn_changes: tokio::sync::watch::Sender<()>,
     generation: String,
     recording: Mutex<Option<Arc<DisplayRecorder>>>,
@@ -262,6 +263,7 @@ impl Hub {
             }),
             reliable,
             preview,
+            external_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             turn_changes: tokio::sync::watch::channel(()).0,
             generation: uuid::Uuid::new_v4().to_string(),
             recording: Mutex::new(None),
@@ -349,12 +351,21 @@ impl Hub {
         self.send(&mut state, SessionRuntimeEvent::ModelObservation(event));
     }
     pub fn subscriber_count(&self) -> usize {
-        self.reliable.receiver_count()
+        self.external_subscribers
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn subscribe_internal(&self) -> SubscriptionReceiver {
+        SubscriptionReceiver::new(self.reliable.subscribe(), self.preview.subscribe(), None)
     }
     pub fn subscribe(&self) -> Subscription {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let receiver =
-            SubscriptionReceiver::new(self.reliable.subscribe(), self.preview.subscribe());
+        let receiver = SubscriptionReceiver::new(
+            self.reliable.subscribe(),
+            self.preview.subscribe(),
+            Some(subscription::ExternalSubscriptionGuard::acquire(
+                &self.external_subscribers,
+            )),
+        );
         Subscription {
             id: uuid::Uuid::new_v4().to_string(),
             generation: self.generation.clone(),

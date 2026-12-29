@@ -10,7 +10,7 @@ function bounded(value, bytes) {
   return result;
 }
 export function browserHttpFailure(error, request, signal) {
-  const known = ['denied', 'unsupported', 'invalid_request', 'limit', 'cancelled'];
+  const known = ['denied', 'unsupported', 'invalid_request', 'limit', 'cancelled', 'conflict'];
   if (known.includes(error?.code)) return { code: error.code, message: bounded(String(error.message), 512) };
   let origin = '[invalid destination]';
   try {

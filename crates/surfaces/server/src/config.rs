@@ -266,6 +266,9 @@ pub struct Config {
     pub limit_ceilings: microcrab_session::Limits,
     #[serde(default = "max_sessions")]
     pub max_active_sessions: usize,
+    /// Idle session hibernation timeout in seconds (`None` or `Some(0)` disables timer sweep).
+    #[serde(default = "default_idle_session_timeout_secs")]
+    pub idle_session_timeout_secs: Option<u64>,
     #[serde(default)]
     pub ssh_host_bins_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -318,6 +321,9 @@ fn frontend_dir() -> PathBuf {
 }
 fn max_sessions() -> usize {
     64
+}
+fn default_idle_session_timeout_secs() -> Option<u64> {
+    Some(600)
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

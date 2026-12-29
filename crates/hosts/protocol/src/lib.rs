@@ -1,5 +1,12 @@
 //! Versioned Host contract shared by direct native and virtual browser transports.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 mod carrier;
 mod codec;
 pub use carrier::{decode_transfer_chunk, encode_transfer_chunk};
@@ -135,13 +142,15 @@ impl WireError {
         self
     }
 }
-impl std::fmt::Display for WireError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for WireError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.message)
     }
 }
-impl std::error::Error for WireError {}
+impl core::error::Error for WireError {}
 pub mod b64 {
+    use alloc::string::String;
+    use alloc::vec::Vec;
     use serde::{Deserialize, Deserializer, Serializer};
 
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -232,13 +241,13 @@ pub struct NetBytesReply {
 #[serde(deny_unknown_fields)]
 pub struct NetAcceptReply {
     pub handle: microcrab_host_api::net::SocketHandle,
-    pub peer: std::net::SocketAddr,
+    pub peer: core::net::SocketAddr,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetDatagramReply {
-    pub addr: std::net::SocketAddr,
+    pub addr: core::net::SocketAddr,
     #[serde(with = "b64")]
     pub data: Vec<u8>,
 }
@@ -341,10 +350,10 @@ pub enum HostRequest {
         host: String,
     },
     NetConnectTcp {
-        address: std::net::SocketAddr,
+        address: core::net::SocketAddr,
     },
     NetListenTcp {
-        address: std::net::SocketAddr,
+        address: core::net::SocketAddr,
     },
     NetAccept {
         listener: microcrab_host_api::net::ListenerHandle,
@@ -365,11 +374,11 @@ pub enum HostRequest {
         listener: microcrab_host_api::net::ListenerHandle,
     },
     NetBindUdp {
-        address: std::net::SocketAddr,
+        address: core::net::SocketAddr,
     },
     NetSendTo {
         socket: microcrab_host_api::net::UdpSocketHandle,
-        address: std::net::SocketAddr,
+        address: core::net::SocketAddr,
         #[serde(with = "b64")]
         data: Vec<u8>,
     },
@@ -912,8 +921,8 @@ pub enum InspectAuthentication {
         expected_idle_instance: Option<String>,
     },
 }
-impl std::fmt::Debug for InspectAuthentication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for InspectAuthentication {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str(match self {
             Self::Pair { .. } => "Pair { token: [redacted] }",
             Self::Resume { .. } => "Resume { credential: [redacted] }",

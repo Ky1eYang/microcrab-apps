@@ -1530,7 +1530,7 @@ async fn create_admitted_inner(
     }));
     let mut measurement_changes = managed.session.context_measurement_changes();
     let mut metadata_changes = manager.model_metadata.changes();
-    let mut statistics_notifications = managed.hub.subscribe().receiver;
+    let mut statistics_notifications = managed.hub.subscribe_internal();
     let statistics_close = managed.flags.close_token.clone();
     let statistics_owner = Arc::downgrade(&managed);
     let statistics_manager = manager.self_ref.clone();
@@ -1932,7 +1932,7 @@ async fn assemble_session_references(
         if let Ok(found_agents) = host
             .glob(
                 GlobRequest {
-                    root: PathBuf::from("."),
+                    root: ".".into(),
                     pattern: "AGENTS.md".into(),
                     include_hidden: false,
                     include_ignored: false,
@@ -1953,7 +1953,7 @@ async fn assemble_session_references(
         if let Ok(found_skills) = host
             .glob(
                 GlobRequest {
-                    root: PathBuf::from("."),
+                    root: ".".into(),
                     pattern: "**/SKILL.md".into(),
                     include_hidden: false,
                     include_ignored: false,

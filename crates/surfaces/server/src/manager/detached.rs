@@ -8,25 +8,595 @@ use microcrab_storage::CreatorJournal;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Bound both the number of views and the serialized size of each cold projection.
+/// Bound both the number of views and the uncompressed logical serialized size of each
+/// resident cold projection. Uncompressed bytes keep the 8-entry LRU fast for hot
+/// `inspect_message_page` reads without per-read decompression; cold disk bytes are
+/// already compressed by Storage v3.
 const DORMANT_VIEWS: usize = 8;
 const DORMANT_NODE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Zero-allocation compact JSON byte-budget counter aborting immediately on overflow.
 fn fits_dormant_budget(recover: &Option<microcrab_session::Recover>, messages: &[Value]) -> bool {
-    struct Budget(usize);
-    impl std::io::Write for Budget {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(buf.len())
-                .ok_or(std::io::ErrorKind::FileTooLarge)?;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    budget_check(&(recover, messages), DORMANT_NODE_BYTES)
+}
+
+fn budget_check(value: &impl serde::Serialize, max_bytes: usize) -> bool {
+    value.serialize(&mut BudgetCounter(max_bytes)).is_ok()
+}
+
+#[derive(Debug)]
+struct BudgetExceeded;
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dormant budget exceeded")
     }
-    serde_json::to_writer(Budget(DORMANT_NODE_BYTES), &(recover, messages)).is_ok()
+}
+impl std::error::Error for BudgetExceeded {}
+impl serde::ser::Error for BudgetExceeded {
+    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
+        Self
+    }
+}
+
+struct BudgetCounter(usize);
+impl BudgetCounter {
+    #[inline]
+    fn spend(&mut self, n: usize) -> Result<(), BudgetExceeded> {
+        self.0 = self.0.checked_sub(n).ok_or(BudgetExceeded)?;
+        Ok(())
+    }
+    #[inline]
+    fn spend_str(&mut self, s: &str) -> Result<(), BudgetExceeded> {
+        self.spend(2)?;
+        for &b in s.as_bytes() {
+            let cost = match b {
+                b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r' => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            };
+            self.spend(cost)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn spend_u64(&mut self, mut v: u64) -> Result<(), BudgetExceeded> {
+        let mut digits = 1usize;
+        while v >= 10 {
+            v /= 10;
+            digits += 1;
+        }
+        self.spend(digits)
+    }
+    #[inline]
+    fn spend_i64(&mut self, v: i64) -> Result<(), BudgetExceeded> {
+        if v < 0 {
+            self.spend(1)?;
+        }
+        self.spend_u64(v.unsigned_abs())
+    }
+    #[inline]
+    fn spend_u128(&mut self, mut v: u128) -> Result<(), BudgetExceeded> {
+        let mut digits = 1usize;
+        while v >= 10 {
+            v /= 10;
+            digits += 1;
+        }
+        self.spend(digits)
+    }
+    #[inline]
+    fn spend_i128(&mut self, v: i128) -> Result<(), BudgetExceeded> {
+        if v < 0 {
+            self.spend(1)?;
+        }
+        self.spend_u128(v.unsigned_abs())
+    }
+}
+
+struct DisplayCounter<'a>(&'a mut BudgetCounter);
+impl std::fmt::Write for DisplayCounter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for &b in s.as_bytes() {
+            let cost = match b {
+                b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r' => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            };
+            self.0.spend(cost).map_err(|_| std::fmt::Error)?;
+        }
+        Ok(())
+    }
+}
+
+struct KeyCounter<'a>(&'a mut BudgetCounter);
+impl serde::Serializer for KeyCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    type SerializeSeq = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeTuple = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeMap = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeStruct = serde::ser::Impossible<(), BudgetExceeded>;
+    type SerializeStructVariant = serde::ser::Impossible<(), BudgetExceeded>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), BudgetExceeded> {
+        self.0.spend(if v { 6 } else { 7 })
+    }
+    fn serialize_i8(self, v: i8) -> Result<(), BudgetExceeded> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), BudgetExceeded> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), BudgetExceeded> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), BudgetExceeded> {
+        self.0.spend(1)?;
+        self.0.spend_i64(v)?;
+        self.0.spend(1)
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), BudgetExceeded> {
+        self.0.spend(1)?;
+        self.0.spend_i128(v)?;
+        self.0.spend(1)
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), BudgetExceeded> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), BudgetExceeded> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), BudgetExceeded> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), BudgetExceeded> {
+        self.0.spend(1)?;
+        self.0.spend_u64(v)?;
+        self.0.spend(1)
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), BudgetExceeded> {
+        self.0.spend(1)?;
+        self.0.spend_u128(v)?;
+        self.0.spend(1)
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), BudgetExceeded> {
+        if !v.is_finite() {
+            return Err(BudgetExceeded);
+        }
+        self.0.spend(1)?;
+        serde::Serializer::serialize_f32(&mut *self.0, v)?;
+        self.0.spend(1)
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), BudgetExceeded> {
+        if !v.is_finite() {
+            return Err(BudgetExceeded);
+        }
+        self.0.spend(1)?;
+        serde::Serializer::serialize_f64(&mut *self.0, v)?;
+        self.0.spend(1)
+    }
+    fn serialize_char(self, v: char) -> Result<(), BudgetExceeded> {
+        let mut b = [0u8; 4];
+        self.0.spend_str(v.encode_utf8(&mut b))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), BudgetExceeded> {
+        self.0.spend_str(v)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_none(self) -> Result<(), BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), BudgetExceeded> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<(), BudgetExceeded> {
+        self.0.spend_str(variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, BudgetExceeded> {
+        Err(BudgetExceeded)
+    }
+    fn collect_str<T: ?Sized + std::fmt::Display>(self, value: &T) -> Result<(), BudgetExceeded> {
+        use std::fmt::Write;
+        self.0.spend(1)?;
+        write!(DisplayCounter(self.0), "{value}").map_err(|_| BudgetExceeded)?;
+        self.0.spend(1)
+    }
+}
+
+struct SeqCounter<'a> {
+    counter: &'a mut BudgetCounter,
+    first: bool,
+}
+impl serde::ser::SerializeSeq for SeqCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        if !self.first {
+            self.counter.spend(1)?;
+        }
+        self.first = false;
+        value.serialize(&mut *self.counter)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        self.counter.spend(1)
+    }
+}
+impl serde::ser::SerializeTuple for SeqCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+impl serde::ser::SerializeTupleStruct for SeqCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+impl serde::ser::SerializeTupleVariant for SeqCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        self.counter.spend(2)
+    }
+}
+
+struct MapCounter<'a> {
+    counter: &'a mut BudgetCounter,
+    first: bool,
+    extra_close: usize,
+}
+impl serde::ser::SerializeMap for MapCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_key<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &T,
+    ) -> Result<(), BudgetExceeded> {
+        if !self.first {
+            self.counter.spend(1)?;
+        }
+        self.first = false;
+        key.serialize(KeyCounter(&mut *self.counter))
+    }
+    fn serialize_value<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        self.counter.spend(1)?;
+        value.serialize(&mut *self.counter)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        self.counter.spend(1 + self.extra_close)
+    }
+}
+impl serde::ser::SerializeStruct for MapCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        if !self.first {
+            self.counter.spend(1)?;
+        }
+        self.first = false;
+        self.counter.spend_str(key)?;
+        self.counter.spend(1)?;
+        value.serialize(&mut *self.counter)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        self.counter.spend(1 + self.extra_close)
+    }
+}
+impl serde::ser::SerializeStructVariant for MapCounter<'_> {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        serde::ser::SerializeStruct::serialize_field(self, key, value)
+    }
+    fn end(self) -> Result<(), BudgetExceeded> {
+        self.counter.spend(1 + self.extra_close)
+    }
+}
+
+impl<'a> serde::Serializer for &'a mut BudgetCounter {
+    type Ok = ();
+    type Error = BudgetExceeded;
+    type SerializeSeq = SeqCounter<'a>;
+    type SerializeTuple = SeqCounter<'a>;
+    type SerializeTupleStruct = SeqCounter<'a>;
+    type SerializeTupleVariant = SeqCounter<'a>;
+    type SerializeMap = MapCounter<'a>;
+    type SerializeStruct = MapCounter<'a>;
+    type SerializeStructVariant = MapCounter<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), BudgetExceeded> {
+        self.spend(if v { 4 } else { 5 })
+    }
+    fn serialize_i8(self, v: i8) -> Result<(), BudgetExceeded> {
+        self.spend_i64(v as i64)
+    }
+    fn serialize_i16(self, v: i16) -> Result<(), BudgetExceeded> {
+        self.spend_i64(v as i64)
+    }
+    fn serialize_i32(self, v: i32) -> Result<(), BudgetExceeded> {
+        self.spend_i64(v as i64)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), BudgetExceeded> {
+        self.spend_i64(v)
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), BudgetExceeded> {
+        self.spend_i128(v)
+    }
+    fn serialize_u8(self, v: u8) -> Result<(), BudgetExceeded> {
+        self.spend_u64(v as u64)
+    }
+    fn serialize_u16(self, v: u16) -> Result<(), BudgetExceeded> {
+        self.spend_u64(v as u64)
+    }
+    fn serialize_u32(self, v: u32) -> Result<(), BudgetExceeded> {
+        self.spend_u64(v as u64)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), BudgetExceeded> {
+        self.spend_u64(v)
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), BudgetExceeded> {
+        self.spend_u128(v)
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), BudgetExceeded> {
+        if !v.is_finite() {
+            return self.spend(4);
+        }
+        let mut buf = [0u8; 32];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        serde_json::to_writer(&mut cursor, &v).map_err(|_| BudgetExceeded)?;
+        self.spend(cursor.position() as usize)
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), BudgetExceeded> {
+        if !v.is_finite() {
+            return self.spend(4);
+        }
+        let mut buf = [0u8; 32];
+        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+        serde_json::to_writer(&mut cursor, &v).map_err(|_| BudgetExceeded)?;
+        self.spend(cursor.position() as usize)
+    }
+    fn serialize_char(self, v: char) -> Result<(), BudgetExceeded> {
+        let mut b = [0u8; 4];
+        self.spend_str(v.encode_utf8(&mut b))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), BudgetExceeded> {
+        self.spend_str(v)
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), BudgetExceeded> {
+        self.spend(1)?;
+        for (i, &b) in v.iter().enumerate() {
+            if i > 0 {
+                self.spend(1)?;
+            }
+            self.spend_u64(b as u64)?;
+        }
+        self.spend(1)
+    }
+    fn serialize_none(self) -> Result<(), BudgetExceeded> {
+        self.spend(4)
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), BudgetExceeded> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), BudgetExceeded> {
+        self.spend(4)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), BudgetExceeded> {
+        self.spend(4)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<(), BudgetExceeded> {
+        self.spend_str(variant)
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), BudgetExceeded> {
+        self.spend(1)?;
+        self.spend_str(variant)?;
+        self.spend(1)?;
+        value.serialize(&mut *self)?;
+        self.spend(1)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, BudgetExceeded> {
+        self.spend(1)?;
+        Ok(SeqCounter {
+            counter: self,
+            first: true,
+        })
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, BudgetExceeded> {
+        self.spend(1)?;
+        Ok(SeqCounter {
+            counter: self,
+            first: true,
+        })
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, BudgetExceeded> {
+        self.spend(1)?;
+        Ok(SeqCounter {
+            counter: self,
+            first: true,
+        })
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, BudgetExceeded> {
+        self.spend(1)?;
+        self.spend_str(variant)?;
+        self.spend(2)?;
+        Ok(SeqCounter {
+            counter: self,
+            first: true,
+        })
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, BudgetExceeded> {
+        self.spend(1)?;
+        Ok(MapCounter {
+            counter: self,
+            first: true,
+            extra_close: 0,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStruct, BudgetExceeded> {
+        self.spend(1)?;
+        Ok(MapCounter {
+            counter: self,
+            first: true,
+            extra_close: 0,
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, BudgetExceeded> {
+        self.spend(1)?;
+        self.spend_str(variant)?;
+        self.spend(2)?;
+        Ok(MapCounter {
+            counter: self,
+            first: true,
+            extra_close: 1,
+        })
+    }
+    fn collect_str<T: ?Sized + std::fmt::Display>(self, value: &T) -> Result<(), BudgetExceeded> {
+        use std::fmt::Write;
+        self.spend(1)?;
+        write!(DisplayCounter(self), "{value}").map_err(|_| BudgetExceeded)?;
+        self.spend(1)
+    }
 }
 
 /// Cached only when the same owner-scoped revision surrounds the cold restore.
@@ -209,9 +779,25 @@ impl Manager {
             .unwrap_or_else(|error| error.into_inner())
             .get(&record.id)
             .cloned();
-        let active = match slot {
-            Some(slot) => slot.active.lock().await.clone(),
-            None => None,
+        struct PendingAttachGuard(Arc<super::Slot>);
+        impl Drop for PendingAttachGuard {
+            fn drop(&mut self) {
+                self.0
+                    .pending_attaches
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let (active, _attach_guard) = match slot {
+            Some(slot) => {
+                let guard = slot.active.lock().await;
+                let attach = guard.as_ref().map(|_| {
+                    slot.pending_attaches
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    PendingAttachGuard(slot.clone())
+                });
+                (guard.clone(), attach)
+            }
+            None => (None, None),
         };
         if let Some(managed) = active.as_ref() {
             let capture = view::coherent_messages(managed, &record.id)
@@ -1003,9 +1589,25 @@ impl Manager {
             .unwrap_or_else(|error| error.into_inner())
             .get(&record.id)
             .cloned();
-        let active = match slot {
-            Some(slot) => slot.active.lock().await.clone(),
-            None => None,
+        struct PendingAttachGuard(Arc<super::Slot>);
+        impl Drop for PendingAttachGuard {
+            fn drop(&mut self) {
+                self.0
+                    .pending_attaches
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let (active, _attach_guard) = match slot {
+            Some(slot) => {
+                let guard = slot.active.lock().await;
+                let attach = guard.as_ref().map(|_| {
+                    slot.pending_attaches
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    PendingAttachGuard(slot.clone())
+                });
+                (guard.clone(), attach)
+            }
+            None => (None, None),
         };
         if let Some(managed) = active.as_ref() {
             if let Some(lineage) = lineage {
@@ -1238,4 +1840,70 @@ fn dormant_current_state(
         values["session"]["kind"] = json!(kind);
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn assert_exact_budget(value: &impl serde::Serialize) {
+        let exact = serde_json::to_vec(value).unwrap().len();
+        assert!(
+            budget_check(value, exact),
+            "budget_check rejected exact compact JSON length {exact}"
+        );
+        if exact > 0 {
+            assert!(
+                !budget_check(value, exact - 1),
+                "budget_check accepted length {} below exact {exact}",
+                exact - 1
+            );
+        }
+    }
+
+    #[test]
+    fn budget_counter_matches_serde_json_and_rejects_overflow() {
+        let sample = json!({
+            "null": null,
+            "t": true,
+            "f": false,
+            "ints": [i64::MIN, -7, 0, 42, u64::MAX],
+            "floats": [0.0, -0.0, 1.5, -3.25e12],
+            "str": "hello \"world\" \\\n\t\r\x08\x0c\x00\x1bλ🦀",
+            "nested": [{"a": [], "b": [1, 2, 3]}]
+        });
+        assert_exact_budget(&sample);
+
+        #[derive(serde::Serialize)]
+        struct UnitS;
+        #[derive(serde::Serialize)]
+        enum Kind {
+            Unit,
+            Newtype(u32),
+            Tuple(char, bool),
+            Struct { x: i128 },
+        }
+        let rich = (
+            i128::MIN,
+            u128::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f32::NEG_INFINITY,
+            'λ',
+            UnitS,
+            Kind::Unit,
+            Kind::Newtype(7),
+            Kind::Tuple('"', false),
+            Kind::Struct { x: -99 },
+            std::collections::BTreeMap::from([(true, 1u8), (false, 2u8)]),
+        );
+        assert_exact_budget(&rich);
+        let bytes = serde_json::json!([1u8, 255u8, 0u8]);
+        assert_exact_budget(&bytes);
+
+        let big_msg = vec![json!({"text": "x".repeat(DORMANT_NODE_BYTES)})];
+        assert!(!fits_dormant_budget(&None, &big_msg));
+        let ok_msg = vec![json!({"text": "hello"})];
+        assert!(fits_dormant_budget(&None, &ok_msg));
+    }
 }

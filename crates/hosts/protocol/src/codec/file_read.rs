@@ -1,3 +1,4 @@
+use alloc::borrow::ToOwned;
 use super::{invalid, pb, proto_error, rust_error};
 use crate::{FileReadPart, FileReadReply, FileReadRequest, HostFrame, MAX_CHUNK_BYTES, WireError};
 

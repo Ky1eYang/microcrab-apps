@@ -1,0 +1,810 @@
+
+/* ==========================================================================
+   Session Rail: Project Group Header & Session Item Row
+   ========================================================================== */
+
+/* 1. 项目分组行 (Project Group Header) */
+.rail-project-folder {
+  margin-bottom: 4px;
+  position: relative;
+}
+
+.rail-project-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: relative;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--r-md);
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  color: var(--text);
+  transition: background 0.12s ease;
+}
+
+.rail-project-row:hover,
+.rail-project-row[data-menu-open="true"] {
+  background: var(--bg-muted);
+}
+
+/* 左侧 16px 图标区：默认展示文件夹图标，悬停或折叠/展开时无缝展示带有翻折旋转的 Chevron */
+.rail-icon-slot {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  color: var(--text-2);
+}
+
+.rail-project-folder-icon {
+  display: inline-flex;
+}
+
+.rail-project-chevron {
+  display: none;
+  transition: transform 150ms ease;
+  transform-origin: center;
+}
+
+.rail-project-chevron.expanded {
+  transform: rotate(90deg);
+}
+
+.rail-project-row:hover .rail-project-folder-icon {
+  display: none;
+}
+
+.rail-project-row:hover .rail-project-chevron {
+  display: inline-flex;
+}
+
+/* 项目名称 (单行溢出省略) */
+.rail-project-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text);
+  line-height: 20px;
+}
+
+.project-host-warn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-left: var(--sp-1);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.project-host-warn:hover,
+.project-host-warn:focus-visible {
+  color: var(--text);
+}
+
+/* 右侧操作：更多菜单 "⋮" 和新建 "+" */
+.rail-project-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.rail-project-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: var(--fs-md);
+  line-height: 1;
+  transition:
+    color 0.12s ease,
+    background 0.12s ease,
+    opacity 0.15s ease,
+    visibility 0.15s ease;
+}
+
+.rail-project-btn:hover {
+  color: var(--text);
+  background: var(--bg-muted);
+}
+
+.rail-project-add-btn {
+  font-weight: 600;
+  font-size: var(--fs-lg);
+}
+
+.rail-project-more-btn {
+  opacity: 0;
+}
+
+/* Shown on hover, while its menu is open, and while focus is in the row: the
+   button stays focusable when hidden (opacity only), so Tab can reach it and
+   Esc can return focus to it after the pointer has left. */
+.rail-project-row:hover .rail-project-more-btn,
+.rail-project-row:focus-within .rail-project-more-btn,
+.rail-project-row[data-menu-open="true"] .rail-project-more-btn {
+  opacity: 1;
+}
+
+/* 项目内部嵌套会话列表微缩进 */
+.rail-project-nested-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 8px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+  margin-top: 2px;
+  margin-bottom: 6px;
+}
+
+.rail-project-empty-hint {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  padding: 4px 8px;
+  font-style: italic;
+}
+
+.project-expand-more-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  margin-top: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.project-expand-more-btn:hover {
+  color: var(--text);
+  background: var(--bg-muted);
+}
+
+/* 2. 会话条目行 (SessionRow) - 高度统一 32px，内边距 0 8px，圆角 6px */
+.session-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: relative;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-md);
+  box-sizing: border-box;
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.session-item-row:hover,
+.session-item-row[data-active="true"],
+.session-item-row[data-menu-open="true"] {
+  background: var(--bg-muted);
+}
+
+.session-item-row[data-active="true"] {
+  color: var(--ink);
+}
+
+.session-item-row[data-active="true"] .session-item-title {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* 左侧预留 16px 状态槽 (16x16 居中) */
+.session-status-slot {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+}
+
+.session-status-unreachable {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  line-height: 1;
+}
+
+.session-status-awaiting {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--warn);
+  line-height: 1;
+}
+
+.session-status-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+}
+
+.session-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink);
+  opacity: 0.85;
+}
+
+/* 会话标题：14px，行高 20px，flex: 1，单行超长省略 */
+.session-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  line-height: 20px;
+  cursor: pointer;
+}
+
+/* 尾部常态：淡雅的时间文本 */
+.session-item-time {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  margin-left: 6px;
+  line-height: 20px;
+  white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+
+/* 尾部悬停/展开：原地浮现操作按钮组。Hidden actions are clipped rather than
+   display:none so they stay in the Tab order; focus in the row (Tab, or Esc
+   returning focus to ⋮ after the pointer left) shows them like hover does. */
+.session-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: 4px;
+  position: absolute;
+  right: 8px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.session-item-row:hover .session-item-time,
+.session-item-row:focus-within .session-item-time,
+.session-item-row[data-menu-open="true"] .session-item-time {
+  display: none;
+}
+
+.session-item-row:hover .session-item-actions,
+.session-item-row:focus-within .session-item-actions,
+.session-item-row[data-menu-open="true"] .session-item-actions {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+}
+
+.session-action-icon-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: var(--fs-md);
+  line-height: 1;
+  transition:
+    color 0.12s ease,
+    background 0.12s ease;
+}
+
+.session-action-icon-btn:hover {
+  color: var(--text);
+  background: var(--bg-muted);
+}
+
+.session-action-icon-btn.session-action-delete:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.menu-click-outside-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: calc(var(--z-header) - 1);
+  background: transparent;
+}
+
+.session-menu,
+.project-menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: var(--z-dropdown);
+  min-width: 140px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 4px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  border-radius: var(--r-md);
+  padding: 7px 10px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.session-menu-item:hover {
+  background: var(--bg-muted);
+}
+
+.session-menu-item.danger-item {
+  color: var(--danger);
+}
+
+.session-menu-item.danger-item:hover {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.home {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  padding: 24px;
+}
+
+.home h1 {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: 600;
+}
+
+.home-hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.transcript {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 0 0;
+  scroll-behavior: auto;
+  /* Conversation owns layout compensation and pending user scroll intent. */
+  overflow-anchor: none;
+  scroll-padding-bottom: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+}
+
+.transcript-inner,
+.transcript-creation-status {
+  width: min(var(--chat-content-width), calc(100% - 48px));
+  max-width: 100%;
+  min-width: 0;
+  margin: 0 auto;
+}
+
+.transcript-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  padding-bottom: 16px;
+  flex: 1 0 auto;
+}
+
+/* Keep keyboard-focused transcript controls clear of the sticky composer
+   without pushing focus inside the composer itself. */
+.transcript-inner
+  :is(a, button, summary, input, textarea, select, [tabindex], [contenteditable]) {
+  scroll-margin-bottom: calc(var(--composer-height, 0px) + var(--sp-2));
+}
+
+.transcript-history-fold-banner {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0 12px;
+  width: 100%;
+}
+
+.transcript-status-notice {
+  justify-content: center;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.transcript-status-notice .notice-message {
+  flex: 0 1 auto;
+}
+
+.transcript-history-fold-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-radius: var(--r-full);
+  background: transparent;
+  border: 1px solid var(--control-border);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.transcript-history-fold-btn:hover:not(:disabled) {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.block[data-role="user"] .block-body,
+.user-bubble {
+  align-self: flex-end;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-frame);
+  padding: 10px 15px;
+  max-width: 72%;
+  margin: 0;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: var(--fs-md);
+  line-height: 1.55;
+  box-shadow: var(--shadow-card);
+}
+
+@media (max-width: 767.98px) {
+  .user-bubble {
+    max-width: 88%;
+  }
+}
+
+.block[data-role="user"] .block-body p:last-child,
+.user-bubble p:last-child {
+  margin-bottom: 0;
+}
+
+.block-error-badge {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+}
+
+.block-kind {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.block-body {
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.block-body a {
+  color: var(--ink);
+}
+
+.block[data-kind="think"] .block-body {
+  color: var(--text-2);
+  font-size: var(--fs-md);
+}
+
+.block[data-kind="tool"] .block-body {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  padding: 10px 14px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  box-sizing: border-box;
+}
+
+/* Tool block collapsible & word-wrap styles */
+.tool-block-container {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.tool-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tool-block-header:hover {
+  background: var(--bg-muted);
+}
+
+.tool-meta-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tool-meta-badge {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--bg-muted);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  letter-spacing: 0.5px;
+}
+
+.tool-meta-tag {
+  font-family: var(--font-mono);
+}
+
+.tool-inline-toggle-btn {
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  transition: all 0.12s ease;
+}
+
+.tool-inline-toggle-btn:hover {
+  background: var(--bg-muted);
+  text-decoration: underline;
+}
+
+.tool-output-pre {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  box-sizing: border-box;
+}
+
+.composer {
+  width: min(768px, calc(100% - 48px));
+  margin: 0 auto 20px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  padding: 10px 12px 10px 16px;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  box-shadow: var(--shadow-composer);
+  transition: border-color var(--dur-fast) ease;
+}
+
+.composer:focus-within {
+  border-color: var(--control-border);
+}
+
+.composer textarea {
+  flex: 1;
+  resize: none;
+  border: 0;
+  background: transparent;
+  min-height: 24px;
+  max-height: 180px;
+  outline: none;
+}
+
+.send-btn {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.send-btn[data-stop="true"] {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+.dialog input,
+.dialog textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+}
+
+.choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.choice-list button {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  text-align: left;
+  color: var(--text);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+}
+
+.choice-list button:not(:disabled):hover {
+  border-color: var(--focus);
+  background: var(--bg-muted);
+}
+
+.choice-list button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.choice-list button[data-selected="true"] {
+  border-color: var(--focus);
+  background: var(--bg-muted);
+}
+
+.question-option-indicator {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  color: transparent;
+}
+
+.choice-list button[data-selected="true"] .question-option-indicator {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--ink-contrast);
+}
+
+.question-option-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.choice-list button:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.flow-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  padding: 12px 14px;
+  margin: 8px 0;
+  background: var(--surface);
+}
+
+.flow-card h3 {
+  margin: 0 0 8px;
+  font-size: var(--fs-md);
+}
+
+.flow-card input {
+  width: 100%;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+}
+

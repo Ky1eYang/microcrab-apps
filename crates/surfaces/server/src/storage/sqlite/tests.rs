@@ -636,3 +636,129 @@ async fn bench_live_db_copy() {
     }
     store.drain().await.expect("drain");
 }
+
+fn m3a_pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push((x >> 24) as u8);
+    }
+    out
+}
+
+#[tokio::test]
+async fn v3_pragmas_wal_governance_and_index_audit() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("v3.sqlite");
+    let store = SqliteStorageInstance::open_default(&db, "ns-v3").expect("open v3");
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("ro");
+    let format: i64 = conn
+        .query_row(
+            "SELECT format FROM store_meta WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("format");
+    assert_eq!(format, 3);
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .expect("journal_mode");
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    let auto_vac: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .expect("auto_vacuum");
+    assert_eq!(auto_vac, 2, "auto_vacuum must be INCREMENTAL (2)");
+
+    // Verify dead stream_events indexes are removed and ix_stream_body stays.
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='stream_events'")
+        .expect("indexes");
+    let indexes: BTreeSet<String> = stmt
+        .query_map([], |r| r.get(0))
+        .expect("map")
+        .collect::<Result<_, _>>()
+        .expect("collect");
+    assert!(!indexes.contains("ix_stream_req_hash"));
+    assert!(!indexes.contains("ix_stream_turn_pos"));
+    assert!(indexes.contains("ix_stream_body"));
+    drop(stmt);
+    drop(conn);
+
+    // Check writer-connection PRAGMAs via run_write/read invariant helper.
+    store
+        .run_write(|tx| {
+            let sync: i64 = tx
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .map_err(map_sql_err)?;
+            assert_eq!(sync, 2, "PRAGMA synchronous must remain FULL (2)");
+            let limit: i64 = tx
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .map_err(map_sql_err)?;
+            assert_eq!(limit, 16 * 1024 * 1024);
+            Ok(())
+        })
+        .await
+        .expect("writer pragmas");
+
+    // Write > 20 MiB of incompressible data and verify automatic WAL governance caps <= 16 MiB.
+    let scope = ContentDomain::OwnerLibrary {
+        owner: "wal-test".into(),
+    };
+    for i in 0..24u64 {
+        let payload = m3a_pseudo_random(DEFAULT_CHUNK_BYTES, 0x1234_5678_9abc_def0 ^ (i + 1));
+        store.put_bytes(&scope, &payload).await.expect("put 1mib");
+    }
+    let wal = dir.path().join("v3.sqlite-wal");
+    let wal_auto_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_auto_len <= 16 * 1024 * 1024,
+        "automatic WAL governance must cap <= 16 MiB without explicit checkpoint, got {wal_auto_len}"
+    );
+    store.checkpoint_truncate().await.expect("checkpoint");
+    let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_len <= 16 * 1024 * 1024,
+        "WAL must be <= 16 MiB after checkpoint, got {wal_len}"
+    );
+    store.drain().await.expect("drain");
+    let wal_after_drain = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_after_drain, 0, "WAL must be 0 B after clean drain");
+}
+
+#[tokio::test]
+async fn v3_incompressible_1mib_chunk_round_trips_as_raw_frame() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("raw1m.sqlite");
+    let store = SqliteStorageInstance::open_default(&db, "ns-raw").expect("open");
+    let scope = ContentDomain::OwnerLibrary {
+        owner: "raw-owner".into(),
+    };
+    let payload = m3a_pseudo_random(DEFAULT_CHUNK_BYTES, 0xfeed_face_cafe_babe);
+    let expected_digest = Digest32::of_bytes(&payload);
+    let cref = store.put_bytes(&scope, &payload).await.expect("put").value;
+    assert_eq!(cref.digest, expected_digest);
+    assert_eq!(cref.length, DEFAULT_CHUNK_BYTES as u64);
+
+    let got = store
+        .get_bytes(&scope, expected_digest)
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(got, payload);
+
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("ro");
+    let (stored_len, tag): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT length(inline_bytes), substr(inline_bytes, 1, 1) FROM contents WHERE owner = 'raw-owner'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("raw row");
+    assert_eq!(stored_len, (DEFAULT_CHUNK_BYTES + 1) as i64);
+    assert_eq!(tag, vec![0x00]);
+    drop(conn);
+    store.drain().await.expect("drain");
+}

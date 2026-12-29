@@ -1,4 +1,8 @@
 use super::Notification;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::broadcast::{
     Receiver,
     error::{RecvError, TryRecvError},
@@ -9,11 +13,25 @@ pub(crate) enum Reception {
     PreviewDropped,
 }
 
+pub(super) struct ExternalSubscriptionGuard(Arc<AtomicUsize>);
+impl ExternalSubscriptionGuard {
+    pub(super) fn acquire(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count.clone())
+    }
+}
+impl Drop for ExternalSubscriptionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The two broadcast lanes share the Hub's publication sequence. Keep at most
 /// one lookahead per lane so a surviving preview cannot overtake a reliable event.
 pub struct SubscriptionReceiver {
     reliable: Lane,
     preview: Lane,
+    _external_guard: Option<ExternalSubscriptionGuard>,
 }
 
 struct Lane {
@@ -54,10 +72,15 @@ impl Lane {
 }
 
 impl SubscriptionReceiver {
-    pub(super) fn new(reliable: Receiver<Notification>, preview: Receiver<Notification>) -> Self {
+    pub(super) fn new(
+        reliable: Receiver<Notification>,
+        preview: Receiver<Notification>,
+        external_guard: Option<ExternalSubscriptionGuard>,
+    ) -> Self {
         Self {
             reliable: Lane::new(reliable),
             preview: Lane::new(preview),
+            _external_guard: external_guard,
         }
     }
 

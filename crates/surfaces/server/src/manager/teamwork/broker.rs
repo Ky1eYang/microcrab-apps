@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug)]
 pub(in crate::manager) struct ActiveDialogueEntry {
     pub(crate) teamwork_id: String,
+    pub(crate) coordinator_session_id: String,
     pub(crate) alias: String,
     pub(crate) target_session_id: String,
     pub(crate) dialogue_id: String,
@@ -43,6 +44,18 @@ impl BrokerState {
             .filter(|entry| entry.teamwork_id == teamwork_id && !entry.closed)
             .cloned()
             .collect()
+    }
+
+    pub(in crate::manager) fn has_active_dialogue_for_session(&self, session_id: &str) -> bool {
+        self.dialogues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|entry| {
+                !entry.closed
+                    && (entry.target_session_id == session_id
+                        || entry.coordinator_session_id == session_id)
+            })
     }
 
     pub(in crate::manager) fn insert(&self, entry: ActiveDialogueEntry) {
@@ -285,6 +298,7 @@ pub(crate) async fn dispatch(
     let cancel = CancellationToken::new();
     manager.teamwork_broker.insert(ActiveDialogueEntry {
         teamwork_id: record.id.clone(),
+        coordinator_session_id: record.teamwork_session_id.clone(),
         alias: member.alias.clone(),
         target_session_id: member.session_id.clone(),
         dialogue_id: dialogue_id.clone(),

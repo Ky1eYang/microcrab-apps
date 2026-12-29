@@ -1,6 +1,8 @@
 //! Sequential file delivery on the exact authenticated native Project Control stream.
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::{WebTransportFeatures, WireError};
-use std::fmt;
+use core::fmt;
 
 pub const FILE_READ_V1: u32 = 1;
 

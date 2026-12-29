@@ -8,6 +8,16 @@ export interface HttpTransportOptions {
   cache?: RequestCache;
   integrity?: string;
   keepalive?: boolean;
+  redirect?: "follow" | "error";
+  openPolicy?: boolean;
+}
+
+export function isWispConfigured(): boolean {
+  try {
+    return Boolean(readWispConfig());
+  } catch {
+    return false;
+  }
 }
 
 /** Called only after the respective Host or plugin broker admits this request. */
@@ -24,6 +34,9 @@ export async function executeHttpFetch(
       throw Error("Wisp does not support Fetch integrity checks");
     const { fetchThroughWisp } = await import("./wisp-http");
     return fetchThroughWisp(config, url, options);
+  }
+  if (options.openPolicy === true) {
+    throw Error("Wisp configuration changed before request dispatch");
   }
   return fetch(url, {
     ...options,

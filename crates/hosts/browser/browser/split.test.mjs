@@ -202,3 +202,109 @@ test('Python cancels an owned HTTP request and drains it before returning', asyn
   assert.equal(worker.requests.size, 0);
   assert.equal(worker.httpControllers.size, 0);
 });
+
+test('PythonPool routes Wisp TCP messages per invocation and closes sockets on exit, error, and abort', async () => {
+  const { PythonPool } = await import('../split/python-pool.mjs');
+  const events = [];
+  let runMsg;
+  const openTcpSession = () => ({
+    async open(req) { events.push(['open', req.host, req.port, req.tls]); return { handle: 7 }; },
+    async write(handle, data) { events.push(['write', handle, data.byteLength]); return { written: data.byteLength }; },
+    async read(handle, maxBytes) { events.push(['read', handle, maxBytes]); return { data: new Uint8Array([1, 2, 3]), eof: false }; },
+    async close(handle) { events.push(['close', handle]); },
+    async closeAll() { events.push(['closeAll']); },
+  });
+  const pool = new PythonPool({ handle: { hash: 'pin' } }, { backend: 'https://example.test', openTcpSession });
+  const responses = [];
+  const worker = {
+    requests: new Set(),
+    httpControllers: new Map(),
+    port: {
+      postMessage(message) {
+        if (message.type === 'run') {
+          runMsg = message;
+          worker.onMessage({ type: 'tcp_open', id: '1', request: { host: 'example.com', port: 443, tls: true } });
+          worker.onMessage({ type: 'tcp_write', id: '2', handle: 7, data: new Uint8Array([9, 8]) });
+          worker.onMessage({ type: 'tcp_read', id: '3', handle: 7, max_bytes: 16 });
+          worker.onMessage({ type: 'tcp_close', id: '4', handle: 7 });
+          setImmediate(() => {
+            worker.onMessage({
+              type: 'python_done',
+              run_id: message.run_id,
+              status: 0,
+              stdout: new Uint8Array(),
+              stderr: '',
+              changes: [],
+              pyEnvUpdates: [],
+            });
+          });
+          return;
+        }
+        responses.push(message);
+      },
+    },
+    async terminate() { events.push(['terminate']); },
+  };
+  pool.spawnWorker = async () => worker;
+  const workspace = { async pyEnv() { return { generation: 1 }; }, async files() { return []; } };
+  const network = { async fetch() { throw Error('unused'); } };
+  const res = await pool.invoke({ argv: ['python3', '-c', 'pass'] }, { workspace, network });
+  assert.equal(res.status, 0);
+  assert.equal(runMsg.wispActive, true);
+  assert.equal(responses.filter(r => r.type === 'tcp_response' && r.ok).length, 4);
+  assert.ok(events.some(e => e[0] === 'open' && e[1] === 'example.com' && e[2] === 443 && e[3] === true));
+  assert.ok(events.some(e => e[0] === 'closeAll'));
+  assert.ok(events.some(e => e[0] === 'terminate'));
+  assert.equal(worker.requests.size, 0);
+});
+
+test('PythonPool.close closes active TCP session before retiring worker and passes pythonRepo only on run', async () => {
+  const { PythonPool } = await import('../split/python-pool.mjs');
+  const events = [];
+  let runMsg;
+  const closeGate = Promise.withResolvers();
+  const openTcpSession = () => ({
+    async open() { return { handle: 1 }; },
+    async write() { return { written: 0 }; },
+    async read() { await closeGate.promise; return { data: new Uint8Array(), eof: true }; },
+    async close() {},
+    async shutdownWrite() { events.push('shutdownWrite'); },
+    peekReadable() { return { readable: false }; },
+    async closeAll() { events.push('closeAll'); closeGate.resolve(); },
+  });
+  const pool = new PythonPool(
+    { handle: { hash: 'pin' } },
+    {
+      backend: 'https://example.test',
+      openTcpSession,
+      readPythonRepoConfig: () => ({ pyodideBaseUrl: 'https://mirror.test/pyodide/', lockfileUrl: null, pypiIndexUrl: 'https://mirror.test/simple' }),
+    },
+  );
+  const worker = {
+    requests: new Set(),
+    httpControllers: new Map(),
+    port: {
+      postMessage(message) {
+        if (message.type === 'run') {
+          runMsg = message;
+          worker.onMessage({ type: 'tcp_read', id: 'r1', handle: 1, max_bytes: 16 });
+        }
+      },
+    },
+    async terminate() { events.push('terminate'); },
+  };
+  pool.spawnWorker = async () => worker;
+  const workspace = { async pyEnv() { return { generation: 1 }; }, async files() { return []; } };
+  const network = { async fetch() { throw Error('unused'); } };
+  const invocation = pool.invoke({ argv: ['python3', '-c', 'pass'] }, { workspace, network }).catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  await pool.close();
+  await invocation;
+  assert.deepEqual(runMsg.pythonRepo, {
+    pyodideBaseUrl: 'https://mirror.test/pyodide/',
+    lockfileUrl: null,
+    pypiIndexUrl: 'https://mirror.test/simple',
+  });
+  assert.ok(events.indexOf('closeAll') < events.indexOf('terminate'));
+  assert.equal(worker.requests.size, 0);
+});

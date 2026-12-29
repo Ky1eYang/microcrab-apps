@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react";
+import { Suspense, lazy, useState, useSyncExternalStore } from "react";
 import {
   discardRecoveredDrafts,
   recoveredDraftsSnapshot,
@@ -6,7 +6,12 @@ import {
 } from "../client/document-leave";
 import { t } from "../i18n";
 import { ContentDialog } from "./ContentDialog";
-import { ContentViewer } from "./content-inspection/ContentViewer";
+
+const ContentViewer = lazy(() =>
+  import("./content-inspection/ContentViewer").then((m) => ({
+    default: m.ContentViewer,
+  })),
+);
 
 /** Outside the authenticated app: retained text has no save/effect authority. */
 export function RecoveredDrafts() {
@@ -28,12 +33,14 @@ export function RecoveredDrafts() {
         {recovery.drafts.map((draft, index) => (
           <section key={index}>
             <h3>{draft.label}</h3>
-            <ContentViewer
-              source={draft.text}
-              defaultFormat="raw"
-              allowedFormats={["raw"]}
-              title={draft.label}
-            />
+            <Suspense fallback={null}>
+              <ContentViewer
+                source={draft.text}
+                defaultFormat="raw"
+                allowedFormats={["raw"]}
+                title={draft.label}
+              />
+            </Suspense>
           </section>
         ))}
         {confirm && (

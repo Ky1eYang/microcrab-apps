@@ -233,6 +233,31 @@ test('ambiguous process errors remain indeterminate instead of completed failure
   assert.equal(calls, 1);
 }));
 
+test('concurrent process_release calls for distinct handles serialize without false unresolved-effect fencing', () => withRange(async () => {
+  const f = fixture();
+  const released = [];
+  f.host.execute = async request => {
+    released.push(`${request.method}:${request.params.handle}`);
+    await new Promise(resolve => setImmediate(resolve));
+    if (request.method === 'shell_drain') return { stdout: 'ok', stderr: '', truncated: false };
+    return null;
+  };
+  const requests = [
+    ...Array.from({ length: 8 }, (_, index) =>
+      f.send({ method: 'process_release', params: { handle: index + 1 } }, `release-${index + 1}`),
+    ),
+    f.send({ method: 'shell_drain', params: { handle: 9, max_bytes: 1024 } }, 'drain-9'),
+  ];
+  const replies = await Promise.all(requests);
+  for (const [response] of replies) {
+    assert.ok(Object.hasOwn(response.result, 'Ok'), JSON.stringify(response.result));
+  }
+  assert.equal(released.length, 9);
+  for (const op of [...Array.from({ length: 8 }, (_, i) => `release-${i + 1}`), 'drain-9']) {
+    assert.equal((await f.workspace.receipt(op)).state.state, 'completed');
+  }
+}));
+
 test('bounded Unicode error receipts fit the persisted completion reservation', () => withRange(async () => {
   const f = fixture();
   f.host.execute = async () => { throw fault('conflict', '\u0001拒'.repeat(10000)); };

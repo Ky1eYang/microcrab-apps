@@ -1,6 +1,8 @@
 //! Native WebSocket bulk carrier. Control envelopes remain JSON; one message is
 //! one bounded chunk. Transfer identity, FIFO sequence, EOF and final digest keep
 //! their existing owners, independently of this compact representation.
+use alloc::borrow::ToOwned;
+use alloc::vec::Vec;
 use crate::{ErrorCode, MAX_CHUNK_BYTES, WireError, HostFrame};
 const HEADER: usize = 11;
 const MAGIC: &[u8; 4] = b"MCB1";
@@ -43,7 +45,7 @@ pub fn decode_transfer_chunk(bytes: &[u8]) -> Result<HostFrame, WireError> {
             "binary transfer identity, flags or payload exceeds bounds",
         ));
     }
-    let transfer_id = std::str::from_utf8(&bytes[HEADER..HEADER + length])
+    let transfer_id = core::str::from_utf8(&bytes[HEADER..HEADER + length])
         .map_err(|_| invalid("binary transfer identity is not UTF-8"))?
         .to_owned();
     Ok(HostFrame::TransferChunk {

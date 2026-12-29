@@ -1,6 +1,7 @@
 //! Scope identity is part of every receipt. Native v2 retains its original bytes;
 //! browser Conversations carry an explicit discriminator and version instead of
 //! inventing a Project. Strict alternatives reject mixed authority documents.
+use alloc::string::String;
 pub use microcrab_host_api::web_transport::ProjectScope;
 use serde::{Deserialize, Serialize};
 

@@ -240,7 +240,7 @@ pub(crate) async fn resolve_shortcut_content(
                 let output = host
                     .read_text(
                         microcrab_host_api::ReadRequest {
-                            path: path_buf,
+                            path: path.to_owned(),
                             offset_line: 1,
                             max_lines: usize::MAX,
                             max_bytes,

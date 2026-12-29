@@ -17,7 +17,10 @@ pub mod owner;
 mod tests;
 
 mod recovery;
-use super::content::{ContentAssembly, DEFAULT_CHUNK_BYTES, checked_chunk_count, prepare_content};
+use super::content::{
+    ContentAssembly, DEFAULT_CHUNK_BYTES, MAX_ENCODED_FRAME_OVERHEAD, checked_chunk_count,
+    prepare_content,
+};
 use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
 use crate::storage::domain::directory::DirectoryPort;
 use crate::storage::sql::codecs::parse_session_state;
@@ -701,6 +704,19 @@ async fn bootstrap_or_verify_pg(
         ));
     }
 
+    // Check store_meta.format BEFORE full catalog verification so legacy v2 schemas fail closed
+    // with an actionable upgrade/reset message.
+    if let Ok(Some(meta)) = client
+        .query_opt("SELECT format FROM store_meta WHERE singleton = 1", &[])
+        .await
+        && let Ok(format) = meta.try_get::<_, i64>(0)
+        && format != SCHEMA_FORMAT_VERSION
+    {
+        return Err(StoreError::Unsupported(format!(
+            "unsupported postgres store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} schema before starting microcrab-server)"
+        )));
+    }
+
     verify_catalog(client, schema).await?;
     let row = client
         .query_opt(
@@ -719,7 +735,7 @@ async fn bootstrap_or_verify_pg(
     let epoch: i64 = meta.get(2);
     if format != SCHEMA_FORMAT_VERSION {
         return Err(StoreError::Unsupported(format!(
-            "unsupported postgres store format {format}; expected {SCHEMA_FORMAT_VERSION}"
+            "unsupported postgres store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} schema before starting microcrab-server)"
         )));
     }
     if ns != expected_namespace {
@@ -822,7 +838,8 @@ pub(crate) async fn read_content_pg(
     use tokio_postgres::types::ToSql;
 
     let d_slice: &[u8] = digest.as_bytes();
-    let cap = i64::try_from(frame_cap).unwrap_or(i64::MAX);
+    let cap =
+        i64::try_from(frame_cap.saturating_add(MAX_ENCODED_FRAME_OVERHEAD)).unwrap_or(i64::MAX);
     let params: [&(dyn ToSql + Sync); 4] = [&domain.owner(), &domain.scope_key(), &d_slice, &cap];
     // Keep manifest and chunks in one statement snapshot. Suppress oversized
     // bytea values on the server before the driver can buffer them.
@@ -887,7 +904,7 @@ pub(crate) async fn put_content_pg(
     let scope = domain.scope_key();
     let d_slice: &[u8] = &prepared.digest;
     let chunk_count = prepared.chunks.len() as i64;
-    let inline_param: Option<&[u8]> = prepared.inline_bytes;
+    let inline_param: Option<&[u8]> = prepared.inline_bytes.as_deref();
     let inserted = tx
         .execute(
             "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (owner, scope, digest) DO NOTHING",
@@ -913,9 +930,10 @@ pub(crate) async fn put_content_pg(
     }
     for (idx, chunk) in prepared.chunks.iter().enumerate() {
         let ord = idx as i64;
+        let chunk_slice: &[u8] = chunk.as_slice();
         tx.execute(
             "INSERT INTO content_chunks(owner, scope, digest, ordinal, chunk) VALUES ($1, $2, $3, $4, $5)",
-            &[&owner, &scope, &d_slice, &ord, chunk],
+            &[&owner, &scope, &d_slice, &ord, &chunk_slice],
         )
         .await
         .map_err(map_pg_err)?;

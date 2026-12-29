@@ -2212,8 +2212,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-types"
-version = "0.7.0"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.1"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "microcrab-permission",
  "microcrab-protocol",
@@ -2226,11 +2226,11 @@ dependencies = [
 [[package]]
 name = "microcrab-agent-wit"
 version = "0.7.0"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 
 [[package]]
 name = "microcrab-app-bootstrap"
-version = "0.6.19"
+version = "0.6.20"
 dependencies = [
  "microcrab-agent-types",
  "microcrab-host-api",
@@ -2243,8 +2243,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-auditor"
-version = "0.7.0"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.1"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -2255,8 +2255,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-creator"
-version = "0.7.4"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.8"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "microcrab-agent-types",
@@ -2278,8 +2278,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-decision-transport"
-version = "0.7.0"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.1"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "microcrab-protocol",
@@ -2295,8 +2295,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-generate-transport"
-version = "0.7.2"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.3"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host"
-version = "0.6.20"
+version = "0.6.22"
 dependencies = [
  "axum",
  "futures-util",
@@ -2349,12 +2349,13 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-api"
-version = "0.6.19"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.0"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "microcrab-host-types",
  "microcrab-protocol",
  "pulldown-cmark",
  "serde",
@@ -2369,12 +2370,12 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-browser"
-version = "0.6.22"
+version = "0.6.23"
 
 [[package]]
 name = "microcrab-host-native"
-version = "0.6.19"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.6.20"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2393,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-protocol"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "microcrab-host-api",
  "microcrab-protocol",
@@ -2409,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-proxy"
-version = "0.6.19"
+version = "0.6.20"
 dependencies = [
  "async-trait",
  "microcrab-host-api",
@@ -2425,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-ssh"
-version = "0.6.19"
+version = "0.6.20"
 dependencies = [
  "dirs",
  "hyper-util",
@@ -2449,9 +2450,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "microcrab-host-types"
+version = "0.1.0"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
+dependencies = [
+ "microcrab-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "microcrab-permission"
-version = "0.7.0"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.1"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "regex",
  "serde",
@@ -2461,8 +2473,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-protocol"
-version = "0.6.19"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.0"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "serde",
  "serde_json",
@@ -2470,11 +2482,12 @@ dependencies = [
 
 [[package]]
 name = "microcrab-server"
-version = "0.7.4"
+version = "0.8.2"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "hyper",
@@ -2523,8 +2536,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-session"
-version = "0.7.5"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.9"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -2559,8 +2572,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-storage"
-version = "0.7.5"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.7.9"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "async-trait",
  "microcrab-permission",
@@ -2575,8 +2588,8 @@ dependencies = [
 
 [[package]]
 name = "microcrab-transport-common"
-version = "0.6.19"
-source = "git+https://github.com/Ky1eYang/microcrab-core?rev=986e36e2e4ba46251e2853fa2ff272c7dc8b2e03#986e36e2e4ba46251e2853fa2ff272c7dc8b2e03"
+version = "0.6.20"
+source = "git+https://github.com/Ky1eYang/microcrab-core?rev=1797ebb174c57c89b80dd8e6f651d2a1b5651a05#1797ebb174c57c89b80dd8e6f651d2a1b5651a05"
 dependencies = [
  "microcrab-protocol",
  "reqwest",

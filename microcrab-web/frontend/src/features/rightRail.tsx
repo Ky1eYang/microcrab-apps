@@ -1,10 +1,13 @@
-import { PluginSidebar } from "../plugins/PluginSidebar";
 import { hasActiveSessionSidebarPlugin } from "../plugins/session-tabs";
 import { t } from "../i18n";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useAppFields, useClientPlugins } from "../state";
 import { focusFirst, usePluginDrawerViewport } from "../client/viewport";
 import { Icon } from "./shared";
+
+const PluginSidebar = lazy(() =>
+  import("../plugins/PluginSidebar").then((m) => ({ default: m.PluginSidebar })),
+);
 
 export function RightRail() {
   const plugins = useClientPlugins();
@@ -215,8 +218,8 @@ export function RightRail() {
           }}
         />
         <div className="right-sidebar-content-slot client-plugin-rail-slot">
-          <PluginSidebar>
-            {
+          {(() => {
+            const closeButton = (
               <button
                 type="button"
                 className="right-sidebar-close-btn"
@@ -235,8 +238,13 @@ export function RightRail() {
               >
                 <Icon name="close" size={15} />
               </button>
-            }
-          </PluginSidebar>
+            );
+            return (
+              <Suspense fallback={closeButton}>
+                <PluginSidebar>{closeButton}</PluginSidebar>
+              </Suspense>
+            );
+          })()}
         </div>
       </aside>
     </>

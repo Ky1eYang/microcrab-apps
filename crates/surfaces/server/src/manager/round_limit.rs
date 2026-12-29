@@ -241,6 +241,14 @@ impl RoundLimitCallback for RoundLimit {
     }
 }
 impl Manager {
+    pub(super) fn has_pending_on(bridge: &RoundLimit) -> bool {
+        !bridge
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_empty()
+    }
     async fn round_limit_bridge(&self, parent: &str) -> Option<Arc<RoundLimit>> {
         let slot = self
             .registry

@@ -1,3 +1,5 @@
+use alloc::format;
+use alloc::string::String;
 use crate::{ErrorCode, HostDescriptor, HostRequest, WireError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};

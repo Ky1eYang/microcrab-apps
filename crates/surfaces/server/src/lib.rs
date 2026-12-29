@@ -1,5 +1,6 @@
 //! Axum application assembly. The manager owns live Sessions; sockets only own
 //! subscriptions. No request-body/authorization-URI tracing layer is installed.
+pub(crate) mod aot_cache;
 pub mod auth;
 pub mod config;
 mod deployment;
@@ -51,6 +52,15 @@ async fn assemble_application(
 ) -> Result<(Router, Arc<Application>), Box<dyn std::error::Error>> {
     config.validate_frame_bytes()?;
     let deployment = deployment::DeploymentGuard::acquire(&config.data_dir, &config.startup_dir)?;
+    #[cfg(not(test))]
+    match aot_cache::FsAotCacheStore::open(&config.data_dir, aot_cache::DEFAULT_MAX_CACHE_BYTES) {
+        Ok(store) => {
+            microcrab_session::runtime::wasm::install_aot_cache(Arc::new(store));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "continuing without persistent Wasmtime AOT cache");
+        }
+    }
     let authentication = auth::Auth::for_listener(config.auth.clone(), address).await?;
     authentication.load_browser_sessions(&config.data_dir)?;
     let manager = manager::Manager::for_application(config.clone(), host, deployment).await?;

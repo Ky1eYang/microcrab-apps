@@ -9,9 +9,10 @@ import {
 } from "../plugins/session-tabs";
 import { SessionViewTabs } from "../features/SessionViewTabs";
 import { childText } from "../features/childPresentation";
-import { hostStatusLabel } from "../features/popups/RemoteConnectDialog";
-import { useEffect, useState } from "react";
+import { hostStatusLabel } from "../features/popups/host-labels";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { useAppDispatch, useAppSelector } from "../state";
+import { selectHeaderSubagentKey } from "../state/selectors";
 import { hostReadiness } from "../state/host-readiness";
 import { Icon } from "./Icon";
 import {
@@ -33,7 +34,11 @@ import {
   childDisplayStatus,
   toolDisplayStatus,
 } from "../features/tool-status";
-import { ExecutionPeek } from "../features/ExecutionPeek";
+const ExecutionPeek = lazy(() =>
+  import("../features/ExecutionPeek").then((m) => ({
+    default: m.ExecutionPeek,
+  })),
+);
 import {
   executionDisplayName,
   executionElapsed,
@@ -50,23 +55,15 @@ export function Header() {
       busy: isBusy(state.transcript),
       pendingPermCount:
         state.transcript.pendingPermission?.requests?.length ?? 0,
-      children: JSON.stringify(
-        state.transcript.blocks
-          .filter(isSubagent)
-          .map((block) => [
-            childId(block),
-            block.tool?.childTarget,
-            block.tool?.input?.subagent,
-            block.tool?.input?.prompt,
-            block.tool?.childBinding,
-            block.tool?.status,
-            block.temporary,
-            block.payload.structured?.status,
-          ]),
+      children: selectHeaderSubagentKey(
+        state.transcript.blocks,
+        isSubagent,
+        childId,
       ),
     }),
     (before, after) =>
       before.busy === after.busy &&
+      before.pendingPermCount === after.pendingPermCount &&
       before.children === after.children &&
       (
         [
@@ -75,6 +72,7 @@ export function Header() {
           "executionHistory",
           "sessionId",
           "sessions",
+          "projects",
           "popup",
           "childList",
           "connection",
@@ -749,7 +747,9 @@ export function Header() {
         />
       )}
       {peek && peek.session_id === state.sessionId && (
-        <ExecutionPeek execution={peek} onClose={() => setPeek(null)} />
+        <Suspense fallback={null}>
+          <ExecutionPeek execution={peek} onClose={() => setPeek(null)} />
+        </Suspense>
       )}
     </header>
   );

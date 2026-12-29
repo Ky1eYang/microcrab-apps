@@ -1679,3 +1679,79 @@ fn format_v1_meta_is_refused_under_schema_format_v2() {
         Err(StoreError::Unsupported(_))
     ));
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn format_v2_sqlite_fails_closed_without_mutating_bytes() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("legacy-v2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Create v3 DDL first, swap store_meta.format to 2 and contents CHECK back to v2.
+        let mut ddl = crate::storage::schema::render_ddl(crate::storage::schema::Engine::Sqlite);
+        ddl = ddl.replace(
+            "length(inline_bytes) >= 1 AND length(inline_bytes) <= length + 1",
+            "length(inline_bytes) = length",
+        );
+        conn.execute_batch(&ddl).unwrap();
+        conn.execute(
+            "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since) VALUES (1, 'ns-v2', 2, 1, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&db).unwrap();
+    let err = match AppStorage::open_sqlite(&db, "ns-v2", CAP) {
+        Ok(_) => panic!("v2 sqlite store must fail closed under format v3"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(matches!(err, StoreError::Unsupported(_)));
+    assert!(
+        msg.contains("format 2") && msg.contains("expected 3"),
+        "expected actionable format 2->3 diagnostic, got: {msg}"
+    );
+    let ro_err =
+        match crate::storage::sqlite::SqliteStorageInstance::open_readonly(&db, "ns-v2", CAP) {
+            Ok(_) => panic!("v2 sqlite store must fail closed read-only under format v3"),
+            Err(e) => e,
+        };
+    assert!(matches!(ro_err, StoreError::Unsupported(_)));
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        before,
+        "refused v2 sqlite DB must stay byte-identical"
+    );
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn file_storage_stays_decoupled_at_format_v2() {
+    let dir = TempDir::new().unwrap();
+    let store = AppStorage::open_file(dir.path(), "file-v2", CAP).unwrap();
+    let scope = ContentDomain::OwnerLibrary {
+        owner: "file-owner".into(),
+    };
+    let data = b"decoupled file backend payload";
+    let cref = store.backend().put_bytes(&scope, data).await.unwrap().value;
+    store.drain().await.unwrap();
+
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
+    assert_eq!(
+        meta["format"], 2,
+        "FileStorageInstance must remain decoupled at format 2"
+    );
+
+    let reopened = AppStorage::open_file(dir.path(), "file-v2", CAP).unwrap();
+    assert_eq!(
+        reopened
+            .backend()
+            .get_bytes(&scope, cref.digest)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(data.as_slice())
+    );
+    reopened.drain().await.unwrap();
+}

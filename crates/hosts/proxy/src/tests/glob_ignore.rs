@@ -168,7 +168,7 @@ async fn negotiated_glob_ignore_round_trips_and_does_not_cross_route_replacement
     else {
         panic!("expected explicit rules request");
     };
-    assert_eq!(request.root, std::path::Path::new("sub"));
+    assert_eq!(request.root, "sub");
     assert_eq!(actual, rules);
     let expected = GlobOutput {
         entries: vec![],

@@ -1,0 +1,1123 @@
+/* ==========================================================================
+   Composer Stack & Dock Components (v0.3.10)
+   ========================================================================== */
+
+.composer-stack {
+  width: min(var(--chat-content-width), 100%);
+  max-width: var(--chat-content-width);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: relative;
+  box-sizing: border-box;
+}
+
+.composer-stack .home-composer-shell,
+.composer-stack .home-composer-box {
+  width: 100%;
+  max-width: 100%;
+}
+
+/* 0. Queue Dock */
+.queue-dock-card {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  box-sizing: border-box;
+  margin-bottom: 6px;
+}
+
+.queue-dock-header {
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  box-sizing: border-box;
+  transition: background 0.12s ease;
+}
+
+.queue-dock-header:hover {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.queue-dock-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.queue-dock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 20%, transparent);
+  color: var(--ink);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.queue-dock-title {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.queue-dock-divider {
+  color: var(--text-3);
+}
+
+.queue-dock-summary {
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.queue-dock-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.queue-dock-list {
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+}
+
+.queue-dock-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  font-size: var(--fs-xs);
+}
+
+.queue-dock-item + .queue-dock-item {
+  border-top: 1px solid var(--border);
+}
+
+.queue-item-badge {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  white-space: nowrap;
+  letter-spacing: 0.2px;
+}
+
+.queue-item-badge.steer,
+.queue-item-badge.queue {
+  padding: 0;
+  color: var(--text-2);
+}
+
+.queue-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.queue-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.queue-item-action-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  border-radius: var(--r-sm);
+  padding: 1px 6px;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.queue-item-action-btn:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+
+.queue-item-delete-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+  transition: color 0.12s ease;
+}
+
+.queue-item-delete-btn:hover {
+  color: var(--danger);
+}
+
+/* 1. Todo Panel */
+.todo-panel-card {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.todo-panel-header {
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  box-sizing: border-box;
+  transition: background 0.12s ease;
+}
+
+.todo-panel-header:hover {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.todo-panel-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.todo-header-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+.todo-panel-title {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.todo-panel-divider {
+  color: var(--text-3);
+}
+
+.todo-panel-summary {
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.todo-panel-header-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.todo-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--text-3);
+}
+
+.todo-chevron.expanded {
+  transform: rotate(180deg);
+}
+
+.todo-panel-body {
+  border-top: 1px solid var(--border);
+  padding: 6px 10px 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.todo-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.todo-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: var(--r-md);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  transition: background 0.1s ease;
+}
+
+.todo-item-row:hover {
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+}
+
+.todo-item-row.completed {
+  opacity: 0.85;
+}
+
+.todo-status-icon-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.todo-status-check {
+  color: var(--ink);
+  width: 13px;
+  height: 13px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.todo-status-icon.completed {
+  width: 14px;
+  height: 14px;
+  color: var(--ink);
+}
+
+.todo-pulse-dot,
+.todo-status-icon.in-progress-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: none;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.todo-pending-dot,
+.todo-status-icon.pending-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-3);
+  background: transparent;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.todo-content,
+.todo-item-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.todo-content.completed,
+.todo-item-text.completed {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--text-3) 50%, transparent);
+  opacity: 0.65;
+  color: var(--text-3);
+}
+
+.todo-content.in-progress,
+.todo-item-text.in-progress {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.todo-content.pending,
+.todo-item-text.pending {
+  color: var(--text-2);
+}
+
+.todo-priority-badge {
+  font-size: var(--fs-xs);
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+.todo-priority-badge.high {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  color: var(--danger);
+}
+
+.todo-priority-badge.medium {
+  background: var(--bg-muted);
+  color: var(--text-2);
+}
+
+.todo-priority-badge.low {
+  background: color-mix(in srgb, var(--text) 15%, transparent);
+  color: var(--text);
+}
+
+/* 2. Running Content & Timer */
+.running-timer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding: 3px 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.running-timer-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid color-mix(in srgb, var(--text) 15%, transparent);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+  flex-shrink: 0;
+}
+
+.running-text-shimmer {
+  white-space: nowrap;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+/* 3. Composer Dock */
+.composer-dock-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 2px;
+  box-sizing: border-box;
+  position: relative;
+  min-width: 0;
+}
+
+.dock-pills-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dock-pill-wrapper {
+  display: inline-flex;
+}
+
+.dock-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--r-lg);
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.dock-pill-btn:hover {
+  background: var(--bg-muted);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.dock-pill-btn.active {
+  background: var(--bg-muted);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.dock-icon {
+  width: 12px;
+  height: 12px;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+/* [!important] Fixed dock-pill label boundary. Do not change this collapsed
+   label style; content changes belong to StatisticsDock, not this rule. */
+.dock-pill-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+}
+
+/* Popover Cards */
+.dock-popover-card {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: var(--z-popover);
+  width: max-content;
+  min-width: min(420px, 100%);
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-pop);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  box-sizing: border-box;
+}
+
+.dock-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+  color: var(--text);
+  font-size: var(--fs-xs);
+}
+
+.dock-popover-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dock-stat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 20px;
+}
+
+.dock-stat-label {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.dock-stat-val {
+  margin-left: auto;
+  flex-shrink: 0;
+  white-space: nowrap;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.dock-stat-row.highlight .dock-stat-label {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.dock-stat-row.highlight .dock-stat-val {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.dock-stat-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+
+/* ==========================================================================
+   Floating Action Button (Outlined Neutral / Circle / Medium)
+   ========================================================================== */
+
+/* 1. 基础结构与定位 */
+.floating-btn {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  outline: none;
+  border-width: 1px;
+  border-style: solid;
+  transition: opacity var(--dur-fast) ease;
+  z-index: var(--z-rail);
+}
+
+/* 2. 外观形态变体：Medium + Circle */
+.floating-btn--medium.floating-btn--circle {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+/* 3. 中性色轮廓变体：Outlined Neutral */
+.floating-btn--outlined-neutral {
+  background-color: var(--surface);
+  border-color: var(--control-border);
+  color: var(--text-2);
+}
+
+/* 4. 显隐状态控制 (State: Visible / Hidden) */
+.floating-btn.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.floating-btn.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+}
+
+/* 5. Hover and active contrast */
+.floating-btn--outlined-neutral:hover {
+  background-color: var(--bg-muted);
+  color: var(--text);
+}
+
+.floating-btn--outlined-neutral:active {
+  border-color: var(--ink);
+}
+
+/* 6. Icon alignment */
+.floating-btn__icon-wrapper {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+/* The control floats over the transcript's lower-right corner. Staying out of
+   flow keeps the transcript viewport stable when it appears. */
+.conversation-input-anchor .floating-scroll-bottom {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--sp-2));
+}
+
+.conversation-input-anchor .floating-scroll-bottom.is-hidden {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .conversation-input-anchor .floating-scroll-bottom {
+    right: 0;
+    width: 36px;
+    height: 36px;
+  }
+}
+
+/* Segmented radio group (settings → theme) */
+.segmented {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+}
+
+.segmented-option {
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 20px;
+  padding: 4px 12px;
+}
+
+.segmented-option:hover {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.segmented-option[aria-checked="true"] {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
+}
+
+/* Narrow layout: the trajectory inspector docks as a bottom sheet.
+   Outer positioning only; the inspector's internal layout is unchanged. */
+@media (max-width: 767.98px) {
+  .trajectory-inspector {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: var(--z-rail);
+    width: auto;
+    min-width: 0;
+    height: 70dvh;
+    max-height: 70vh;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+    box-shadow: var(--shadow-modal);
+  }
+
+  .trajectory-view[data-inspector="true"] .trajectory-ledger {
+    padding-bottom: 70vh;
+  }
+}
+
+/* Narrow layout: the settings dialog stacks its navigation above the content
+   (a horizontally scrolling strip) and rows wrap instead of clipping. */
+@media (max-width: 767.98px) {
+  .settings-dialog {
+    flex-direction: column;
+    width: calc(100vw - 2 * var(--sp-3));
+    max-width: calc(100vw - 2 * var(--sp-3));
+  }
+
+  .settings-nav {
+    width: auto;
+    min-width: 0;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--sp-1);
+    padding: var(--sp-2) var(--sp-3);
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex-shrink: 0;
+  }
+
+  .settings-nav-title,
+  .settings-nav-group-label {
+    display: none;
+  }
+
+  .settings-nav-group {
+    flex-direction: row;
+    gap: var(--sp-1);
+    margin: 0;
+  }
+
+  .settings-nav-item {
+    width: auto;
+    white-space: nowrap;
+    padding: 6px 10px;
+  }
+
+  .settings-header {
+    padding: var(--sp-3) var(--sp-4);
+  }
+
+  .settings-body {
+    padding: var(--sp-4);
+  }
+
+  .settings-row {
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
+  .settings-row-info {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .settings-row-action {
+    flex: 0 1 auto;
+    max-width: 100%;
+  }
+
+  .settings-row-action .badge {
+    white-space: normal;
+  }
+
+  .settings-actions-row {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 767.98px) {
+  .transcript-inner,
+  .transcript-creation-status {
+    width: min(var(--chat-content-width), calc(100% - 2 * var(--sp-4)));
+  }
+}
+
+/* Keyboard focus ring for controls that remove the default outline.
+   Composer textarea focus is indicated on its containing box. */
+.dock-pill-btn:focus-visible,
+.floating-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.settings-input:focus-visible,
+.dialog .text-input:focus-visible,
+.dropdown-text-input:focus-visible,
+.search-dialog-input:focus-visible,
+.model-search-input:focus-visible,
+.trajectory-search input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
+}
+
+/* Decorative icons that replaced text glyphs (GlyphIcon in shared.tsx). The
+   chevron points right; data-dir turns it down or up. */
+.glyph-icon {
+  flex-shrink: 0;
+  vertical-align: -0.125em;
+}
+
+.glyph-icon[data-dir="down"] {
+  transform: rotate(90deg);
+}
+
+.glyph-icon[data-dir="up"] {
+  transform: rotate(-90deg);
+}
+
+.plus-item-check {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+/* ===== Project settings + picker polish (feat/project_settings_i18n) ===== */
+.project-settings-dialog .settings-nav-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.project-settings-dialog [data-inactive-project-settings] > :not([role="alertdialog"]) {
+  display: none;
+}
+
+.project-settings-dialog [role="alertdialog"] {
+  padding: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.project-settings-dialog .settings-tab-heading,
+.project-agent-main {
+  overflow-wrap: anywhere;
+}
+
+.project-agent-mode-details {
+  flex-basis: 100%;
+  font-size: var(--fs-sm);
+}
+
+.project-agent-mode-details > summary {
+  min-height: 24px;
+  cursor: pointer;
+}
+
+.project-settings-pane-title {
+  margin: 0 0 var(--sp-3);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.project-settings-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.project-settings-tip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  background: transparent;
+}
+
+.project-settings-tip-warn {
+  border-left-color: var(--warn);
+}
+
+.project-settings-tip-danger {
+  border-left-color: var(--danger);
+}
+
+.project-settings-tip-info {
+  border-left-color: var(--info);
+}
+
+.project-settings-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.project-settings-inline > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.project-settings-empty {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  padding: var(--sp-2) 0;
+}
+
+.project-settings-section-label {
+  margin: var(--sp-3) 0 var(--sp-2);
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.project-settings-disabled-block {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+  opacity: 0.72;
+}
+
+.project-settings-error {
+  margin: var(--sp-2) 0;
+  color: var(--danger);
+  font-size: var(--fs-sm);
+}
+
+.project-ref-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+
+.project-ref-add .settings-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+}
+
+.project-ref-list,
+.project-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: var(--sp-3);
+}
+
+.project-ref-row,
+.project-perm-row,
+.project-agent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.project-ref-kind {
+  flex: none;
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  min-width: 7.5rem;
+}
+
+.project-ref-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--text);
+}
+
+.project-perm-row .settings-input {
+  flex: 1 1 0;
+}
+
+.project-perm-json {
+  width: 100%;
+  min-height: 220px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.project-agent-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.project-agent-name {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+}
+
+.project-agent-component,
+.project-agent-modes {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.project-agent-current {
+  font-size: var(--fs-2xs);
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.composer-agent-picker-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.ws-item-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ws-item-root {
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-menu-item.text-only[data-active="true"] {
+  box-shadow: inset 2px 0 0 var(--ink);
+}
+
+@media (max-width: 767px) {
+  /* MF1: keep Agent + Model + send usable in ~280px home composer */
+  .home-center-stage {
+    padding: 0 12px;
+  }
+
+  .composer-bottom-bar,
+  .home-composer-bottom-bar {
+    flex-wrap: nowrap;
+    gap: 6px;
+    min-width: 0;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .composer-right-actions,
+  .composer-bar-right {
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .composer-left-actions,
+  .composer-bar-left {
+    flex: 0 0 auto;
+  }
+
+  .composer-agent-picker-wrap,
+  .composer-model-picker-wrap {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .composer-pill,
+  .composer-model-pill,
+  .composer-agent-pill {
+    padding: 0 8px;
+  }
+
+  .composer-agent-pill .model-pill-name {
+    max-width: 64px;
+  }
+
+  /* Collapse Model to icon + chevron; full name stays in title */
+  .composer-model-pill .model-pill-icon {
+    display: inline-flex;
+  }
+
+  .composer-model-pill .model-pill-name,
+  .composer-model-pill .model-pill-variant-tag {
+    display: none;
+  }
+}
+
+.model-recent-group {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}

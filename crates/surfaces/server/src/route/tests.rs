@@ -17,6 +17,7 @@ mod prompt_history;
 mod provenance;
 mod providers;
 mod question_images;
+mod static_precompressed;
 mod teamwork;
 mod user_agents;
 mod v018;

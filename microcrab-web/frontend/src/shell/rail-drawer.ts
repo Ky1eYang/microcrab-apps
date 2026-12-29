@@ -27,6 +27,10 @@ function subscribe(listener: () => void) {
   };
 }
 
+export function railDrawerOpen() {
+  return open;
+}
+
 export function useRailDrawerOpen() {
   return useSyncExternalStore(
     subscribe,

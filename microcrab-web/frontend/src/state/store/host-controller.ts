@@ -464,7 +464,11 @@ export class StoreHostController {
     }
   }
 
-  connectBrowserConversation(id: string, draft = false): Promise<void> {
+  connectBrowserConversation(
+    id: string,
+    draft = false,
+    reconnect = false,
+  ): Promise<void> {
     const state = this.deps.getState();
     const flavor = draft
       ? this.draftFlavor()
@@ -485,6 +489,7 @@ export class StoreHostController {
     }
     const cycle = this.deps.getLifecycle();
     if (
+      !reconnect &&
       pending?.id === id &&
       pending.flavor === flavor &&
       pending.attempt === this.hostAttempt &&
@@ -494,6 +499,7 @@ export class StoreHostController {
       return pending.promise;
     const host = state.hostConnection;
     if (
+      !reconnect &&
       this.browserPrepared?.id === id &&
       this.browserPrepared.flavor === flavor &&
       this.browserPrepared.cycle === cycle &&
@@ -506,7 +512,14 @@ export class StoreHostController {
       state.agents.length
     )
       return Promise.resolve();
-    const promise = this.prepareBrowserConversation(id, draft, flavor);
+    if (reconnect && this.browserPrepared?.id === id)
+      this.browserPrepared = null;
+    const promise = this.prepareBrowserConversation(
+      id,
+      draft,
+      flavor,
+      reconnect,
+    );
     const preparation = {
       id,
       flavor,
@@ -528,6 +541,7 @@ export class StoreHostController {
     id: string,
     draft: boolean,
     flavor: BrowserHostFlavor,
+    reconnect = false,
   ) {
     const owner = this.deps.getState().authSession?.principal?.owner;
     if (!owner) throw Error(t("browserHost.authenticationRequired"));
@@ -560,7 +574,7 @@ export class StoreHostController {
     try {
       const browser = await this.deps
         .getApi()
-        .connectBrowserConversation(id, owner, flavor);
+        .connectBrowserConversation(id, owner, flavor, false, reconnect);
       if (!current()) return;
       const catalog = await this.deps.call<{ items: AgentInfo[] }>(
         "agent.catalog",
@@ -586,6 +600,7 @@ export class StoreHostController {
       this.browserPrepared = { id, flavor, cycle, owner };
       if (draft) this.draftConversationId = id;
     } catch (error) {
+      if (this.browserPrepared?.id === id) this.browserPrepared = null;
       if (current())
         this.deps.update({
           hostConnection: {

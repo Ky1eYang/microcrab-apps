@@ -234,7 +234,7 @@ async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_sear
     .unwrap();
     assert!(!snapshot.truncated);
     assert_eq!(snapshot.rules.len(), 1);
-    assert_eq!(snapshot.rules[0].path, Path::new(".gitignore"));
+    assert_eq!(snapshot.rules[0].path, ".gitignore");
     assert_eq!(snapshot.rules[0].content, "disk.txt\n");
     std::fs::write(path.join(".gitignore"), "state.txt\n").unwrap();
     let supplied: GlobOutput = serde_json::from_value(
@@ -251,7 +251,7 @@ async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_sear
     )
     .unwrap();
     assert_eq!(supplied.entries.len(), 1);
-    assert_eq!(supplied.entries[0].path, Path::new("state.txt"));
+    assert_eq!(supplied.entries[0].path, "state.txt");
     let ordinary: GlobOutput = serde_json::from_value(
         call(
             &mut client,
@@ -263,7 +263,7 @@ async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_sear
     )
     .unwrap();
     assert_eq!(ordinary.entries.len(), 1);
-    assert_eq!(ordinary.entries[0].path, Path::new("disk.txt"));
+    assert_eq!(ordinary.entries[0].path, "disk.txt");
     let grep: GrepOutput = serde_json::from_value(
         call(
             &mut client,
@@ -283,7 +283,7 @@ async fn glob_ignore_dispatch_uses_supplied_rules_without_changing_ordinary_sear
     )
     .unwrap();
     assert_eq!(grep.matches.len(), 1);
-    assert_eq!(grep.matches[0].path, Path::new("disk.txt"));
+    assert_eq!(grep.matches[0].path, "disk.txt");
     let outside = tempfile::tempdir().unwrap();
     let link_dir = path.join("link-dir");
     #[cfg(unix)]

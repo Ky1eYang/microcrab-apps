@@ -32,7 +32,6 @@ use super::kernel::{AppTableKernel, AppWalDelta, ServerDelta};
 use super::orchestrator::quota::verify_library_content_length;
 use super::orchestrator::receipts::OwnerMutation;
 use super::recovery::{ProjectionRevision, RecoveryPort};
-use super::schema::SCHEMA_FORMAT_VERSION;
 use async_trait::async_trait;
 use microcrab_storage::ir::*;
 use serde::{Deserialize, Serialize};
@@ -42,6 +41,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Independent format version for `FileStorageInstance` (decoupled from SQLite/PG v3).
+pub(crate) const FILE_STORE_FORMAT_VERSION: i64 = 2;
 const WAL_MAGIC: &[u8; 8] = b"MCF3WAL\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,9 +60,9 @@ impl FileMeta {
             .map_err(|e| StoreError::Unavailable(format!("read meta.json: {e}")))?;
         let meta: Self = serde_json::from_slice(&bytes)
             .map_err(|e| StoreError::Unsupported(format!("incompatible meta.json: {e}")))?;
-        if meta.format != SCHEMA_FORMAT_VERSION {
+        if meta.format != FILE_STORE_FORMAT_VERSION {
             return Err(StoreError::Unsupported(format!(
-                "unsupported file format {}, expected {SCHEMA_FORMAT_VERSION}",
+                "unsupported file format {}, expected {FILE_STORE_FORMAT_VERSION}",
                 meta.format
             )));
         }
@@ -414,7 +415,7 @@ impl FileStorageInstance {
             std::fs::create_dir_all(root.join("contents"))
                 .map_err(|e| StoreError::Unavailable(e.to_string()))?;
             let m = FileMeta {
-                format: SCHEMA_FORMAT_VERSION,
+                format: FILE_STORE_FORMAT_VERSION,
                 namespace,
                 writer_epoch: 1,
                 generation: 0,

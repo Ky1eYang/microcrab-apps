@@ -32,7 +32,7 @@ const {nativeSnapshot} = await import('/tests/native-fixture.ts');
 const {LIMIT_FIELDS} = await import('/src/client/settings.ts');
 const options = ${JSON.stringify(options)};
 AppStore.prototype.start = function() {
-  const store = this, calls = [], browserCalls = [], disconnects = [];
+  const store = this, calls = [], browserCalls = [], reconnectFlags = [], disconnects = [];
   const auth = {authenticated:true,principal:{owner:'default-owner'}};
   const project = {id:'native-project',name:'Native project',root:'/native'};
   const session = {...nativeSnapshot.session,id:'restored-browser',project_id:options.restoreNative ? project.id : null,host_flavor:options.restoreNative ? undefined : 'browser_sandbox'};
@@ -53,8 +53,9 @@ AppStore.prototype.start = function() {
   store.roundLimits.refresh = () => {};
   store.api.disconnectHost = async () => {};
   store.api.disconnectBrowserConversation = async id => { disconnects.push(id); };
-  store.api.connectBrowserConversation = async (id,owner,flavor) => {
+  store.api.connectBrowserConversation = async (id,owner,flavor,forceTakeover,reconnect) => {
     browserCalls.push({id,owner,flavor});
+    reconnectFlags.push({id,forceTakeover:Boolean(forceTakeover),reconnect:Boolean(reconnect)});
     await gate;
     if (fail) throw Error('fixture browser runtime unavailable');
     return {host:null,scope:{scope_version:3,scope_kind:'conversation',binding_id:'fixture-binding',conversation_id:id},flavor,generation:'fixture-generation',serverOwned:false,participant:false};
@@ -73,7 +74,7 @@ AppStore.prototype.start = function() {
   };
   const read = () => ({project:store.state.draftWorkspace.projectId,kind:store.state.draftWorkspace.kind,
     sessionId:store.state.sessionId,host:store.state.hostConnection,agent:store.state.draftAgent,
-    draftId:store.host.getDraftConversationId(),preference:localStorage.getItem(preference),browserCalls:[...browserCalls],disconnects:[...disconnects],calls:[...calls]});
+    draftId:store.host.getDraftConversationId(),preference:localStorage.getItem(preference),browserCalls:[...browserCalls],reconnectFlags:[...reconnectFlags],disconnects:[...disconnects],calls:[...calls]});
   window.defaultBrowserFixture = {
     ready:store.bootstrap(store.lifecycle), read,
     release:() => release?.(),
@@ -225,6 +226,10 @@ test("failed default browser startup stays projectless and retries the same work
   expect(after.browserCalls.map((call: any) => call.id)).toEqual([
     before.draftId,
     before.draftId,
+  ]);
+  expect(after.reconnectFlags).toEqual([
+    { id: before.draftId, forceTakeover: false, reconnect: false },
+    { id: before.draftId, forceTakeover: false, reconnect: true },
   ]);
   await expect(
     page.getByRole("textbox", { name: "消息", exact: true }),

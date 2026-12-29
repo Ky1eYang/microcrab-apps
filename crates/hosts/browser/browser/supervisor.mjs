@@ -82,7 +82,7 @@ export class BrowserHost {
   constructor(workspace, installation, options) {
     this.workspace = workspace; this.installation = installation; this.options = options;
     this.origins = installation?.light ? null : options.allowedOrigins ?? null;
-    this.network = new Network(this.origins, new URL(options.backend).origin, options.transport);
+    this.network = new Network(this.origins, new URL(options.backend).origin, options.transport, options.isWisp);
     this.httpRequests = 0;
     this.processes = new Map(); this.nextHandle = 0; this.sequence = Promise.resolve(); this.closed = false;
     this.lease = crypto.randomUUID(); this.instance = crypto.randomUUID(); this.waiters = new Map(); this.activeEffects = new Set();
@@ -105,7 +105,11 @@ export class BrowserHost {
     if (this.closed) throw fault('denied', 'Browser Host closed during workspace admission');
     this.workspace = workspace;
     this.pythonPool = this.installation?.light ? workspace.pythonPool(this.installation.handle.hash,
-      () => new PythonPool(this.installation, { backend: this.options.backend })) : null;
+      () => new PythonPool(this.installation, {
+        backend: this.options.backend,
+        openTcpSession: this.options.openTcpSession,
+        readPythonRepoConfig: this.options.readPythonRepoConfig,
+      })) : null;
   }
   async descriptor() {
     const capabilities = [...toolNames].sort();
@@ -118,10 +122,10 @@ export class BrowserHost {
       info: { os_family: 'other', os: 'browser', arch: 'wasm32', shell: 'wasmsh', path_separator: '/', newline: '\n', capabilities, virtual_shell: { engine: 'wasmsh', python: pythonInfo }, description: [
         'This Host runs wasmsh 0.5.1 in a browser virtual workspace. Native Bash, OS PIDs, PTYs, OS process-tree control and native package installation are unavailable.',
         this.installation?.light
-          ? 'Python 3.13.2 (Pyodide 0.29.3) loads on demand on first python/python3/pip/micropip invocation with bundled packaging 24.2, micropip 0.11.0 and numpy 2.2.5. Each Python invocation uses a clean single-use Worker; workspace files and verified packages persist, interpreter memory does not.'
+          ? 'Python 3.13.2 (Pyodide 0.29.3) loads on demand on first python/python3/pip/micropip invocation (note: pip3 is not a shell builtin) with bundled packaging 24.2, micropip 0.11.0 and numpy 2.2.5. Shell pip/micropip install auto-resolves Pyodide lockfile packages (including shared_library .zip with SHA-256 verification) and pure-Python PyPI JSON/Simple wheels and persists them in /py-env; in-Python loadPackage/micropip installs are transient for that Worker only. Each Python invocation uses a clean single-use Worker; workspace files and verified packages persist, interpreter memory does not.'
           : (this.python ? `Python implementation: ${this.python.implementation}${this.python.version ? ` (${this.python.version})` : ''}. Only pure Python packages and compatible Pyodide wheels are supported; unsupported native extensions fail. Interpreter memory is volatile; durable package artifacts do not resume a running interpreter.` : 'No Python interpreter is advertised. Do not assume Python or pip is available.'),
         ...(this.installation?.light ? [
-          'External HTTPS uses the saved browser or Wisp connection under tool policy. The Host omits ambient credentials, rejects redirects and limits request and response bytes. Browser Fetch is subject to CORS. Raw sockets are unavailable.',
+          'Network access uses the saved browser or Wisp connection. Without Wisp, browser Fetch enforces HTTPS, CORS, no redirects and 4 MiB response limits. With Wisp configured, full HTTP/HTTPS (redirects, cookies, custom headers, up to 32 MiB responses) and Python raw TCP/TLS (socket, ssl, urllib, requests via JSPI) are tunneled over Wisp; egress policy is governed by the Wisp server.',
         ] : [
           `HTTP network ceiling: ${this.options.allowedOrigins == null ? 'brokered Fetch admits external HTTPS subject to the limits below; pinned wasmsh curl/wget have an empty destination allowlist, so every network destination is denied with "curl: network access not available". This is a guest policy state, not evidence of a network outage. Use brokered Fetch, or configure explicit destination origins for curl/wget' : this.options.allowedOrigins.length ? 'brokered Fetch is limited to these exact HTTPS origins: ' + [...this.options.allowedOrigins].sort().join(', ') + '; pinned wasmsh curl/wget additionally check their exact destination host allowlist before reaching that broker' : 'the explicitly configured destination list is empty: brokered Fetch and wasmsh curl/wget network requests are denied. Reset the origin preference for default brokered Fetch access, or configure explicit destination origins'}. Fetch is credential-omitting, CORS-readable, redirect-rejecting and bounded; request cancellation is supported. Explicit API authorization headers are allowed; application cookies and browser identity headers are unavailable.`,
           'For Python networking, use import js, pyodide_js, uuid; choose path = "/workspace/fetch-" + uuid.uuid4().hex + ".json" and print(path), then launch js.eval(code)(pyodide_js.FS, url, path). Example code: async (FS, url, path) => { let outcome; try { const r = await fetch(url); outcome = {ok:r.ok,status:r.status,body:await r.text()}; } catch (error) { outcome = {ok:false,error:String(error)}; } FS.writeFile(path, JSON.stringify(outcome)); }. Read that exact outcome file after the process finishes; HTTP 4xx/5xx resolve normally and require inspecting ok/status. A fresh path prevents a prior result from being mistaken for this request. A JavaScript async function is supported, but the synchronous Python entrypoint cannot await it with run_sync/asyncio; Python Promise callbacks and asynchronous print are unsupported. Completion drains owned Fetch/body/clone consumers through an idle checkpoint and waits for acknowledged workspace writes; arbitrary detached timers are not owned work. Attach a rejection handler or try/catch and persist its outcome. A missing outcome file is inconclusive: inspect the exact process and persistence receipt rather than treating absence or shell exit zero as HTTP success, failure or a network outage.',
@@ -615,7 +619,7 @@ export class BrowserHost {
     if (frame.kind !== 'request') throw fault('unsupported', 'Unsupported browser Host frame');
     const request = frame.method, operation = frame.operation_id, hash = await digest(JSON.stringify(request));
     const consumption = request.method === 'shell_drain' ? `shell:${request.params?.handle}` : null;
-    const lane = consumption ?? (['process_kill', 'process_release'].includes(request.method) ? `process:${request.params?.handle}` : 'workspace');
+    const lane = 'workspace';
     let result;
     try {
       if (request.method === 'recovery') {

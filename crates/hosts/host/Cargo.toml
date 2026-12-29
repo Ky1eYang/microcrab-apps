@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-host"
-version = "0.6.20"
+version = "0.6.22"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,19 +23,19 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 microcrab-app-bootstrap = { path = "../../bootstrap", default-features = false, features = ["logging"] }
-microcrab-host-api.workspace = true
+microcrab-host-api = { workspace = true, features = ["std"] }
 microcrab-host-native.workspace = true
 microcrab-host-protocol = { workspace = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tonic = { workspace = true, optional = true }
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["signal", "io-std", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 url.workspace = true
 tokio-tungstenite.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

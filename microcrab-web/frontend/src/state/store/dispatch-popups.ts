@@ -109,17 +109,6 @@ export async function handlePopupDispatch(
       });
       return true;
     }
-    case "SetPopupTitle":
-      if (
-        state.popup.type === "rename" ||
-        state.popup.type === "renameProject"
-      )
-        ctx.update({ popup: { ...state.popup, title: action.value } });
-      return true;
-    case "SetCompactInstruction":
-      if (state.popup.type === "compact")
-        ctx.update({ popup: { ...state.popup, instruction: action.value } });
-      return true;
     case "DismissPopup":
     case "CloseRemoteConnectDialog":
     case "CloseSubAgentDetail":

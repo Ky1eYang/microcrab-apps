@@ -55,7 +55,10 @@ function ensureTakeoverChannel() {
 }
 const objectName = /^blob-[a-f0-9-]{36}$/;
 const wheelName = /^pywhl-[a-f0-9-]{36}$/;
-const MAX_PY_ENV_BYTES = 128 * 1024 * 1024;
+const sharedLibName = /^pylib-[a-f0-9-]{36}$/;
+const isPyEnvObject = name => wheelName.test(name) || sharedLibName.test(name);
+const MAX_PY_ENV_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_PY_ENV_BYTES = 256 * 1024 * 1024;
 const MAX_PY_ENV_PACKAGES = 128;
 const cancelled = signal => {
   if (signal?.aborted) throw signal.reason ?? fault('cancelled', 'Workspace operation cancelled');
@@ -507,6 +510,7 @@ export class OpfsWorkspaceStore {
           size: row.size,
           abi: row.abi,
           sha256: row.sha256,
+          kind: row.kind ?? 'wheel',
         }))
         .sort((a, b) => a.name.localeCompare(b.name));
       return {
@@ -596,15 +600,17 @@ export class OpfsWorkspaceStore {
       checkPackageIndex(rows, state);
       const packages = [];
       for (const row of rows) {
-        if (!wheelName.test(row.object)) throw fault('io', 'Malformed Python wheel reference');
+        const kind = row.kind ?? 'wheel';
+        const validObj = kind === 'shared_library' ? sharedLibName.test(row.object) : wheelName.test(row.object);
+        if (!validObj) throw fault('io', 'Malformed Python package reference');
         const handle = await owner.dir.getFileHandle(row.object);
         const file = await handle.getFile();
-        if (file.size !== row.size || file.size > 32 * 1024 * 1024)
-          throw fault('io', 'Python wheel size mismatch for ' + row.filename);
+        if (file.size !== row.size || file.size > MAX_PY_ENV_ENTRY_BYTES)
+          throw fault('io', 'Python package size mismatch for ' + row.filename);
         const data = new Uint8Array(await file.arrayBuffer());
         if (await digest(data) !== row.sha256)
-          throw fault('io', 'Python wheel digest mismatch for ' + row.filename);
-        packages.push({ ...row, data });
+          throw fault('io', 'Python package digest mismatch for ' + row.filename);
+        packages.push({ ...row, kind, data });
       }
       return { generation: state?.generation ?? 0, packages };
     });
@@ -627,19 +633,37 @@ export class OpfsWorkspaceStore {
       const staged = new Map();
       if (updates.length > MAX_PY_ENV_PACKAGES) throw fault('limit', 'Python package count quota exceeded');
       for (const pkg of updates) {
-        if (!(pkg.data instanceof Uint8Array) || !pkg.data.length || pkg.data.length > 32 * 1024 * 1024 ||
-            typeof pkg.filename !== 'string' || pkg.filename.length > 255 ||
-            !/^[a-zA-Z0-9_][a-zA-Z0-9_.+!-]*[.]whl$/.test(pkg.filename) ||
-            pkg.filename.split('-')[0].toLowerCase().replaceAll('_', '-') !== pkg.name ||
-            pkg.filename.split('-')[1] !== pkg.version || staged.has(pkg.name))
-          throw fault('invalid_request', 'Invalid or duplicate Python wheel');
+        const kind = pkg.kind ?? 'wheel';
+        if (!(pkg.data instanceof Uint8Array) || !pkg.data.length || pkg.data.length > MAX_PY_ENV_ENTRY_BYTES ||
+            typeof pkg.filename !== 'string' || pkg.filename.length > 255 || staged.has(pkg.name))
+          throw fault('invalid_request', 'Invalid or duplicate Python package');
+        let entry;
+        if (kind === 'shared_library') {
+          if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+!-]*[.]zip$/.test(pkg.filename) ||
+              typeof pkg.name !== 'string' || !pkg.name.length || pkg.name.length > 128 ||
+              !/^[a-z0-9][a-z0-9._-]*$/.test(pkg.name) ||
+              typeof pkg.version !== 'string' || !pkg.version.length || pkg.version.length > 64)
+            throw fault('invalid_request', 'Invalid Python shared library metadata');
+          entry = {
+            namespace: owner.key, kind: 'shared_library', name: pkg.name, version: pkg.version, filename: pkg.filename,
+            size: pkg.data.byteLength, abi: typeof pkg.abi === 'string' && pkg.abi.length ? pkg.abi : 'emscripten_4_0_9',
+            object: 'pylib-' + crypto.randomUUID(),
+          };
+        } else if (kind === 'wheel') {
+          if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.+!-]*[.]whl$/.test(pkg.filename) ||
+              pkg.filename.split('-')[0].toLowerCase().replace(/[-_.]+/g, '-') !== pkg.name ||
+              pkg.filename.split('-')[1] !== pkg.version)
+            throw fault('invalid_request', 'Invalid or duplicate Python wheel');
+          entry = {
+            namespace: owner.key, kind: 'wheel', name: pkg.name, version: pkg.version, filename: pkg.filename,
+            size: pkg.data.byteLength, abi: pkg.filename.slice(0, -4).split('-').slice(2).join('-'),
+            object: 'pywhl-' + crypto.randomUUID(),
+          };
+        } else {
+          throw fault('invalid_request', 'Unsupported Python package kind: ' + kind);
+        }
         // Opaque Workers may lack SubtleCrypto. Hash and verify the actual
         // staged object here, before publishing its pointer and generation.
-        const entry = {
-          namespace: owner.key, name: pkg.name, version: pkg.version, filename: pkg.filename,
-          size: pkg.data.byteLength, abi: pkg.filename.slice(0, -4).split('-').slice(2).join('-'),
-          object: 'pywhl-' + crypto.randomUUID(),
-        };
         map.set(pkg.name, entry);
         staged.set(pkg.name, entry);
       }
@@ -651,7 +675,7 @@ export class OpfsWorkspaceStore {
         const entry = staged.get(pkg.name);
         entry.sha256 = await digest(pkg.data);
         if (pkg.sha256 != null && pkg.sha256 !== entry.sha256)
-          throw fault('io', 'Python wheel digest mismatch before publication');
+          throw fault('io', 'Python package digest mismatch before publication');
         const handle = await owner.dir.getFileHandle(entry.object, { create: true });
         const stream = await handle.createWritable();
         try {
@@ -663,7 +687,7 @@ export class OpfsWorkspaceStore {
         }
         const file = await handle.getFile();
         if (file.size !== entry.size || await digest(new Uint8Array(await file.arrayBuffer())) !== entry.sha256)
-          throw fault('io', 'Staged Python wheel digest mismatch for ' + entry.filename);
+          throw fault('io', 'Staged Python package digest mismatch for ' + entry.filename);
       }
       const tx = owner.db.transaction(['pyenv', 'meta'], 'readwrite');
       const done = complete(tx);
@@ -757,7 +781,7 @@ function checkPackageIndex(rows, state) {
 async function sweepPyEnv(owner, liveRows) {
   const live = new Set(liveRows.map(row => row.object));
   for await (const [name, handle] of owner.dir.entries()) {
-    if (handle.kind === 'file' && wheelName.test(name) && !live.has(name)) {
+    if (handle.kind === 'file' && isPyEnvObject(name) && !live.has(name)) {
       await owner.dir.removeEntry(name);
     }
   }

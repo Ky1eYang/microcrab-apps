@@ -72,8 +72,8 @@ pub struct TableDef {
     pub pg_checks: &'static [&'static str],
 }
 
-/// Format version written into `store_meta.format` for the fresh 30-table schema.
-pub const SCHEMA_FORMAT_VERSION: i64 = 2;
+/// Format version written into `store_meta.format` for the fresh 30-table SQLite/PostgreSQL v3 schema.
+pub const SCHEMA_FORMAT_VERSION: i64 = 3;
 
 const fn col(name: &'static str, ty: ColType, nullable: bool) -> ColumnDef {
     ColumnDef { name, ty, nullable }
@@ -152,10 +152,10 @@ pub const TABLES: &[TableDef] = &[
         uniques: &[],
         fks: &[fk(&["owner"], "owners", &["owner"])],
         sqlite_checks: &[
-            "(chunk_count = 0 AND inline_bytes IS NOT NULL AND length(inline_bytes) = length) OR (chunk_count > 0 AND inline_bytes IS NULL AND length > 0)",
+            "(chunk_count = 0 AND inline_bytes IS NOT NULL AND length(inline_bytes) >= 1 AND length(inline_bytes) <= length + 1) OR (chunk_count > 0 AND inline_bytes IS NULL AND length > 0)",
         ],
         pg_checks: &[
-            "(chunk_count = 0 AND inline_bytes IS NOT NULL AND octet_length(inline_bytes) = length) OR (chunk_count > 0 AND inline_bytes IS NULL AND length > 0)",
+            "(chunk_count = 0 AND inline_bytes IS NOT NULL AND octet_length(inline_bytes) >= 1 AND octet_length(inline_bytes) <= length + 1) OR (chunk_count > 0 AND inline_bytes IS NULL AND length > 0)",
         ],
     },
     // 3.7 content_chunks
@@ -1034,16 +1034,6 @@ pub const ACCESS_INDEXES: &[IndexDef] = &[
         cols: &["owner", "sid", "agent", "state"],
     },
     IndexDef {
-        name: "ix_stream_req_hash",
-        table: "stream_events",
-        cols: &["owner", "sid", "kind", "request_hash"],
-    },
-    IndexDef {
-        name: "ix_stream_turn_pos",
-        table: "stream_events",
-        cols: &["owner", "sid", "kind", "epoch", "turn_no", "round_no"],
-    },
-    IndexDef {
         name: "ix_stream_body",
         table: "stream_events",
         cols: &["owner", "sid", "body"],
@@ -1281,7 +1271,7 @@ mod tests {
         .expect("owners");
         let digest = [0xabu8; 32];
         conn.execute(
-            "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ('bob','s1',?1,3,X'010203',0)",
+            "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ('bob','s1',?1,3,X'00010203',0)",
             [digest.as_slice()],
         )
         .expect("bob content");
@@ -1315,7 +1305,7 @@ mod tests {
         let def1 = [0x01u8; 32];
         let def2 = [0x02u8; 32];
         conn.execute(
-            "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ('alice','s1',?1,1,X'01',0),('alice','s1',?2,1,X'02',0)",
+            "INSERT INTO contents(owner, scope, digest, length, inline_bytes, chunk_count) VALUES ('alice','s1',?1,1,X'0001',0),('alice','s1',?2,1,X'0002',0)",
             [def1.as_slice(), def2.as_slice()],
         )
         .expect("defs");

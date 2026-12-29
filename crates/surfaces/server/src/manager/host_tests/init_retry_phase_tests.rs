@@ -1677,6 +1677,8 @@ async fn interrupted_pending_resolution_projects_retry_across_dormant_views() {
         pending_suspension: std::sync::Mutex::new(None),
         initializing: std::sync::atomic::AtomicBool::new(false),
         initialization_deferred: std::sync::atomic::AtomicBool::new(false),
+        last_activity_ms: std::sync::atomic::AtomicU64::new(super::super::super::now()),
+        pending_attaches: std::sync::atomic::AtomicUsize::new(0),
     });
     manager
         .registry

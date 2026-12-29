@@ -1,0 +1,830 @@
+/* Markdown body (user, assistant, thought, compaction). Geometry is locked by
+   tests/markdown-layout.spec.ts: 14/22 body, 8px paragraphs, 4px heading gaps,
+   19px code line boxes. */
+.markdown-body,
+.markdown-content {
+  white-space: normal;
+  line-height: var(--lh-body);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+  word-break: normal;
+  color: var(--text);
+}
+
+.markdown-body strong,
+.markdown-body b,
+.markdown-content strong,
+.markdown-content b {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.markdown-body em,
+.markdown-body i,
+.markdown-content em,
+.markdown-content i {
+  font-style: italic;
+  color: inherit;
+}
+
+.markdown-body p,
+.markdown-content p {
+  margin: 8px 0;
+  line-height: inherit;
+}
+
+.markdown-body ul,
+.markdown-body ol,
+.markdown-content ul,
+.markdown-content ol {
+  padding-left: 20px;
+  margin: 4px 0;
+}
+
+.markdown-body li,
+.markdown-content li {
+  margin: 2px 0;
+  line-height: inherit;
+}
+
+.markdown-body li > p,
+.markdown-content li > p {
+  margin: 0;
+}
+
+.markdown-body li > p + p,
+.markdown-content li > p + p {
+  margin-top: 4px;
+}
+
+.markdown-body li > :is(ul, ol),
+.markdown-content li > :is(ul, ol) {
+  margin: 2px 0;
+}
+
+.markdown-body li.task-list-item,
+.markdown-content li.task-list-item {
+  list-style: none;
+}
+
+.markdown-body :is(ul, ol).contains-task-list,
+.markdown-content :is(ul, ol).contains-task-list {
+  padding-left: 4px;
+}
+
+.markdown-body pre,
+.markdown-content pre {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+/* Code card: the same box language as Payload (border, radius, muted fill, mono). */
+.code-block-card {
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-muted);
+  margin: 12px 0;
+  overflow: hidden;
+}
+
+.code-block-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  height: 28px;
+  padding: 0 var(--sp-1) 0 var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.code-block-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+
+.code-block-lang {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  text-transform: lowercase;
+  user-select: none;
+}
+
+.code-block-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-xs);
+  font-family: inherit;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.code-block-copy-btn:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.code-block-copy-btn .copy-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.markdown-body .code-block-pre,
+.markdown-content .code-block-pre,
+.code-block-pre {
+  margin: 0;
+  padding: 10px 12px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  overflow-x: auto;
+  white-space: pre;
+  font-size: var(--fs-xs);
+  line-height: var(--lh-code);
+}
+
+.markdown-body pre code,
+.markdown-content pre code,
+.code-block-pre code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-code);
+  background: transparent;
+  padding: 0;
+  border: 0;
+  white-space: pre;
+}
+
+.markdown-body > :first-child,
+.markdown-content > :first-child {
+  margin-top: 0;
+}
+
+.markdown-body > :last-child,
+.markdown-body :is(p, ul, ol, pre, .code-block-card):last-child,
+.markdown-content > :last-child,
+.markdown-content :is(p, ul, ol, pre, .code-block-card):last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body :is(h1, h2, h3, h4, h5, h6),
+.markdown-content :is(h1, h2, h3, h4, h5, h6) {
+  margin: 12px 0 4px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--text);
+}
+
+.markdown-body h1,
+.markdown-content h1 {
+  font-size: var(--fs-xl);
+  margin-top: 16px;
+  text-wrap: balance;
+}
+
+.markdown-body :is(h2, h3),
+.markdown-content :is(h2, h3) {
+  font-size: var(--fs-lg);
+  text-wrap: balance;
+}
+
+.markdown-body :is(h4, h5, h6),
+.markdown-content :is(h4, h5, h6) {
+  font-size: var(--fs-md);
+}
+
+.markdown-body p,
+.markdown-content p {
+  text-wrap: pretty;
+}
+
+/* Both adjoining margins must stay compact after margin collapse. */
+:is(.markdown-body, .markdown-content)
+  :is(h1, h2, h3, h4, h5, h6):has(+ :is(ul, ol, .code-block-card)) {
+  margin-bottom: 4px;
+}
+
+:is(.markdown-body, .markdown-content)
+  :is(h1, h2, h3, h4, h5, h6)
+  + :is(ul, ol, .code-block-card) {
+  margin-top: 4px;
+}
+
+.markdown-body a,
+.markdown-content a {
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.markdown-body a:hover,
+.markdown-content a:hover {
+  text-decoration-color: var(--text);
+}
+
+.markdown-body blockquote,
+.markdown-content blockquote {
+  margin: 8px 0;
+  padding: 0 12px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-2);
+  background: transparent;
+}
+
+.markdown-body code:not(pre code),
+.markdown-content code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  background: var(--bg-muted);
+  padding: 1px 5px;
+  border: 0;
+  border-radius: var(--r-sm);
+}
+
+/* Tables scroll inside their own container. */
+.markdown-body .table-container,
+.markdown-content .table-container,
+.table-container {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 12px 0;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Inside a container (user bubble, trajectory inspector, dialog) the container
+   is the only box: code cards and tables drop their own box and keep a
+   hairline instead. */
+:is(.trajectory-inspector, [role="dialog"]) .code-block-card,
+.user-bubble .code-block-card {
+  background: transparent;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  border-radius: 0;
+}
+
+:is(.trajectory-inspector, [role="dialog"]) .code-block-header,
+.user-bubble .code-block-header {
+  border-bottom: 0;
+  background: transparent;
+}
+
+:is(.trajectory-inspector, [role="dialog"]) .table-container,
+.user-bubble .table-container {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+:is(.trajectory-inspector, [role="dialog"]) .markdown-body th,
+.user-bubble .markdown-body th,
+.user-bubble .markdown-content th {
+  background: transparent;
+}
+
+.markdown-body table,
+.markdown-content table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 100%;
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 20px;
+}
+
+.markdown-body th,
+.markdown-content th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+  text-align: inherit;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+}
+
+.markdown-body td,
+.markdown-content td {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+}
+
+.markdown-body tr:first-child :is(th, td),
+.markdown-content tr:first-child :is(th, td) {
+  border-top: 0;
+}
+
+.markdown-body tr :is(th, td):first-child,
+.markdown-content tr :is(th, td):first-child {
+  border-left: 0;
+}
+
+.markdown-body tr :is(th, td):last-child,
+.markdown-content tr :is(th, td):last-child {
+  border-right: 0;
+}
+
+.markdown-body tbody tr:last-child td,
+.markdown-content tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.markdown-body input[type="checkbox"],
+.markdown-content input[type="checkbox"] {
+  margin: 0 6px 0 0;
+  vertical-align: middle;
+  accent-color: var(--ink);
+}
+
+.markdown-body hr,
+.markdown-content hr {
+  border: 0;
+  height: 1px;
+  background: var(--border);
+  margin: 16px 0;
+}
+
+/* Explicit Markdown semantics; arbitrary HTML remains disabled. */
+.markdown-body details {
+  margin: var(--sp-2) 0;
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border-strong);
+}
+
+.markdown-body summary {
+  cursor: pointer;
+  min-height: 24px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.markdown-body summary > p {
+  display: inline;
+}
+
+.markdown-body summary:focus-visible,
+.markdown-table-container:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.markdown-body kbd {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  padding: 0 var(--sp-1);
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--r-sm);
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.markdown-body mark {
+  color: var(--text);
+  background: color-mix(in srgb, var(--warn) 22%, var(--bg));
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.markdown-body :is(sup, sub) {
+  font-size: 0.75em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+.markdown-body sup { top: -0.5em; }
+.markdown-body sub { bottom: -0.2em; }
+.markdown-body .inline-svg-source { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Collapsible Think Card */
+.think-card {
+  border: 1px solid transparent;
+  border-left: 2px solid var(--border-strong);
+  margin: 6px 0;
+  overflow: hidden;
+}
+
+.think-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  background: transparent;
+}
+
+.think-card[data-expanded="true"] > .think-header {
+  background: var(--bg-muted);
+}
+
+.think-header:hover .think-toggle-btn {
+  color: var(--text);
+}
+
+.think-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.think-icon {
+  font-size: var(--fs-md);
+}
+
+.think-title {
+  font-weight: 600;
+}
+
+.think-summary {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  font-weight: 400;
+}
+
+.think-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+}
+
+.think-toggle-btn:focus-visible {
+  outline-offset: 0;
+}
+
+.think-content {
+  padding: 10px 14px 14px 14px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.preview-response-markdown {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+/* Session Item Spinner */
+.session-item-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.animate-spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* In-Conversation Waiting & Generating Banners */
+.creation-action {
+  min-height: 32px;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.saved-creation {
+  padding-inline-start: var(--sp-3);
+  border-inline-start: 2px solid var(--warn);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.saved-creation summary { cursor: pointer; }
+.saved-creation details > div { white-space: pre-wrap; }
+.saved-creation img { max-width: 100%; max-height: 120px; }
+
+.session-waiting-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  padding-inline-start: 15px;
+  margin: 12px 0;
+  border: 1px solid transparent;
+  border-inline-start: 2px solid var(--border-strong);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  width: fit-content;
+}
+
+.control-model-live-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 10px 16px;
+  padding-inline-start: 15px;
+  margin: 12px 0;
+  border: 1px solid transparent;
+  border-inline-start: 2px solid var(--border-strong);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  max-width: min(100%, 48rem);
+}
+
+.control-model-live-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.control-model-live-status {
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.control-model-thinking {
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-2);
+}
+
+.control-model-thinking-summary {
+  cursor: pointer;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  user-select: none;
+}
+
+.control-model-thinking-body {
+  margin-top: var(--sp-2);
+  max-height: 14rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .generating-dots span {
+    animation: none;
+    opacity: 0.65;
+  }
+}
+
+.generating-dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.generating-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ink);
+  animation: dot-pulse 1.2s infinite ease-in-out;
+}
+
+.generating-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.generating-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes dot-pulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.55;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+/* Message Turn Containers & Action Bar */
+.message-turn-container {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.message-turn-container.user-turn {
+  align-items: flex-end;
+}
+
+.message-turn-container.assistant-turn {
+  align-items: flex-start;
+}
+
+/* Reading anchors wrap every assistant piece; preserve the original full row. */
+.assistant-piece-anchor {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.message-action-bar {
+  align-self: flex-end;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  margin: 6px 4px 0 0;
+  min-height: unset;
+  opacity: 0;
+  pointer-events: none;
+  border: 1px solid transparent;
+  z-index: var(--z-sticky);
+}
+
+.message-turn-container:hover .message-action-bar,
+.message-action-bar:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .message-turn-container:has([data-testid="operation-failure"])
+    .message-action-bar {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+}
+
+.operation-failure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+
+.operation-failure-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 32px;
+  padding: 0 var(--sp-3);
+}
+
+.operation-failure-retry svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 767.98px), (pointer: coarse) {
+  .operation-failure-retry {
+    min-height: 44px;
+  }
+}
+
+.assistant-action-bar {
+  align-self: flex-start;
+  margin: 6px 0 0 4px;
+}
+
+.action-leading-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.action-trailing-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.token-usage-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-inline-start-color: var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  cursor: default;
+  user-select: none;
+}
+
+.message-time-label {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  user-select: none;
+}
+
+.message-action-progress:indeterminate {
+  appearance: none;
+  box-sizing: border-box;
+  inline-size: 14px;
+  block-size: 14px;
+  border: 2px solid var(--border-strong);
+  border-inline-start-color: var(--text-2);
+  border-radius: 50%;
+  background: none;
+}
+
+.message-action-progress:indeterminate::-webkit-progress-bar {
+  background: none;
+}
+
+.message-action-progress:indeterminate::-moz-progress-bar {
+  background: none;
+}
+
+@media (forced-colors: active) {
+  .message-action-progress:indeterminate {
+    forced-color-adjust: none;
+    border-color: GrayText;
+    border-inline-start-color: CanvasText;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .message-action-progress:indeterminate {
+    animation: message-action-spin 1s linear infinite;
+  }
+}
+
+@keyframes message-action-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+.action-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.action-icon-btn:hover:not(:disabled) {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.action-icon-btn svg.check-icon {
+  color: var(--success);
+}
+
+.action-undo-btn:hover:not(:disabled) {
+  color: var(--warn);
+}
+

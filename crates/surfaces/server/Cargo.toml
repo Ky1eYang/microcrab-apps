@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-server"
-version = "0.7.4"
+version = "0.8.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,17 +23,18 @@ jwt-simple = { version = "0.15.0", default-features = false, features = ["pure-r
 rsa = { version = "=0.9.10", optional = true, features = ["getrandom"] }
 url.workspace = true
 sha1.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 getrandom = "0.4"
 rusqlite = { version = "0.32.1", optional = true }
 tokio-postgres = { version = "0.7", optional = true }
 pulldown-cmark.workspace = true
+flate2.workspace = true
 base64.workspace = true
 async-trait.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
 tempfile.workspace = true
-thiserror.workspace = true
+thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -46,10 +47,10 @@ tonic = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
-microcrab-protocol.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
 microcrab-permission.workspace = true
 microcrab-auditor.workspace = true
-microcrab-host-api.workspace = true
+microcrab-host-api = { workspace = true, features = ["std"] }
 microcrab-host-native.workspace = true
 microcrab-host-proxy = { workspace = true }
 microcrab-host-protocol = { workspace = true }

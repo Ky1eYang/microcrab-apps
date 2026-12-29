@@ -93,10 +93,42 @@ pub(crate) fn router(state: Arc<Application>, frontend: &Path) -> Router {
     Router::new()
         .merge(api)
         .merge(relay::router(state))
-        .fallback_service(
-            ServeDir::new(frontend).not_found_service(ServeFile::new(frontend.join("index.html"))),
-        )
+        .fallback_service(static_router(&frontend))
         .layer(middleware::from_fn(normalize_loopback_host))
+}
+
+pub(crate) fn static_router(frontend: &std::path::Path) -> Router {
+    Router::new()
+        .fallback_service(
+            ServeDir::new(frontend)
+                .precompressed_br()
+                .precompressed_gzip()
+                .not_found_service(
+                    ServeFile::new(frontend.join("index.html"))
+                        .precompressed_br()
+                        .precompressed_gzip(),
+                ),
+        )
+        .layer(middleware::from_fn(vary_accept_encoding))
+}
+
+async fn vary_accept_encoding(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, header::VARY};
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    let already_varies = headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("accept-encoding"));
+    if !already_varies {
+        headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    response
 }
 
 async fn normalize_loopback_host(

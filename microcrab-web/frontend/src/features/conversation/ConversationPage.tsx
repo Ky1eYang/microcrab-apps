@@ -4,12 +4,21 @@ import {
   selectedSessionPlugin,
   sessionTabPlugins,
 } from "../../plugins/session-tabs";
-import { PluginsPage } from "../../plugins/PluginsPage";
-import { PluginSurface } from "../../plugins/PluginSidebar";
-import { TrajectoryView } from "../trajectory";
-import { SubAgentDetailDialog } from "../popups/SubAgentDetailDialog";
 import { Conversation } from "../conversation";
 import { TeamworkMemberStrip } from "../teamwork/TeamworkMemberStrip";
+
+const PluginsPage = lazy(() =>
+  import("../../plugins/PluginsPage").then((m) => ({ default: m.PluginsPage })),
+);
+const PluginSurface = lazy(() =>
+  import("../../plugins/PluginSidebar").then((m) => ({ default: m.PluginSurface })),
+);
+const TrajectoryView = lazy(() =>
+  import("../trajectory").then((m) => ({ default: m.TrajectoryView })),
+);
+const SubAgentDetailDialog = lazy(() =>
+  import("../popups/SubAgentDetailDialog").then((m) => ({ default: m.SubAgentDetailDialog })),
+);
 
 const NativeStateViewer = lazy(() =>
   import("../state-viewer/NativeStateViewer").then(({ NativeStateViewer }) => ({
@@ -82,7 +91,9 @@ export const ConversationPage = memo(function ConversationPage({
       </div>
       {!activePlugin && state.viewMode === "trajectory" && (
         <div style={{ display: childOpen ? "none" : "contents" }}>
-          <TrajectoryView active={active && !childOpen} />
+          <Suspense fallback={null}>
+            <TrajectoryView active={active && !childOpen} />
+          </Suspense>
         </div>
       )}
       {!activePlugin && !childOpen && state.viewMode === "state" && (
@@ -96,22 +107,30 @@ export const ConversationPage = memo(function ConversationPage({
         </Suspense>
       )}
       {active && !childOpen && state.sessionId && state.viewMode === "plugin-management" && (
-        <PluginsPage layout="session" sessionId={state.sessionId} />
+        <Suspense fallback={null}>
+          <PluginsPage layout="session" sessionId={state.sessionId} />
+        </Suspense>
       )}
       {activePlugin && !childOpen && (
         <section
           className="client-plugin-panel"
           data-testid="session-plugin-panel"
         >
-          <PluginSurface
-            key={`${state.sessionId}:${activePlugin}`}
-            pluginId={activePlugin}
-            target="session-tab"
-            visible={active}
-          />
+          <Suspense fallback={null}>
+            <PluginSurface
+              key={`${state.sessionId}:${activePlugin}`}
+              pluginId={activePlugin}
+              target="session-tab"
+              visible={active}
+            />
+          </Suspense>
         </section>
       )}
-      {childOpen && <SubAgentDetailDialog />}
+      {childOpen && (
+        <Suspense fallback={null}>
+          <SubAgentDetailDialog />
+        </Suspense>
+      )}
     </div>
   );
 });

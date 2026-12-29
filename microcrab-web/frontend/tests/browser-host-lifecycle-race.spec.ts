@@ -153,3 +153,149 @@ for (const boundary of ["spontaneous", "send-failure", "handle-failure", "handle
     }] : []);
   });
 }
+
+test("explicit reconnect detaches owned Host, closes it, and re-attaches a fresh generation", async ({ page }) => {
+  await page.route("**/browser-host-owned-reconnect-fixture", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<html><body></body></html>" }),
+  );
+  await page.goto("/browser-host-owned-reconnect-fixture");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/client/browser-host.ts";
+    const { BrowserConversations } = await import(modulePath);
+    const scope = {
+      scope_version: 3, scope_kind: "conversation", binding_id: "binding",
+      backend_id: "backend", conversation_id: "conversation", host_flavor: "browser_sandbox",
+    };
+    const detaches: string[] = [];
+    const attaches: string[] = [];
+    const hosts: any[] = [];
+    const api: any = {
+      base: "https://backend.invalid/",
+      async command(method: string, params: any) {
+        if (method === "conversation.binding") return scope;
+        if (method === "conversation.detach") {
+          detaches.push(params.conversation_id);
+          return {};
+        }
+        if (method === "conversation.attach") {
+          attaches.push(params.descriptor.host_id);
+          return {
+            ready: true,
+            attached: true,
+            server_owned: false,
+            scope,
+            host_flavor: "browser_sandbox",
+            connection_generation: params.descriptor.host_id,
+          };
+        }
+        throw Error(method);
+      },
+    };
+    const conversations = new BrowserConversations(api, async () => {}, async () => {
+      const id = hosts.length;
+      const host = {
+        lease: `lease-${id}`,
+        closes: 0,
+        async descriptor() { return { host_id: `host-${id}` }; },
+        async handle() {},
+        async close() { this.closes++; },
+      };
+      hosts.push(host);
+      return host;
+    });
+    const first = await conversations.connect("conversation", "owner", "browser_sandbox");
+    const cached = await conversations.connect("conversation", "owner", "browser_sandbox");
+    const reconnected = await conversations.connect("conversation", "owner", "browser_sandbox", false, true);
+    return {
+      firstGen: first.generation,
+      cachedSame: cached === first,
+      reconnectedGen: reconnected.generation,
+      reconnectedFresh: reconnected !== first,
+      detaches,
+      attaches,
+      closes: hosts.map((host: any) => host.closes),
+    };
+  });
+  expect(result.firstGen).toBe("host-0");
+  expect(result.cachedSame).toBe(true);
+  expect(result.reconnectedFresh).toBe(true);
+  expect(result.reconnectedGen).toBe("host-1");
+  expect(result.detaches).toEqual(["conversation"]);
+  expect(result.attaches).toEqual(["host-0", "host-1"]);
+  expect(result.closes).toEqual([1, 0]);
+});
+
+test("explicit reconnect on a participant never detaches the owner and preserves reconciliation errors", async ({ page }) => {
+  await page.route("**/browser-host-reconnect-fixture", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<html><body></body></html>" }),
+  );
+  await page.goto("/browser-host-reconnect-fixture");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/client/browser-host.ts";
+    const { BrowserConversations } = await import(modulePath);
+    const scope = {
+      scope_version: 3, scope_kind: "conversation", binding_id: "binding",
+      backend_id: "backend", conversation_id: "conversation", host_flavor: "browser_sandbox",
+    };
+    const detaches: string[] = [];
+    const attaches: number[] = [];
+    let count = 0;
+    const hosts: any[] = [];
+    const api: any = {
+      base: "https://backend.invalid/",
+      async command(method: string, params: any) {
+        if (method === "conversation.binding") return scope;
+        if (method === "conversation.detach") {
+          detaches.push(params.conversation_id);
+          return {};
+        }
+        if (method === "conversation.attach") {
+          attaches.push(attaches.length);
+          if (attaches.length === 1) {
+            return { ready: true, attached: false, server_owned: false, scope, host_flavor: "browser_sandbox" };
+          }
+          return {
+            ready: false,
+            attached: true,
+            server_owned: false,
+            scope,
+            host_flavor: "browser_sandbox",
+            reconciliation_error: { code: "outcome_unknown", message: "Unresolved effect requires manual check" },
+          };
+        }
+        throw Error(method);
+      },
+    };
+    const conversations = new BrowserConversations(api, async () => {}, async () => {
+      const id = count++;
+      const host = {
+        lease: `lease-${id}`,
+        closes: 0,
+        async descriptor() { return { host_id: `host-${id}` }; },
+        async handle() {},
+        async close() { this.closes++; },
+      };
+      hosts.push(host);
+      return host;
+    });
+    const participant = await conversations.connect("conversation", "owner", "browser_sandbox");
+    let reconnectError = "";
+    try {
+      await conversations.connect("conversation", "owner", "browser_sandbox", false, true);
+    } catch (error) {
+      reconnectError = String(error);
+    }
+    return {
+      isParticipant: participant.participant === true,
+      detaches,
+      attachesCount: attaches.length,
+      reconnectError,
+      closes: hosts.map((h) => h.closes),
+    };
+  });
+  expect(result.isParticipant).toBe(true);
+  expect(result.detaches).toEqual([]);
+  expect(result.attachesCount).toBe(2);
+  expect(result.reconnectError).toContain("Unresolved effect requires manual check");
+  expect(result.closes).toEqual([1, 1]);
+});

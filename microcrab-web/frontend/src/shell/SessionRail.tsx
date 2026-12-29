@@ -7,10 +7,16 @@ import {
 } from "../client/projects";
 import { useEffect, useRef, useState } from "react";
 import type { SessionView } from "../client/types";
-import { useAppFields, sessionActiveTime } from "../state";
+import { useAppFields, useAppSelector, sessionActiveTime } from "../state";
+import {
+  sameSessionRailTranscript,
+  sameSessionRowTranscript,
+  selectSessionRailTranscript,
+  selectSessionRowTranscript,
+} from "../state/selectors";
 import { Icon } from "./Icon";
 import { t } from "../i18n";
-import { hostReason } from "../features/popups/RemoteConnectDialog";
+import { hostReason } from "../features/popups/host-labels";
 import { projectHostTerminal } from "../state/host-readiness";
 import { UserCard } from "./UserCard";
 import { GlyphIcon } from "../features/shared";
@@ -20,6 +26,7 @@ import {
   setRailDrawerOpen,
   useRailDrawerOpen,
 } from "./rail-drawer";
+import { isEditableTarget } from "../client/shortcuts";
 import { focusFirst, trapFocus, useNarrowViewport } from "../client/viewport";
 
 const basename = (path: string) =>
@@ -50,21 +57,21 @@ function SessionRow({
     "resolvedLocale",
     "sessionAttachingId",
     "sessionId",
-    "transcript",
   ]);
+  const rowTranscript = useAppSelector(
+    (s) => selectSessionRowTranscript(s, session.id),
+    sameSessionRowTranscript,
+  );
   const active =
     state.page === "conversation" && state.sessionId === session.id;
   const loading = state.sessionAttachingId === session.id;
-  const activeAwaiting =
-    (state.transcript.pendingPermission?.requests?.length ?? 0) > 0 ||
-    state.transcript.pendingQuestions.length > 0;
   const awaitingInteraction = active
-    ? state.transcript.connected
-      ? activeAwaiting
+    ? rowTranscript.connected
+      ? rowTranscript.awaitingInteraction
       : session.awaitingInteraction === true
     : session.awaitingInteraction === true;
   const busy = active
-    ? state.transcript.sessionStatus === "busy"
+    ? rowTranscript.sessionStatus === "busy"
     : session.status === "busy";
   const menu = state.menuSession === session.id;
   const canFork =
@@ -73,7 +80,7 @@ function SessionRow({
     !session.archived &&
     state.connection === "ws" &&
     !!state.authSession?.authenticated &&
-    state.transcript.sessionStatus === "idle" &&
+    rowTranscript.sessionStatus === "idle" &&
     state.capabilities?.methods.includes("session.fork") === true &&
     !state.forkPending &&
     !state.forkUnknown?.[session.id] &&
@@ -268,8 +275,11 @@ export function SessionRail() {
     "sessionId",
     "sessions",
     "teamworks",
-    "transcript",
   ]);
+  const railTranscript = useAppSelector(
+    selectSessionRailTranscript,
+    sameSessionRailTranscript,
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [teamworksCollapsed, setTeamworksCollapsed] = useState(false);
   const [expandedMore, setExpandedMore] = useState<Set<string>>(new Set());
@@ -324,6 +334,20 @@ export function SessionRail() {
       )
         return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        closeDrawer();
+        return;
+      }
+      if (
+        !event.defaultPrevented &&
+        !event.isComposing &&
+        event.keyCode !== 229 &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "b" &&
+        !isEditableTarget(event.target)
+      ) {
         event.preventDefault();
         closeDrawer();
         return;
@@ -532,12 +556,9 @@ export function SessionRail() {
                   const twActive =
                     state.page === "conversation" &&
                     state.sessionId === tw.teamwork_session_id;
-                  const twActiveAwaiting =
-                    (state.transcript.pendingPermission?.requests?.length ?? 0) > 0 ||
-                    state.transcript.pendingQuestions.length > 0;
                   const twAwaiting = twActive
-                    ? state.transcript.connected
-                      ? twActiveAwaiting
+                    ? railTranscript.connected
+                      ? railTranscript.awaitingInteraction
                       : twSession?.awaitingInteraction === true
                     : twSession?.awaitingInteraction === true;
                   return (

@@ -7,7 +7,6 @@ import {
 } from "../client/document-leave";
 import { documentLeaveSelector } from "../client/document-leave-actions";
 import { userTaskInputAllowed } from "../client/session-kind";
-import { isDirectUserSource } from "../client/input-source";
 import { ClientPlugins } from "./client-plugins";
 import { reportDiagnostic } from "../client/diagnostics";
 import { applyDisplayWindow, mergeDisplayMessage, readDisplayWindow } from "../client/display-window";
@@ -81,7 +80,6 @@ import {
   navigateLoginPage,
   rememberAuthReturn,
   takeAuthReturn,
-  suppressAutomaticLogin,
   clearAutomaticLogin,
 } from "../client/auth";
 import {
@@ -101,11 +99,9 @@ import type {
   SessionViewMode,
   CompactLifecycle,
   NativeEvent,
-  NativeExecutionContentPage,
   NativeDisplayBlockPage,
   NativePartialOutput,
   NativeDisplayMessageEvidence,
-  NativeOwnerEvent,
   NativeSession,
   NativeSnapshot,
   NativeSubscription,
@@ -144,11 +140,13 @@ import { syncLocaleFromPreference } from "../i18n";
 import { PermissionController } from "./store/permissions";
 import { CompactionController } from "./store/compaction";
 import { SessionDetailsController } from "./store/session-events";
+import { SessionListController } from "./store/session-list";
 import { StoreHostController } from "./store/host-controller";
 import { InboxAndSubmissionController } from "./store/inbox-turn";
 import { MessageImageFallbackRegistry } from "./store/image-fallbacks";
 import { handlePopupDispatch } from "./store/dispatch-popups";
 import { handleSecondaryDispatch } from "./store/dispatch-actions";
+import { handlePrimaryDispatch, type PrimaryDispatchContext } from "./store/dispatch-primary";
 
 function currentHistoryIndex() {
   return (window as Window & {
@@ -558,19 +556,22 @@ export class AppStore {
   }
   private listeners = new Set<() => void>();
   private subscription: NativeSubscription | null = null;
-  /**
-   * Owner-level `sessions.watch`. While the initial list loads, increments are
-   * buffered (`buffer`) and applied on top of it in order.
-   */
-  private sessionWatch: {
-    id: string;
-    generation: string;
-    sequence: number;
-    buffer: NativeOwnerEvent[] | null;
-  } | null = null;
-  /** List events that raced ahead of their watch result (bounded). */
-  private earlyListEvents: NativeOwnerEvent[] = [];
-  private sessionWatchTicket = 0;
+  private sessionList = new SessionListController({
+    getState: () => this.state,
+    update: (value) => this.update(value),
+    getApi: () => this.api,
+    getLifecycle: () => this.lifecycle,
+    getSubscription: () => this.subscription,
+    supports: (method) => this.supports(method),
+    call: <T = any>(
+      method: string,
+      params?: Record<string, unknown>,
+      sessionId?: string,
+    ) => this.call<T>(method, params, sessionId),
+    toast: (text, kind) => this.toast(text, kind),
+    clearImageFallbacks: (sessionId) =>
+      this.imageFallbacks.clearSession(sessionId),
+  });
   /** The committed Session socket. A replacement is installed only after its
    * barrier snapshot arrives, and the previous socket is closed after that. */
   private sessionSocket: SessionSocket | null = null;
@@ -1291,7 +1292,7 @@ export class AppStore {
       api.connect({
         event: (event) => {
           if (cycle === this.lifecycle && api === this.api)
-            this.receiveSessionList(event);
+            this.sessionList.receive(event);
         },
         authRequired: () => {
           if (cycle === this.lifecycle && api === this.api) this.requireAuth();
@@ -1304,9 +1305,7 @@ export class AppStore {
           if (cycle !== this.lifecycle || api !== this.api) return;
           this.stopSessionSocket();
           this.subscription = null;
-          this.sessionWatch = null;
-          this.earlyListEvents = [];
-          this.sessionWatchTicket++;
+          this.sessionList.clearWatch();
           this.host.onGlobalSocketClosed();
           this.permissions.reset();
           this.details.bumpAllReads();
@@ -1367,8 +1366,7 @@ export class AppStore {
     this.attaching++;
     this.defaultsRead++;
     this.catalogRead++;
-    this.sessionWatchTicket++;
-    this.earlyListEvents = [];
+    this.sessionList.reset();
     this.authCheck = null;
     this.details.bumpAllReads();
     this.inboxTurn.clearAll();
@@ -1380,9 +1378,7 @@ export class AppStore {
     this.host.setDraftConversationId(null);
     this.stopSessionSocket();
     this.subscription = null;
-    this.sessionWatch = null;
     this.returnedComposer = null;
-    this.unavailableSessions.clear();
     this.expandedPluginReturn = null;
     this.clearSessionMemory();
     this.draftAgentExplicit = false;
@@ -1531,7 +1527,7 @@ export class AppStore {
       this.call<NativeModelCatalog>("model.list", {}, undefined, interactionId),
       // Watch first: every change after the watch is registered is either in
       // the list below or delivered as an increment on top of it.
-      this.watchSessions(current)
+      this.sessionList.watch(current)
         .then(() =>
           this.call<NativeSessionList>(
             "session.list",
@@ -1545,8 +1541,8 @@ export class AppStore {
             this.update({
               sessions: value.items.filter((s) => !s.archived).map(sessionView),
             });
-            this.reportUnavailableSessions(value.unavailable);
-            this.flushSessionWatch();
+            this.sessionList.reportUnavailable(value.unavailable);
+            this.sessionList.flush();
             traceEvent("sessions.published", {
               interactionId,
               outcome: "succeeded",
@@ -1687,169 +1683,8 @@ export class AppStore {
       ).catch((error) => this.toast(String(error)));
     }
   }
-  /** Start (or restart) the owner-level list watch; false when unavailable. */
-  private async watchSessions(current: () => boolean = () => true) {
-    const ticket = ++this.sessionWatchTicket;
-    this.sessionWatch = null;
-    if (!this.supports("sessions.watch")) return false;
-    try {
-      const result = await this.api.request<{
-        subscription_id: string;
-        generation: string;
-        sequence: number;
-      }>("sessions.watch", {}, undefined);
-      if (!current() || ticket !== this.sessionWatchTicket) return false;
-      this.sessionWatch = {
-        id: result.subscription_id,
-        generation: result.generation,
-        sequence: result.sequence,
-        buffer: [],
-      };
-      const early = this.earlyListEvents.filter(
-        (event) => event.subscription_id === result.subscription_id,
-      );
-      this.earlyListEvents = [];
-      for (const event of early) this.receiveSessionList(event);
-      return true;
-    } catch (error) {
-      if (current() && ticket === this.sessionWatchTicket)
-        reportDiagnostic("store", "sessions.watch", error, undefined, "warn");
-      return false;
-    }
-  }
-  /** Apply increments that arrived while the initial list was loading. */
-  private flushSessionWatch() {
-    const watch = this.sessionWatch;
-    if (!watch?.buffer) return;
-    const buffered = watch.buffer;
-    watch.buffer = null;
-    for (const event of buffered) this.applySessionChange(event);
-  }
-  /** Full list reload: only on demand or when the watch must resync. */
-  private async reloadSessions() {
-    const lifecycle = this.lifecycle;
-    await this.watchSessions(() => lifecycle === this.lifecycle);
-    const result = await this.call<NativeSessionList>(
-      "session.list",
-      {},
-      undefined,
-    );
-    if (lifecycle !== this.lifecycle) return;
-    this.update({
-      sessions: result.items
-        .filter((s) => !s.archived)
-        .map((s) => sessionView(this.preserveSelectedModeFromList(s))),
-    });
-    this.reportUnavailableSessions(result.unavailable);
-    this.flushSessionWatch();
-  }
-  /** Route an owner-level list event; true when it was one. */
-  private receiveSessionList(event: NativeOwnerEvent) {
-    const watch = this.sessionWatch;
-    if (!watch || event.subscription_id !== watch.id) {
-      if (
-        event.event === "sessions.changed" ||
-        event.event === "session.cleanup_failed" ||
-        (event.event === "resync_required" && event.session_id === "")
-      ) {
-        if (!watch && this.earlyListEvents.length < 256)
-          this.earlyListEvents.push(event);
-        return true;
-      }
-      return false;
-    }
-    if (
-      event.generation !== watch.generation ||
-      event.sequence !== watch.sequence + 1 ||
-      event.event === "resync_required"
-    ) {
-      this.sessionWatch = null;
-      void this.reloadSessions().catch((error) => this.toast(String(error)));
-      return true;
-    }
-    watch.sequence = event.sequence;
-    if (watch.buffer) watch.buffer.push(event);
-    else this.applySessionChange(event);
-    return true;
-  }
-  private unavailableSessions = new Map<string, string>();
-  private unavailableLifecycle = -1;
-  private reportUnavailableSessions(
-    entries: NativeSessionList["unavailable"],
-    replace = true,
-  ) {
-    if (this.unavailableLifecycle !== this.lifecycle) {
-      this.unavailableSessions.clear();
-      this.unavailableLifecycle = this.lifecycle;
-    }
-    const changed = entries.filter(
-      (entry) => this.unavailableSessions.get(entry.id) !== entry.reason,
-    );
-    if (replace) this.unavailableSessions.clear();
-    for (const entry of entries)
-      this.unavailableSessions.set(entry.id, entry.reason);
-    if (changed.length)
-      this.toast(
-        t("toast.sessionsUnavailable", {
-          count: this.unavailableSessions.size,
-          details: changed
-            .map((entry) => `${entry.id}: ${entry.reason}`)
-            .join("\n"),
-        }),
-        "error",
-      );
-  }
-  private applySessionChange(event: NativeOwnerEvent) {
-    if (event.event === "session.cleanup_failed") {
-      this.toast(t("toast.sessionCleanupFailed"));
-      return;
-    }
-    if (event.event !== "sessions.changed") return;
-    const data = event.data;
-    if (data.op === "unavailable") {
-      this.reportUnavailableSessions(
-        [{ id: data.session_id, reason: data.error.message }],
-        false,
-      );
-      this.update({
-        sessions: this.state.sessions.filter((s) => s.id !== data.session_id),
-      });
-      return;
-    }
-    if (data.op === "remove") {
-      this.imageFallbacks.clearSession(data.session_id);
-      this.unavailableSessions.delete(data.session_id);
-      if (!this.state.sessions.some((s) => s.id === data.session_id)) return;
-      this.update({
-        sessions: this.state.sessions.filter((s) => s.id !== data.session_id),
-      });
-      return;
-    }
-    if (data.op !== "upsert" || typeof data.session?.id !== "string") return;
-    this.unavailableSessions.delete(data.session.id);
-    const existing = this.state.sessions.find((s) => s.id === data.session.id);
-    // A list item never moves backwards; equal revisions carry status changes.
-    if (existing?.revision != null && existing.revision > data.session.revision) return;
-    this.upsert(this.preserveSelectedModeFromList(data.session));
-    this.update({ sessions: [...this.state.sessions] });
-  }
-  private preserveSelectedModeFromList(listed: NativeSession): NativeSession {
-    // The owner list can report configuration without loading a Session's
-    // selected Journal. Its null does not invalidate ordered Session metadata.
-    const selected = this.subscription?.snapshot.session;
-    return listed.configured_mode !== undefined &&
-      listed.mode === null &&
-      listed.id === this.state.sessionId &&
-      selected?.id === listed.id
-      ? { ...listed, mode: selected.mode }
-      : listed;
-  }
   private upsert(session: NativeSession) {
-    const view = sessionView(session);
-    this.state.sessions = this.state.sessions.filter(
-      (s) => s.id !== session.id,
-    );
-    if (!session.archived) this.state.sessions.unshift(view);
+    this.sessionList.upsert(session);
   }
   private historyReads = new WeakSet<NativeSubscription>();
   private loadedSubscriptions = new WeakSet<NativeSubscription>();
@@ -3690,7 +3525,7 @@ export class AppStore {
       getApi: () => this.api,
       getLifecycle: () => this.lifecycle,
       getSubscription: () => this.subscription,
-      hasSessionWatch: () => !!this.sessionWatch,
+      hasSessionWatch: () => this.sessionList.hasWatch(),
       hostScope: () => this.host.hostScope(),
       bumpHostAttempt: () => {
         this.host.bumpAttempt();
@@ -3828,6 +3663,71 @@ export class AppStore {
         this.selectSessionTab(mode, tab),
     };
   }
+  private primaryDispatchContext(): PrimaryDispatchContext {
+    return {
+      getState: () => this.state,
+      update: (value: Partial<AppState>) => this.update(value),
+      getApi: () => this.api,
+      getLifecycle: () => this.lifecycle,
+      bumpLifecycle: () => { this.lifecycle++; },
+      getAttaching: () => this.attaching,
+      bumpAttaching: () => { this.attaching++; },
+      getSubscription: () => this.subscription,
+      clearSubscription: () => { this.subscription = null; },
+      getSessionSocket: () => this.sessionSocket,
+      getCreationObserver: () => this.creationObserver,
+      getReceiveSuspended: () => this.receiveSuspended,
+      getInterruptFence: () => this.interruptFence,
+      getExpandedPluginReturn: () => this.expandedPluginReturn,
+      setExpandedPluginReturn: (value) => { this.expandedPluginReturn = value; },
+      clearReturnedComposer: () => { this.returnedComposer = null; },
+      clearAuthTimer: () => { clearTimeout(this.authTimer); },
+      historyReads: this.historyReads,
+      loadedSubscriptions: this.loadedSubscriptions,
+      historyTargets: this.historyTargets,
+      historyResetPending: this.historyResetPending,
+      previewSockets: this.previewSockets,
+      sessionCache: this.sessionCache,
+      roundLimits: this.roundLimits,
+      permissions: this.permissions,
+      details: this.details,
+      clientTools: this.clientTools,
+      host: this.host,
+      inboxTurn: this.inboxTurn,
+      compaction: this.compaction,
+      plugins: this.plugins,
+      sessionList: this.sessionList,
+      imageFallbacks: this.imageFallbacks,
+      call: (method, params, sessionId, interactionId) =>
+        this.call(method, params, sessionId, interactionId),
+      toast: (text, kind) => this.toast(text, kind),
+      requireAuth: () => this.requireAuth(),
+      clearSessionMemory: () => this.clearSessionMemory(),
+      clearComposer: () => this.clearComposer(),
+      stopSessionSocket: () => this.stopSessionSocket(),
+      switchApiBase: (raw) => this.switchApiBase(raw),
+      connect: () => this.connect(),
+      leaveCreation: () => this.leaveCreation(),
+      checkCreation: (operationId) => this.checkCreation(operationId),
+      newChat: (activateBrowser) => this.newChat(activateBrowser),
+      dispatch: (action) => this.dispatch(action),
+      snapshot: (snapshot, previous, target, canonicalUnchanged) =>
+        this.snapshot(snapshot, previous, target, canonicalUnchanged),
+      requestDisplay: (subscription, messages, preview, attempt, failures) =>
+        this.requestDisplay(subscription, messages, preview, attempt, failures),
+      attach: (id, preserveComposer, historyOnly, requireOpen, activateRuntime, stillRequested) =>
+        this.attach(id, preserveComposer, historyOnly, requireOpen, activateRuntime, stillRequested),
+      showSessionRoute: (route) => this.showSessionRoute(route),
+      selectSessionTab: (viewMode, sessionPluginTab) =>
+        this.selectSessionTab(viewMode, sessionPluginTab),
+      route: () => this.route(),
+      openDashboard: (value) => this.openDashboard(value),
+      closeDashboard: () => this.closeDashboard(),
+      pasteImages: (files) => this.pasteImages(files),
+      stopLocally: (sessionId) => this.stopLocally(sessionId),
+      releaseInterrupt: () => this.releaseInterrupt(),
+    };
+  }
   private approvedDocumentLeaves = new WeakSet<AppAction>();
   private creationBlocks(action: AppAction) {
     if (!this.state.pendingSessionCreation) return false;
@@ -3893,8 +3793,36 @@ export class AppStore {
       if (!allowed) return;
     }
     if (this.creationBlocks(action)) return;
-    const state = this.state;
     try {
+      // Controlled text inputs must update synchronously before any `await`,
+      // otherwise React snaps input values back mid-IME composition.
+      switch (action.type) {
+        case "SetPopupTitle":
+          if (
+            this.state.popup.type === "rename" ||
+            this.state.popup.type === "renameProject"
+          )
+            this.update({ popup: { ...this.state.popup, title: action.value } });
+          return;
+        case "SetCompactInstruction":
+          if (this.state.popup.type === "compact")
+            this.update({
+              popup: { ...this.state.popup, instruction: action.value },
+            });
+          return;
+        case "SetModelSearchQuery":
+          if (this.state.popup.type === "modelSelect")
+            this.update({ popup: { ...this.state.popup, query: action.value } });
+          return;
+        case "SetFilter":
+          this.update({ filter: action.value });
+          return;
+        case "SetComposer":
+          this.update({ composer: String(action.value) });
+          return;
+        default:
+          break;
+      }
       const secondary = await handleSecondaryDispatch(
         this.secondaryDispatchContext(),
         action,
@@ -3906,865 +3834,7 @@ export class AppStore {
       }
       if (await handlePopupDispatch(this.popupDispatchContext(), action))
         return;
-      switch (action.type) {
-        case "ReplyRoundLimit":
-          return await this.roundLimits.reply(
-            action.requestId,
-            action.decision,
-          );
-        case "ReplyPermission":
-          return await this.permissions.reply(
-            action.requestId,
-            action.decision,
-            action.userReason,
-          );
-        case "AlwaysAllowPermission":
-          return await this.permissions.alwaysAllow(action.requestId);
-        case "RefreshPermissions":
-          return await this.permissions.refresh();
-        case "FocusPermissionPanel":
-          this.update({
-            page: "conversation",
-            viewMode: "chat",
-            sessionPluginTab: null,
-            focusedPermissionKey: action.requestKey ?? "__panel__",
-            ...(state.popup.type === "subagentDetail"
-              ? { popup: { type: "none" } }
-              : {}),
-          });
-          return;
-        case "LoadChildPermission":
-          return await this.details.loadChildPermission(action.childId);
-        case "SaveChildPermission":
-          return await this.details.saveChildPermission(
-            action.childId,
-            action.expectedRevision,
-            action.overrides,
-            action.revokeGrantIds,
-          );
-        case "OpenSubAgentDetail":
-          return await this.details.loadChild(
-            String(action.value ?? ""),
-            false,
-            true,
-          );
-        case "RefreshSubAgentDetail":
-          return state.popup.type === "subagentDetail"
-            ? await this.details.loadChild(state.popup.childId)
-            : undefined;
-        case "LoadEarlierChildMessages":
-          return state.popup.type === "subagentDetail"
-            ? await this.details.loadChild(state.popup.childId, true)
-            : undefined;
-        case "LoadMoreChildren":
-          return await this.details.loadChildren(true);
-        case "TakeOverBrowserHost": {
-          const id = state.sessionId;
-          const owner = state.authSession?.principal?.owner;
-          if (!id || !owner || state.hostConnection?.conversationId !== id ||
-              state.hostConnection.hostFlavor !== "browser_sandbox" || !state.hostConnection.browserParticipant)
-            throw Error(t("browserHost.bindingChanged"));
-          const browser = await this.api.connectBrowserConversation(id, owner, "browser_sandbox", true);
-          if (this.state.sessionId === id) this.update({ hostConnection: { ...this.state.hostConnection!,
-            serverOwned: browser.serverOwned === true, browserParticipant: browser.participant === true } });
-          return;
-        }
-        case "ReplyQuestion":
-        case "RejectQuestion":
-          return await this.clientTools.answer(
-            action.requestId,
-            action.answers,
-            action.type === "RejectQuestion",
-          );
-        case "GetRequestAudit":
-          return await this.api.request(
-            "audit.requests",
-            action.selector,
-            action.sessionId ?? state.sessionId ?? undefined,
-          );
-        case "ReadExecutionContent":
-          return await this.api.request<NativeExecutionContentPage>(
-            "executions.content",
-            {
-              execution_id: action.executionId,
-              field: action.field,
-              cursor: action.cursor ?? 0,
-              max_bytes: action.maxBytes ?? 16384,
-            },
-            action.sessionId ?? state.sessionId ?? undefined,
-          );
-        case "ReadExecutionOutput":
-          return await this.api.request(
-            "executions.read",
-            {
-              execution_id: action.executionId,
-              cursor: action.cursor ?? 0,
-              max_bytes: action.maxBytes ?? 16384,
-            },
-            action.sessionId ?? state.sessionId ?? undefined,
-          );
-        case "CancelExecution":
-          return await this.api.request(
-            "executions.cancel",
-            { execution_id: action.executionId },
-            action.sessionId ?? state.sessionId ?? undefined,
-          );
-        case "GetPublicState": {
-          const view = await this.api.request<AppState["publicState"]>(
-            "state.get",
-            {},
-            state.sessionId ?? undefined,
-          );
-          this.update({ publicState: view ?? null, publicStateOmitted: false });
-          return view;
-        }
-        case "CreateProject": {
-          const result = await this.call<NativeProject>("project.create", {
-            name: action.name,
-            root: action.root || ".",
-          });
-          if (result) {
-            this.update({
-              projects: [...this.state.projects, result],
-              knownProjects: [
-                ...this.state.knownProjects,
-                { id: result.id, name: result.name, path: result.root },
-              ],
-            });
-            this.toast(
-              t("toast.projectCreated", { name: result.name }),
-              "info",
-            );
-          }
-          return result;
-        }
-        case "CreateConnectedProject": {
-          const cycle = this.lifecycle;
-          const navigation = this.attaching;
-          const selection = selectedProjectId(this.state);
-          const popup = this.state.popup;
-          const owner = this.state.authSession?.principal?.owner;
-          const current = () =>
-            cycle === this.lifecycle &&
-            owner === this.state.authSession?.principal?.owner &&
-            this.state.authSession?.authenticated;
-          const project = await this.call<NativeProject>("project.create", {
-            name: action.name,
-            root: action.root || ".",
-          });
-          if (!current()) return;
-          this.update({
-            projects: [...this.state.projects, project],
-            knownProjects: [
-              ...this.state.knownProjects,
-              { ...project, path: project.root },
-            ],
-          });
-          if (
-            navigation !== this.attaching || selection !== selectedProjectId(this.state) ||
-            popup !== this.state.popup
-          ) return;
-          try {
-            const descriptor = await this.host.connectHost(
-              project.id,
-              action.endpoint,
-              action.pairingToken,
-              action.transport,
-              "action:connect_host",
-              true,
-              false,
-              action.ssh,
-            );
-            if (!current()) return;
-            if (!descriptor) return;
-            const selectedId = descriptor.existingProjectId ?? project.id;
-            if (this.state.hostConnection?.projectId !== selectedId) return;
-            if (descriptor.existingProjectId) {
-              try {
-                await this.api.request("project.delete_provisional", {
-                  project_id: project.id,
-                });
-                if (!current()) return;
-                this.update({
-                  projects: this.state.projects.filter(
-                    (p) => p.id !== project.id,
-                  ),
-                  knownProjects: this.state.knownProjects.filter(
-                    (p) => p.id !== project.id,
-                  ),
-                });
-              } catch {
-                this.toast(t("toast.provisionalProjectKept"));
-              }
-            }
-            return descriptor.existingProjectId
-              ? descriptor
-              : this.state.projects.find((p) => p.id === selectedId);
-          } catch (error) {
-            // Keep an uncertain provisional record visible for explicit retry.
-            if (current() && error instanceof Error)
-              Object.assign(error, { provisionalProjectId: project.id });
-            throw error;
-          }
-        }
-        case "RefreshHostState":
-          if (
-            !action.projectId ||
-            action.projectId !== this.state.hostConnection?.projectId
-          )
-            return;
-          return this.host.refreshHost(action.reconcile === true);
-        case "ReconnectBrowserHost":
-        case "RetryHostCatalog": {
-          if (
-            action.type === "RetryHostCatalog" &&
-            (!action.projectId ||
-              action.projectId !== this.state.hostConnection?.projectId)
-          )
-            return;
-          if (state.hostConnection?.projectId)
-            await this.host.loadHostCatalog(state.hostConnection.projectId);
-          else {
-            const activeFlavor = state.sessionId
-              ? state.sessions.find((session) => session.id === state.sessionId)
-                  ?.hostFlavor
-              : undefined;
-            if (activeFlavor === "android_sandbox") return;
-            const ticket = this.attaching;
-            const id =
-              state.sessionId ?? this.host.ensureDraftConversationId();
-            await this.host.connectBrowserConversation(id, !state.sessionId);
-            const current = () => ticket === this.attaching && this.state.sessionId === id;
-            if (state.sessionId && current() && this.creationObserver !== id)
-              await this.host.openHostSession(null, id, current);
-          }
-          return;
-        }
-        case "ConnectHost":
-          return await this.host.connectHost(
-            action.projectId,
-            action.endpoint,
-            action.pairingToken?.trim() || undefined,
-            action.transport,
-            "action:connect_host",
-            true,
-            false,
-            action.ssh,
-          );
-        case "DisconnectHost": {
-          if (
-            !action.projectId ||
-            action.projectId !== this.state.hostConnection?.projectId ||
-            !this.state.projects.some((p) => p.id === action.projectId) ||
-            this.state.hostConnection?.localControl === false ||
-            !this.host.localHostControl(action.projectId)
-          )
-            return;
-          const cycle = this.lifecycle;
-          const owner = this.state.authSession?.principal?.owner;
-          const attempt = this.host.bumpAttempt();
-          await this.api.disconnectHost();
-          if (
-            attempt !== this.host.attempt ||
-            cycle !== this.lifecycle ||
-            owner !== this.state.authSession?.principal?.owner ||
-            this.state.hostConnection?.projectId !== action.projectId
-          )
-            return;
-          const currentProjectId = action.projectId;
-          this.update({
-            agents: [],
-            projects: this.state.projects.map((p) =>
-              p.id === currentProjectId
-                ? { ...p, host_connected: false, status: "offline" }
-                : p,
-            ),
-            knownProjects: this.state.knownProjects.map((p) =>
-              p.id === currentProjectId
-                ? { ...p, host_connected: false, status: "offline" }
-                : p,
-            ),
-            hostConnection: {
-              ...state.hostConnection,
-              state: "detached",
-              connected: false,
-              reason: undefined,
-            },
-          });
-          return;
-        }
-        case "Login":
-          this.requireAuth();
-          return;
-        case "CanonicalImageLoaded":
-          if (this.imageFallbacks.markCanonicalLoaded(action.fallbackUrl)) {
-            this.update({
-              transcript: {
-                ...this.state.transcript,
-                blocks: this.state.transcript.blocks.map((block) =>
-                  block.payload.attachments?.some(
-                    (att) => att.fallbackUrl === action.fallbackUrl,
-                  )
-                    ? {
-                        ...block,
-                        payload: {
-                          ...block.payload,
-                          attachments: block.payload.attachments.map((att) =>
-                            att.fallbackUrl === action.fallbackUrl
-                              ? { ...att, fallbackUrl: undefined }
-                              : att,
-                          ),
-                        },
-                      }
-                    : block,
-                ),
-              },
-            });
-          }
-          return;
-        case "Logout": {
-          suppressAutomaticLogin(this.api.base);
-          this.update({ authSession: { authenticated: false } });
-          this.clearSessionMemory();
-          this.returnedComposer = null;
-          clearTimeout(this.authTimer);
-          this.inboxTurn.clearAll();
-          this.update({
-            inboxMutations: {},
-            inboxRetrieved: {},
-            composerFocusRequest: undefined,
-          });
-          this.update({
-            inboxPending: false,
-            historyMutationPending: false,
-            retryPending: false,
-            retryOperationId: null,
-          });
-          this.clearComposer();
-          this.permissions.reset();
-          this.details.bumpAllReads();
-          this.update({
-            childList: null,
-            childListError: null,
-            childListLoading: false,
-          });
-          this.clientTools.reset();
-          this.host.bumpAttempt();
-          this.lifecycle++;
-          this.attaching++;
-          this.stopSessionSocket();
-          this.subscription = null;
-          this.update({ agents: [], hostConnection: { state: "detached" } });
-          const api = this.api;
-          const cycle = this.lifecycle;
-          let endSession: string | undefined;
-          try {
-            await api.disconnectHost(true, { trigger: "action:logout" });
-            if (cycle !== this.lifecycle || api !== this.api) return;
-            endSession = await api.logout();
-          } catch (error) {
-            if (cycle !== this.lifecycle || api !== this.api) return;
-            throw error;
-          }
-          if (cycle !== this.lifecycle || api !== this.api) return;
-          this.stopSessionSocket();
-          this.api.stop();
-          this.attaching++;
-          this.subscription = null;
-          this.update({
-            page: "home",
-            popup: { type: "none" },
-            authSession: { authenticated: false },
-            hostConnection: { state: "detached" },
-            connection: "disconnected",
-            pendingSessionCreation: null,
-            isCreatingSession: false,
-            forkPending: null,
-            forkUnknown: {},
-            forkTargets: {},
-            historyAvailable: null,
-            travelFailure: null,
-            sessions: [],
-            transcript: createTranscript(),
-            sessionId: null,
-            policy: null,
-            history: null,
-            historyTruncated: false,
-            capabilities: null,
-            projects: [],
-            knownProjects: [],
-            agents: [],
-            models: [],
-            availableModels: [],
-            modelMetadataStatus: null,
-            modelMetadataPending: false,
-            modelMetadataError: null,
-            draftAgent: "",
-            draftMode: "plan",
-            draftModel: null,
-            userSessionDefaults: null,
-            projectSessionDefaults: null,
-            draftWorkspace: { kind: "browser_sandbox" },
-            draftText: "",
-            attachments: [],
-          });
-          history.replaceState(
-            history.state,
-            "",
-            location.pathname + location.search,
-          );
-          // Finish SSO logout at the IdP so its session cannot silently sign
-          // the browser back in on the next login.
-          if (endSession) window.location.assign(endSession);
-          else navigateLoginPage(this.api.base, "?signed_out=1");
-          return;
-        }
-        case "SetApiBase":
-          return this.switchApiBase(action.value);
-        case "ResetApiBase":
-          return this.switchApiBase(null);
-        case "Reconnect":
-          return this.connect();
-        case "ProbeHealth": {
-          const api = this.api;
-          const cycle = this.lifecycle;
-          await api.health();
-          if (api !== this.api || cycle !== this.lifecycle) return;
-          return this.toast(t("toast.serviceAvailable"), "success");
-        }
-        case "LeaveCreation":
-          return this.leaveCreation();
-        case "CheckCreation":
-          return this.checkCreation(action.value);
-        case "NewBrowserChat":
-          // Sessions (+) explicitly leaves the current Project. Keep generic
-          // NewChat's remembered Project behavior for its other callers.
-          this.newChat(false);
-          this.host.setDraftConversationId(crypto.randomUUID());
-          return this.dispatch({ type: "SelectDraftWorkspace" });
-        case "NewChat":
-          return this.newChat();
-        case "LoadEarlier": {
-          let current = this.subscription;
-          if (
-            !current ||
-            current.snapshot.next_cursor == null ||
-            this.historyReads.has(current)
-          )
-            return;
-          const reads = [current];
-          this.historyReads.add(current);
-          const interactionId = crypto.randomUUID();
-          traceEvent("history.load", {
-            interactionId,
-            sessionId: current.snapshot.session.id,
-            outcome: "started",
-          });
-          try {
-            let retriedStale = false;
-            while (current.snapshot.next_cursor != null) {
-              const selected = current.snapshot;
-              const requestSubscription = current;
-              const requestTicket = this.attaching;
-              const resetRevision = this.state.transcript.historyResetRevision;
-              const active = () => requestSubscription === this.subscription &&
-                requestTicket === this.attaching &&
-                this.receiveSuspended !== requestSubscription &&
-                !this.historyResetPending.has(requestSubscription) &&
-                this.state.transcript.historyResetRevision === resetRevision;
-              const history = JSON.stringify(selected.history);
-              try {
-                const page = await this.call<{
-                  items: NativeSnapshot["messages"];
-                  history_view?: NativeSnapshot["history_view"];
-                  truncated: boolean;
-                  next_cursor: number | null;
-                }>(
-                  "session.blocks",
-                  {
-                    before_cursor: selected.next_cursor,
-                    ...(selected.history_view && selected.messages[0]
-                      ? {
-                          before_message_id: selected.messages[0].id,
-                          lineage: selected.history_view.lineage,
-                        }
-                      : {}),
-                    limit: 64,
-                  },
-                  selected.session.id,
-                  interactionId,
-                );
-                if (!active()) return;
-                if (selected.history_view
-                  ? !sameSelectedHistory(selected, current.snapshot)
-                  : history !== JSON.stringify(current.snapshot.history)) return;
-                if (selected.history_view &&
-                    page.history_view?.lineage !== selected.history_view.lineage) {
-                  if (action.untilUserTurn) throw Error(t("conversation.historyChanged"));
-                  return;
-                }
-                const merged = mergeHistoryPage(current.snapshot, page);
-                if (!merged) throw Error(t("conversation.historyChanged"));
-                const prepended = (current.snapshot.history_view?.start_cursor ?? 0) -
-                  (merged.history_view?.start_cursor ?? 0);
-                if (action.untilUserTurn && merged.next_cursor != null && (
-                  prepended <= 0 || merged.next_cursor >= selected.next_cursor!
-                )) throw Error(t("conversation.historyChanged"));
-                this.snapshot(
-                  merged,
-                  current.snapshot,
-                  this.historyTargets.get(current) ?? current.snapshot,
-                );
-                this.loadedSubscriptions.add(current);
-                if (current.snapshot.display?.high_water)
-                  this.requestDisplay(current, page.items);
-                traceEvent("history.load", {
-                  interactionId,
-                  sessionId: selected.session.id,
-                  outcome: "succeeded",
-                  count: page.items.length,
-                });
-                if (!action.untilUserTurn) return;
-                const user = merged.messages.slice(0, prepended).reverse().find(
-                  (message) => message.role === "user" &&
-                    isDirectUserSource(message.source) &&
-                    (message.text || message.parts?.length),
-                );
-                if (user || merged.next_cursor == null)
-                  return { turnMessageId: user?.id ?? null };
-              } catch (error) {
-                if (!active()) return;
-                if (
-                  action.untilUserTurn ||
-                  !(error instanceof CommandError) ||
-                  error.code !== "stale_history"
-                )
-                  throw error;
-                if (retriedStale) throw Error(t("conversation.historyChanged"));
-                retriedStale = true;
-                // A boundary is meaningful only under its exact selected lineage.
-                // Re-subscribe rather than remove the witness or splice an old branch.
-                // attach owns the snapshot/delta handoff and retains proven loaded rows.
-                const id = selected.session.id;
-                const ticket = this.attaching;
-                await this.attach(id, true, true);
-                if (
-                  this.attaching !== ticket ||
-                  this.state.sessionId !== id ||
-                  !this.subscription ||
-                  this.subscription === current
-                )
-                  return;
-                current = this.subscription;
-                if (
-                  current.snapshot.next_cursor == null ||
-                  this.historyReads.has(current)
-                )
-                  return;
-                reads.push(current);
-                this.historyReads.add(current);
-              }
-            }
-          } finally {
-            for (const read of reads) this.historyReads.delete(read);
-          }
-          return;
-        }
-        case "GetSessionSnapshot": {
-          // Read-only preview: the session cache, else one WebSocket page.
-          const id = String(action.value ?? "");
-          const cached =
-            this.subscription?.snapshot.session.id === id
-              ? this.subscription.snapshot
-              : this.sessionCache.get(id)?.snapshot;
-          if (cached) return cached;
-          // Search preview observes the exact target path without selecting it,
-          // claiming an executor or touching the global Host transport.
-          const api = this.api;
-          const observer = new SessionSocket(
-            (path) => api.url(path),
-            undefined,
-            undefined,
-            () => api.applicationFrameBytes,
-            () => this.state.capabilities?.features.session_bootstrap_batches === true,
-          );
-          const cycle = this.lifecycle;
-          this.previewSockets.add(observer);
-          const current = () => this.previewSockets.has(observer) &&
-            api === this.api && cycle === this.lifecycle;
-          try {
-            const preview = await observer.open(
-              id,
-              {},
-              {
-                event: () => {},
-                authRequired: () => { if (current()) this.requireAuth(); },
-              },
-            );
-            return current() ? preview.snapshot : undefined;
-          } catch (error) {
-            if (current()) throw error;
-            return undefined;
-          } finally {
-            this.previewSockets.delete(observer);
-            observer.stop();
-          }
-        }
-        case "RecoverSessionTransport": {
-          if (state.sessionTransportRecovery !== "failed" || state.sessionAttachingId ||
-              !state.authSession?.authenticated || state.authRequired ||
-              state.page !== "conversation" || state.popup.type === "subagentDetail" ||
-              this.sessionSocket?.selectedId !== state.sessionId) return;
-          return await this.sessionSocket?.refresh();
-        }
-        case "Attach": {
-          if (state.sessionAttachingId === action.value) return;
-          const targetId = String(action.value ?? "");
-          if (targetId === state.sessionId && this.subscription &&
-              (state.page !== "conversation" || state.viewMode === "plugin-management")) {
-            const nextHash = `#/${sessionPath(targetId)}`;
-            if (location.hash !== nextHash) history.pushState(null, "", nextHash);
-            this.update({ pluginWorkspace: null });
-            this.showSessionRoute({ page: "conversation", sessionId: targetId });
-            return;
-          }
-          if (state.page !== "conversation" && targetId) {
-            const nextHash = `#/${sessionPath(targetId)}`;
-            if (location.hash !== nextHash) history.pushState(null, "", nextHash);
-          }
-          return await this.attach(action.value);
-        }
-        case "OpenPlugins":
-        case "OpenPluginsPage": {
-          const route = parseLocation(location.pathname, location.hash);
-          const sessionId = state.page === "plugin" ? route.sessionId : state.sessionId;
-          if (sessionId && state.sessionId === sessionId && this.subscription) {
-            if (
-              state.page !== "conversation" ||
-              state.popup.type !== "none" ||
-              state.rightOverlayOpen
-            )
-              this.update({
-                page: "conversation",
-                pluginId: null,
-                pluginWorkspace: null,
-                rightOverlayOpen: false,
-                popup: { type: "none" },
-              });
-            this.selectSessionTab("plugin-management");
-            return;
-          }
-          const returnPath = state.page === "plugins" || state.page === "plugin"
-            ? state.pluginReturnPath : location.hash || "#/";
-          if (location.hash !== "#/plugins") history.pushState(null, "", "#/plugins");
-          this.update({
-            page: "plugins",
-            pluginId: null,
-            pluginWorkspace: null,
-            pluginReturnPath: returnPath ?? null,
-            rightOverlayOpen: false,
-            popup: { type: "none" },
-          });
-          return;
-        }
-        case "OpenPlugin": {
-          this.update({
-            pluginWorkspace: { type: "view", pluginId: action.id },
-            popup:
-              state.popup.type === "settings" ? state.popup : { type: "none" },
-          });
-          return;
-        }
-        case "ClosePluginPage": {
-          if (state.pluginWorkspace) {
-            this.update({ pluginWorkspace: null });
-            return;
-          }
-          const expandedReturn =
-            state.page === "plugin" &&
-            this.expandedPluginReturn?.sessionId === state.sessionId
-              ? this.expandedPluginReturn.path
-              : null;
-          const route = parseLocation(location.pathname, location.hash);
-          const path = expandedReturn || state.pluginReturnPath ||
-            (route.sessionId ? `#/${sessionPath(route.sessionId)}` : "#/");
-          this.expandedPluginReturn = null;
-          const destination = parseLocation(location.pathname, path);
-          history.pushState(null, "", path);
-          if (destination.page !== "plugins") this.update({ pluginReturnPath: null });
-          this.route();
-          return;
-        }
-        case "OpenDashboard":
-          this.openDashboard(action.value);
-          return;
-        case "CloseDashboard":
-          this.closeDashboard();
-          return;
-        case "SetAccountPreferences":
-          this.update({ accountPreferences: action.value });
-          return;
-        case "Navigate":
-          this.update({ page: action.value });
-          return;
-        case "RouteChanged":
-          return this.route();
-        case "SetComposer":
-          this.update({ composer: String(action.value) });
-          return;
-        case "AddSlashChip":
-          this.update({
-            composerSlashChips: [...state.composerSlashChips, action.chip].slice(
-              0,
-              32,
-            ),
-          });
-          return;
-        case "RemoveSlashChip":
-          this.update({
-            composerSlashChips: state.composerSlashChips.filter(
-              (_, index) => index !== action.index,
-            ),
-          });
-          return;
-        case "PasteComposerImages":
-          return await this.pasteImages(action.files ?? []);
-        case "RemoveComposerImage": {
-          if (state.isCreatingSession) return;
-          const image = state.composerImages.find((item) => item.id === action.value);
-          if (image) URL.revokeObjectURL(image.previewUrl);
-          this.update({
-            composerImages: state.composerImages.filter(
-              (item) => item.id !== action.value,
-            ),
-          });
-          return;
-        }
-        case "RetryAgentInit":
-          return await this.compaction.recoverSession("session.retry_agent_init");
-        case "RetryAutoCompaction":
-          return await this.compaction.recoverSession("session.retry_auto_compaction");
-        case "ReopenFaultedSession": {
-          const id = state.sessionId;
-          if (!id || state.sessionRecoveryPending || state.transcript.sessionStatus !== "faulted") return;
-          this.update({ sessionRecoveryPending: true });
-          try {
-            const revision = this.subscription?.snapshot.session.revision;
-            const params = this.api.applicationFrameBytes !== undefined && Number.isSafeInteger(revision)
-              ? { expected_revision: revision }
-              : {};
-            await this.call("session.close", params, id);
-            if (this.state.sessionId === id)
-              await this.attach(id, true, false, true);
-          } finally {
-            this.update({ sessionRecoveryPending: false });
-          }
-          return;
-        }
-        case "CheckSessionRecovery": {
-          const request = this.compaction.getRecoveryRequest(state.sessionId ?? "");
-          if (request)
-            return await this.compaction.recoverSession(
-              request.method as
-                | "session.retry_agent_init"
-                | "session.retry_auto_compaction",
-            );
-          return;
-        }
-        case "Compact":
-          return await this.compaction.compact(action.instruction ?? "");
-        case "SetFilter":
-          this.update({ filter: action.value });
-          return;
-        case "ResumeInboxInput":
-        case "TakeInboxInput":
-        case "UpdateInboxInput":
-        case "RemoveInboxInput":
-          return await this.inboxTurn.mutateInbox(action);
-        case "RestoreInboxInput":
-          return this.inboxTurn.restoreInboxInput();
-        case "DiscardInboxInput": {
-          const remaining = { ...state.inboxRetrieved };
-          if (state.sessionId) delete remaining[state.sessionId];
-          this.update({ inboxRetrieved: remaining });
-          return;
-        }
-        case "BypassPluginsOnce":
-          this.plugins.allowBypassOnce();
-          return;
-        case "QueueInput":
-          return await this.inboxTurn.submitInbox("queue");
-        case "SteerInput":
-          return await this.inboxTurn.submitInbox("steer", action.onAdmitted);
-        case "Submit":
-          // Queue and steer have their own actions. A leftover mode must not
-          // fall through into an ordinary turn.
-          if (action.mode) throw Error(t("composer.inbox.unavailable"));
-          return await this.inboxTurn.submit(action.onAdmitted);
-        case "Interrupt": {
-          const sessionId = this.state.sessionId;
-          const stop = sessionId ? this.stopLocally(sessionId) : null;
-          try {
-            await this.call("session.interrupt");
-          } catch (error) {
-            if (stop && this.interruptFence === stop) {
-              // The turn keeps running: its blocks resume streaming.
-              for (const block of stop.stopped)
-                if (block.stream === "stopped") block.stream = "streaming";
-              this.releaseInterrupt();
-            }
-            throw error;
-          }
-          // Nothing was running (an inbox-only stop): no settlement follows.
-          if (
-            stop &&
-            this.interruptFence === stop &&
-            this.state.transcript.sessionStatus !== "busy"
-          )
-            this.releaseInterrupt();
-          this.toast(t("toast.interruptRequested"), "success");
-          return;
-        }
-        case "RefreshProjects": {
-          const cycle = this.lifecycle;
-          const listed = await this.call<{ items: NativeProject[] }>(
-            "project.list",
-            {},
-            undefined,
-          );
-          if (cycle !== this.lifecycle) return;
-          this.update({
-            projects: listed.items,
-            knownProjects: listed.items.map((p) => ({ ...p, path: p.root })),
-          });
-          return listed.items;
-        }
-        case "RefreshSessions": {
-          await this.reloadSessions();
-          return;
-        }
-        case "SshConfigHosts":
-          return this.api.sshConfigHosts();
-        case "SshEnsureKeypair":
-          return this.api.sshEnsureKeypair();
-        case "SshRemoveKnownHost":
-          return this.api.sshRemoveKnownHost(action.host, action.port);
-        case "SshSaveVaultProfile":
-          return this.api.sshSaveVaultProfile(action.profile);
-        case "SshDeleteVaultProfile":
-          return this.api.sshDeleteVaultProfile(action.id);
-        case "SshDeleteVaultKey":
-          return this.api.sshDeleteVaultKey(action.id);
-        default:
-          // TODO(native-ui-actions): map remaining inherited actions to capability-owned APIs.
-          throw new CommandError(
-            "unsupported",
-            t("error.unsupported", {
-              name: action.type,
-              todo: `native-ui-actions/${action.type}`,
-            }),
-          );
-      }
+      return await handlePrimaryDispatch(this.primaryDispatchContext(), action);
     } catch (error) {
       reportDiagnostic("store", action.type, error);
       if (

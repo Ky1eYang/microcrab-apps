@@ -129,6 +129,11 @@ export function WispSettings() {
         />
       </div>
       <p id="plugin-wisp-help" className="settings-description">{t("wisp.help")}</p>
+      {mode !== "browser" && (
+        <p className="settings-input-hint" role="note" data-testid="wisp-open-boundary-hint">
+          {t("wisp.openBoundaryHint")}
+        </p>
+      )}
       <div className="settings-form-group">
         {mode !== "browser" && (
           <>

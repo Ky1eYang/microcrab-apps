@@ -1,12 +1,16 @@
 import { t } from "../i18n";
 import { frontendVersion } from "../client/build-identity";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { useApp } from "../state";
+import { useAppFields } from "../state";
 import { Icon } from "./Icon";
 import { useMenuEscape } from "../features/shared";
 
 export function UserCard({ compact = false }: { compact?: boolean }) {
-  const { state, dispatch } = useApp();
+  const { state, dispatch } = useAppFields([
+    "authSession",
+    "resolvedTheme",
+    "resolvedLocale",
+  ]);
   const [open, setOpen] = useState(false);
   const [menuStyle, setMenuStyle] = useState<CSSProperties>();
   const root = useRef<HTMLDivElement>(null);

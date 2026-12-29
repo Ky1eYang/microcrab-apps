@@ -98,6 +98,7 @@ const CASES: &[&str] = &[
     "wrong-digest",
     "huge-length",
     "huge-count",
+    "zip-bomb",
 ];
 
 #[cfg(any(feature = "storage-sqlite", feature = "storage-postgres"))]
@@ -105,8 +106,28 @@ fn original(case: &str) -> Vec<u8> {
     match case {
         "extra-inline-chunk" => Vec::new(),
         "wrong-digest" => vec![1; CAP + 17],
+        "zip-bomb" => vec![b'z'; 2048],
         _ => vec![0; CAP + 17],
     }
+}
+
+#[cfg(any(feature = "storage-sqlite", feature = "storage-postgres"))]
+fn zip_bomb_hex() -> String {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(&vec![b'z'; 64 * 1024]).unwrap();
+    let deflated = enc.finish().unwrap();
+    let mut frame = Vec::with_capacity(5 + deflated.len());
+    frame.push(0x01);
+    frame.extend_from_slice(&2048u32.to_le_bytes());
+    frame.extend_from_slice(&deflated);
+    let mut hex = String::with_capacity(frame.len() * 2);
+    for b in frame {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
 }
 
 /// Deliberately damage only synthetic objects in the matrix's private store.
@@ -134,13 +155,19 @@ async fn inject_sql(store: &AppStorage, prefix: &str, zeros: fn(usize) -> String
          UPDATE {chunks} SET ordinal=2 WHERE owner='frames-skipped-ordinal' AND ordinal=1;
          UPDATE {chunks} SET chunk={tail} WHERE owner='frames-wrong-digest' AND ordinal=1;
          UPDATE {contents} SET length={huge} WHERE owner='frames-huge-length';
-         UPDATE {contents} SET length={huge}, chunk_count={huge_count} WHERE owner='frames-huge-count';",
-        one = zeros(1),
-        tail = zeros(17),
+         UPDATE {contents} SET length={huge}, chunk_count={huge_count} WHERE owner='frames-huge-count';
+         UPDATE {contents} SET inline_bytes={bomb} WHERE owner='frames-zip-bomb';",
+        one = zeros(2),
+        tail = zeros(18),
+        bomb = if prefix.is_empty() {
+            format!("X'{}'", zip_bomb_hex())
+        } else {
+            format!("decode('{}', 'hex')", zip_bomb_hex())
+        },
     );
-    for (case, width) in [("short-first", CAP - 1), ("oversized-first", CAP + 1)] {
+    for (case, width) in [("short-first", CAP - 1), ("oversized-first", CAP + 2)] {
         let first = zeros(width);
-        let last = zeros(CAP + 17 - width);
+        let last = zeros(CAP + 17 - width + 1);
         sql.push_str(&format!(
             "UPDATE {chunks} SET chunk=CASE WHEN ordinal=0 THEN {first} ELSE {last} END
              WHERE owner='frames-{case}';"

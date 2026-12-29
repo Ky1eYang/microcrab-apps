@@ -1,6 +1,9 @@
 //! Protobuf `HostFrame` shared by the WebSocket relay and the gRPC carrier.
 //! Routing fields and chunk bytes are protobuf. Nested contracts that already
 //! have one serde schema travel as that JSON, unchanged between carriers.
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::{
     BindingScope, BridgeDiagnostic, ErrorCode, HostCause, HostDescriptor, HostFrame, HostRequest,
     MAX_CHUNK_BYTES, MAX_FRAME_BYTES, NativeControlFeatures, OperationReceipt,

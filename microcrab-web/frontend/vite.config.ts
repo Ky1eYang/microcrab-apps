@@ -1,8 +1,61 @@
 import { createHash } from "node:crypto";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import react from "@vitejs/plugin-react";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import { version } from "./package.json";
+
+const PRECOMPRESS_EXTENSIONS = new Set([
+  ".html",
+  ".js",
+  ".mjs",
+  ".css",
+  ".svg",
+  ".json",
+  ".wasm",
+]);
+
+/** Emit .br and .gz sidecars after generateBundle identity hashing and disk writes. */
+function precompressAssets(): Plugin {
+  let outDir = "";
+  return {
+    name: "microcrab-precompress-assets",
+    apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      if (!outDir) return;
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name === ".vite" && dir === outDir) continue;
+            walk(full);
+            continue;
+          }
+          if (entry.name.endsWith(".br") || entry.name.endsWith(".gz")) continue;
+          if (!PRECOMPRESS_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+          const raw = readFileSync(full);
+          if (raw.length < 512) continue;
+          const br = brotliCompressSync(raw, {
+            params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+          });
+          if (br.length < raw.length) {
+            writeFileSync(`${full}.br`, br);
+          }
+          const gz = gzipSync(raw, { level: 9 });
+          if (gz.length < raw.length) {
+            writeFileSync(`${full}.gz`, gz);
+          }
+        }
+      };
+      walk(outDir);
+    },
+  };
+}
 
 /** Bind the fingerprint to the HTML that loaded this UI, not a mutable sidecar. */
 function frontendBuildIdentity(): Plugin {
@@ -99,6 +152,7 @@ export default defineConfig(({ mode }) => {
       react(),
       browserWasmTools(),
       frontendBuildIdentity(),
+      precompressAssets(),
     ],
     define: {
       __MICROCRAB_FRONTEND_VERSION__: JSON.stringify(version),
@@ -121,9 +175,23 @@ export default defineConfig(({ mode }) => {
       manifest: true,
       rollupOptions: {
         output: {
-          manualChunks: {
-            react: ["react", "react-dom"],
-            markdown: ["react-markdown", "remark-gfm"],
+          manualChunks(id) {
+            const normalized = id.replaceAll("\\", "/");
+            if (!normalized.includes("/node_modules/")) return undefined;
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
+              return "react";
+            }
+            if (
+              /\/node_modules\/(react-markdown|remark-gfm|remark-math|remark-parse|unified|micromark|mdast|hast|unist|vfile|property-information|space-separated-tokens|comma-separated-tokens|decode-named-character-reference|character-entities)/.test(
+                normalized,
+              )
+            ) {
+              return "markdown";
+            }
+            if (/\/node_modules\/(@codemirror|@lezer)\//.test(normalized)) {
+              return "codemirror";
+            }
+            return undefined;
           },
         },
       },

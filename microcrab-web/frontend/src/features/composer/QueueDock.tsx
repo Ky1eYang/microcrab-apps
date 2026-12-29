@@ -1,8 +1,7 @@
-import { userTaskInputAllowed } from "../../client/session-kind";
 import { ExpandableNotice } from "../ExpandableNotice";
 import { useState } from "react";
-import { activeSession, useApp } from "../../state";
-import { hostReadiness } from "../../state/host-readiness";
+import { useAppDispatch, useAppSelector } from "../../state";
+import { sameQueueDockSlice, selectQueueDockSlice } from "../../state/selectors";
 import {
   inboxInputEditable,
   inboxItemKey,
@@ -14,41 +13,28 @@ import { isNarrowViewport } from "../../client/viewport";
 import { GlyphIcon, Icon } from "../shared";
 
 export function QueueDock() {
-  const { state, dispatch } = useApp();
+  const dispatch = useAppDispatch();
+  const slice = useAppSelector(selectQueueDockSlice, sameQueueDockSlice);
   const [collapsedBySession, setCollapsed] = useState<{
     sessionId: string | null | undefined;
     value: boolean;
-  }>(() => ({ sessionId: state.sessionId, value: isNarrowViewport() }));
+  }>(() => ({ sessionId: slice.sessionId, value: isNarrowViewport() }));
   const collapsed =
-    collapsedBySession.sessionId === state.sessionId
+    collapsedBySession.sessionId === slice.sessionId
       ? collapsedBySession.value
       : isNarrowViewport();
-  const items = [...state.transcript.steer, ...state.transcript.queue];
+  const items = [...slice.steer, ...slice.queue];
   const oldest = items.reduce<(typeof items)[number] | undefined>(
     (best, item) => (!best || Number(item.id) < Number(best.id) ? item : best),
     undefined,
   );
   const resumeVisible =
-    state.transcript.inboxPaused &&
-    !state.transcript.inboxActive &&
-    state.transcript.sessionStatus === "idle";
-  const staged = state.sessionId
-    ? state.inboxRetrieved?.[state.sessionId]
-    : undefined;
-  const blocked =
-    !userTaskInputAllowed(activeSession(state), state.publicState) ||
-    state.connection !== "ws" ||
-    !!state.sessionTransportRecovery ||
-    !state.authSession?.authenticated ||
-    !hostReadiness(state).ready ||
-    state.historyMutationPending ||
-    state.retryPending ||
-    state.compactInflight ||
-    state.isCreatingSession;
-  const draftOccupied =
-    !!state.composer.length ||
-    !!state.composerImages.length ||
-    state.imageIntakePending;
+    slice.inboxPaused &&
+    !slice.inboxActive &&
+    slice.sessionStatus === "idle";
+  const staged = slice.staged;
+  const blocked = slice.blocked;
+  const draftOccupied = slice.draftOccupied;
   if (!items.length && !staged) return null;
   return (
     <div className="queue-dock-card" data-testid="queue-dock">
@@ -58,7 +44,7 @@ export function QueueDock() {
         aria-expanded={!collapsed}
         aria-controls="queue-dock-list"
         onClick={() =>
-          setCollapsed({ sessionId: state.sessionId, value: !collapsed })
+          setCollapsed({ sessionId: slice.sessionId, value: !collapsed })
         }
       >
         <span className="queue-dock-header-left">
@@ -66,8 +52,8 @@ export function QueueDock() {
           <span className="queue-dock-title">{t("composer.inbox.title")}</span>
           <span className="queue-dock-summary">
             {t("composer.inbox.summary", {
-              steer: state.transcript.steer.length,
-              queue: state.transcript.queue.length,
+              steer: slice.steer.length,
+              queue: slice.queue.length,
             })}
           </span>
         </span>
@@ -117,10 +103,10 @@ export function QueueDock() {
           </button>
         </div>
       )}
-      {state.transcript.inboxPaused && (
+      {slice.inboxPaused && (
         <div className="composer-compact-status" role="status">
           {t(
-            state.retryOperationId
+            slice.retryOperationId
               ? "composer.inbox.resumeRetry"
               : "composer.inbox.paused",
           )}
@@ -134,12 +120,12 @@ export function QueueDock() {
               item.inboxId ?? "",
               item.id,
             );
-            const mutation = state.inboxMutations?.[key];
+            const mutation = slice.inboxMutations?.[key];
             const pending = inboxMutationBusy(mutation?.status);
             const unsupported =
               !item.inboxId ||
               !Number.isSafeInteger(item.revision) ||
-              !state.capabilities?.methods.includes("inbox.remove");
+              !slice.canRemove;
             const unavailable =
               blocked || unsupported || item.claimed || pending;
             const images = item.parts.filter(
@@ -151,7 +137,7 @@ export function QueueDock() {
               !!staged ||
               !item.input ||
               !inboxInputEditable(item.input) ||
-              sessionInboxMutationBusy(state.inboxMutations, state.sessionId);
+              sessionInboxMutationBusy(slice.inboxMutations, slice.sessionId);
             // First applicable fact explains why Retrieve is unavailable;
             // guards themselves are unchanged.
             const takeReason = !takeDisabled
@@ -174,17 +160,17 @@ export function QueueDock() {
             const forceSendUnsupported =
               !item.inboxId ||
               !Number.isSafeInteger(item.revision) ||
-              !state.capabilities?.methods.includes("inbox.update");
+              !slice.canUpdate;
             const forceSendDisabled =
               item.mode !== "queue" ||
               blocked ||
               forceSendUnsupported ||
               item.claimed ||
               pending ||
-              !state.transcript.inboxActive ||
-              item.sessionID !== state.sessionId ||
-              item.inboxId !== state.transcript.inboxId ||
-              sessionInboxMutationBusy(state.inboxMutations, state.sessionId);
+              !slice.inboxActive ||
+              item.sessionID !== slice.sessionId ||
+              item.inboxId !== slice.inboxId ||
+              sessionInboxMutationBusy(slice.inboxMutations, slice.sessionId);
             const forceSendReason = !forceSendDisabled
               ? ""
               : item.claimed
@@ -195,7 +181,7 @@ export function QueueDock() {
                     ? t("composer.inbox.unsupported")
                     : blocked
                       ? t("composer.inbox.blocked")
-                      : !state.transcript.inboxActive
+                      : !slice.inboxActive
                         ? t("composer.inbox.forceSendUnavailable")
                         : t("composer.inbox.mutationPending");
             const itemStatus = item.claimed
@@ -288,27 +274,25 @@ export function QueueDock() {
                         data-testid="inbox-resume"
                         disabled={
                           blocked ||
-                          !!state.sessionAttachingId ||
-                          state.inboxPending ||
-                          !activeSession(state) ||
-                          !!activeSession(state)?.archived ||
-                          item.sessionID !== state.sessionId ||
-                          item.inboxId !== state.transcript.inboxId ||
+                          !!slice.sessionAttachingId ||
+                          slice.inboxPending ||
+                          !slice.activeSessionExists ||
+                          slice.activeSessionArchived ||
+                          item.sessionID !== slice.sessionId ||
+                          item.inboxId !== slice.inboxId ||
                           !item.inboxId ||
                           !Number.isSafeInteger(item.revision) ||
                           !Number.isSafeInteger(Number(item.id)) ||
                           item.claimed ||
-                          !!state.retryOperationId ||
-                          !state.capabilities?.methods.includes(
-                            "inbox.resume",
-                          ) ||
+                          !!slice.retryOperationId ||
+                          !slice.canResume ||
                           sessionInboxMutationBusy(
-                            state.inboxMutations,
-                            state.sessionId,
+                            slice.inboxMutations,
+                            slice.sessionId,
                           )
                         }
                         title={
-                          state.retryOperationId
+                          slice.retryOperationId
                             ? t("composer.inbox.resumeRetry")
                             : t("composer.inbox.resume")
                         }

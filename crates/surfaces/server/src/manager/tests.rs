@@ -15,6 +15,7 @@ mod errors;
 mod execution_history;
 mod external_speakers;
 pub(super) mod fork;
+mod hibernation;
 mod history;
 mod images;
 mod inbox;

@@ -240,8 +240,15 @@ export class ApiClient {
     owner: string,
     flavor: import("./types").BrowserHostFlavor,
     forceTakeover = false,
+    reconnect = false,
   ) {
-    return this.browserHosts.connect(conversationId, owner, flavor, forceTakeover);
+    return this.browserHosts.connect(
+      conversationId,
+      owner,
+      flavor,
+      forceTakeover,
+      reconnect,
+    );
   }
 
   /** The selected Session's socket, installed by the store after each commit.

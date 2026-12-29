@@ -9,14 +9,18 @@ const MAX_REPLY_BODY = 1024 * 1024;
 const MAX_REPLY_META = 128 * 1024;
 
 export class PythonPool {
-  constructor(installation, { backend, onStatus } = {}) {
+  constructor(installation, { backend, onStatus, openTcpSession, readPythonRepoConfig } = {}) {
     this.installation = installation;
     this.backend = backend;
     this.onStatus = onStatus;
+    this.openTcpSession = openTcpSession;
+    this.readPythonRepoConfig = readPythonRepoConfig;
     this.pythonFiles = null;
     this.standby = null;
     this.preparing = null;
     this.active = null;
+    this.activeTcpSession = null;
+    this.abortActive = null;
     this.closed = false;
     this.generation = 0;
     this.nextRun = 0;
@@ -139,6 +143,10 @@ export class PythonPool {
     document.body.append(frame);
     try {
       await ready;
+      if (this.closed) {
+        await this.retire(instance);
+        throw Error('Python pool is closed');
+      }
       return instance;
     } catch (error) {
       await this.retire(instance);
@@ -224,18 +232,87 @@ export class PythonPool {
     const pyEnv = await workspace.pyEnv();
     const files = await workspace.files();
     const worker = await this.acquireWorker(pyEnv, signal);
+    if (this.closed) {
+      await this.retire(worker);
+      throw Error('Python pool is closed');
+    }
+    const tcpSession = this.openTcpSession?.(signal) ?? null;
+    const pythonRepo = this.readPythonRepoConfig?.() ?? null;
     this.active = worker;
-    this.emitStatus();
+    this.activeTcpSession = tcpSession;
+    let onAbort = null;
     let result;
     try {
+      this.emitStatus();
       result = await new Promise((resolve, reject) => {
-        const onAbort = () => reject(signal.reason ?? Error('Python execution cancelled'));
+        onAbort = () => reject(signal.reason ?? Error('Python execution cancelled'));
+        this.abortActive = () => {
+          if (onAbort) signal?.removeEventListener('abort', onAbort);
+          reject(Error('Python pool is closed'));
+        };
         signal?.addEventListener('abort', onAbort, { once: true });
         if (signal?.aborted) { onAbort(); return; }
+        let tcpInFlight = 0;
         worker.onMessage = data => {
           if (signal?.aborted || this.active !== worker) return;
           if (data.type === 'http_cancel') {
             worker.httpControllers.get(data.id)?.abort();
+            return;
+          }
+          if (
+            data.type === 'tcp_open' ||
+            data.type === 'tcp_write' ||
+            data.type === 'tcp_read' ||
+            data.type === 'tcp_close' ||
+            data.type === 'tcp_shutdown_write' ||
+            data.type === 'tcp_peek'
+          ) {
+            if (typeof data.id !== 'string' || data.id.length > 128) {
+              worker.port.postMessage({ type: 'tcp_response', id: data.id, ok: false, error: 'Invalid TCP request id' });
+              return;
+            }
+            if (!tcpSession) {
+              worker.port.postMessage({ type: 'tcp_response', id: data.id, ok: false, error: 'Wisp TCP is unavailable' });
+              return;
+            }
+            if (tcpInFlight >= 64) {
+              worker.port.postMessage({ type: 'tcp_response', id: data.id, ok: false, error: 'Python TCP capacity exceeded' });
+              return;
+            }
+            tcpInFlight++;
+            const task = (async () => {
+              try {
+                let payload = {};
+                if (data.type === 'tcp_open') {
+                  payload = await tcpSession.open(data.request ?? {});
+                } else if (data.type === 'tcp_write') {
+                  payload = await tcpSession.write(data.handle, data.data);
+                } else if (data.type === 'tcp_read') {
+                  payload = await tcpSession.read(data.handle, data.max_bytes, data.timeout_ms);
+                } else if (data.type === 'tcp_close') {
+                  await tcpSession.close(data.handle);
+                } else if (data.type === 'tcp_shutdown_write') {
+                  await tcpSession.shutdownWrite(data.handle);
+                } else if (data.type === 'tcp_peek') {
+                  payload = tcpSession.peekReadable(data.handle);
+                }
+                if (this.active !== worker || signal?.aborted) return;
+                worker.port.postMessage({ type: 'tcp_response', id: data.id, ok: true, ...payload });
+              } catch (error) {
+                if (this.active !== worker || signal?.aborted) return;
+                worker.port.postMessage({
+                  type: 'tcp_response',
+                  id: data.id,
+                  ok: false,
+                  code: error?.code,
+                  error: String(error?.message ?? error),
+                });
+              }
+            })().finally(() => {
+              tcpInFlight--;
+              worker.requests.delete(task);
+            });
+            worker.requests.add(task);
             return;
           }
           if (data.type === 'http_request') {
@@ -278,14 +355,25 @@ export class PythonPool {
           stdin: request.body ?? new Uint8Array(),
           files,
           pyEnv,
+          wispActive: Boolean(tcpSession),
+          pythonRepo,
         });
       });
     } finally {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
       worker.onMessage = null;
       this.active = null;
+      this.activeTcpSession = null;
+      this.abortActive = null;
+      // Abort all open Wisp TCP/TLS streams before awaiting worker.requests drain.
+      const closingTcp = tcpSession?.closeAll();
       // NEVER reuse a used Python Worker: terminate and await cleanup ACK.
-      await this.retire(worker);
-      this.emitStatus();
+      try {
+        await this.retire(worker);
+      } finally {
+        await closingTcp;
+        this.emitStatus();
+      }
     }
 
     signal?.throwIfAborted();
@@ -340,9 +428,18 @@ export class PythonPool {
   async close() {
     this.closed = true;
     await this.invalidateStandby();
-    if (this.active) {
-      await this.retire(this.active);
-      this.active = null;
+    if (this.activeTcpSession) {
+      const session = this.activeTcpSession;
+      this.activeTcpSession = null;
+      await session.closeAll();
+    }
+    const active = this.active;
+    const abortActive = this.abortActive;
+    this.abortActive = null;
+    abortActive?.();
+    if (active) {
+      await this.retire(active);
+      if (this.active === active) this.active = null;
     }
   }
 }

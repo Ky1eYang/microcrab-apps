@@ -1,6 +1,9 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
-import { useApp } from "../../state";
-import { selectedModel } from "../../state/model";
+import { useAppSelector } from "../../state";
+import {
+  sameStatisticsDockSlice,
+  selectStatisticsDockSlice,
+} from "../../state/selectors";
 import { t } from "../../i18n";
 import { formatNumber, Icon } from "../shared";
 import type { NativeStatistics, NativeUsage } from "../../client/types";
@@ -30,19 +33,16 @@ export function StatisticsDock({
   statistics?: NativeStatistics | null;
   scopeId?: string;
 } = {}) {
-  const { state } = useApp();
-  const selection = statistics === undefined ? selectedModel(state) : null;
-  const catalog =
-    selection &&
-    state.availableModels.find(
-      (model) =>
-        model.id === selection.id && model.providerId === selection.providerId,
-    );
+  const hasExplicit = statistics !== undefined;
+  const slice = useAppSelector(
+    (state) => selectStatisticsDockSlice(state, hasExplicit),
+    sameStatisticsDockSlice,
+  );
   return (
     <StatisticsOverview
-      key={`${scopeId}:${state.sessionId ?? "draft"}:${selection?.providerId ?? ""}:${selection?.id ?? ""}:${selection?.variant ?? ""}`}
-      statistics={statistics === undefined ? state.statistics : statistics}
-      contextWindowTokens={catalog?.contextWindowTokens}
+      key={`${scopeId}:${slice.sessionId ?? "draft"}:${slice.providerId}:${slice.modelId}:${slice.variant}`}
+      statistics={hasExplicit ? statistics : slice.statistics}
+      contextWindowTokens={slice.contextWindowTokens}
       scopeId={scopeId}
     />
   );

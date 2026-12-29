@@ -4,7 +4,6 @@ import { failureText } from "../client/failure";
 import { parseStateInspection } from "../client/state-inspection";
 import { isPluginSettingsLocation } from "../client/plugin-settings-location";
 import { isPluginDrawerViewport } from "../client/viewport";
-import { PluginRegistry } from "../plugins/registry";
 import { parseToolRequest, supportsShortPluginArtifacts } from "../plugins/tool-hub";
 import type { ClientToolDefinition } from "../client/client-tools";
 import type { ClientInvocation } from "../client/client-tool-controller";
@@ -82,24 +81,35 @@ export class ClientPlugins {
       this.scope = scope;
       if (owner) {
         const generation = this.generation;
-        this.registry = new PluginRegistry({
-          serverOrigin: new URL(state.apiBase, location.origin).origin,
-          ownerId: owner,
-          effectHandler: (effect) => this.effect(effect, generation),
-        });
-        this.unsubscribe = this.registry.subscribe(this.publish);
+        const origin = new URL(state.apiBase, location.origin).origin;
         this.initializing = true;
-        this.ready = this.registry.initialize().then(
-          () => {},
-          (error) => {
+        this.ready = import("../plugins/registry")
+          .then(async ({ PluginRegistry }) => {
+            if (generation !== this.generation) return;
+            const registry = new PluginRegistry({
+              serverOrigin: origin,
+              ownerId: owner,
+              effectHandler: (effect) => this.effect(effect, generation),
+            });
+            this.registry = registry;
+            this.unsubscribe = registry.subscribe(this.publish);
+            await registry.initialize();
             if (generation === this.generation) {
-              this.initializing = false;
-              this.error = String(error);
               this.publish();
+              if (this.visibilityState) this.sync(this.visibilityState);
             }
-            throw error;
-          },
-        );
+          })
+          .then(
+            () => {},
+            (error) => {
+              if (generation === this.generation) {
+                this.initializing = false;
+                this.error = String(error);
+                this.publish();
+              }
+              throw error;
+            },
+          );
         void this.ready.catch(() => {});
       }
       this.publish();
@@ -377,14 +387,22 @@ export class ClientPlugins {
     }
     return result as Json;
   }
+  private async awaitReady(generation: number): Promise<void> {
+    while (generation === this.generation) {
+      const pending = this.ready;
+      await pending;
+      if (this.ready === pending) return;
+    }
+  }
   settle(
     block: import("../features/shared").FeatureBlock,
     historyRevision: string,
   ) {
-    const registry = this.registry;
+    const expectedSession =
+      this.registry !== null ? this.session : this.visibilityState?.sessionId;
     if (
-      !registry ||
-      block.sessionId !== this.session ||
+      (!this.registry && !this.initializing) ||
+      block.sessionId !== expectedSession ||
       block.temporary ||
       block.displayBindingPending ||
       block.stream !== "complete"
@@ -417,18 +435,18 @@ export class ClientPlugins {
     this.settledQueued = true;
     queueMicrotask(() => {
       this.settledQueued = false;
-      const registry = this.registry;
       const generation = this.generation;
       const decoration = this.decorationGeneration;
-      if (!registry) return;
+      if (!this.registry && !this.initializing) return;
       const pending = [...this.settledPending.entries()].map(
         ([key, payload]) => ({ key, payload, signature: this.seen.get(key) }),
       );
       this.settledPending.clear();
-      void this.ready
+      void this.awaitReady(generation)
         .then(async () => {
+          const registry = this.registry;
           if (
-            registry !== this.registry ||
+            !registry ||
             generation !== this.generation ||
             decoration !== this.decorationGeneration
           )
@@ -502,15 +520,10 @@ export class ClientPlugins {
     invocation: Readonly<ClientInvocation>,
   ): Promise<Json> {
     if (name !== "plugin") throw Error(`Unknown client tool: ${name}`);
-    const registry = this.registry,
-      generation = this.generation;
-    await this.ready;
-    if (
-      !registry ||
-      registry !== this.registry ||
-      generation !== this.generation ||
-      signal.aborted
-    )
+    const generation = this.generation;
+    await this.awaitReady(generation);
+    const registry = this.registry;
+    if (!registry || generation !== this.generation || signal.aborted)
       throw Error("Plugin owner scope expired");
     return registry.executeTool(
       parseToolRequest(args),
@@ -592,21 +605,27 @@ export class ClientPlugins {
       this.publish();
       return frozen;
     }
-    if (!registry)
+    if (!registry && !this.initializing)
       return this.freezeInput(
         { ...input, variables: this.inventory(input.variables) },
         operationId,
       );
     try {
-      await this.ready;
+      await this.awaitReady(generation);
       if (!current() || generation !== this.generation) return null;
+      const activeRegistry = this.registry;
+      if (!activeRegistry)
+        return this.freezeInput(
+          { ...input, variables: this.inventory(input.variables) },
+          operationId,
+        );
       if (this.prepared.size >= 128)
         throw Error("Too many unresolved plugin input operations");
       const text = input.parts
         .filter((part) => part.type === "text")
         .map((part) => part.text)
         .join("\n");
-      const result = await registry.beforeSubmit(text, { sessionId });
+      const result = await activeRegistry.beforeSubmit(text, { sessionId });
       if (!current() || generation !== this.generation) return null;
       let replaced = false;
       const parts = input.parts.flatMap((part) => {

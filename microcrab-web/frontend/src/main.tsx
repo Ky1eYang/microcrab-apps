@@ -7,31 +7,50 @@ import {
   sessionTabPlugins,
   selectedSessionPlugin,
 } from "./plugins/session-tabs";
-import { PluginWorkspaceDialog } from "./plugins/PluginWorkspaceDialog";
-import { PluginSubmitNotice } from "./plugins/PluginSidebar";
-import { PluginsPage } from "./plugins/PluginsPage";
-import { ExpandedPluginPage } from "./plugins/ExpandedPluginPage";
 import "./features/action-menu.css";
 import "./features/plugin-block-variants.css";
 import "./styles/client-plugins.css";
 import "./styles/plugins.css";
 import { pluginsDisabled } from "./client/build-identity";
 import { reportDiagnostic } from "./client/diagnostics";
+import { matchGlobalShortcut } from "./client/shortcuts";
 import { preference } from "./client/storage";
+import { isNarrowViewport } from "./client/viewport";
+import { setRailDrawerOpen, railDrawerOpen } from "./shell/rail-drawer";
 import { syncLocaleFromPreference, t } from "./i18n";
 import { RecoveredDrafts } from "./features/RecoveredDrafts";
-import { LoginPage } from "./login";
-import { Component, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { AppProvider, useAppFields, useAppSelector } from "./state";
+import { AppProvider, useAppFields, useAppSelector, useAppStore } from "./state";
 import { Icon, useMenuEscape } from "./features/shared";
 import { SessionRail } from "./shell/SessionRail";
 import { Header } from "./shell/Header";
 import { HomePage } from "./shell/HomePage";
-import { ConversationPage } from "./features/conversation/ConversationPage";
 import { RightRail } from "./features/rightRail";
-import { DashboardPage } from "./features/management";
 import { PopupView } from "./features/popups";
+
+const LoginPage = lazy(() =>
+  import("./login").then((m) => ({ default: m.LoginPage })),
+);
+const ConversationPage = lazy(() =>
+  import("./features/conversation/ConversationPage").then((m) => ({ default: m.ConversationPage })),
+);
+
+const DashboardPage = lazy(() =>
+  import("./features/management").then((m) => ({ default: m.DashboardPage })),
+);
+const PluginsPage = lazy(() =>
+  import("./plugins/PluginsPage").then((m) => ({ default: m.PluginsPage })),
+);
+const ExpandedPluginPage = lazy(() =>
+  import("./plugins/ExpandedPluginPage").then((m) => ({ default: m.ExpandedPluginPage })),
+);
+const PluginWorkspaceDialog = lazy(() =>
+  import("./plugins/PluginWorkspaceDialog").then((m) => ({ default: m.PluginWorkspaceDialog })),
+);
+const PluginSubmitNotice = lazy(() =>
+  import("./plugins/PluginSidebar").then((m) => ({ default: m.PluginSubmitNotice })),
+);
 import "./styles/chrome.css";
 import "./styles/controls.css";
 import "./styles/components.css";
@@ -57,6 +76,7 @@ const MENU_PARTS = [
 ].join(", ");
 
 function Layout() {
+  const store = useAppStore();
   const plugins = useClientPlugins();
   const { state, dispatch } = useAppFields([
     "menuSession",
@@ -141,6 +161,58 @@ function Layout() {
   useEffect(() => {
     document.title = "microcrab";
   }, []);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const snap = store.getSnapshot();
+      const action = matchGlobalShortcut(event, {
+        authenticated: snap.authSession?.authenticated === true,
+        authRequired: snap.authRequired === true,
+        pendingSessionCreation: !!snap.pendingSessionCreation,
+        popupOpen: snap.popup.type !== "none",
+        pluginWorkspaceOpen: !!snap.pluginWorkspace,
+        modalDomOpen:
+          document.querySelector('[role="dialog"], [aria-modal="true"]') !== null,
+        page: snap.page,
+      });
+      if (!action) return;
+      if (action.kind === "open_search") {
+        event.preventDefault();
+        void dispatch({ type: "OpenSearch" });
+      } else if (action.kind === "new_chat") {
+        event.preventDefault();
+        void dispatch({ type: "NewChat" });
+      } else if (action.kind === "toggle_rail") {
+        event.preventDefault();
+        if (isNarrowViewport()) {
+          const trigger = document.querySelector<HTMLElement>(
+            '[data-testid="header-open-rail"]',
+          );
+          setRailDrawerOpen(!railDrawerOpen(), trigger);
+        } else {
+          void dispatch({ type: "ToggleRail" });
+        }
+      } else if (action.kind === "focus_composer") {
+        if (
+          snap.page !== "home" &&
+          (snap.viewMode !== "chat" || snap.sessionPluginTab)
+        )
+          return;
+        const textarea = document.querySelector<HTMLTextAreaElement>(
+          '[data-testid="composer"] textarea.home-composer-textarea:not(:disabled)',
+        );
+        if (
+          !textarea ||
+          textarea.closest("[inert]") ||
+          textarea.getClientRects().length === 0
+        )
+          return;
+        event.preventDefault();
+        textarea.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dispatch, store]);
   const dashboard = state.page === "dashboard";
   const dashboardOpener = useRef<HTMLElement | null>(null);
   const wasDashboard = useRef(false);
@@ -177,7 +249,11 @@ function Layout() {
           }}
         />
       )}
-      {dashboard && <DashboardPage />}
+      {dashboard && (
+        <Suspense fallback={null}>
+          <DashboardPage />
+        </Suspense>
+      )}
       <div
         className="shell"
         hidden={dashboard}
@@ -191,7 +267,11 @@ function Layout() {
         <SessionRail />
         <div className="main-container">
           <Header />
-          <PluginSubmitNotice />
+          {!pluginsDisabled && (
+            <Suspense fallback={null}>
+              <PluginSubmitNotice />
+            </Suspense>
+          )}
           <main
             className="page"
             id="main-view-panel"
@@ -214,13 +294,19 @@ function Layout() {
                 inert={state.page !== "conversation"}
                 aria-hidden={state.page !== "conversation"}
               >
-                <ConversationPage active={state.page === "conversation"} />
+                <Suspense fallback={null}>
+                  <ConversationPage active={state.page === "conversation"} />
+                </Suspense>
               </div>
             )}
             {state.page === "plugins" ? (
-              <PluginsPage layout="standalone" sessionId={null} />
+              <Suspense fallback={null}>
+                <PluginsPage layout="standalone" sessionId={null} />
+              </Suspense>
             ) : state.page === "plugin" ? (
-              <ExpandedPluginPage />
+              <Suspense fallback={null}>
+                <ExpandedPluginPage />
+              </Suspense>
             ) : state.page !== "conversation" && !dashboard ? (
               <HomePage />
             ) : null}
@@ -228,7 +314,11 @@ function Layout() {
         </div>
         <RightRail />
       </div>
-      <PluginWorkspaceDialog />
+      {!pluginsDisabled && (
+        <Suspense fallback={null}>
+          <PluginWorkspaceDialog />
+        </Suspense>
+      )}
       <PopupView />
       {state.toast && (
         <ToastBanner
@@ -387,7 +477,9 @@ export function MicrocrabWebRoot() {
   return (
     <ErrorBoundary>
       {isLoginView ? (
-        <LoginPage />
+        <Suspense fallback={null}>
+          <LoginPage />
+        </Suspense>
       ) : (
         <AppProvider>
           <Layout />

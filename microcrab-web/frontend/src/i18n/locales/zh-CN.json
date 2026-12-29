@@ -1,7 +1,8 @@
 {
   "references.copyServerChecksum": "复制服务端完整 SHA-256",
   "wisp.title": "插件网络",
-  "wisp.help": "选择已授权的插件 HTTP 和 SSE 请求使用的传输方式。设置仅保存在当前浏览器。",
+  "wisp.help": "选择已授权插件与浏览器沙盒网络请求使用的传输方式。设置仅保存在当前浏览器。",
+  "wisp.openBoundaryHint": "启用 Wisp 后，浏览器沙盒将获得完整的 HTTP/HTTPS（支持重定向、Cookie、自定义请求头、最高 32 MiB 响应）以及原始 TCP/TLS 隧道能力，不再受浏览器出口安全策略约束；出口访问控制由所配置的 Wisp 服务端负责。",
   "wisp.endpoint": "Wisp 服务器地址",
   "wisp.version": "插件网络传输方式",
   "wisp.browser": "浏览器",
@@ -555,7 +556,7 @@
   "browserSandbox.workspaceConfirmDelete": "将永久删除 {path}（目录将连同其全部子项一并删除）。确认继续？",
   "browserSandbox.workspaceDeleted": "已删除 {path}。",
   "browserSandbox.workspaceNotFound": "条目不存在或已被移除。",
-  "browserSandbox.pythonIntro": "查看当前账号已持久化的 Python wheel 依赖清单。内置 packaging 24.2、micropip 0.11.0 与 numpy 2.2.5 按需加载。",
+  "browserSandbox.pythonIntro": "查看当前账号已持久化的 Python 依赖（wheel 与共享库）并配置包源。内置 packaging 24.2、micropip 0.11.0 与 numpy 2.2.5 按需加载。",
   "browserSandbox.pythonGeneration": "环境代次",
   "browserSandbox.pythonEmpty": "尚未安装额外持久化 Python 依赖包。",
   "browserSandbox.coreDbWarning": "沙盒核心数据库，直接删除可能破坏当前标签页租约或 OPFS 引用。建议使用“沙盒总览”中的完全重置沙盒。",
@@ -2566,5 +2567,16 @@
   "backendServer.unreachable": "无法连接后端：{detail}",
   "backendServer.saved": "已切换至后端 {origin}。",
   "backendServer.resetDone": "已重置为默认后端 {origin}。",
-  "backendServer.applyLogin": "使用该服务"
+  "backendServer.applyLogin": "使用该服务",
+  "browserSandbox.repoTitle": "包仓库配置",
+  "browserSandbox.repoHint": "配置用于 pip install 以及 Python 内 micropip/loadPackage 的 Pyodide 镜像地址、可选 lockfile 地址与 PyPI JSON/Simple 索引。更改在下一次执行时生效。",
+  "browserSandbox.repoPyodideUrl": "Pyodide 基础地址",
+  "browserSandbox.repoLockfileUrl": "自定义 pyodide-lock.json 地址（可选）",
+  "browserSandbox.repoLockfilePlaceholder": "留空则使用内置 Pyodide 0.29.3 lockfile",
+  "browserSandbox.repoPypiUrl": "PyPI 索引地址（JSON 或 PEP 503 Simple）",
+  "browserSandbox.repoSave": "保存仓库配置",
+  "browserSandbox.repoReset": "恢复默认",
+  "browserSandbox.repoSaved": "已保存包仓库配置。",
+  "browserSandbox.repoResetDone": "已恢复默认包仓库配置。",
+  "browserSandbox.pythonSharedLib": "共享库"
 }

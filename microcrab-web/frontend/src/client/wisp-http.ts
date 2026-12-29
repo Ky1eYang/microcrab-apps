@@ -5,7 +5,7 @@ import initialize, {
 import type { HttpTransportOptions } from "./http-transport";
 import { WISP_MAX_USERNAME_BYTES, type WispConfig } from "./wisp-config";
 
-const transportLimit = 4 * 1024 * 1024;
+const transportLimit = 32 * 1024 * 1024;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const WISP_INFO_PACKET = 0x05;
 const WISP_PASSWORD_AUTH_EXT = 0x02;
@@ -136,23 +136,22 @@ export async function testWispConnection(config: WispConfig, signal: AbortSignal
   }
 }
 
-/** Own one tunnel per request so aborting it cannot interrupt another request. */
-export async function fetchThroughWisp(
+export type WispPhase = WispStage | "request" | "response";
+
+export interface WispEpoxyHandle {
+  client: EpoxyClient;
+  dispose: () => void;
+  failure: (cause: unknown) => Error & { wispStage: WispPhase };
+  setPhase: (next: WispPhase) => void;
+}
+
+/** Open a single-owner EpoxyClient bound to one AbortSignal and Wisp config. */
+export async function openWispEpoxyClient(
   config: WispConfig,
-  url: URL,
-  options: HttpTransportOptions,
-): Promise<Response> {
-  const { signal } = options;
+  signal: AbortSignal,
+  opts: { redirectLimit?: number; disableCertificateValidation?: boolean } = {},
+): Promise<WispEpoxyHandle> {
   signal.throwIfAborted();
-  const target = new URL(url);
-  target.hash = "";
-  // Apply the browser's method/body validation and request header guard.
-  const request = new Request(target, {
-    method: options.method,
-    headers: options.headers,
-    body: options.body,
-    credentials: "omit",
-  });
   initialization ??= initialize().catch((error: unknown) => {
     initialization = undefined;
     throw error;
@@ -164,26 +163,52 @@ export async function fetchThroughWisp(
   const authExtension = authExtensionFor(config);
   // Record only observed progress. A peer close during authentication does
   // not establish whether the supplied password was incorrect.
-  let phase: WispStage | "request" | "response" = "upgrade";
+  const sanitizeWispDetail = (cause: unknown): string => {
+    let text = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+    text = text.replace(/[\r\n\t]+/g, " ").trim();
+    if (!text) return "";
+    const password = config.credentials?.password;
+    if (password) text = text.split(password).join("[redacted]");
+    text = text.replace(/\/\/[^/@\s]+@/g, "//[redacted]@");
+    return text.slice(0, 256);
+  };
+  let phase: WispPhase = "upgrade";
   const failure = (cause: unknown) => {
     const stage = cause instanceof WispHandshakeError ? cause.stage : phase;
-    return Object.assign(Error(`Wisp failed during ${stage}`), { wispStage: stage });
+    const detail = stage === "request" ? sanitizeWispDetail(cause) : "";
+    return Object.assign(
+      Error(detail ? `Wisp failed during ${stage}: ${detail}` : `Wisp failed during ${stage}`),
+      { wispStage: stage },
+    );
   };
   let socket: WebSocket | undefined;
   let client: EpoxyClient | undefined;
-  const closeSocket = () => socket?.close();
+  let disposed = false;
+  const closeSocket = () => {
+    try {
+      socket?.close();
+    } catch {
+      // Closing an already closed socket is harmless.
+    }
+  };
   const dispose = () => {
+    if (disposed) return;
+    disposed = true;
     signal.removeEventListener("abort", closeSocket);
     closeSocket();
-    client?.free();
+    try {
+      client?.free();
+    } catch {
+      // Freeing once is guaranteed by disposed guard.
+    }
     client = undefined;
   };
   signal.addEventListener("abort", closeSocket, { once: true });
   try {
     const settings = new EpoxyClientOptions();
     settings.wisp_v2 = v2;
-    settings.disable_certificate_validation = false;
-    settings.redirect_limit = 0;
+    settings.disable_certificate_validation = opts.disableCertificateValidation === true;
+    settings.redirect_limit = opts.redirectLimit ?? 0;
     client = new EpoxyClient(() => {
       signal.throwIfAborted();
       if (socket) throw Error("The Wisp connection cannot be replayed");
@@ -274,33 +299,132 @@ export async function fetchThroughWisp(
         },
       );
     }, settings);
+    return {
+      client,
+      dispose,
+      failure,
+      setPhase: (next: WispPhase) => {
+        phase = next;
+      },
+    };
+  } catch (error) {
+    dispose();
+    signal.throwIfAborted();
+    throw failure(error);
+  }
+}
+
+/** Own one tunnel per request so aborting it cannot interrupt another request. */
+export async function fetchThroughWisp(
+  config: WispConfig,
+  url: URL,
+  options: HttpTransportOptions,
+): Promise<Response> {
+  const { signal } = options;
+  signal.throwIfAborted();
+  const target = new URL(url);
+  target.hash = "";
+  const openPolicy = options.openPolicy === true;
+  const allowRedirect = openPolicy && options.redirect !== "error";
+  const method = options.method.toUpperCase();
+  const isNullBodyMethod = method === "GET" || method === "HEAD";
+  const outboundBody =
+    isNullBodyMethod && options.body && typeof options.body !== "string" && options.body.byteLength === 0
+      ? undefined
+      : options.body;
+  let requestMethod = method;
+  let outboundHeaders: Record<string, string>;
+  if (openPolicy) {
+    outboundHeaders = Object.fromEntries(options.headers);
+  } else {
+    // Apply the browser's method/body validation and request header guard.
+    const request = new Request(target, {
+      method,
+      headers: options.headers,
+      body: isNullBodyMethod ? undefined : options.body,
+      credentials: "omit",
+    });
+    requestMethod = request.method;
+    outboundHeaders = Object.fromEntries(request.headers);
+  }
+  const handle = await openWispEpoxyClient(config, signal, {
+    redirectLimit: allowRedirect ? 10 : 0,
+  });
+  const { client, dispose, failure, setPhase } = handle;
+  try {
     const response = await client.fetch(target, {
-      method: request.method,
-      // Epoxy 2.1.20-1's Headers conversion expects an indexed array.
-      headers: Object.fromEntries(request.headers),
-      body: options.body,
-      redirect: "error",
+      method: requestMethod,
+      // Epoxy 2.1.20-1's Headers conversion expects an indexed array/object.
+      headers: outboundHeaders,
+      body: outboundBody,
+      redirect: allowRedirect ? "follow" : "error",
     });
     signal.throwIfAborted();
     if (
+      !allowRedirect &&
       redirectStatuses.has(response.status) &&
       response.headers.has("location")
     ) {
       await response.body?.cancel();
       throw Error("HTTP redirects are disallowed");
     }
-    phase = "response";
+    setPhase("response");
+    const rawHeaderPairs: [string, string][] = [];
+    if (openPolicy) {
+      const epoxyRaw = (response as unknown as { rawHeaders?: unknown }).rawHeaders;
+      if (Array.isArray(epoxyRaw)) {
+        rawHeaderPairs.push(...(epoxyRaw as [string, string][]));
+      } else if (epoxyRaw && typeof epoxyRaw === "object") {
+        for (const [name, val] of Object.entries(epoxyRaw as Record<string, string | string[]>)) {
+          if (Array.isArray(val)) {
+            for (const v of val) rawHeaderPairs.push([name, String(v)]);
+          } else {
+            rawHeaderPairs.push([name, String(val)]);
+          }
+        }
+      } else {
+        rawHeaderPairs.push(...response.headers);
+      }
+    }
     const headers = new Headers(response.headers);
-    headers.delete("set-cookie");
-    headers.delete("set-cookie2");
+    if (!openPolicy) {
+      headers.delete("set-cookie");
+      headers.delete("set-cookie2");
+    }
+    const attachMeta = (wrapped: Response): Response => {
+      if (openPolicy) {
+        Object.defineProperty(wrapped, "microcrabRawHeaders", {
+          value: rawHeaderPairs,
+          enumerable: false,
+        });
+      }
+      if (response.url) {
+        Object.defineProperty(wrapped, "microcrabFinalUrl", {
+          value: response.url,
+          enumerable: false,
+        });
+      }
+      if (response.redirected) {
+        Object.defineProperty(wrapped, "microcrabRedirected", {
+          value: true,
+          enumerable: false,
+        });
+      }
+      return wrapped;
+    };
     const init = {
       headers,
       status: response.status,
       statusText: response.statusText,
     };
-    if (!response.body) {
+    const isNullBodyStatus =
+      response.status === 204 || response.status === 205 || response.status === 304;
+    if (!response.body || isNullBodyStatus) {
+      if (response.body) {
+        await response.body.cancel().catch(() => {});
+      }
       dispose();
-      return new Response(null, init);
+      return attachMeta(new Response(null, init));
     }
     const reader = response.body.getReader();
     const body = new ReadableStream<Uint8Array>({
@@ -325,7 +449,7 @@ export async function fetchThroughWisp(
         }
       },
     });
-    return new Response(body, init);
+    return attachMeta(new Response(body, init));
   } catch (error) {
     dispose();
     signal.throwIfAborted();

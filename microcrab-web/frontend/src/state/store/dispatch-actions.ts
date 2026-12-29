@@ -1101,10 +1101,6 @@ export async function handleSecondaryDispatch(
     case "OpenModelSelect":
       ctx.update({ popup: { type: "modelSelect", query: "" } });
       return { handled: true };
-    case "SetModelSearchQuery":
-      if (state.popup.type === "modelSelect")
-        ctx.update({ popup: { ...state.popup, query: action.value } });
-      return { handled: true };
     case "ToggleWorkspaceDropdown":
       ctx.update({ showWorkspaceDropdown: !state.showWorkspaceDropdown });
       return { handled: true };
