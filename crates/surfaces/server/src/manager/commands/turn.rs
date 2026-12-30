@@ -32,17 +32,28 @@ pub(super) async fn submit_with_sender(
     } else {
         None
     };
-    let (operation, mut input, failed_operation_id) = if let Some(params) = &resume {
-        (params.operation_id.clone(), None, None)
-    } else if command.method == TURN_RETRY {
-        let params: Retry = parse(command)?;
-        operation_id(&params.failed_operation_id)?;
-        (params.operation_id, None, Some(params.failed_operation_id))
-    } else {
-        let params: Submit = parse(command)?;
-        validate_input(&params.input)?;
-        (params.operation_id, Some(params.input), None)
-    };
+    let (operation, mut input, failed_operation_id, sealed_vault_delta) =
+        if let Some(params) = &resume {
+            (params.operation_id.clone(), None, None, None)
+        } else if command.method == TURN_RETRY {
+            let params: Retry = parse(command)?;
+            operation_id(&params.failed_operation_id)?;
+            (
+                params.operation_id,
+                None,
+                Some(params.failed_operation_id),
+                None,
+            )
+        } else {
+            let params: Submit = parse(command)?;
+            validate_input(&params.input)?;
+            (
+                params.operation_id,
+                Some(params.input),
+                None,
+                params.sealed_vault_delta,
+            )
+        };
     operation_id(&operation)?;
     let digest = hash(command)?;
     let record = managed.record.lock().await.clone();
@@ -107,6 +118,7 @@ pub(super) async fn submit_with_sender(
             "项目宿主机执行端离线，会话暂不可用",
         ));
     }
+    super::apply_sealed_vault_delta(manager, &managed, &record, sealed_vault_delta.as_deref())?;
     let anchor = managed
         .journal
         .cursor()

@@ -15,6 +15,7 @@ import {
   DEFAULT_APPLICATION_FRAME_BYTES,
   fitsFrame,
 } from "./application-frames";
+import type { SessionVaultWireState } from "../session-vault";
 import type {
   NativeEvent,
   NativeSnapshot,
@@ -106,6 +107,7 @@ export class SessionSocket {
   private stableSince = 0;
   private needsFreshPage = false;
   private bootstrap?: BootstrapBuffer;
+  private vaultUnlockReady: Promise<void> = Promise.resolve();
   private closeCurrent?: (cause: CloseCause, code?: number) => void;
   private handlers!: Handlers;
 
@@ -119,7 +121,80 @@ export class SessionSocket {
     ) => { applied: number } | undefined,
     private readonly frameBytes?: () => number | undefined,
     private readonly bootstrapBatches?: () => boolean,
+    private readonly vaultKeyProvider?: () => Promise<string | null>,
+    private readonly onVaultState?: (sessionId: string, vault: SessionVaultWireState) => void,
   ) {}
+
+  awaitVaultUnlock(timeoutMs = 3_000): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    return Promise.race([
+      this.vaultUnlockReady.finally(() => clearTimeout(timer)),
+      timeout,
+    ]);
+  }
+
+  private sendVaultUnlockBestEffort(sessionId: string) {
+    if (!this.vaultKeyProvider) {
+      this.vaultUnlockReady = Promise.resolve();
+      return;
+    }
+    this.vaultUnlockReady = this.vaultKeyProvider()
+      .then((keyHex) => {
+        if (!keyHex || this.stopped || !this.ready || this.sessionId !== sessionId) {
+          return;
+        }
+        return this.command(
+          "vault.unlock",
+          { key_hex: keyHex },
+          15_000,
+          crypto.randomUUID(),
+          false,
+        ).then((result) => {
+          const payload =
+            result && typeof result === "object"
+              ? (result as {
+                  vault_status?: unknown;
+                  sealed_vault?: unknown;
+                  surrogates?: unknown;
+                })
+              : undefined;
+          const status = payload?.vault_status;
+          if (this.stopped || this.sessionId !== sessionId) return;
+          if (
+            typeof status === "string" &&
+            this.onVaultState &&
+            (status === "unlocked" ||
+              status === "awaiting_caller_key" ||
+              status === "caller_key_mismatch" ||
+              status === "expired_process_incarnation" ||
+              status === "scope_or_integrity_mismatch")
+          ) {
+            this.onVaultState(sessionId, {
+              status,
+              sealed_vault:
+                typeof payload?.sealed_vault === "string"
+                  ? payload.sealed_vault
+                  : null,
+              surrogates: Array.isArray(payload?.surrogates)
+                ? (payload.surrogates as SessionVaultWireState["surrogates"])
+                : [],
+            });
+          }
+          if (
+            status === "caller_key_mismatch" ||
+            status === "scope_or_integrity_mismatch"
+          ) {
+            console.warn("Vault unlock did not succeed for session", sessionId, status);
+          }
+        });
+      })
+      .catch(() => {
+        /* Best-effort unlock never tears down the Session subscription. */
+      });
+  }
 
   get status() {
     return this.recoveryStatus;
@@ -271,6 +346,7 @@ export class SessionSocket {
         this.bootstrap = undefined;
         this.subscription = subscription;
         resolve(subscription);
+        this.sendVaultUnlockBestEffort(subscription.snapshot.session.id);
       };
       const bootstrapGap = () => {
         failure = new CommandError("bootstrap_gap", "Invalid selected Session bootstrap sequence or window");

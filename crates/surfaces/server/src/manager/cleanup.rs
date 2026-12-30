@@ -320,6 +320,10 @@ impl Manager {
         }
         .err()
         .map(CleanupDetail::from_error);
+        {
+            let sid = managed.record.lock().await.id.clone();
+            self.purge_caller_vault_key_by_session(&sid);
+        }
         result.retain(
             CleanupStage::ClientTools,
             managed.client_tools.settle_all("session_closed").await,

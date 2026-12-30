@@ -8,7 +8,14 @@ import {
   composerHostMessage,
 } from "./composer/ComposerHostNotice";
 import { StatisticsDock } from "./composer/StatisticsDock";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { ComposerImages } from "./composer/Images";
 import { AgentModeMenu } from "./composer/AgentModeMenu";
 import {
@@ -16,6 +23,30 @@ import {
   matchingComposerActions,
   type ComposerMenuAction,
 } from "./composer/ComposerActionMenu";
+import { ComposerMentionMenu } from "./composer/ComposerMentionMenu";
+import {
+  flattenMentionGroups,
+  resolveMentionGroups,
+  type MentionItem,
+} from "./composer/mention-providers";
+import {
+  SecretVarDialog,
+  type SecretVarDialogEditing,
+} from "./composer/SecretVarDialog";
+import {
+  activeSecretTokenForSelection,
+  applyAtomicTokenKeyDown,
+  detectAtMention,
+  findComposerSecretTokens,
+  snapSelectionToSecretToken,
+  type ComposerSecretTokenSpan,
+} from "../client/composer-secret-tokens";
+import {
+  getSessionVaultRevision,
+  listSecretMentionOptions,
+  resolveSecretToken,
+  subscribeSessionVault,
+} from "../client/session-vault";
 import "../styles/composer-controls.css";
 import { activeSession, useAppDispatch, useAppSelector } from "../state";
 import { parseComposerSlashBatch } from "../state/composer-draft";
@@ -131,6 +162,12 @@ export function Composer({
   useEffect(() => setExpandedSession(undefined), [state.sessionId]);
   const [menu, setMenu] = useState<"plus" | "model" | "agent" | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+  useSyncExternalStore(
+    subscribeSessionVault,
+    getSessionVaultRevision,
+    getSessionVaultRevision,
+  );
   // Updating a controlled textarea during preedit can end the browser's composition.
   const initialDraft = useRef(state.composer);
   const composition = useRef<{
@@ -142,10 +179,33 @@ export function Composer({
     index: 0,
   });
   const [dismissedSlash, setDismissedSlash] = useState<string | null>(null);
+  const [mentionMenu, setMentionMenu] = useState<{
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+  const [mentionCursor, setMentionCursor] = useState({ query: "", index: 0 });
+  const [dismissedAt, setDismissedAt] = useState<string | null>(null);
+  const [secretDialog, setSecretDialog] = useState<{
+    replaceStart: number;
+    replaceEnd: number;
+    editing?: SecretVarDialogEditing;
+  } | null>(null);
+  const [selectionRange, setSelectionRange] = useState<{
+    start: number;
+    end: number;
+    focused: boolean;
+  }>({ start: 0, end: 0, focused: false });
+  const [revealedPillSurrogate, setRevealedPillSurrogate] = useState<string | null>(
+    null,
+  );
   useMenuEscape(menu, () => setMenu(null));
   useOutside(
-    ".composer-plus-wrap, .composer-model-picker-wrap, .composer-agent-picker-wrap, .composer-action-menu, .composer-agent-mode-menu, .model-variant-picker-dropdown",
-    () => setMenu(null),
+    ".composer-plus-wrap, .composer-model-picker-wrap, .composer-agent-picker-wrap, .composer-action-menu, .composer-mention-menu, .composer-agent-mode-menu, .model-variant-picker-dropdown",
+    () => {
+      setMenu(null);
+      setMentionMenu(null);
+    },
   );
   const session = activeSession(state);
   const child = !userTaskInputAllowed(session, state.publicState);
@@ -262,6 +322,7 @@ export function Composer({
       if (element.value !== draft) element.value = draft;
     }
     resizeInput(element);
+    if (mirrorRef.current) mirrorRef.current.scrollTop = element.scrollTop;
   }, [draft, state.sessionId]);
   const submit = (steer = false) => {
     if (isProjectOffline) {
@@ -377,6 +438,124 @@ export function Composer({
         },
       };
     });
+  const ownerId = state.authSession?.authenticated
+    ? state.authSession.principal?.owner
+    : undefined;
+  const secretOptions = listSecretMentionOptions(ownerId, state.sessionId);
+  const composerTokens = findComposerSecretTokens(draft, secretOptions);
+  const activeSecretToken: ComposerSecretTokenSpan | null = selectionRange.focused
+    ? activeSecretTokenForSelection(
+        selectionRange.start,
+        selectionRange.end,
+        composerTokens,
+      )
+    : null;
+  const activeSecretResolved = activeSecretToken
+    ? resolveSecretToken(
+        activeSecretToken.surrogate,
+        ownerId,
+        state.sessionId ?? undefined,
+      )
+    : null;
+  const activePillScope =
+    activeSecretToken && activeSecretResolved?.canReveal
+      ? `${ownerId ?? ""}\0${state.sessionId ?? ""}\0${activeSecretToken.surrogate}`
+      : null;
+  if (revealedPillSurrogate !== null && revealedPillSurrogate !== activePillScope) {
+    setRevealedPillSurrogate(null);
+  }
+  const pillRevealed =
+    activePillScope !== null && revealedPillSurrogate === activePillScope;
+  const pillBarRef = useRef<HTMLDivElement>(null);
+  const mentionVisible = !offlineDraft && !child && ready && !!mentionMenu;
+  const mentionGroups =
+    mentionVisible && mentionMenu
+      ? resolveMentionGroups(
+          { ownerId, sessionId: state.sessionId },
+          mentionMenu.query,
+        )
+      : [];
+  const mentionItems = flattenMentionGroups(mentionGroups);
+  const mentionIndex =
+    mentionCursor.query === (mentionMenu?.query ?? "")
+      ? mentionCursor.index
+      : 0;
+  const activeMentionItem =
+    mentionItems.length > 0
+      ? mentionItems[mentionIndex % mentionItems.length]
+      : undefined;
+  const updateSelection = (element: HTMLTextAreaElement, focused = true) => {
+    let start = element.selectionStart ?? 0;
+    let end = element.selectionEnd ?? start;
+    if (composerTokens.length > 0) {
+      const snapped = snapSelectionToSecretToken(start, end, composerTokens);
+      if (snapped) {
+        start = snapped.start;
+        end = snapped.end;
+        element.setSelectionRange(start, end);
+      }
+    }
+    setSelectionRange((prev) =>
+      prev.start === start && prev.end === end && prev.focused === focused
+        ? prev
+        : { start, end, focused },
+    );
+  };
+  const syncAtMention = (element: HTMLTextAreaElement) => {
+    if (offlineDraft || child || !ready) {
+      if (mentionMenu) setMentionMenu(null);
+      return;
+    }
+    const mention = detectAtMention(element.value, element.selectionStart);
+    if (!mention) {
+      if (mentionMenu) setMentionMenu(null);
+      if (dismissedAt !== null) setDismissedAt(null);
+      return;
+    }
+    const key = `${element.value.slice(0, mention.start)}\0${mention.start}`;
+    if (dismissedAt === key) return;
+    setMenu(null);
+    setMentionMenu(mention);
+  };
+  const replaceComposerRange = (
+    start: number,
+    end: number,
+    inserted: string,
+    selectInserted = false,
+  ) => {
+    const element = input.current;
+    const currentText = element?.value ?? draft;
+    const next = currentText.slice(0, start) + inserted + currentText.slice(end);
+    const nextStart = selectInserted ? start : start + inserted.length;
+    const nextEnd = start + inserted.length;
+    setMentionMenu(null);
+    setDismissedAt(null);
+    dispatch({ type: "SetComposer", value: next });
+    setSelectionRange({ start: nextStart, end: nextEnd, focused: true });
+    requestAnimationFrame(() => {
+      if (element?.isConnected) {
+        element.focus();
+        element.setSelectionRange(nextStart, nextEnd);
+      }
+    });
+  };
+  const selectMentionItem = (item: MentionItem) => {
+    if (!mentionMenu) return;
+    const { start, end } = mentionMenu;
+    if (item.action.kind === "open_secret_create") {
+      setMentionMenu(null);
+      setDismissedAt(null);
+      setSecretDialog({ replaceStart: start, replaceEnd: end });
+      return;
+    }
+    replaceComposerRange(start, end, item.action.text);
+  };
+  const removeActiveSecretToken = (token: ComposerSecretTokenSpan) => {
+    const removeEnd =
+      draft[token.end] === " " ? token.end + 1 : token.end;
+    setRevealedPillSurrogate(null);
+    replaceComposerRange(token.start, removeEnd, "");
+  };
   const menuActions: ComposerMenuAction[] = [
     {
       id: "add_file",
@@ -391,6 +570,23 @@ export function Composer({
         unsupported(t("composer.menu.addFileUnsupported"));
         setMenu(null);
         input.current?.focus();
+      },
+    },
+    {
+      id: "add_secret",
+      section: "add",
+      label: t("composer.menu.addSecret"),
+      description: t("composer.menu.addSecretDescription"),
+      icon: "key",
+      hint: "@",
+      disabled: child || !ready || offlineDraft || historyLocked,
+      run: () => {
+        const element = input.current;
+        const start = element?.selectionStart ?? draft.length;
+        const end = element?.selectionEnd ?? start;
+        setMenu(null);
+        setMentionMenu(null);
+        setSecretDialog({ replaceStart: start, replaceEnd: end });
       },
     },
     ...agentSlashActions,
@@ -551,6 +747,49 @@ export function Composer({
       menu={
         <>
           {actionMenu}
+          {mentionVisible && mentionMenu && (
+            <ComposerMentionMenu
+              groups={mentionGroups}
+              activeItemId={activeMentionItem?.id}
+              onHover={(index) =>
+                setMentionCursor({ query: mentionMenu.query, index })
+              }
+              onSelect={selectMentionItem}
+            />
+          )}
+          {secretDialog && (
+            <SecretVarDialog
+              key={`${secretDialog.editing?.surrogate ?? "new"}:${secretDialog.replaceStart}:${secretDialog.replaceEnd}`}
+              ownerId={ownerId}
+              sessionId={state.sessionId}
+              editing={secretDialog.editing}
+              onSave={(tokenText) => {
+                const { replaceStart, replaceEnd, editing } = secretDialog;
+                setSecretDialog(null);
+                setRevealedPillSurrogate(null);
+                replaceComposerRange(
+                  replaceStart,
+                  replaceEnd,
+                  tokenText,
+                  Boolean(editing),
+                );
+              }}
+              onClose={() => {
+                const savedRange = secretDialog;
+                setSecretDialog(null);
+                requestAnimationFrame(() => {
+                  const element = input.current;
+                  if (element?.isConnected) {
+                    element.focus();
+                    element.setSelectionRange(
+                      savedRange.replaceEnd,
+                      savedRange.replaceEnd,
+                    );
+                  }
+                });
+              }}
+            />
+          )}
           {menu === "agent" && (
             <AgentModeMenu
               agents={state.agents}
@@ -798,7 +1037,139 @@ export function Composer({
           ))}
         </div>
       )}
-      <div className="composer-editor">
+      {activeSecretToken && (
+        <div
+          ref={pillBarRef}
+          className="composer-secret-pill-bar"
+          data-testid="composer-secret-pill-bar"
+          role="toolbar"
+          aria-label={activeSecretToken.label ?? activeSecretToken.surrogate}
+          onMouseDown={(event) => event.preventDefault()}
+          onBlur={(event) => {
+            const next = event.relatedTarget as Node | null;
+            if (
+              next &&
+              (pillBarRef.current?.contains(next) || input.current === next)
+            ) {
+              return;
+            }
+            setSelectionRange((prev) =>
+              prev.focused ? { ...prev, focused: false } : prev,
+            );
+          }}
+        >
+          <span className="composer-secret-pill-bar-meta">
+            <Icon name="key" size={12} aria-hidden="true" />
+            <code>{activeSecretToken.label ?? activeSecretToken.surrogate}</code>
+            {pillRevealed &&
+              activeSecretResolved?.canReveal &&
+              activeSecretResolved.rawText !== undefined && (
+                <code className="composer-secret-pill-bar-secret">
+                  {activeSecretResolved.rawText}
+                </code>
+              )}
+          </span>
+          <span className="composer-secret-pill-bar-actions">
+            <button
+              type="button"
+              className="composer-secret-pill-bar-btn"
+              aria-label={t(
+                pillRevealed
+                  ? "vaultSecret.hide"
+                  : activeSecretResolved?.canReveal
+                    ? "vaultSecret.reveal"
+                    : "vaultSecret.unavailable",
+              )}
+              title={t(
+                pillRevealed
+                  ? "vaultSecret.hide"
+                  : activeSecretResolved?.canReveal
+                    ? "vaultSecret.reveal"
+                    : "vaultSecret.unavailable",
+              )}
+              aria-pressed={pillRevealed}
+              disabled={!activeSecretResolved?.canReveal}
+              onClick={() => {
+                if (activePillScope !== null) {
+                  setRevealedPillSurrogate((prev) =>
+                    prev === activePillScope ? null : activePillScope,
+                  );
+                }
+              }}
+            >
+              <Icon
+                name={pillRevealed ? "eye-off" : "eye"}
+                size={13}
+              />
+            </button>
+            <button
+              type="button"
+              className="composer-secret-pill-bar-btn"
+              aria-label={t("composer.secret.pillEdit")}
+              title={t("composer.secret.pillEdit")}
+              onClick={() => {
+                setMentionMenu(null);
+                setSecretDialog({
+                  replaceStart: activeSecretToken.start,
+                  replaceEnd: activeSecretToken.end,
+                  editing: {
+                    surrogate: activeSecretToken.surrogate,
+                    label: activeSecretToken.label,
+                    pending: activeSecretToken.pending,
+                  },
+                });
+              }}
+            >
+              <Icon name="edit" size={13} />
+            </button>
+            <button
+              type="button"
+              className="composer-secret-pill-bar-btn"
+              aria-label={t("composer.secret.pillRemove")}
+              title={t("composer.secret.pillRemove")}
+              onClick={() => removeActiveSecretToken(activeSecretToken)}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          </span>
+        </div>
+      )}
+      <div
+        className={`composer-editor${composerTokens.length > 0 ? " has-secret-pills" : ""}`}
+      >
+      {composerTokens.length > 0 && (
+        <div
+          ref={mirrorRef}
+          className="composer-secret-mirror"
+          aria-hidden="true"
+        >
+          {(() => {
+            const parts: ReactNode[] = [];
+            let cursor = 0;
+            for (const token of composerTokens) {
+              if (token.start > cursor) {
+                parts.push(draft.slice(cursor, token.start));
+              }
+              parts.push(
+                <mark
+                  key={`${token.start}:${token.surrogate}`}
+                  className="composer-secret-pill"
+                  data-active={
+                    activeSecretToken?.start === token.start || undefined
+                  }
+                >
+                  {token.raw}
+                </mark>,
+              );
+              cursor = token.end;
+            }
+            const tail = draft.slice(cursor);
+            if (tail) parts.push(tail);
+            if (draft.endsWith("\n")) parts.push("\n");
+            return parts;
+          })()}
+        </div>
+      )}
       {canExpand && (
         <button
           type="button"
@@ -827,9 +1198,38 @@ export function Composer({
           (state.isCreatingSession && !recovery)
         }
         rows={2}
-        aria-controls={slashVisible ? "composer-slash-palette" : undefined}
-        aria-expanded={slashVisible || undefined}
-        aria-activedescendant={slashVisible ? activeSlashId : undefined}
+        aria-controls={
+          mentionVisible
+            ? "composer-mention-palette"
+            : slashVisible
+              ? "composer-slash-palette"
+              : undefined
+        }
+        aria-expanded={mentionVisible || slashVisible || undefined}
+        aria-activedescendant={
+          mentionVisible
+            ? activeMentionItem?.optionId
+            : slashVisible
+              ? activeSlashId
+              : undefined
+        }
+        onScroll={(event) => {
+          if (mirrorRef.current) {
+            mirrorRef.current.scrollTop = event.currentTarget.scrollTop;
+          }
+        }}
+        onFocus={(event) => updateSelection(event.currentTarget, true)}
+        onBlur={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (next && pillBarRef.current?.contains(next)) return;
+          setSelectionRange((prev) =>
+            prev.focused ? { ...prev, focused: false } : prev,
+          );
+        }}
+        onSelect={(event) => {
+          if (composition.current) return;
+          updateSelection(event.currentTarget, true);
+        }}
         onPaste={(event) => {
           if (offlineDraft) return; // Keep native text paste, but do not admit attachments.
           const files = Array.from(event.clipboardData.items)
@@ -867,6 +1267,8 @@ export function Composer({
           const element = event.currentTarget;
           if (element.value === draft) resizeInput(element);
           else dispatch({ type: "SetComposer", value: element.value });
+          syncAtMention(element);
+          updateSelection(element, true);
         }}
         onChange={(event) => {
           const element = event.currentTarget;
@@ -879,6 +1281,28 @@ export function Composer({
           }
           if (element.value !== draft)
             dispatch({ type: "SetComposer", value: element.value });
+          syncAtMention(element);
+          updateSelection(element, true);
+        }}
+        onClick={(event) => {
+          updateSelection(event.currentTarget, true);
+          syncAtMention(event.currentTarget);
+        }}
+        onKeyUp={(event) => {
+          if (
+            composition.current ||
+            event.nativeEvent.isComposing ||
+            event.nativeEvent.keyCode === 229
+          )
+            return;
+          if (
+            ["ArrowLeft", "ArrowRight", "Home", "End", "Backspace", "Delete"].includes(
+              event.key,
+            )
+          ) {
+            updateSelection(event.currentTarget, true);
+            syncAtMention(event.currentTarget);
+          }
         }}
         onKeyDown={(e) => {
           if (
@@ -887,6 +1311,74 @@ export function Composer({
             e.nativeEvent.keyCode === 229
           )
             return;
+          if (mentionVisible && mentionMenu && e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            setDismissedAt(
+              `${e.currentTarget.value.slice(0, mentionMenu.start)}\0${mentionMenu.start}`,
+            );
+            setMentionMenu(null);
+            return;
+          }
+          if (
+            mentionVisible &&
+            mentionMenu &&
+            mentionItems.length > 0 &&
+            ["ArrowDown", "ArrowUp", "Tab"].includes(e.key)
+          ) {
+            e.preventDefault();
+            if (e.key === "Tab" && activeMentionItem) {
+              selectMentionItem(activeMentionItem);
+            } else {
+              const delta = e.key === "ArrowDown" ? 1 : -1;
+              setMentionCursor({
+                query: mentionMenu.query,
+                index:
+                  (mentionIndex + delta + mentionItems.length) %
+                  mentionItems.length,
+              });
+            }
+            return;
+          }
+          if (
+            mentionVisible &&
+            mentionMenu &&
+            e.key === "Enter" &&
+            !e.shiftKey &&
+            activeMentionItem
+          ) {
+            e.preventDefault();
+            selectMentionItem(activeMentionItem);
+            return;
+          }
+          if (composerTokens.length > 0 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            const atomic = applyAtomicTokenKeyDown(
+              e.currentTarget.value,
+              e.currentTarget.selectionStart ?? 0,
+              e.currentTarget.selectionEnd ?? 0,
+              e.key,
+              e.shiftKey,
+              composerTokens,
+            );
+            if (atomic.handled) {
+              e.preventDefault();
+              const element = e.currentTarget;
+              if (atomic.nextText !== undefined) {
+                dispatch({ type: "SetComposer", value: atomic.nextText });
+              }
+              setSelectionRange({
+                start: atomic.nextStart,
+                end: atomic.nextEnd,
+                focused: true,
+              });
+              requestAnimationFrame(() => {
+                if (element.isConnected) {
+                  element.setSelectionRange(atomic.nextStart, atomic.nextEnd);
+                }
+              });
+              return;
+            }
+          }
           if (slashVisible && e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();

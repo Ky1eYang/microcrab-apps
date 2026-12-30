@@ -44,6 +44,11 @@ export interface StateNode {
   // member key and projected string for selected-container formatting only.
   key: string;
   projectedString?: string;
+  // Structural root and path stay populated even without `exactRoots`
+  // (e.g. injected `readInspection` / `buildStateTree`) so `vault_surrogates`
+  // entry and leaf nodes remain resolvable.
+  structuralRoot?: string;
+  structuralPath?: readonly string[];
   rootKey?: string;
   path?: readonly string[];
   childrenLimited?: true;
@@ -166,6 +171,8 @@ function projectStateTree(
     canReference: boolean,
   ) => {
     if (canReference) node.reference = stateReference(key, "visible", path);
+    node.structuralRoot = key;
+    node.structuralPath = path;
     if (exactRoots?.has(key)) {
       node.rootKey = key;
       node.path = path;

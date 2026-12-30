@@ -794,6 +794,7 @@ async fn create_admitted_inner(
         ToolRegistration::Builtin(BuiltinTool::Reference),
         ToolRegistration::Builtin(BuiltinTool::Job),
         ToolRegistration::Builtin(BuiltinTool::Sleep),
+        ToolRegistration::Builtin(BuiltinTool::Variable),
     ]);
     // Core retains the exact frozen definitions on restore/fork and rejects
     // unadvertised calls; this only registers the applicable native wiring.
@@ -1124,6 +1125,11 @@ async fn create_admitted_inner(
             })
         })
         .unwrap_or_else(|| prompt_config.infer_provenance(agent.as_ref()));
+    let owner_digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(record.owner.as_bytes()).to_vec()
+    };
+    let caller_vault_key = manager.lookup_caller_vault_key(&record.owner, &record.id);
     let builder = Session::builder_arc(naming_admission.clone(), runtime)
         .model_roles(roles)
         .prompt_config(prompt_config)
@@ -1145,6 +1151,7 @@ async fn create_admitted_inner(
             ..Default::default()
         })
         .session_id(record.id.clone())
+        .owner_digest(owner_digest)
         .host(host.clone())
         .limits(limits)
         .catalog(catalog)
@@ -1155,6 +1162,11 @@ async fn create_admitted_inner(
             &manager.storage,
             &record,
         ));
+    let builder = if let Some(key) = caller_vault_key {
+        builder.vault_kek(microcrab_session::VaultKekSource::CallerComposite(key))
+    } else {
+        builder
+    };
     let builder = if let Some(agent) = agent {
         builder.agent(agent)
     } else {
@@ -1192,6 +1204,15 @@ async fn create_admitted_inner(
             (None, None) => microcrab_app_bootstrap::session::Preparation::Create,
         };
         let session = microcrab_app_bootstrap::session::prepare(builder, preparation).await?;
+        if caller_vault_key.is_some()
+            && matches!(
+                session.vault_unlock_status(),
+                microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+                    | microcrab_session::VaultUnlockStatus::ScopeOrIntegrityMismatch
+            )
+        {
+            manager.purge_caller_vault_key(&record.owner, &record.id);
+        }
         if let Err(error) = session
             .permission_controller()
             .bind_project_id(record.project_id.as_deref())

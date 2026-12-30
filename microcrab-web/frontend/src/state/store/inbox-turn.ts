@@ -5,6 +5,11 @@ import { isDirectUserSource } from "../../client/input-source";
 import { createBlock, projectRetryReceipt } from "../../client/projector";
 import { observeTurnLifecycle } from "../../client/turn-lifecycle";
 import { traceEvent } from "../../client/trace";
+import {
+  buildSealedVaultDeltaForText,
+  promoteDraftPendingSecrets,
+} from "../../client/session-vault";
+import { expandComposerSecretTokens } from "../../client/composer-secret-tokens";
 import type {
   AgentInfo,
   AppAction,
@@ -248,7 +253,11 @@ export class InboxAndSubmissionController {
   private async awaitAdmission(
     request: InputAdmission,
     sessionId: string,
-    params?: { input: PluginInput; activate_if_idle?: true },
+    params?: {
+      input: PluginInput;
+      activate_if_idle?: true;
+      sealed_vault_delta?: string;
+    },
   ) {
     if (request.status) return;
     const cycle = this.deps.getLifecycle();
@@ -778,10 +787,12 @@ export class InboxAndSubmissionController {
       ).kind !== "none"
     )
       throw Error(t("composer.inbox.unavailable"));
+    const ownerIdAtStart = this.currentOwner(state);
+    const wireTextAtStart = expandComposerSecretTokens(text, ownerIdAtStart, id, false);
     const limits = state.capabilities?.limits;
     if (
       advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
-      !turnFitsBudget(text, images, limits?.command_bytes ?? 1024 * 1024)
+      !turnFitsBudget(wireTextAtStart, images, limits?.command_bytes ?? 1024 * 1024)
     )
       throw Error(t("composer.images.tooLarge"));
     const operationId = crypto.randomUUID();
@@ -841,8 +852,10 @@ export class InboxAndSubmissionController {
         return;
       }
       images = prepared;
+      const ownerId = this.currentOwner();
+      const wireText = expandComposerSecretTokens(text, ownerId, id, false);
       const input = await this.deps.getPlugins().preprocess(
-        { parts: draftParts(text, images) },
+        { parts: draftParts(wireText, images) },
         operationId,
         id,
         () => {
@@ -867,7 +880,33 @@ export class InboxAndSubmissionController {
         return;
       }
       this.deps.reconcileImageFallbacks(id, operationId, images, input.parts);
-      await this.awaitAdmission(admission, id, { input });
+      const sealedVaultDelta = await this.prepareSealedVaultDelta(id, wireText, false);
+      if (sealedVaultDelta) {
+        const latestAfterUnlock = this.deps.getState();
+        if (
+          !current() ||
+          latestAfterUnlock.composer !== text ||
+          !sameImageIds(
+            latestAfterUnlock.composerImages,
+            images.map((image) => image.id),
+          )
+        ) {
+          this.deps.getPlugins().forget(operationId);
+          this.deps.retireImageFallbacks(operationId);
+          if (this.inboxRequests.get(id)?.operationId === operationId)
+            this.inboxRequests.delete(id);
+          this.deps.update({
+            inboxPending: this.inboxRequests.has(
+              this.deps.getState().sessionId ?? "",
+            ),
+          });
+          return;
+        }
+      }
+      await this.awaitAdmission(admission, id, {
+        input,
+        ...(sealedVaultDelta ? { sealed_vault_delta: sealedVaultDelta } : {}),
+      });
     } catch (error) {
       if (cycle !== this.deps.getLifecycle()) return;
       if (
@@ -1021,13 +1060,21 @@ export class InboxAndSubmissionController {
     if (!latestState.sessionId && !hasMode(selectedAgent))
       throw Error(t("composer.mode.empty"));
     const limits = latestState.capabilities?.limits;
-    if (
-      advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
-      !turnFitsBudget(text, images, limits?.command_bytes ?? 1024 * 1024)
-    )
-      throw Error(t("composer.images.tooLarge"));
     const opId = crypto.randomUUID();
     let id = latestState.sessionId;
+    const createdFromDraft = !id;
+    const ownerIdAtStart = this.currentOwner(latestState);
+    const initialWireText = expandComposerSecretTokens(
+      text,
+      ownerIdAtStart,
+      id,
+      createdFromDraft,
+    );
+    if (
+      advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
+      !turnFitsBudget(initialWireText, images, limits?.command_bytes ?? 1024 * 1024)
+    )
+      throw Error(t("composer.images.tooLarge"));
     let admission: InputAdmission | undefined;
     const accepted = () =>
       id &&
@@ -1053,7 +1100,7 @@ export class InboxAndSubmissionController {
         "user",
       ),
       payload: {
-        text,
+        text: initialWireText,
         mime: "text/markdown",
         formatHint: "markdown",
         attachments: initialAttachments,
@@ -1182,6 +1229,7 @@ export class InboxAndSubmissionController {
           this.deps.upsert(session);
         }
         if (!id) throw Error(t("error.session.createRejected"));
+        promoteDraftPendingSecrets(ownerIdAtStart, id);
         this.deps.promoteImageFallbacks(id, opId);
         this.deps.update({
           pendingSessionCreation: null,
@@ -1266,8 +1314,15 @@ export class InboxAndSubmissionController {
         return;
       }
       images = prepared;
+      const wireOwnerId = this.currentOwner();
+      const wireText = expandComposerSecretTokens(
+        text,
+        wireOwnerId,
+        id,
+        createdFromDraft,
+      );
       const input = await this.deps.getPlugins().preprocess(
-        { parts: draftParts(text, images) },
+        { parts: draftParts(wireText, images) },
         opId,
         id,
         () => {
@@ -1346,8 +1401,50 @@ export class InboxAndSubmissionController {
         epoch,
         route,
       };
+      const sealedVaultDelta = await this.prepareSealedVaultDelta(
+        id,
+        wireText,
+        createdFromDraft,
+      );
+      if (sealedVaultDelta) {
+        const curAfterUnlock = this.deps.getState();
+        if (
+          cycle !== this.deps.getLifecycle() ||
+          route !== this.deps.getComposerRoute() ||
+          epoch !== this.deps.getDraftEpoch() ||
+          id !== curAfterUnlock.sessionId ||
+          curAfterUnlock.composer !== text ||
+          !sameImageIds(
+            curAfterUnlock.composerImages,
+            images.map((image) => image.id),
+          )
+        ) {
+          if (
+            cycle === this.deps.getLifecycle() &&
+            route === this.deps.getComposerRoute() &&
+            id === curAfterUnlock.sessionId
+          ) {
+            this.deps.update({
+              isCreatingSession: false,
+              transcript: {
+                ...curAfterUnlock.transcript,
+                blocks: curAfterUnlock.transcript.blocks.filter(
+                  (block) => block.operationId !== opId,
+                ),
+              },
+            });
+          }
+          this.deps.getPlugins().forget(opId);
+          this.deps.retireImageFallbacks(opId);
+          return;
+        }
+      }
       this.unknownSubmissions.set(id, admission);
-      await this.awaitAdmission(admission, id, { input, activate_if_idle: true });
+      await this.awaitAdmission(admission, id, {
+        input,
+        activate_if_idle: true,
+        ...(sealedVaultDelta ? { sealed_vault_delta: sealedVaultDelta } : {}),
+      });
       if (cycle !== this.deps.getLifecycle()) return;
       if (admission.status) return accepted();
       throw new CommandError(
@@ -1486,11 +1583,22 @@ export class InboxAndSubmissionController {
     if (images.length && state.capabilities?.features.image_data !== true)
       throw Error(t("composer.images.unsupported"));
     const limits = state.capabilities?.limits;
+    const ownerIdAtStart = this.currentOwner(state);
+    const wireTrailing = expandComposerSecretTokens(
+      batch.trailingText,
+      ownerIdAtStart,
+      id,
+      false,
+    );
+    const wireCommands = batch.commands.map((cmd) => ({
+      ...cmd,
+      raw_args: expandComposerSecretTokens(cmd.raw_args ?? "", ownerIdAtStart, id, false),
+    }));
     if (
       hasUserInput &&
       advertisedFrameBytes(limits?.max_frame_bytes) === undefined &&
       !turnFitsBudget(
-        batch.trailingText,
+        wireTrailing,
         images,
         limits?.command_bytes ?? 1024 * 1024,
       )
@@ -1533,15 +1641,21 @@ export class InboxAndSubmissionController {
       );
       if (!prepared || !stillSameDraft()) return;
       images = prepared;
-      userInput = { parts: draftParts(batch.trailingText, images) };
+      userInput = { parts: draftParts(wireTrailing, images) };
     }
 
+    const sealedVaultDelta = await this.prepareSealedVaultDelta(
+      id,
+      [wireTrailing, ...wireCommands.map((cmd) => cmd.raw_args ?? "")].join("\n"),
+    );
+    if (sealedVaultDelta && !stillSameDraft()) return;
     const receipt = await this.deps.call<NativeOperation>(
       "session.slash",
       {
         operation_id: opId,
-        commands: batch.commands,
+        commands: wireCommands,
         ...(userInput ? { user_input: userInput } : {}),
+        ...(sealedVaultDelta ? { sealed_vault_delta: sealedVaultDelta } : {}),
       },
       id,
     );
@@ -1561,5 +1675,28 @@ export class InboxAndSubmissionController {
       this.reconcileSubmission(receipt);
     }
     return receipt;
+  }
+
+  private currentOwner(state = this.deps.getState()): string | undefined {
+    return state.authSession?.authenticated
+      ? state.authSession.principal?.owner
+      : undefined;
+  }
+
+  private async prepareSealedVaultDelta(
+    sessionId: string,
+    draftText: string,
+    allowDraftFallback = false,
+  ): Promise<string | undefined> {
+    const state = this.deps.getState();
+    const delta = await buildSealedVaultDeltaForText({
+      apiBase: state.apiBase,
+      ownerId: this.currentOwner(state),
+      sessionId,
+      draftText,
+      allowDraftFallback,
+    });
+    if (delta) await this.deps.getApi().awaitSessionVaultUnlock(sessionId);
+    return delta;
   }
 }

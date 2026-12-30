@@ -935,13 +935,11 @@
  * Decorative separators, cards, groups, ghosts and the composer shell keep --border. */
 .settings-input,
 .port-input,
-.dropdown-text-input,
 .settings-textarea,
 .trajectory-search {
   border-color: var(--control-border);
 }
 .settings-input:focus,
-.dropdown-text-input:focus,
 .settings-textarea:focus {
   border-color: var(--focus);
 }

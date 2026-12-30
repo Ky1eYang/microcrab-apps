@@ -124,6 +124,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/sessions/{session_id}/runtime",
         commands::SESSION_OPEN,
     ),
+    // Install or update the caller composite Vault KEK (`VaultKekSource::CallerComposite`).
+    Endpoint::put(
+        "/api/v1/sessions/{session_id}/vault/unlock",
+        commands::VAULT_UNLOCK,
+    ),
     Endpoint::post(
         "/api/v1/sessions/{session_id}/auto-compaction/retry",
         commands::SESSION_RETRY_AUTO_COMPACTION,

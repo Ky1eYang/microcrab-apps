@@ -58,7 +58,8 @@
   outline-offset: 2px;
 }
 
-.home-page-container .composer-editor > .home-composer-textarea {
+.home-page-container .composer-editor > .home-composer-textarea,
+.home-page-container .composer-editor > .composer-secret-mirror {
   padding: var(--sp-4) var(--sp-4) var(--sp-2);
   font-size: var(--fs-lg);
 }
@@ -80,7 +81,8 @@
     padding: var(--sp-4) var(--sp-3);
   }
 
-  .home-page-container .composer-editor > .home-composer-textarea {
+  .home-page-container .composer-editor > .home-composer-textarea,
+  .home-page-container .composer-editor > .composer-secret-mirror {
     padding-inline: var(--sp-3);
   }
 }

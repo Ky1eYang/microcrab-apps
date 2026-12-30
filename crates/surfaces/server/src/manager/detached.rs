@@ -870,12 +870,13 @@ impl Manager {
             .await
             .map_err(map_store_error)
     }
-    /// Drop a session's resident projection (deletion, privacy).
+    /// Drop a session's resident projection and cached caller vault key (deletion, privacy).
     pub(super) fn forget_dormant(&self, id: &str) {
         self.dormant_views
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|entry| entry.session_id != id);
+        self.purge_caller_vault_key_by_session(id);
     }
     /// One bounded revision read validates a resident projection on warm attaches.
     /// With `history`, undo/redo availability is resolved too. Callers own
@@ -1357,6 +1358,27 @@ impl Manager {
         let mut state = dormant_current_state(recover, false).map_err(safe)?;
         state["agent_init"] = json!(agent_init);
         state["agent_initialization_pending"] = json!(agent_initialization_pending);
+        let mut session = session;
+        if let Some(recover) = recover {
+            let sealed_vault = recover.state.sealed_vault_box();
+            let status = match sealed_vault.as_deref() {
+                None => "unlocked",
+                Some(b64) => {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64.as_bytes()) {
+                        Ok(raw) if raw.len() >= 5 && raw[4] == 0x01 => {
+                            "expired_process_incarnation"
+                        }
+                        _ => "awaiting_caller_key",
+                    }
+                }
+            };
+            session["vault"] = json!({
+                "status": status,
+                "sealed_vault": sealed_vault,
+                "surrogates": recover.state.public_vault_surrogates(),
+            });
+        }
         Ok(view::complete_snapshot(
             json!({"history_page_error":dormant.page_error,"display":display,"inbox":{"items":[],"active":false,"paused":false},"statistics":statistics,"compactions":compactions,"history_available":history_available,"travel_failure":dormant.travel_failure,"client_tools":client_tools,"slash_catalog":[],"session":session,"messages":page["items"],"messages_truncated":page["truncated"],"next_cursor":page["next_cursor"],"history_view":history_view,"history":history,"operations":operations,"superseded_failure_operation_ids":superseded_failure_operation_ids,"operations_truncated":truncated,"state":state,"executions":executions,"host_connected":false}),
         ))
@@ -1823,8 +1845,14 @@ fn dormant_current_state(
         .as_object_mut()
         .expect("Variables is an object")
         .retain(|key, _| {
-            key != "references" && !microcrab_protocol::is_system_reserved_state_key(key)
+            key != "references"
+                && key != "vault_surrogates"
+                && !microcrab_protocol::is_system_reserved_state_key(key)
         });
+    let vault_surrogates = recover.state.public_vault_surrogates();
+    if !vault_surrogates.is_empty() {
+        values["vault_surrogates"] = json!(vault_surrogates);
+    }
     let registry =
         microcrab_session::runtime::execution::ExecutionRegistry::new(recover.state.limits.clone());
     registry.restore(&recover.state.executions)?;

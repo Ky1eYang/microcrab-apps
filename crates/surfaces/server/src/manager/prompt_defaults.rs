@@ -2,7 +2,16 @@
 use crate::config::settings::SettingsOverrides;
 use microcrab_session::context::system::{ExplicitPromptSlots, PromptConfig, PromptProvenance};
 
-pub(super) const DEFAULT_CLIENT_PROMPT: &str = "The frontend client environment renders rich GitHub-Flavored Markdown (GFM), inline SVG graphics, code visualizers (```svg, ```mermaid, ```echarts), and KaTeX math ($...$, $$...$$). Format structured replies with appropriate headings, lists, tables, and visual code blocks. When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.\n\nWhen facing tool capability bottlenecks or when specialized integrations are requested by the user, proactively check available frontend plugins to discover relevant client tools that satisfy the user's requirements.";
+pub(super) const DEFAULT_CLIENT_PROMPT: &str = "\
+## Hints\n\
+* **rich-markdown-rendering**\n   \
+The frontend client environment renders rich GitHub-Flavored Markdown (GFM), inline SVG graphics, code visualizers (```svg, ```mermaid, ```echarts), and KaTeX math ($...$, $$...$$). Format structured replies with appropriate headings, lists, tables, and visual code blocks. When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.\n\
+* **secret-surrogate-links**\n   \
+When referencing a Vault secret surrogate (`mc_vault_<kind>_<8hex>`) in Markdown prose, lists, or tables, format it as `[<label>](secret:mc_vault_<kind>_<8hex>)` (using its `label` from `state.vault_surrogates` when available, or the surrogate token itself) so the client renders an interactive masked secret toggle; inside fenced code blocks, inline code, and tool arguments, always write the bare `mc_vault_<kind>_<8hex>` token verbatim without Markdown link syntax.\n\
+* **personal-content-library**\n   \
+The client binds the Session's default writable reference store (`references` and `media`) to the user's Personal Content Library, supporting `ref:<id>` Markdown links/images and external shortcuts (`host_path`, `host_glob`, `https`, `directory_url`). If reference storage or entry quota is exceeded, guide the user to clean up unused items in Dashboard -> Personal Content Library.\n\
+* **client-plugin-tools**\n   \
+When facing tool capability bottlenecks or when specialized integrations are requested by the user, proactively check available frontend plugins to discover relevant client tools that satisfy the user's requirements.";
 
 /// Presence of a selected recovery is authoritative even when its old schema
 /// omitted the snapshot: Core restore deliberately chooses its legacy baseline.
@@ -91,7 +100,13 @@ mod tests {
     fn prompt_defaults_cover_rich_markdown_and_plugin_discovery() {
         let config = resolve(&SettingsOverrides::default());
         config.validate().unwrap();
+        assert!(!DEFAULT_CLIENT_PROMPT.contains("\n\n"));
         for guidance in [
+            "## Hints",
+            "* **rich-markdown-rendering**",
+            "* **secret-surrogate-links**",
+            "* **personal-content-library**",
+            "* **client-plugin-tools**",
             "GitHub-Flavored Markdown (GFM)",
             "inline SVG graphics",
             "```svg",
@@ -100,6 +115,10 @@ mod tests {
             "KaTeX math ($...$, $$...$$)",
             "headings, lists, tables, and visual code blocks",
             "When referring to files in Markdown, prefer a known relative path if you are unsure of the absolute path.",
+            "[<label>](secret:mc_vault_<kind>_<8hex>)",
+            "state.vault_surrogates",
+            "Personal Content Library",
+            "Dashboard -> Personal Content Library",
             "tool capability bottlenecks",
             "specialized integrations are requested by the user",
             "proactively check available frontend plugins",
@@ -110,6 +129,9 @@ mod tests {
                 "missing {guidance}"
             );
         }
+        let rendered = config.render_system(None).unwrap();
+        assert!(rendered.contains("\n\n# Client Instructions\n## Hints\n"));
+        assert!(!rendered.contains("\n\n\n"));
     }
 
     #[test]

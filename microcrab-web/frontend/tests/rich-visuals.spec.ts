@@ -488,6 +488,17 @@ test("currency, ambiguous dollars, malformed math and untrusted math fall back q
   await mount(page, "Costs $5 and $10. Also $word$ and $ x $.");
   await expect(page.getByTestId("math-preview")).toHaveCount(0);
   expect(requests.filter((url) => /math-engine|\.woff/.test(url))).toEqual([]);
+  await update(page, {
+    text: "- BTC closed around **$48,042**, down about **2.1%**, after **$47,697–$49,200**.",
+  });
+  await expect(page.locator(".markdown-body strong")).toHaveText([
+    "$48,042",
+    "2.1%",
+    "$47,697–$49,200",
+  ]);
+  expect(await page.locator(".markdown-body").innerText()).not.toContain("**");
+  await expect(page.getByTestId("math-preview")).toHaveCount(0);
+  expect(requests.filter((url) => /math-engine|\.woff/.test(url))).toEqual([]);
   await update(page, { text: "$\\href{https://evil.test}{x}$" });
   await expect(page.getByTestId("math-preview")).toHaveCount(0);
   await update(page, { text: "$$\n\\frac{a}{b} = c\n$$" });

@@ -73,6 +73,8 @@ import {
 } from "./api/routes";
 import { HostTransportController } from "./api/host-transport";
 import { UserResourceClient } from "./api/user-resources";
+import { getOrCreateCallerVaultKeyHex } from "./vault-key";
+import { clearAllSessionVaults } from "./session-vault";
 
 export {
   defaultApiBase,
@@ -137,6 +139,7 @@ export class ApiClient {
   private writer: ApplicationFrameWriter | null = null;
   private reader: ApplicationFrameReader | null = null;
   private socketDiagnostics = new TransportDiagnosticStreak("global_socket");
+  private authenticatedOwnerId: string | null = null;
   readonly tabId = crypto.randomUUID();
 
   private readonly httpCall: HttpCall = (
@@ -367,6 +370,7 @@ export class ApiClient {
       });
       status = response.status;
       if (response.status === 401) {
+        this.setAuthenticatedOwner(null);
         const body = await response.json().catch(() => null);
         return {
           authenticated: false,
@@ -377,7 +381,13 @@ export class ApiClient {
       }
       if (!response.ok)
         throw Error(`Authentication unavailable (${response.status})`);
-      return await response.json();
+      const session = (await response.json()) as BrowserAuthSession;
+      const nextOwner =
+        session.authenticated && typeof session.principal?.owner === "string"
+          ? session.principal.owner
+          : null;
+      this.setAuthenticatedOwner(nextOwner);
+      return session;
     } catch (error) {
       if (!controller.signal.aborted || timedOut)
         reportDiagnostic("auth", "session", error, status);
@@ -418,8 +428,18 @@ export class ApiClient {
       }
     } catch {}
   }
+  private setAuthenticatedOwner(nextOwner: string | null): void {
+    if (
+      !nextOwner ||
+      (this.authenticatedOwnerId && this.authenticatedOwnerId !== nextOwner)
+    ) {
+      clearAllSessionVaults();
+    }
+    this.authenticatedOwnerId = nextOwner;
+  }
   /** Returns the IdP end-session URL to visit, when the server provides one. */
   async logout(): Promise<string | undefined> {
+    this.setAuthenticatedOwner(null);
     this.clearHostCredentials();
     let status: number | undefined;
     try {
@@ -1112,6 +1132,17 @@ export class ApiClient {
     // Allow request/store rejection handlers to record exact operation outcomes.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+  async callerVaultKeyHex(): Promise<string | null> {
+    const owner = this.authenticatedOwnerId;
+    if (!owner) return null;
+    return getOrCreateCallerVaultKeyHex(this.base, owner);
+  }
+  async awaitSessionVaultUnlock(sessionId: string, timeoutMs = 3_000): Promise<void> {
+    const socket = this.sessionTransport?.() ?? null;
+    if (!socket || socket.sessionId !== sessionId) return;
+    await socket.awaitVaultUnlock?.(timeoutMs);
+  }
+
   private async http<T>(
     url: string,
     method: string,
@@ -1142,6 +1173,21 @@ export class ApiClient {
     }, timeout);
     this.httpPending.add(controller);
     try {
+      let attachVaultKey = false;
+      if (url.startsWith(this.base)) {
+        try {
+          const pathname = new URL(url).pathname;
+          attachVaultKey =
+            pathname.startsWith("/api/v1/") &&
+            pathname !== "/api/v1/health" &&
+            !pathname.startsWith("/api/v1/a2a/");
+        } catch {
+          attachVaultKey = false;
+        }
+      }
+      const vaultKey = attachVaultKey
+        ? await this.callerVaultKeyHex().catch(() => null)
+        : null;
       const response = await fetch(url, {
         method,
         credentials: "include",
@@ -1155,12 +1201,14 @@ export class ApiClient {
           ...(body === undefined ? {} : { "Content-Type": contentType }),
           ...(requestId ? { "X-Request-ID": requestId } : {}),
           ...(executorLease ? { "X-Microcrab-Executor-Lease": executorLease } : {}),
+          ...(vaultKey ? { "X-MicroCrab-Vault-Key": vaultKey } : {}),
         },
         body,
         signal: controller.signal,
       });
       status = response.status;
       if (response.status === 401) {
+        this.setAuthenticatedOwner(null);
         // Auth suspension stops other traffic immediately. This already-received
         // response must finish its bounded read: it may report an admitted
         // mutation whose outcome remains unknown. Its own timeout still applies.

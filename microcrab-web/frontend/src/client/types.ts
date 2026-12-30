@@ -59,6 +59,8 @@ export interface ModelOutputTokenBudget {
   cap_source: "provider" | "administrator_ceiling" | "administrator" | "owner" | "project" | "session" | null;
 }
 
+import type { SessionVaultWireState } from "./session-vault";
+
 export interface NativeSession {
   /** Present only when an actual conversation Host grant exists. */
   host_flavor?: ConversationHostFlavor;
@@ -99,6 +101,8 @@ export interface NativeSession {
   retry_operation_id?: string | null;
   /** Workspace reachability when the host/backend reports it. */
   reachable?: boolean | null;
+  /** Optional encrypted vault envelope and public surrogate metadata. */
+  vault?: SessionVaultWireState;
 }
 export interface NativeToolDiagnostic {
   code: string;

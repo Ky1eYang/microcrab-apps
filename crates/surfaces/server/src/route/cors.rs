@@ -10,7 +10,7 @@ use axum::{
 use std::sync::Arc;
 
 const ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const ALLOW_HEADERS: &str = "content-type, accept, x-client-tab-id, x-client-trigger, x-request-id, x-microcrab-executor-lease";
+const ALLOW_HEADERS: &str = "content-type, accept, x-client-tab-id, x-client-trigger, x-request-id, x-microcrab-executor-lease, x-microcrab-vault-key";
 
 // The owner preflight must never grant cookie CORS to speaker endpoints or
 // intercept a retired path before the normal 404 fallback.

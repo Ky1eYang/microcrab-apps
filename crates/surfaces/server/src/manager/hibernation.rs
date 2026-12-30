@@ -213,6 +213,7 @@ pub(super) async fn evict_for_capacity(
         };
         if removed {
             prune_client_tool_owner(manager, &idle_id);
+            manager.purge_caller_vault_key_by_session(&idle_id);
             if below_cap {
                 break;
             }
@@ -295,6 +296,7 @@ impl Manager {
             if removed {
                 evicted_count += 1;
                 prune_client_tool_owner(self, &idle_id);
+                self.purge_caller_vault_key_by_session(&idle_id);
                 tracing::info!(
                     event = "session.hibernated",
                     session_id = %idle_id,

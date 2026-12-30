@@ -2,7 +2,7 @@ import { Fragment, useId, useMemo, useSyncExternalStore } from "react";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { remarkBoundedMath } from "./visualizers/remark-bounded-math";
 import { activeLocale, subscribeLocale, t } from "../i18n";
 import type { CitationScope } from "./citations/context";
 import { Markdown, type RichMarkdownContext } from "./views/Markdown";
@@ -13,7 +13,7 @@ import { Markdown, type RichMarkdownContext } from "./views/Markdown";
 const parser = unified()
   .use(remarkParse)
   .use(remarkGfm)
-  .use(remarkMath)
+  .use(remarkBoundedMath)
   .freeze();
 const nodeLimit = 512;
 const sourceLimit = 1024 * 1024;

@@ -65,7 +65,19 @@ async fn frozen_prompt_is_exact_owner_only_and_survives_dormancy() {
         &json!({
             "name":"f5_example",
             "description":"Original declared tool",
-            "parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+            "parameters":{
+                "type":"object",
+                "properties":{
+                    "_into":{
+                        "type":"string",
+                        "minLength":1,
+                        "maxLength":640,
+                        "description":"Redirect tool output into a variable or secret (see variable-capture)."
+                    },
+                    "query":{"type":"string"}
+                },
+                "required":["query"]
+            }
         })
     );
 

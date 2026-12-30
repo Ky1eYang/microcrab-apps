@@ -184,6 +184,11 @@ pub(super) fn project_live_session(
     session: &microcrab_session::Session,
 ) -> Result<(), Error> {
     value["mode"] = json!(session.state().selected_mode);
+    value["vault"] = json!({
+        "status": session.vault_unlock_status().as_str(),
+        "sealed_vault": session.sealed_vault(),
+        "surrogates": session.public_vault_surrogates(),
+    });
     communication_session(value, session, None)
 }
 fn base_session(record: &SessionRecord, legacy_model: &str, status: &str) -> Value {

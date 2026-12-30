@@ -106,6 +106,8 @@ pub(crate) enum SessionMethod {
     ExecutionsCancel,
     #[serde(rename = "session.slash")]
     SessionSlash,
+    #[serde(rename = "vault.unlock")]
+    VaultUnlock,
 }
 
 /// Resume metadata is an object on the wire, matching the browser's strict

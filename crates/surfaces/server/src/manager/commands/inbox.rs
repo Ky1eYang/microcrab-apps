@@ -46,10 +46,22 @@ async fn insert_with_source(
         return replay(reconcile(manager, operation).await?, command, &digest);
     }
     let resolver = if source.is_none() {
+        super::apply_sealed_vault_delta(
+            manager,
+            &managed,
+            &record,
+            params.sealed_vault_delta.as_deref(),
+        )?;
         sender_socket
             .map(|socket| browser_input_resolver(&managed, socket, &mut params.input))
             .transpose()?
     } else {
+        if params.sealed_vault_delta.is_some() {
+            return Err(WireError::new(
+                "invalid_request",
+                "sealed_vault_delta is only valid for direct user input",
+            ));
+        }
         None
     };
     let timestamp = now();

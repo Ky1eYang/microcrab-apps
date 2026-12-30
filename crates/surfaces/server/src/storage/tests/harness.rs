@@ -16,7 +16,6 @@ pub(super) use crate::storage::domain::library::{
 };
 pub(super) use crate::storage::domain::operations::{OperationPhase, RequestBinding, TargetKind};
 pub(super) use crate::storage::domain::teamwork::TeamworkEntry;
-pub(super) use crate::storage::orchestrator::dashboard::AppDashboardStore;
 pub(super) use crate::storage::orchestrator::directory::AppDirectory;
 pub(super) use crate::storage::orchestrator::execution::AppExecutionPins;
 pub(super) use microcrab_session::runtime::journal::{

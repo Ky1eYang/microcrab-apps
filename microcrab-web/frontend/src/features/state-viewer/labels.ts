@@ -65,6 +65,18 @@ export function stateLabels(locale: ResolvedLocale) {
     refInjectionCopied: t("stateViewer.refInjectionCopied", undefined, locale),
     expand: t("stateViewer.expand", undefined, locale),
     collapse: t("stateViewer.collapse", undefined, locale),
+    secretLocalNoticeUnlocked: t("stateViewer.secretLocalNoticeUnlocked", undefined, locale),
+    secretLocalNoticeUnavailable: t("stateViewer.secretLocalNoticeUnavailable", undefined, locale),
+    secretReveal: t("stateViewer.secretReveal", undefined, locale),
+    secretHide: t("stateViewer.secretHide", undefined, locale),
+    secretCopyReal: t("stateViewer.secretCopyReal", undefined, locale),
+    secretCopyRef: t("stateViewer.secretCopyRef", undefined, locale),
+    secretRealCopied: t("stateViewer.secretRealCopied", undefined, locale),
+    secretStatusAwaitingCallerKey: t("stateViewer.secretStatus.awaiting_caller_key", undefined, locale),
+    secretStatusCallerKeyMismatch: t("stateViewer.secretStatus.caller_key_mismatch", undefined, locale),
+    secretStatusExpiredProcess: t("stateViewer.secretStatus.expired_process_incarnation", undefined, locale),
+    secretStatusScopeMismatch: t("stateViewer.secretStatus.scope_or_integrity_mismatch", undefined, locale),
+    secretStatusEmpty: t("stateViewer.secretStatus.empty", undefined, locale),
   };
 }
 

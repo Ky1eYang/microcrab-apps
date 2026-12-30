@@ -32,6 +32,7 @@ import { isNativeStatistics } from "../client/statistics";
 import { t } from "../i18n";
 import type { ComposerImage, SlashInvocationInput } from "../client/types";
 import { hostPreferenceScope } from "../client/host-locators";
+import { syncSessionVaultFromWire } from "../client/session-vault";
 
 /** Visited sessions rendered from memory on return (v0.1.14 Q5). */
 const SESSION_CACHE_LIMIT = 8;
@@ -1683,7 +1684,22 @@ export class AppStore {
       ).catch((error) => this.toast(String(error)));
     }
   }
+  private syncSessionVault(
+    sessionId: string | undefined,
+    vault: NativeSession["vault"],
+  ) {
+    const ownerId = this.state.authSession?.authenticated
+      ? this.state.authSession.principal?.owner
+      : undefined;
+    syncSessionVaultFromWire({
+      apiBase: this.state.apiBase,
+      ownerId,
+      sessionId,
+      vault,
+    });
+  }
   private upsert(session: NativeSession) {
+    this.syncSessionVault(session.id, session.vault);
     this.sessionList.upsert(session);
   }
   private historyReads = new WeakSet<NativeSubscription>();
@@ -1793,6 +1809,7 @@ export class AppStore {
     target = snapshot,
     canonicalUnchanged = false,
   ) {
+    this.syncSessionVault(snapshot.session?.id, snapshot.session?.vault);
     snapshot = retainLoadedMessages(snapshot, previous);
     const display = this.displayRead;
     if (display && display.lineage === snapshot.history_view?.lineage &&
@@ -2277,6 +2294,8 @@ export class AppStore {
       (view) => this.appliedSessionBoundaries.get(view),
       () => this.api.applicationFrameBytes,
       () => this.state.capabilities?.features.session_bootstrap_batches === true,
+      () => this.api.callerVaultKeyHex(),
+      (vaultSessionId, vault) => this.syncSessionVault(vaultSessionId, vault),
     );
     const restore = () => {
       if (!shown) return;

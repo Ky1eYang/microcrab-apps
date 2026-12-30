@@ -291,6 +291,27 @@ export function closedFence(source: string): boolean {
     lines.at(-1)!,
   );
 }
+export function isAdmittedSingleDollarMath(
+  source: string,
+  codeAfterClose: number | null = null,
+): boolean {
+  // Pandoc/GitHub rule: a closing single `$` immediately followed by an ASCII digit
+  // (e.g. `... $47,697`) starts a currency figure rather than closing inline math.
+  if (codeAfterClose !== null && codeAfterClose >= 48 && codeAfterClose <= 57) {
+    return false;
+  }
+  if (!source || !source.trim()) return false;
+  // Asymmetric boundary whitespace (e.g. `$5 and $` or `$48,042 ... is $E=mc^2$`) is never
+  // valid single-dollar math; padded command spans like `$ \alpha + 1 $` pad both sides.
+  const leadingSpace = /^\s/.test(source);
+  const trailingSpace = /\s$/.test(source);
+  if (leadingSpace !== trailingSpace) return false;
+  // Markdown strong/code runs inside a single-dollar span indicate prose bridging two `$` signs.
+  if (source.includes("**") || source.includes("`")) return false;
+  if (source.includes("\\")) return true;
+  return !leadingSpace && !/^\d/.test(source) && /[=^_+*/-]/.test(source);
+}
+
 export function safeMath(source: string): boolean {
   return (
     bytes(source) <= LIMITS.mathBytes &&

@@ -1,6 +1,5 @@
 import { memo, useMemo } from "react";
 import { RICH_TEXT_LIMIT, SYNTAX_TOKEN_LIMIT, type SyntaxKind } from "./format";
-
 import { parseUnifiedDiff } from "./unified-diff";
 
 type Token = { text: string; role?: string };
@@ -89,7 +88,7 @@ export const CodeText = memo(function CodeText({
         {token.text}
       </span>
     ) : (
-      token.text
+      <span key={index}>{token.text}</span>
     );
   return (
     <code className="content-code" data-line-numbers={lines ? "true" : "false"}>

@@ -40,6 +40,8 @@ mod task_output;
 mod tool_policy;
 mod v018;
 mod variables;
+#[cfg(feature = "storage-file")]
+mod vault_key;
 
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};

@@ -96,8 +96,8 @@ const SHA256_K = new Uint32Array([
   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-/** Pure-JS FIPS 180-4 SHA-256 fallback used only when `crypto.subtle` is absent. */
-export function sha256HexSync(data: Uint8Array): string {
+/** Pure-JS FIPS 180-4 SHA-256 returning 32 raw digest bytes (LAN HTTP safe). */
+export function sha256BytesSync(data: Uint8Array): Uint8Array {
   const bitLenHi = Math.floor(data.length / 0x20000000);
   const bitLenLo = (data.length << 3) >>> 0;
   const paddedLen = ((data.length + 9 + 63) >>> 6) << 6;
@@ -173,9 +173,30 @@ export function sha256HexSync(data: Uint8Array): string {
     h7 = (h7 + h) >>> 0;
   }
 
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((word) => word.toString(16).padStart(8, "0"))
-    .join("");
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += HEX[bytes[i]];
+  return hex;
+}
+
+/** Pure-JS FIPS 180-4 SHA-256 fallback used only when `crypto.subtle` is absent. */
+export function sha256HexSync(data: Uint8Array): string {
+  return bytesToHex(sha256BytesSync(data));
 }
 
 export async function sha256Hex(
@@ -183,7 +204,7 @@ export async function sha256Hex(
 ): Promise<string> {
   const bytes =
     typeof input === "string"
-      ? new TextEncoder().encode(input)
+      ? utf8Encoder.encode(input)
       : input instanceof Uint8Array
         ? input
         : new Uint8Array(input);
@@ -192,9 +213,7 @@ export async function sha256Hex(
     const digest = new Uint8Array(
       await subtle.digest("SHA-256", bytes.slice()),
     );
-    let hex = "";
-    for (let i = 0; i < digest.length; i++) hex += HEX[digest[i]];
-    return hex;
+    return bytesToHex(digest);
   }
   return sha256HexSync(bytes);
 }

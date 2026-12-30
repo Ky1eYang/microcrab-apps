@@ -121,6 +121,25 @@ pub(super) fn body_error(error: ReadJsonError) -> Error {
     }
 }
 
+pub(super) const VAULT_KEY_HEADER: &str = "x-microcrab-vault-key";
+const INVALID_VAULT_KEY_HEADER: &str = "x-microcrab-vault-key must be 64 non-zero hex characters";
+
+fn extract_vault_key_header(headers: &axum::http::HeaderMap) -> Result<Option<[u8; 32]>, Error> {
+    let mut values = headers.get_all(VAULT_KEY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Error::invalid(INVALID_VAULT_KEY_HEADER));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| Error::invalid(INVALID_VAULT_KEY_HEADER))?;
+    crate::manager::decode_vault_key_hex(raw)
+        .map(Some)
+        .map_err(|_| Error::invalid(INVALID_VAULT_KEY_HEADER))
+}
+
 async fn dispatch(
     state: Arc<Application>,
     matched: MatchedPath,
@@ -129,6 +148,8 @@ async fn dispatch(
     request_id: String,
 ) -> Result<Value, Response> {
     let principal = guard::authenticate_active_request(&state, &request)?;
+    let vault_key =
+        extract_vault_key_header(request.headers()).map_err(IntoResponse::into_response)?;
     let endpoint = all_endpoints()
         .find(|endpoint| {
             endpoint.path == matched.as_str() && endpoint.verb.name() == request.method().as_str()
@@ -191,9 +212,37 @@ async fn dispatch(
         session_id: path.get("session_id").cloned(),
         params,
     };
+    use crate::manager::commands;
+    let _create_key_guard = if let Some(key) = vault_key {
+        if endpoint.command == commands::SESSION_CREATE {
+            Some(
+                state
+                    .manager
+                    .stage_create_vault_key(&principal.owner, &command.request_id, key),
+            )
+        } else {
+            let skip_opportunistic = matches!(
+                endpoint.command,
+                commands::SESSION_CLOSE
+                    | "session.archive"
+                    | commands::SESSION_DELETE
+                    | commands::VAULT_UNLOCK
+            );
+            if !skip_opportunistic && let Some(sid) = path.get("session_id") {
+                state
+                    .manager
+                    .opportunistic_header_vault_key(&principal, sid, key)
+                    .await;
+            }
+            None
+        }
+    } else {
+        None
+    };
     // Manager tracks the effect owner before awaiting it. A dropped HTTP future
     // drops only its waiter; neither disconnect nor timeout replays the mutation.
     let result = Box::pin(state.manager.command(&principal, &command)).await;
+    drop(_create_key_guard);
     check_completion_auth(&state.auth, &principal, !matches!(endpoint.verb, Verb::Get))?;
     result.map_err(|error| Error::from(error).into_response())
 }

@@ -5,10 +5,19 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { t } from "../../i18n";
 import { CommandError } from "../../client/errors";
+import {
+  getSessionVaultRevision,
+  getSessionVaultStatus,
+  resolveSecretToken,
+  subscribeSessionVault,
+  type ResolvedSecretView,
+} from "../../client/session-vault";
+import type { VaultUnlockStatus } from "../../client/vault-cipher-box";
 import type { AppState } from "../../client/types";
 import { useAppSelector, useAppStore } from "../../state";
 import { Icon } from "../shared";
@@ -256,6 +265,7 @@ function ScopedStateViewer({
       ) : (
         <StateContents
           labels={labels}
+          sessionId={sessionId}
           tree={snapshot.tree}
           query={query}
           current={() => copyScope.active && current()}
@@ -300,11 +310,13 @@ function Capacity({
 
 function StateContents({
   labels,
+  sessionId,
   tree,
   query,
   current,
 }: {
   labels: StateLabels;
+  sessionId: string;
   tree: StateTree;
   query: string;
   current: () => boolean;
@@ -394,6 +406,7 @@ function StateContents({
               <StateDetails
                 key={selected.id}
                 labels={labels}
+                sessionId={sessionId}
                 node={selected}
                 tree={tree}
                 current={currentSelection}
@@ -471,19 +484,227 @@ function StateBranch({
   );
 }
 
+const VAULT_SURROGATE_RE = /^mc_vault_[a-z0-9]{1,8}_[0-9a-f]{8}$/;
+
+interface StateSecretTarget {
+  token: string;
+  reference: string;
+  label?: string;
+}
+
+function collectStateSecretTargets(node: StateNode): StateSecretTarget[] {
+  if (node.metadata.visibility === "secret") {
+    return [
+      {
+        token: `{{secret:${node.key}}}`,
+        reference: node.reference ?? "",
+        label: node.key,
+      },
+    ];
+  }
+  const sRoot = node.structuralRoot ?? node.rootKey;
+  const sPath = node.structuralPath ?? node.path;
+  const isVaultRoot =
+    node.key === "vault_surrogates" && (!sPath || sPath.length === 0);
+  if (isVaultRoot) {
+    const targets: StateSecretTarget[] = [];
+    for (const child of node.children) {
+      const sur = child.children.find((c) => c.key === "surrogate")?.projectedString;
+      if (sur && VAULT_SURROGATE_RE.test(sur)) {
+        const lbl = child.children.find((c) => c.key === "label")?.projectedString;
+        targets.push({
+          token: sur,
+          label: lbl,
+          reference: `[${lbl?.trim() || sur}](secret:${sur})`,
+        });
+      }
+    }
+    return targets;
+  }
+  if (sRoot === "vault_surrogates" && sPath && sPath.length >= 1) {
+    const surFromChild = node.children.find(
+      (c) => c.key === "surrogate",
+    )?.projectedString;
+    if (surFromChild && VAULT_SURROGATE_RE.test(surFromChild)) {
+      const lbl = node.children.find((c) => c.key === "label")?.projectedString;
+      return [
+        {
+          token: surFromChild,
+          label: lbl,
+          reference: `[${lbl?.trim() || surFromChild}](secret:${surFromChild})`,
+        },
+      ];
+    }
+    if (node.projectedString && VAULT_SURROGATE_RE.test(node.projectedString)) {
+      const sur = node.projectedString;
+      return [{ token: sur, reference: `[${sur}](secret:${sur})` }];
+    }
+  }
+  return [];
+}
+
+function vaultStatusLabel(
+  status: VaultUnlockStatus | "empty",
+  labels: StateLabels,
+): string {
+  switch (status) {
+    case "awaiting_caller_key":
+      return labels.secretStatusAwaitingCallerKey;
+    case "caller_key_mismatch":
+      return labels.secretStatusCallerKeyMismatch;
+    case "expired_process_incarnation":
+      return labels.secretStatusExpiredProcess;
+    case "scope_or_integrity_mismatch":
+      return labels.secretStatusScopeMismatch;
+    default:
+      return labels.secretStatusEmpty;
+  }
+}
+
+function StateLocalSecretSection({
+  targets,
+  ownerId,
+  sessionId,
+  labels,
+  onCopy,
+}: {
+  targets: readonly StateSecretTarget[];
+  ownerId: string | undefined;
+  sessionId: string;
+  labels: StateLabels;
+  onCopy: (text: string, status: "copied" | "secretRealCopied") => Promise<void>;
+}) {
+  useSyncExternalStore(
+    subscribeSessionVault,
+    getSessionVaultRevision,
+    getSessionVaultRevision,
+  );
+  const [revealed, setRevealed] = useState<ReadonlySet<string>>(() => new Set());
+  const items = targets.map((target) => ({
+    target,
+    resolved: resolveSecretToken(target.token, ownerId, sessionId),
+  }));
+  const vaultStatus = getSessionVaultStatus(ownerId, sessionId);
+  const anyUnlocked = items.some((item) => item.resolved.canReveal);
+  const toggleReveal = (token: string) => {
+    setRevealed((prev) => {
+      const next = new Set(prev);
+      if (next.has(token)) next.delete(token);
+      else next.add(token);
+      return next;
+    });
+  };
+  return (
+    <section
+      className="native-state-secret-section"
+      data-testid="state-secret-local-section"
+    >
+      <p
+        className="inline-notice native-state-protected"
+        data-tone="neutral"
+        data-testid="state-secret-local-notice"
+      >
+        <Icon name="key" size={14} aria-hidden="true" />
+        <span>
+          {anyUnlocked
+            ? labels.secretLocalNoticeUnlocked
+            : labels.secretLocalNoticeUnavailable.replace(
+                "{reason}",
+                vaultStatusLabel(vaultStatus, labels),
+              )}
+        </span>
+      </p>
+      <div className="native-state-secret-list">
+        {items.map(({ target, resolved }: { target: StateSecretTarget; resolved: ResolvedSecretView }) => {
+          const isOpen = resolved.canReveal && revealed.has(target.token);
+          const displayLabel = resolved.label ?? target.label;
+          return (
+            <div key={target.token} className="native-state-secret-card">
+              <div className="native-state-secret-head">
+                <div className="native-state-secret-meta">
+                  {displayLabel && <strong>{displayLabel}</strong>}
+                  <code>{resolved.surrogate}</code>
+                  {resolved.rawBytes !== undefined && (
+                    <small>{resolved.rawBytes} B</small>
+                  )}
+                </div>
+                <div className="native-state-secret-actions">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    data-testid="state-secret-reveal-toggle"
+                    aria-pressed={isOpen}
+                    disabled={!resolved.canReveal}
+                    onClick={() => toggleReveal(target.token)}
+                  >
+                    <Icon name={isOpen ? "eye-off" : "eye"} size={13} aria-hidden="true" />
+                    {isOpen ? labels.secretHide : labels.secretReveal}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    data-testid="state-secret-copy-real"
+                    disabled={!resolved.canReveal || resolved.rawText === undefined}
+                    onClick={() => {
+                      if (resolved.rawText !== undefined) {
+                        void onCopy(resolved.rawText, "secretRealCopied");
+                      }
+                    }}
+                  >
+                    <Icon name="copy" size={13} aria-hidden="true" />
+                    {labels.secretCopyReal}
+                  </button>
+                  {target.reference && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      data-testid="state-secret-copy-ref"
+                      onClick={() => void onCopy(target.reference, "copied")}
+                    >
+                      <Icon name="copy" size={13} aria-hidden="true" />
+                      {labels.secretCopyRef}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <pre
+                className="native-state-secret-value"
+                data-revealed={isOpen || undefined}
+              >
+                {isOpen && resolved.rawText !== undefined
+                  ? resolved.rawText
+                  : "••••••••••••••••"}
+              </pre>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function StateDetails({
   labels,
+  sessionId,
   node,
   tree,
   current,
 }: {
   labels: StateLabels;
+  sessionId: string;
   node: StateNode;
   tree: StateTree;
   current: () => boolean;
 }) {
+  const ownerId = useAppSelector((state) =>
+    state.authSession?.authenticated ? state.authSession.principal?.owner : undefined,
+  );
   const [copy, setCopy] = useState<
-    "copied" | "copyFailed" | "refMarkdownCopied" | "refInjectionCopied"
+    | "copied"
+    | "copyFailed"
+    | "refMarkdownCopied"
+    | "refInjectionCopied"
+    | "secretRealCopied"
   >();
   const locale = useAppSelector((state) => state.resolvedLocale);
   const { descriptor, metadata, reference } = node;
@@ -595,9 +816,14 @@ function StateDetails({
     () => node.children.find((c) => c.key === "media_type")?.projectedString,
     [node],
   );
+  const secretTargets = useMemo(() => collectStateSecretTargets(node), [node]);
   async function copyValue(
     textValue: string,
-    statusKey: "copied" | "refMarkdownCopied" | "refInjectionCopied",
+    statusKey:
+      | "copied"
+      | "refMarkdownCopied"
+      | "refInjectionCopied"
+      | "secretRealCopied",
   ) {
     if (!current()) return;
     try {
@@ -620,12 +846,16 @@ function StateDetails({
           </div>
         ))}
       </dl>
-      {metadata.visibility === "secret" ? (
-        <p className="inline-notice native-state-protected" data-tone="neutral">
-          <Icon name="key" size={14} aria-hidden="true" />
-          <span>{labels.protected}</span>
-        </p>
-      ) : preview.kind !== "none" ? (
+      {secretTargets.length > 0 && (
+        <StateLocalSecretSection
+          targets={secretTargets}
+          ownerId={ownerId}
+          sessionId={sessionId}
+          labels={labels}
+          onCopy={(textValue, statusKey) => copyValue(textValue, statusKey)}
+        />
+      )}
+      {metadata.visibility === "secret" ? null : preview.kind !== "none" ? (
         <section aria-labelledby={previewTitle}>
           <div className="native-state-preview-head">
             <h4 id={previewTitle}>{labels.value}</h4>

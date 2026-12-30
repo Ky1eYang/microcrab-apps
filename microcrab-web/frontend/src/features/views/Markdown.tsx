@@ -8,6 +8,13 @@ import { citationDestinations } from "../citations/parser";
 import { citationComponents } from "../citations/FileCitation";
 import { libraryContentPath } from "../../client/library";
 import { type CitationScope } from "../citations/context";
+import { parseSecretDestination } from "../../client/vault-cipher-box";
+import {
+  bareSecretTokens,
+  extractNodeText as extractText,
+  secretDestinations,
+  withSecretComponents,
+} from "./secret-markdown";
 import { t, activeLocale, subscribeLocale } from "../../i18n";
 import {
   isValidElement,
@@ -22,7 +29,7 @@ import {
 } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { remarkBoundedMath } from "../visualizers/remark-bounded-math";
 import { VisualPreview, visualLanguage } from "../visualizers/VisualPreview";
 import { MathNode } from "../visualizers/MathNode";
 import { closedFence } from "../visualizers/policy";
@@ -62,17 +69,6 @@ function headingAttributes() {
     visit(tree);
   };
 }
-function extractText(node: any): string {
-  if (typeof node === "string") return node;
-  if (typeof node === "number") return String(node);
-  if (!node) return "";
-  if (Array.isArray(node)) return node.map(extractText).join("");
-  if (isValidElement(node) && (node.props as any)?.children) {
-    return extractText((node.props as any).children);
-  }
-  return "";
-}
-
 type CodeBlockProps = {
   language?: string;
   children: any;
@@ -488,16 +484,21 @@ export const Markdown = memo(function Markdown({
           : allowImages
             ? markdownComponents
             : markdownWithoutImages;
-    return withRefComponents(base, userId, apiBase, sessionId);
+    return withSecretComponents(
+      withRefComponents(base, userId, apiBase, sessionId),
+    );
   }, [citation, questionImages, allowImages, userId, apiBase, sessionId]);
   const plugins = useMemo(() => {
     const result: any[] = [
       remarkGfm,
       headingAttributes,
       refDestinations,
+      secretDestinations,
       [markdownExtensions, { source: text, rich: finalizedRich }],
     ];
-    if (finalizedRich) result.push(remarkMath, [mathProperties, { source: text }]);
+    if (finalizedRich)
+      result.push(remarkBoundedMath, [mathProperties, { source: text }]);
+    result.push(bareSecretTokens);
     if ((citation || questionImages) && allowImages)
       result.push(citationDestinations);
     return result;
@@ -509,7 +510,8 @@ export const Markdown = memo(function Markdown({
           remarkPlugins={plugins}
           skipHtml
           urlTransform={(url) =>
-            REF_DESTINATION_PATTERN.test(url.trim())
+            REF_DESTINATION_PATTERN.test(url.trim()) ||
+            parseSecretDestination(url) !== null
               ? url.trim()
               : defaultUrlTransform(url)
           }

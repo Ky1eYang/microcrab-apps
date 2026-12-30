@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { safeMath } from "./policy";
+import { isAdmittedSingleDollarMath, safeMath } from "./policy";
 const LazyMath = lazy(() =>
   import("./math-engine").catch(() => ({
     default: ({ raw }: { source: string; raw: string; display: boolean }) => (
@@ -27,11 +27,7 @@ export function MathNode({
       raw.trim().split("$$").length >= 3
     : raw.startsWith("$") && raw.endsWith("$");
   const validSingle =
-    !isDisplay &&
-    (source.includes("\\") ||
-      (!/^\s*\d/.test(source) &&
-        /[\\=^_+*/-]/.test(source) &&
-        !/^\s|\s$/.test(source)));
+    !isDisplay && closed && isAdmittedSingleDollarMath(raw.slice(1, -1));
   const admitted = closed && safeMath(trimmed) && (isDisplay || validSingle);
   return admitted ? (
     <Suspense

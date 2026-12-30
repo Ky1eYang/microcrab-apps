@@ -24,7 +24,7 @@ use super::domain::directory::{
 };
 use super::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
 use super::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
-use super::domain::operations::{OperationPhase, OwnerReceipt, RequestBinding, TargetKind};
+use super::domain::operations::{OperationPhase, OwnerReceipt, RequestBinding};
 use super::domain::ports::{OwnerStorePort, ServerExtensionPort};
 use super::domain::server_rows::{DashboardEventRow, RelayKeyRow};
 use super::domain::teamwork::TeamworkEntry;
@@ -2167,6 +2167,7 @@ impl RecoveryPort for FileStorageInstance {
 
 #[cfg(test)]
 mod tests {
+    use super::super::domain::operations::TargetKind;
     use super::*;
     use tempfile::TempDir;
 

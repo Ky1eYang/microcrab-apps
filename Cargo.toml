@@ -12,7 +12,7 @@ members = [
 exclude = ["microcrab-web", "crates/surfaces/flutter-mobile/native/android_l2_host"]
 
 [workspace.package]
-version = "0.6.20"
+version = "0.6.21"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Ky1eYang/microcrab-apps"
@@ -56,20 +56,20 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-microcrab-protocol = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696", default-features = false }
-microcrab-permission = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
-microcrab-auditor = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
-microcrab-generate-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
-microcrab-host-api = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696", default-features = false }
-microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
+microcrab-protocol = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
+microcrab-permission = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-auditor = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-generate-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-host-api = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
+microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
 
-microcrab-agent-types = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
+microcrab-agent-types = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
 
-microcrab-session = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696" }
+microcrab-session = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
 
-microcrab-storage = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696", default-features = false }
+microcrab-storage = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
 
-microcrab-creator = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "c4c56d4b6de2fb067fe9be3997b03fa70dfc5696", default-features = false }
+microcrab-creator = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
 
 microcrab-host-protocol = { path = "crates/hosts/protocol" }
 

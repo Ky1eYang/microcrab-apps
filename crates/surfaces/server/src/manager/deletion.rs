@@ -25,6 +25,10 @@ pub(super) async fn archived_view(
             .and_then(|point| point.checkpoint.recover.state.communication.as_ref())
             .map(|communication| &communication.identity),
     );
+    // Archived sessions release runtime vault state, so keep first and retried views identical.
+    if let Some(map) = value.as_object_mut() {
+        map.remove("vault");
+    }
     Ok(value)
 }
 
@@ -46,6 +50,7 @@ pub(super) async fn archive_session(
     // Archive is idempotent on its target state: a retried or duplicated request
     // returns the settled view, never an error and never another revision.
     if record.archived {
+        manager.purge_caller_vault_key_by_session(id);
         return archived_view(manager, &record).await;
     }
     if expected_revision.is_some_and(|expected| record.revision != expected) {
@@ -81,6 +86,7 @@ pub(super) async fn archive_session(
         .replace(owner, revision, next)
         .await
         .map_err(safe)?;
+    manager.purge_caller_vault_key_by_session(id);
     archived_view(manager, &saved).await
 }
 

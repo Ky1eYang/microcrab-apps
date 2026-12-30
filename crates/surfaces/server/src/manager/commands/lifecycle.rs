@@ -553,6 +553,7 @@ pub(in crate::manager) async fn create(
         manager.directory.create(record).await.map_err(safe)?
     };
     let record = manager.selected_record(record).await?;
+    manager.promote_create_vault_key(owner, &command.request_id, &id);
     if !restore {
         manager
             .client_tools(&id)

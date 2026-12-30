@@ -159,6 +159,8 @@ pub(crate) const SESSION_CLOSE: &str = "session.close";
 ///
 /// Handler: [`Manager::active`]
 pub(crate) const SESSION_OPEN: &str = "session.open";
+/// Install or verify the caller composite Vault KEK (`VaultKekSource::CallerComposite`).
+pub(crate) const VAULT_UNLOCK: &str = "vault.unlock";
 /// Explicit owner-authorized retry of failed/unknown Agent initialization.
 pub(crate) const SESSION_RETRY_AGENT_INIT: &str = "session.retry_agent_init";
 pub(crate) const SESSION_RETRY_AUTO_COMPACTION: &str = "session.retry_auto_compaction";
@@ -226,6 +228,78 @@ pub(crate) const EXECUTIONS_CANCEL: &str = "executions.cancel";
 /// Read retained invocation output without consuming it or starting a runtime.
 pub(crate) const EXECUTIONS_READ: &str = "executions.read";
 pub(crate) const EXECUTIONS_CONTENT: &str = "executions.content";
+
+/// Validate and merge an optional client-sealed `MCV1` delta envelope into an active Session
+/// before admitting user input, then broadcast the refreshed session projection.
+fn apply_sealed_vault_delta(
+    manager: &Manager,
+    managed: &Managed,
+    record: &crate::storage::domain::SessionRecord,
+    delta: Option<&str>,
+) -> Result<(), WireError> {
+    let Some(delta) = delta else {
+        return Ok(());
+    };
+    if delta.is_empty() || delta.len() > microcrab_session::MAX_VAULT_BOX_B64_BYTES {
+        return Err(invalid("sealed_vault_delta size is out of bounds"));
+    }
+    if let Some(key) = manager.lookup_caller_vault_key(&record.owner, &record.id) {
+        let status = managed.session.vault_unlock_status();
+        if matches!(
+            status,
+            microcrab_session::VaultUnlockStatus::AwaitingCallerKey
+                | microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+        ) || managed.session.sealed_vault().is_none()
+        {
+            let unlock_status = managed
+                .session
+                .provide_caller_vault_key(key)
+                .map_err(|error| {
+                    WireError::new("invalid_request", format!("Vault unlock failed: {error}"))
+                })?;
+            if unlock_status != microcrab_session::VaultUnlockStatus::Unlocked {
+                return Err(WireError::new(
+                    "vault_locked",
+                    format!("Session vault is locked ({})", unlock_status.as_str()),
+                ));
+            }
+        }
+    }
+    let status = managed.session.vault_unlock_status();
+    if matches!(
+        status,
+        microcrab_session::VaultUnlockStatus::AwaitingCallerKey
+            | microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+            | microcrab_session::VaultUnlockStatus::ScopeOrIntegrityMismatch
+    ) {
+        return Err(WireError::new(
+            "vault_locked",
+            format!("Session vault is locked ({})", status.as_str()),
+        ));
+    }
+    managed
+        .session
+        .merge_caller_sealed_vault_delta(delta)
+        .map_err(|error| {
+            WireError::new(
+                "invalid_request",
+                format!("Invalid sealed_vault_delta: {error}"),
+            )
+        })?;
+    let mut projection = view::session(
+        manager,
+        record,
+        &manager.config.provider.model,
+        if managed.hub.operation().is_some() {
+            "running"
+        } else {
+            "idle"
+        },
+    );
+    let _ = view::project_live_session(&mut projection, &managed.session);
+    managed.hub.session(projection);
+    Ok(())
+}
 
 const METHODS: &[&str] = &[
     "child.enter",
@@ -299,6 +373,7 @@ const METHODS: &[&str] = &[
     SESSION_DELETE,
     SESSION_CLOSE,
     SESSION_OPEN,
+    VAULT_UNLOCK,
     SESSION_RETRY_AGENT_INIT,
     SESSION_RETRY_AUTO_COMPACTION,
     SESSION_BLOCKS,
@@ -747,6 +822,29 @@ async fn dispatch_session(
     if command.method == "session.archive" {
         let expected_revision = parse::<Revision>(command)?.expected_revision;
         return super::deletion::archive_session(manager, owner, id, Some(expected_revision)).await;
+    }
+    if command.method == VAULT_UNLOCK {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct VaultUnlock {
+            #[serde(default)]
+            key_hex: Option<String>,
+        }
+        let params: VaultUnlock = parse(command)?;
+        let key = match params.key_hex {
+            Some(raw) => super::decode_vault_key_hex(&raw).map_err(invalid)?,
+            None => manager
+                .lookup_caller_vault_key(owner, id)
+                .ok_or_else(|| invalid(super::INVALID_VAULT_KEY_HEX))?,
+        };
+        let (status, sealed_vault, surrogates) =
+            manager.unlock_session_vault(owner, record, key).await?;
+        return Ok(json!({
+            "session_id": id,
+            "vault_status": status.as_str(),
+            "sealed_vault": sealed_vault,
+            "surrogates": surrogates,
+        }));
     }
     if command.method == SESSION_OPEN {
         let _: Empty = parse(command)?;

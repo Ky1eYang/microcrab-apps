@@ -281,3 +281,112 @@ async fn client_checked_and_legacy_patches_cannot_override_persisted_agent_owner
     }
     manager.close().await.unwrap();
 }
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn agent_owned_ordinary_variable_is_client_editable_and_deletable() {
+    struct VariableSetterModel {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl microcrab_session::Client for VariableSetterModel {
+        async fn complete(
+            &self,
+            _: &microcrab_generate_transport::Content,
+            _: &dyn microcrab_auditor::Auditor,
+            _: &dyn microcrab_auditor::VariableView,
+            _: tokio_util::sync::CancellationToken,
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(microcrab_protocol::Response {
+                    provider_metadata: None,
+                    content: String::new(),
+                    tool_calls: vec![microcrab_protocol::ToolCall {
+                        id: "call_var_set".into(),
+                        name: "variable".into(),
+                        arguments: json!({
+                            "action": "set",
+                            "key": "AGENT_VAR",
+                            "value": "initial"
+                        }),
+                        provider_metadata: None,
+                    }],
+                    usage: microcrab_protocol::Usage::default(),
+                })
+            } else {
+                Ok(microcrab_protocol::Response {
+                    provider_metadata: None,
+                    content: "done".into(),
+                    tool_calls: vec![],
+                    usage: microcrab_protocol::Usage::default(),
+                })
+            }
+        }
+    }
+
+    let model = Arc::new(VariableSetterModel {
+        calls: AtomicUsize::new(0),
+    });
+    let (manager, root) = manager(model, "file").await;
+    let id = create(&manager).await;
+    let managed = manager
+        .active(manager.record("owner", &id).await.unwrap(), true)
+        .await
+        .unwrap();
+
+    commands::submit(
+        &manager,
+        managed.clone(),
+        &command(
+            "turn.submit",
+            Some(&id),
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "input": microcrab_session::SessionInput::text("set agent var")
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    if let Some(driver) = managed.worker.lock().await.take() {
+        driver.await.unwrap();
+    }
+
+    let state = managed.session.state_handle();
+    let before = state.inspection().unwrap();
+    assert_eq!(before.metadata["AGENT_VAR"]["owner"], "agent");
+    assert!(before.descriptors["AGENT_VAR"].editable);
+    assert!(before.descriptors["AGENT_VAR"].deletable);
+
+    state
+        .change(microcrab_protocol::VariablesChange {
+            set: [("AGENT_VAR".into(), json!("edited-by-client"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(state.view().unwrap()["AGENT_VAR"], "edited-by-client");
+
+    state
+        .change(microcrab_protocol::VariablesChange {
+            remove: vec!["AGENT_VAR".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        state
+            .inspection()
+            .unwrap()
+            .metadata
+            .get("AGENT_VAR")
+            .is_none()
+    );
+
+    drop(managed);
+    manager.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -133,6 +133,7 @@ export const SESSION_METHODS = new Set([
 
 export interface SessionTransport {
   readonly sessionId: string | null;
+  awaitVaultUnlock?: (timeoutMs?: number) => Promise<void>;
   command<T>(
     method: string,
     params: Record<string, unknown>,

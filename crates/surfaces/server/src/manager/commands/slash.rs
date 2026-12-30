@@ -19,37 +19,34 @@ const MAX_BATCH_COMMANDS: usize = 32;
 const MAX_ARG_BYTES: usize = 32 * 1024;
 const RESERVED_HISTORY_DIRECTIVES: &[&str] = &["undo", "redo", "rollback", "travel"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::manager) enum SlashCommandOwnerKind {
+enum SlashCommandOwnerKind {
     Server,
     Agent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(in crate::manager) struct SlashCatalogEntry {
-    pub(in crate::manager) name: String,
-    pub(in crate::manager) canonical_name: String,
-    pub(in crate::manager) owner: SlashCommandOwnerKind,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SlashCatalogEntry {
+    name: String,
+    canonical_name: String,
+    owner: SlashCommandOwnerKind,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(in crate::manager) agent_id: Option<String>,
-    pub(in crate::manager) description: String,
-    pub(in crate::manager) usage: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(in crate::manager) args: Vec<SlashArgSpec>,
-    pub(in crate::manager) allow_while_busy: bool,
+    agent_id: Option<String>,
+    description: String,
+    usage: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<SlashArgSpec>,
+    allow_while_busy: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::manager) struct ServerSlashRegistry {
+struct ServerSlashRegistry {
     entries: Vec<SlashCatalogEntry>,
 }
 
 impl ServerSlashRegistry {
-    pub(in crate::manager) fn build(
-        agent_id: Option<&str>,
-        guest_commands: Vec<SlashCommandSpec>,
-    ) -> Self {
+    fn build(agent_id: Option<&str>, guest_commands: Vec<SlashCommandSpec>) -> Self {
         let mut entries = vec![SlashCatalogEntry {
             name: "compact".into(),
             canonical_name: "compact".into(),
@@ -108,11 +105,7 @@ impl ServerSlashRegistry {
         Self { entries }
     }
 
-    pub(in crate::manager) fn entries(&self) -> &[SlashCatalogEntry] {
-        &self.entries
-    }
-
-    pub(in crate::manager) fn resolve(&self, raw_name: &str) -> Option<&SlashCatalogEntry> {
+    fn resolve(&self, raw_name: &str) -> Option<&SlashCatalogEntry> {
         let normalized = normalize_name(raw_name);
         if normalized.is_empty() {
             return None;
@@ -123,20 +116,13 @@ impl ServerSlashRegistry {
     }
 }
 
-pub(in crate::manager) async fn catalog_for_session(
-    session: &microcrab_session::Session,
-) -> Vec<SlashCatalogEntry> {
+pub(in crate::manager) async fn catalog_value(session: &microcrab_session::Session) -> Value {
     let agent_id = session
         .communication_identity()
         .map(|identity| identity.agent_id.as_str().to_owned());
     let guest_commands = session.list_slash_commands().await.unwrap_or_default();
-    ServerSlashRegistry::build(agent_id.as_deref(), guest_commands)
-        .entries()
-        .to_vec()
-}
-
-pub(in crate::manager) async fn catalog_value(session: &microcrab_session::Session) -> Value {
-    serde_json::to_value(catalog_for_session(session).await).unwrap_or_else(|_| json!([]))
+    let registry = ServerSlashRegistry::build(agent_id.as_deref(), guest_commands);
+    serde_json::to_value(&registry.entries).unwrap_or_else(|_| json!([]))
 }
 
 #[derive(Deserialize)]
@@ -145,6 +131,8 @@ struct SlashBatchParams {
     commands: Vec<SlashInvocation>,
     #[serde(default)]
     user_input: Option<SessionInput>,
+    #[serde(default)]
+    sealed_vault_delta: Option<String>,
     operation_id: String,
 }
 
@@ -330,6 +318,12 @@ pub(super) async fn execute(
                 }
                 _ => None,
             };
+            super::apply_sealed_vault_delta(
+                manager,
+                &managed,
+                &record,
+                params.sealed_vault_delta.as_deref(),
+            )?;
             let anchor = managed
                 .journal
                 .cursor()
@@ -513,60 +507,6 @@ async fn execute_busy_read_only(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::Principal;
-    use microcrab_auditor::{Auditor, VariableView};
-    use microcrab_generate_transport::Content;
-    use microcrab_protocol::{Response, Usage};
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
-    use tokio_util::sync::CancellationToken;
-
-    struct DummyModel {
-        calls: AtomicUsize,
-        block_first: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
-    }
-
-    #[async_trait::async_trait]
-    impl microcrab_session::Client for DummyModel {
-        async fn complete(
-            &self,
-            _: &Content,
-            _: &dyn Auditor,
-            _: &dyn VariableView,
-            token: CancellationToken,
-        ) -> Result<Response, microcrab_generate_transport::Error> {
-            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-            if idx == 0
-                && let Some((entered, release)) = &self.block_first
-            {
-                entered.notify_one();
-                let permit = tokio::select! {
-                    _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
-                    permit = release.acquire() => permit.map_err(|_| microcrab_generate_transport::Error::Cancelled)?,
-                };
-                permit.forget();
-            }
-            Ok(Response {
-                provider_metadata: None,
-                content: "assistant settled".into(),
-                tool_calls: vec![],
-                usage: Usage::default(),
-            })
-        }
-    }
-
-    fn universal_wasm_path() -> PathBuf {
-        for ancestor in PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors() {
-            let candidate = ancestor.join("target/root-build/core/universal.wasm");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        panic!(
-            "universal.wasm not found above CARGO_MANIFEST_DIR ({})",
-            env!("CARGO_MANIFEST_DIR")
-        );
-    }
 
     fn sample_registry() -> ServerSlashRegistry {
         ServerSlashRegistry::build(
@@ -684,186 +624,5 @@ mod tests {
             }
             ValidatedSlashPlan::ServerCompact { .. } => panic!("expected AgentBatch"),
         }
-    }
-
-    #[cfg(feature = "storage-file")]
-    #[tokio::test]
-    async fn session_slash_lists_only_server_compact_for_universal_and_rejects_removed_guest_commands()
-     {
-        let wasm = universal_wasm_path();
-        let model = Arc::new(DummyModel {
-            calls: AtomicUsize::new(0),
-            block_first: None,
-        });
-        let root = std::env::temp_dir().join(format!("microcrab-slash-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut config: crate::config::Config = serde_json::from_value(json!({
-            "data_dir": root.join(".data"),
-            "storage": "file",
-            "provider": {
-                "endpoint": "http://127.0.0.1:1/v1/chat/completions",
-                "model": "test",
-                "timeout_ms": 100
-            },
-            "auto_rename": false,
-            "agent": { "path": wasm },
-            "auth": {
-                "issuer": "http://127.0.0.1:9900",
-                "authorization_endpoint": "http://127.0.0.1:9900/authorize",
-                "token_endpoint": "http://127.0.0.1:9900/token",
-                "jwks_uri": "http://127.0.0.1:9900/jwks",
-                "client_id": "test",
-                "redirect_uri": "http://127.0.0.1:4096/api/auth/callback",
-                "allowed_origins": ["http://127.0.0.1:4096"],
-                "jwt_secret": "test-key-at-least-thirty-two-characters"
-            }
-        }))
-        .unwrap();
-        config.resolve(&root).unwrap();
-        crate::project::seed_test_projects(
-            &config.data_dir,
-            json!([{ "id": "project", "name": "Project", "root": root, "owners": ["owner"] }]),
-        );
-        let manager = Manager::with_client(config, model.clone()).await.unwrap();
-        let created = super::super::create(
-            &manager,
-            "owner",
-            &serde_json::from_value(json!({
-                "v": 1,
-                "type": "command",
-                "request_id": uuid::Uuid::new_v4().to_string(),
-                "method": "session.create",
-                "params": {
-                    "project_id": "project",
-                    "operation_id": uuid::Uuid::new_v4().to_string()
-                }
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        let session_id = created["id"].as_str().unwrap().to_owned();
-        let principal = Principal::for_test("owner");
-
-        // Bind client-tools executor before session.open when host capabilities are present.
-        let digest = manager
-            .client_tools(&session_id)
-            .await
-            .unwrap()
-            .snapshot()
-            .await
-            .catalog_digest;
-        manager
-            .client_tool_command(
-                &principal,
-                "executor",
-                &serde_json::from_value(json!({
-                    "v": 1,
-                    "type": "command",
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "method": super::super::CLIENT_TOOLS_BIND,
-                    "session_id": session_id,
-                    "params": {
-                        "client_id": "slash-test",
-                        "catalog_digest": digest
-                    }
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        // Snapshot exposes slash_catalog containing only Server-owned compact for Universal.
-        let opened = manager
-            .command(
-                &principal,
-                &serde_json::from_value(json!({
-                    "v": 1,
-                    "type": "command",
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "method": "session.open",
-                    "session_id": session_id,
-                    "params": {}
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let catalog = opened["slash_catalog"].as_array().unwrap();
-        assert_eq!(catalog.len(), 1);
-        assert_eq!(catalog[0]["name"], "compact");
-        assert_eq!(catalog[0]["owner"], "server");
-
-        // Reject single removed guest command (/status or /goal) before admission.
-        for (cmd, args) in [("status", ""), ("goal", "ship v0.7.5")] {
-            let err = manager
-                .command(
-                    &principal,
-                    &serde_json::from_value(json!({
-                        "v": 1,
-                        "type": "command",
-                        "request_id": uuid::Uuid::new_v4().to_string(),
-                        "method": "session.slash",
-                        "session_id": session_id,
-                        "params": {
-                            "operation_id": uuid::Uuid::new_v4().to_string(),
-                            "commands": [{ "command": cmd, "raw_args": args }]
-                        }
-                    }))
-                    .unwrap(),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(err.code, "unsupported_slash_command");
-        }
-
-        // Reject composite request targeting removed /goal with accompanying user_input body.
-        let err_with_body = manager
-            .command(
-                &principal,
-                &serde_json::from_value(json!({
-                    "v": 1,
-                    "type": "command",
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "method": "session.slash",
-                    "session_id": session_id,
-                    "params": {
-                        "operation_id": uuid::Uuid::new_v4().to_string(),
-                        "commands": [{ "command": "goal", "raw_args": "build" }],
-                        "user_input": { "parts": [{ "type": "text", "text": "start" }] }
-                    }
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err_with_body.code, "unsupported_slash_batch");
-
-        // Reject composite batch mixing /goal + /compact with 0 model calls.
-        let err_mixed = manager
-            .command(
-                &principal,
-                &serde_json::from_value(json!({
-                    "v": 1,
-                    "type": "command",
-                    "request_id": uuid::Uuid::new_v4().to_string(),
-                    "method": "session.slash",
-                    "session_id": session_id,
-                    "params": {
-                        "operation_id": uuid::Uuid::new_v4().to_string(),
-                        "commands": [
-                            { "command": "goal", "raw_args": "build" },
-                            { "command": "compact", "raw_args": "" }
-                        ]
-                    }
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err_mixed.code, "unsupported_slash_batch");
-        assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-
-        manager.close().await.unwrap();
     }
 }

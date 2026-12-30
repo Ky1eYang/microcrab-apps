@@ -9,7 +9,12 @@ async fn capabilities_negotiate_relay_and_display_without_cross_socket_authority
     assert_eq!(response.status(), StatusCode::OK);
     let capabilities = body(response).await;
     let methods = capabilities["methods"].as_array().unwrap();
-    for method in ["host.relay_attach", "display.blocks", "session.slash"] {
+    for method in [
+        "host.relay_attach",
+        "display.blocks",
+        "session.slash",
+        "vault.unlock",
+    ] {
         assert!(
             methods.iter().any(|value| value == method),
             "cannot negotiate {method}"
@@ -30,7 +35,9 @@ async fn capabilities_negotiate_relay_and_display_without_cross_socket_authority
                 decode::<SessionMethod>(&frame),
                 Ok((
                     _,
-                    SessionMethod::DisplayBlocks | SessionMethod::SessionSlash
+                    SessionMethod::DisplayBlocks
+                        | SessionMethod::SessionSlash
+                        | SessionMethod::VaultUnlock
                 ))
             ));
             assert!(decode::<GlobalMethod>(&frame).is_err());
@@ -275,5 +282,107 @@ async fn project_validation_reports_empty_name_invalid_id_and_root_separately() 
         );
         assert!(!error.to_string().contains("private-secret"));
     }
+    fixture.state.manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_key_cors_preflight_and_invalid_header_redaction() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = Fixture::config(root.path(), None);
+    config.auth.allowed_origins = vec![
+        "http://127.0.0.1:4096".into(),
+        "http://127.0.0.1:5173".into(),
+    ];
+    let (router, state) = crate::application(config).await.unwrap();
+    let fixture = Fixture::from_router(root, router, state, false).await;
+
+    // 1. Cross-origin CORS preflight explicitly allows x-microcrab-vault-key.
+    let preflight = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/sessions")
+                .header("origin", "http://127.0.0.1:5173")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "content-type, x-microcrab-vault-key",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    let allowed = preflight
+        .headers()
+        .get("access-control-allow-headers")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        allowed.contains("x-microcrab-vault-key"),
+        "expected x-microcrab-vault-key in CORS allow-headers: {allowed}"
+    );
+
+    // 2. Valid mixed-case header is accepted.
+    let ok_resp = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/sessions")
+                .header("cookie", format!("microcrab_session={}", fixture.token))
+                .header(
+                    crate::route::http::VAULT_KEY_HEADER,
+                    "AbCdEf0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // 3. Malformed, empty, short, leading-+, wrong-length, all-zero, and duplicate headers return 400 without echoing key bytes.
+    let canary_bad = "deadbeef-secret-header-value";
+    let bad_headers: [&[&str]; 7] = [
+        &[""],
+        &["abcd"],
+        &["+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"],
+        &[canary_bad],
+        &["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef00"],
+        &["0000000000000000000000000000000000000000000000000000000000000000"],
+        &[
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        ],
+    ];
+    for vals in bad_headers {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sessions")
+            .header("cookie", format!("microcrab_session={}", fixture.token));
+        for v in vals {
+            req = req.header(crate::route::http::VAULT_KEY_HEADER, *v);
+        }
+        let resp = fixture
+            .router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let payload = body(resp).await;
+        assert_eq!(payload["error"]["code"], "invalid_request");
+        let serialized = payload.to_string();
+        assert!(!serialized.contains(canary_bad));
+        assert!(!serialized.contains("0123456789abcdef"));
+    }
+
     fixture.state.manager.close().await.unwrap();
 }

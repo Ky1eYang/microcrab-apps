@@ -266,8 +266,83 @@ pub struct Manager {
     pub(in crate::manager) teamwork_broker: teamwork::BrokerState,
     pub(in crate::manager) user_agents: user_agents::UserAgentsState,
     pub(crate) git_skills: git_skills::GitSkillsService,
+    caller_vault_keys: Mutex<HashMap<(String, String), ZeroizingVaultKey>>,
+    pending_create_vault_keys: Mutex<HashMap<(String, String), (usize, ZeroizingVaultKey)>>,
     permits: AdmissionPermits,
     shutdown: ShutdownState,
+}
+
+const MAX_CALLER_VAULT_KEYS: usize = 4096;
+pub(in crate::manager) const INVALID_VAULT_KEY_HEX: &str =
+    "key_hex must be 64 non-zero hex characters";
+
+/// Ephemeral 32-byte composite KEK kept only in memory and zeroized on drop.
+struct ZeroizingVaultKey([u8; 32]);
+
+impl Drop for ZeroizingVaultKey {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            *byte = 0;
+        }
+        std::hint::black_box(&mut self.0);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// RAII guard releasing a staged `session.create` caller vault key on drop.
+/// Holds no lock guard so async HTTP futures remain `Send`.
+pub(crate) struct StagedCreateVaultKey<'a> {
+    manager: &'a Manager,
+    owner: &'a str,
+    request_id: &'a str,
+}
+
+impl Drop for StagedCreateVaultKey<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .manager
+            .pending_create_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map_key = (self.owner.to_owned(), self.request_id.to_owned());
+        if let Some((refs, _)) = map.get_mut(&map_key)
+            && *refs > 1
+        {
+            *refs -= 1;
+            return;
+        }
+        map.remove(&map_key);
+    }
+}
+
+/// Decode a strict 64-character ASCII hexadecimal non-zero 256-bit caller vault key.
+/// Never echoes the raw string in error messages.
+pub(crate) fn decode_vault_key_hex(raw: &str) -> Result<[u8; 32], &'static str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        return Err(INVALID_VAULT_KEY_HEX);
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    let mut nonzero = false;
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_val(chunk[0]).ok_or(INVALID_VAULT_KEY_HEX)?;
+        let lo = hex_val(chunk[1]).ok_or(INVALID_VAULT_KEY_HEX)?;
+        let val = (hi << 4) | lo;
+        nonzero |= val != 0;
+        out[idx] = val;
+    }
+    if !nonzero {
+        return Err(INVALID_VAULT_KEY_HEX);
+    }
+    Ok(out)
 }
 struct Slot {
     project_id: Option<String>,
@@ -353,6 +428,210 @@ impl Manager {
     #[cfg(not(test))]
     pub(crate) fn start_model_metadata(&self) {
         self.model_metadata.start();
+    }
+
+    pub(crate) fn stage_create_vault_key<'a>(
+        &'a self,
+        owner: &'a str,
+        request_id: &'a str,
+        key: [u8; 32],
+    ) -> StagedCreateVaultKey<'a> {
+        let mut map = self
+            .pending_create_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map_key = (owner.to_owned(), request_id.to_owned());
+        if let Some((refs, _)) = map.get_mut(&map_key) {
+            *refs = refs.saturating_add(1);
+        } else {
+            if map.len() >= MAX_CALLER_VAULT_KEYS
+                && let Some(evict) = map.keys().next().cloned()
+            {
+                map.remove(&evict);
+            }
+            map.insert(map_key, (1, ZeroizingVaultKey(key)));
+        }
+        StagedCreateVaultKey {
+            manager: self,
+            owner,
+            request_id,
+        }
+    }
+
+    pub(in crate::manager) fn promote_create_vault_key(
+        &self,
+        owner: &str,
+        request_id: &str,
+        session_id: &str,
+    ) {
+        let key = self
+            .pending_create_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner.to_owned(), request_id.to_owned()))
+            .map(|(_, entry)| entry.0);
+        if let Some(key) = key {
+            self.store_caller_vault_key(owner, session_id, key, true);
+        }
+    }
+
+    fn store_caller_vault_key(
+        &self,
+        owner: &str,
+        session_id: &str,
+        key: [u8; 32],
+        overwrite: bool,
+    ) {
+        let mut map = self
+            .caller_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map_key = (owner.to_owned(), session_id.to_owned());
+        let exists = map.contains_key(&map_key);
+        if exists && !overwrite {
+            return;
+        }
+        if !exists
+            && map.len() >= MAX_CALLER_VAULT_KEYS
+            && let Some(evict) = map.keys().next().cloned()
+        {
+            map.remove(&evict);
+        }
+        map.insert(map_key, ZeroizingVaultKey(key));
+    }
+
+    pub(in crate::manager) fn lookup_caller_vault_key(
+        &self,
+        owner: &str,
+        session_id: &str,
+    ) -> Option<[u8; 32]> {
+        self.caller_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(owner.to_owned(), session_id.to_owned()))
+            .map(|entry| entry.0)
+    }
+
+    pub(in crate::manager) fn purge_caller_vault_key(&self, owner: &str, session_id: &str) {
+        self.caller_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(owner.to_owned(), session_id.to_owned()));
+    }
+
+    pub(in crate::manager) fn purge_caller_vault_key_by_session(&self, session_id: &str) {
+        self.caller_vault_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, sid), _| sid != session_id);
+    }
+
+    /// Opportunistically bind a header-supplied caller composite key after verifying ownership.
+    /// Never overwrites an already-stored key or silently re-keys an already-unlocked session.
+    pub(crate) async fn opportunistic_header_vault_key(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        key: [u8; 32],
+    ) {
+        if self
+            .visible_record(&principal.owner, session_id)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let slot = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned();
+        if let Some(slot) = slot
+            && let Some(managed) = slot.active.lock().await.clone()
+        {
+            let current = managed.session.vault_unlock_status();
+            if !matches!(
+                current,
+                microcrab_session::VaultUnlockStatus::AwaitingCallerKey
+                    | microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+            ) {
+                return;
+            }
+            match managed.session.provide_caller_vault_key(key) {
+                Ok(microcrab_session::VaultUnlockStatus::Unlocked) => {
+                    self.store_caller_vault_key(&principal.owner, session_id, key, true);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        reason = %error.diagnostic_reason(),
+                        "Opportunistic vault key update skipped"
+                    );
+                }
+            }
+            return;
+        }
+        // Dormant session: stage only if absent so a second device cannot overwrite an existing key.
+        self.store_caller_vault_key(&principal.owner, session_id, key, false);
+    }
+
+    /// Explicitly install and verify a caller composite key against the target session's
+    /// `VaultCipherBox`, activating a dormant session so the returned status is authoritative.
+    /// Refuses silent re-keying of an already-unlocked session under a different caller key.
+    pub(in crate::manager) async fn unlock_session_vault(
+        &self,
+        owner: &str,
+        record: SessionRecord,
+        key: [u8; 32],
+    ) -> Result<
+        (
+            microcrab_session::VaultUnlockStatus,
+            Option<String>,
+            Vec<microcrab_session::PublicVaultSurrogate>,
+        ),
+        WireError,
+    > {
+        let session_id = record.id.clone();
+        let managed = self.activate_delivery(record).await?;
+        let current = managed.session.vault_unlock_status();
+        let snapshot = |status| {
+            Ok((
+                status,
+                managed.session.sealed_vault(),
+                managed.session.public_vault_surrogates(),
+            ))
+        };
+        if current == microcrab_session::VaultUnlockStatus::ScopeOrIntegrityMismatch {
+            return snapshot(current);
+        }
+        if current == microcrab_session::VaultUnlockStatus::Unlocked
+            && let Some(existing) = self.lookup_caller_vault_key(owner, &session_id)
+        {
+            return snapshot(if existing == key {
+                microcrab_session::VaultUnlockStatus::Unlocked
+            } else {
+                microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+            });
+        }
+        let status = managed
+            .session
+            .provide_caller_vault_key(key)
+            .map_err(safe)?;
+        match status {
+            microcrab_session::VaultUnlockStatus::Unlocked => {
+                self.store_caller_vault_key(owner, &session_id, key, true);
+            }
+            microcrab_session::VaultUnlockStatus::CallerKeyMismatch
+            | microcrab_session::VaultUnlockStatus::ScopeOrIntegrityMismatch => {
+                if self.lookup_caller_vault_key(owner, &session_id) == Some(key) {
+                    self.purge_caller_vault_key(owner, &session_id);
+                }
+            }
+            _ => {}
+        }
+        snapshot(status)
     }
     async fn client_tools(
         &self,
@@ -697,6 +976,8 @@ impl Manager {
             teamwork_broker: teamwork::BrokerState::default(),
             user_agents: user_agents::UserAgentsState::default(),
             git_skills: git_skills::GitSkillsService::new(),
+            caller_vault_keys: Mutex::new(HashMap::new()),
+            pending_create_vault_keys: Mutex::new(HashMap::new()),
             permits: AdmissionPermits {
                 library: Arc::new(Semaphore::new(4)),
                 citation: Arc::new(Semaphore::new(4)),

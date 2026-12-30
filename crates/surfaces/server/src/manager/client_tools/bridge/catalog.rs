@@ -7,10 +7,29 @@ use super::{
 use microcrab_protocol::ToolDefinition;
 use microcrab_session::{
     Error,
-    runtime::{ToolRegistration, tool::Tool},
+    runtime::{
+        ToolRegistration,
+        tool::{Tool, matches_declared_definition},
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc};
+
+fn definitions_match<'a, I>(entries: &[ClientToolDefinition], external: I) -> bool
+where
+    I: IntoIterator<Item = &'a ToolDefinition>,
+{
+    let mut iter = external.into_iter();
+    for entry in entries {
+        let Some(candidate) = iter.next() else {
+            return false;
+        };
+        if !matches_declared_definition(&entry.definition, candidate) {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
 
 impl ClientTools {
     /// Stage a validated catalog without revoking active invocation leases.
@@ -143,12 +162,7 @@ impl ClientTools {
                 .iter()
                 .filter(|tool| names.contains(tool.name.as_str()))
                 .collect();
-            if !pending
-                .definitions
-                .iter()
-                .map(|d| &d.definition)
-                .eq(external)
-            {
+            if !definitions_match(&pending.definitions, external) {
                 return Ok(());
             }
             let mut catalog = pending.clone();
@@ -312,13 +326,7 @@ impl ClientTools {
                 .catalogs
                 .iter()
                 .rev()
-                .find(|catalog| {
-                    catalog
-                        .definitions
-                        .iter()
-                        .map(|entry| &entry.definition)
-                        .eq(external.iter())
-                })
+                .find(|catalog| definitions_match(&catalog.definitions, &external))
                 .cloned();
             let catalog = match selected {
                 Some(catalog) => catalog,
@@ -401,13 +409,13 @@ impl ClientTools {
             .filter(|definition| names.contains(definition.name.as_str()))
             .collect();
         external.sort_by(|a, b| a.name.cmp(&b.name));
-        match state.durable.catalogs.iter().rev().find(|catalog| {
-            catalog
-                .definitions
-                .iter()
-                .map(|entry| &entry.definition)
-                .eq(external.iter().copied())
-        }) {
+        match state
+            .durable
+            .catalogs
+            .iter()
+            .rev()
+            .find(|catalog| definitions_match(&catalog.definitions, external.iter().copied()))
+        {
             Some(catalog) => Ok(catalog.definitions.clone()),
             None if external.is_empty() => Ok(vec![]),
             None => Err(invalid("frozen client tool catalog is unavailable")),

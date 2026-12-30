@@ -252,12 +252,6 @@
 .composer-compact-status button {
   margin-left: auto;
 }
-.composer-stats-scope {
-  border-top: 1px solid var(--border);
-  padding-top: var(--sp-2);
-  margin-top: var(--sp-2);
-  font-weight: 500;
-}
 
 .dock-pills-group {
   flex-wrap: wrap;
@@ -305,7 +299,8 @@
   color: var(--text);
 }
 
-.composer-editor:has(> .composer-expand-btn) > .home-composer-textarea {
+.composer-editor:has(> .composer-expand-btn) > .home-composer-textarea,
+.composer-editor:has(> .composer-expand-btn) > .composer-secret-mirror {
   padding-inline-end: 36px;
 }
 

@@ -179,6 +179,8 @@ pub(in crate::manager) struct Submit {
     pub(in crate::manager) operation_id: String,
     #[serde(default)]
     pub(in crate::manager) activate_if_idle: bool,
+    #[serde(default)]
+    pub(in crate::manager) sealed_vault_delta: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
