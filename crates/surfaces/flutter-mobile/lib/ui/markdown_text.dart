@@ -5,6 +5,7 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 
 import 'theme.dart';
+import 'vault_secret_mask.dart';
 
 /// Unescapes standard HTML entities produced by `package:markdown`'s parser
 /// (e.g. `&lt;state&gt;` -> `<state>`, `&quot;type&quot;` -> `"type"`, `&amp;` -> `&`).
@@ -240,9 +241,11 @@ class MarkdownText extends StatelessWidget {
     }
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
-      child: SelectableText(
-        unescapeHtmlEntities(node.textContent),
-        style: _bodyStyle(t, color: t.inkSecondary),
+      child: _richLine(
+        [node],
+        _bodyStyle(t, color: t.inkSecondary),
+        t,
+        showCursor: false,
       ),
     );
   }
@@ -397,6 +400,71 @@ class MarkdownText extends StatelessWidget {
     );
   }
 
+  /// Splits bare secret tokens out of a text run into masked chips.
+  List<InlineSpan> _secretAwareText(String text, TextStyle style, McThemeTokens t) {
+    if (!text.contains('mc_vault_') && !text.contains('{{secret:')) {
+      return [TextSpan(text: text, style: style)];
+    }
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    for (final m in kBareSecretTokenPattern.allMatches(text)) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, m.start), style: style));
+      }
+      final token = m.group(0)!;
+      spans.add(_secretChip(maskedSecretLabel(token), token, style, t));
+      cursor = m.end;
+    }
+    if (cursor == 0) return [TextSpan(text: text, style: style)];
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor), style: style));
+    }
+    return spans;
+  }
+
+  /// Masked secret chip: lock icon, label/kind and dots. Not interactive;
+  /// the plaintext is never shown on mobile (reveal is a follow-up).
+  InlineSpan _secretChip(String label, String token, TextStyle style, McThemeTokens t) {
+    final fontSize = (style.fontSize ?? 16) - 2;
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: Semantics(
+        label: 'Secret $label, masked',
+        child: Container(
+          key: ValueKey('vault-secret-chip-$token'),
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+          decoration: BoxDecoration(
+            color: t.surfacePressed,
+            borderRadius: BorderRadius.circular(McRadius.pill),
+            border: Border.all(color: t.hairline),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.lock_outline, size: fontSize, color: t.inkSecondary),
+              const SizedBox(width: 3),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: fontSize,
+                  height: 1.2,
+                  fontWeight: FontWeight.w500,
+                  color: t.inkPrimary,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                '\u2022\u2022\u2022\u2022',
+                style: TextStyle(fontSize: fontSize, height: 1.2, color: t.inkSecondary),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   List<InlineSpan> _buildInlines(
     List<md.Node> nodes,
     TextStyle style,
@@ -405,7 +473,7 @@ class MarkdownText extends StatelessWidget {
     final spans = <InlineSpan>[];
     for (final node in nodes) {
       if (node is md.Text) {
-        spans.add(TextSpan(text: unescapeHtmlEntities(node.text), style: style));
+        spans.addAll(_secretAwareText(unescapeHtmlEntities(node.text), style, t));
       } else if (node is md.Element) {
         switch (node.tag) {
           case 'strong':
@@ -456,13 +524,27 @@ class MarkdownText extends StatelessWidget {
               ),
             );
           case 'a':
-            spans.addAll(
-              _buildInlines(
-                node.children ?? const [],
-                style.copyWith(color: t.info),
+            final secretToken = parseSecretDestination(node.attributes['href']);
+            if (secretToken != null) {
+              // [label](secret:mc_vault_...): masked chip, never a link.
+              spans.add(_secretChip(
+                maskedSecretLabel(
+                  secretToken,
+                  label: unescapeHtmlEntities(node.textContent),
+                ),
+                secretToken,
+                style,
                 t,
-              ),
-            );
+              ));
+            } else {
+              spans.addAll(
+                _buildInlines(
+                  node.children ?? const [],
+                  style.copyWith(color: t.info),
+                  t,
+                ),
+              );
+            }
           case 'br':
             spans.add(const TextSpan(text: '\n'));
           default:
