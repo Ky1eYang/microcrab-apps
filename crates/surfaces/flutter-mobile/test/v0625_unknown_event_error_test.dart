@@ -107,8 +107,8 @@ SessionTranscriptState _runningState() => SessionTranscriptState(
 
 void main() {
   group('v0.6.26 version metadata', () {
-    test('kAppVersion is 0.6.28', () {
-      expect(kAppVersion, '0.6.28');
+    test('kAppVersion is 0.6.29', () {
+      expect(kAppVersion, '0.6.29');
     });
   });
 
