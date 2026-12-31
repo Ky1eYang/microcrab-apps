@@ -334,7 +334,14 @@ class AppController extends ChangeNotifier {
     final pending = _runtimeOpenInFlight[sessionId];
     if (pending != null) return pending;
     late final Future<void> future;
-    future = client.openSession(sessionId).whenComplete(() {
+    future = client.openSession(sessionId).then((_) {
+      // A new session can subscribe before its runtime exists. Its initial
+      // vault.unlock is then rejected with agent_init_deferred.
+      final ws = _sessionWs;
+      if (ws != null && ws.sessionId == sessionId && ws.isConnected) {
+        unawaited(ws.onRuntimeOpened());
+      }
+    }).whenComplete(() {
       if (identical(_runtimeOpenInFlight[sessionId], future)) {
         _runtimeOpenInFlight.remove(sessionId);
       }

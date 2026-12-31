@@ -88,13 +88,89 @@ class SessionWsClient {
   /// Vault state returned by the latest `vault.unlock` reply on this connection.
   SessionVaultState? get vaultUnlockResult => _vaultUnlockResult;
 
-  Future<void> _unlockVault() async {
+  bool _vaultUnlockDeferred = false;
+  bool _vaultUnlockInFlight = false;
+  bool _vaultRetryAfterInFlight = false;
+  Timer? _vaultUnlockRetryTimer;
+  int _vaultUnlockDeferredRetries = 0;
+
+  /// True when the latest vault.unlock was rejected because the runtime was
+  /// not open yet (agent_init_deferred) and has not succeeded since.
+  bool get vaultUnlockDeferred => _vaultUnlockDeferred;
+
+  static const List<Duration> _deferredRetryDelays = [
+    Duration(milliseconds: 300),
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+  ];
+
+  void _cancelVaultUnlockRetry() {
+    _vaultUnlockRetryTimer?.cancel();
+    _vaultUnlockRetryTimer = null;
+  }
+
+  /// Called after PUT /runtime succeeds. Retries an unlock that was deferred,
+  /// or marks an in-flight initial unlock to retry if it then returns deferred.
+  Future<void> onRuntimeOpened() async {
+    if (_disposed || _connection == null || vaultKeyProvider == null) return;
+    if (_vaultUnlockDeferred) {
+      _cancelVaultUnlockRetry();
+      _vaultUnlockDeferredRetries = 0;
+      await _unlockVaultOnce();
+    } else if (_vaultUnlockInFlight) {
+      _vaultRetryAfterInFlight = true;
+    }
+  }
+
+  void _scheduleDeferredVaultUnlockRetry() {
+    if (_disposed || _connection == null) return;
+    if (_vaultRetryAfterInFlight) {
+      _vaultRetryAfterInFlight = false;
+      _cancelVaultUnlockRetry();
+      _vaultUnlockRetryTimer = Timer(Duration.zero, () {
+        _vaultUnlockRetryTimer = null;
+        if (_disposed || _connection == null) return;
+        unawaited(_unlockVaultOnce());
+      });
+      return;
+    }
+    if (_vaultUnlockDeferredRetries >= _deferredRetryDelays.length) return;
+    final delay = _deferredRetryDelays[_vaultUnlockDeferredRetries++];
+    _cancelVaultUnlockRetry();
+    _vaultUnlockRetryTimer = Timer(delay, () {
+      _vaultUnlockRetryTimer = null;
+      if (_disposed || _connection == null) return;
+      unawaited(_unlockVaultOnce());
+    });
+  }
+
+  int _vaultUnlockCount = 0;
+
+  Future<void> _unlockVaultOnce() async {
+    _vaultUnlockCount++;
+    _vaultUnlockInFlight = true;
+    try {
+      await _sendVaultUnlock();
+    } finally {
+      _vaultUnlockCount--;
+      _vaultUnlockInFlight = _vaultUnlockCount > 0;
+      if (!_vaultUnlockInFlight && !_vaultUnlockDeferred && _vaultRetryAfterInFlight) {
+        _vaultRetryAfterInFlight = false;
+      }
+    }
+  }
+
+  Future<void> _sendVaultUnlock() async {
     final provider = vaultKeyProvider;
     if (provider == null) return;
     try {
       final key = await provider();
       if (key == null || key.isEmpty || _connection == null || _disposed) return;
       final result = await sendCommand('vault.unlock', {'key_hex': key});
+      _vaultUnlockDeferred = false;
+      _cancelVaultUnlockRetry();
       final status = result['vault_status']?.toString();
       if (status == null) return;
       _vaultUnlockResult = SessionVaultState(
@@ -113,9 +189,25 @@ class SessionWsClient {
       } else if (_state.vault?.status != status) {
         _updateState(_state.copyWith(vault: _vaultUnlockResult));
       }
-    } catch (_) {
+    } catch (e) {
       // Best-effort unlock never tears down the session subscription.
+      // The initial subscription can precede PUT /runtime. Retry if the
+      // server answers agent_init_deferred; onRuntimeOpened retries immediately.
+      if (e is ApiException &&
+          (e.code == 'agent_init_deferred' || e.message.contains('agent_init_deferred'))) {
+        _vaultUnlockDeferred = true;
+        _scheduleDeferredVaultUnlockRetry();
+      } else {
+        _vaultUnlockDeferred = false;
+        _cancelVaultUnlockRetry();
+      }
     }
+  }
+
+  Future<void> _unlockVault() async {
+    _vaultUnlockDeferredRetries = 0;
+    _cancelVaultUnlockRetry();
+    await _unlockVaultOnce();
   }
 
   /// Clears a stale `hostDetached` flag on cached reducer state after the
@@ -412,6 +504,7 @@ class SessionWsClient {
   }
 
   void _handleClose(String reason) {
+    _cancelVaultUnlockRetry();
     _settleClientToolsBind();
     if (_closeHandled) return;
     _closeHandled = true;
@@ -433,6 +526,7 @@ class SessionWsClient {
 
   Future<void> dispose() async {
     _disposed = true;
+    _cancelVaultUnlockRetry();
     _settleClientToolsBind();
     await _subscription?.cancel();
     _subscription = null;
