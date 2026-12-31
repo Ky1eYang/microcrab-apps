@@ -45,12 +45,20 @@ Future<void> showContextUsagePanel(
   );
 }
 
-/// Compact pill shown in the composer options row.
+/// Compact pill shown directly in the composer's primary row.
 class ContextUsagePill extends StatelessWidget {
-  const ContextUsagePill({super.key, required this.statistics, required this.onTap});
+  const ContextUsagePill({
+    super.key,
+    required this.statistics,
+    required this.onTap,
+    this.extendedLabel = false,
+  });
 
   final Map<String, dynamic>? statistics;
   final VoidCallback onTap;
+
+  /// Wider layouts have room to spell out "Context" before the value.
+  final bool extendedLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -58,29 +66,67 @@ class ContextUsagePill extends StatelessWidget {
     final summary = ContextUsageSummary.fromStatistics(statistics);
     final label = summary.pillLabel;
     final color = _levelColor(summary.level, t);
+    final level = _levelLabel(summary.level);
+    final text = label == null
+        ? 'Tokens'
+        : extendedLabel
+            ? 'Context $label'
+            : label;
+    final semanticValue = [label ?? 'Unavailable', ?level].join(', ');
     return Semantics(
+      container: true,
       button: true,
       label: 'Context token usage',
+      value: semanticValue,
+      onTap: onTap,
+      excludeSemantics: true,
       child: InkWell(
         key: const Key('composer-usage-pill'),
         borderRadius: BorderRadius.circular(McRadius.sm),
         onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(McRadius.sm),
-            border: Border.all(color: t.hairline),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.data_usage_rounded, size: 14, color: label == null ? t.inkTertiary : color),
-              const SizedBox(width: 5),
-              Text(
-                label ?? 'Tokens',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: label == null ? t.inkSecondary : color),
+        child: SizedBox(
+          height: 40,
+          child: Center(
+            widthFactor: 1,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(McRadius.sm),
+                border: Border.all(color: t.hairline),
               ),
-            ],
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.data_usage_rounded,
+                      size: 14,
+                      color: label == null ? t.inkTertiary : color,
+                    ),
+                    if (level != null) ...[
+                      const SizedBox(width: 4),
+                      StatusDot(
+                        key: const Key('composer-usage-status-dot'),
+                        color: color,
+                        size: 6,
+                      ),
+                    ],
+                    const SizedBox(width: 4),
+                    Text(
+                      text,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: label == null ? t.inkSecondary : color,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),

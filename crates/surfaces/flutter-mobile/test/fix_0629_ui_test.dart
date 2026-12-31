@@ -227,7 +227,7 @@ Future<void> _closeOverlay(WidgetTester tester) async {
 }
 
 Future<void> _ensureExpanded(WidgetTester tester) async {
-  if (find.byKey(const Key('composer-usage-pill')).evaluate().isEmpty) {
+  if (find.byKey(const Key('composer-expanded-options-row')).evaluate().isEmpty) {
     await tester.tap(find.byKey(const Key('composer-expand-btn')));
     await tester.pumpAndSettle();
   }

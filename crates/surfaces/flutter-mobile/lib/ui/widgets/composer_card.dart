@@ -11,7 +11,7 @@ import '../theme.dart';
 /// 24dp rounded floating bottom composer card (v0.6.22 Sections 2.1 & 2.2).
 ///
 /// Default collapsed state is a single compact row (~52dp):
-///   [ TextField (grows up to 5 lines) ...   ⋮  (↑/■) ]
+///   [ TextField (grows up to 5 lines) ...   Context usage   ⋮  (↑/■) ]
 ///
 /// Tapping `⋮` (`composer-expand-btn`) smoothly expands a full-width second row
 /// via AnimatedSize (180ms) with 2 pills: Run Target and Model · Variant.
@@ -71,7 +71,7 @@ class ComposerCard extends StatefulWidget {
   /// Latest session statistics (`statistics.updated`) for the token usage panel.
   final Map<String, dynamic>? statistics;
 
-  /// Shows the context token usage pill in the expandable options row.
+  /// Shows the context token usage pill directly in the primary composer row.
   final bool showUsage;
 
   @override
@@ -95,7 +95,7 @@ class _ComposerCardState extends State<ComposerCard> {
         !widget.isRunning &&
         widget.isConnected;
     final hasOptions =
-        widget.targetLabel != null || widget.modelLabel != null || widget.showUsage;
+        widget.targetLabel != null || widget.modelLabel != null;
 
     final content = SafeArea(
       top: false,
@@ -162,78 +162,99 @@ class _ComposerCardState extends State<ComposerCard> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Primary single row: [ TextField   ⋮  (↑/■) ]
+                      // Primary single row: [ TextField   Context usage   ⋮  (↑/■) ]
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.only(left: 4, bottom: 2),
-                                child: TextField(
-                                  key: const Key('composer-field'),
-                                  controller: widget.textController,
-                                  focusNode: widget.focusNode,
-                                  enabled: !widget.isReadOnly && !widget.isSubmitting,
-                                  minLines: 1,
-                                  maxLines: 5,
-                                  textInputAction: TextInputAction.newline,
-                                  onChanged: widget.onChanged,
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    height: 1.4,
-                                    color: t.inkPrimary,
-                                  ),
-                                  decoration: InputDecoration(
-                                    hintText: widget.isReadOnly
-                                        ? 'Read-only observer session'
-                                        : 'Message MicroCrab…',
-                                    hintStyle: TextStyle(
-                                      fontSize: 16,
-                                      color: t.inkTertiary,
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final availableWidth = constraints.maxWidth;
+                            return Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(left: 4, bottom: 2),
+                                    child: TextField(
+                                      key: const Key('composer-field'),
+                                      controller: widget.textController,
+                                      focusNode: widget.focusNode,
+                                      enabled: !widget.isReadOnly && !widget.isSubmitting,
+                                      minLines: 1,
+                                      maxLines: 5,
+                                      textInputAction: TextInputAction.newline,
+                                      onChanged: widget.onChanged,
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        height: 1.4,
+                                        color: t.inkPrimary,
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: widget.isReadOnly
+                                            ? 'Read-only observer session'
+                                            : 'Message MicroCrab…',
+                                        hintStyle: TextStyle(
+                                          fontSize: 16,
+                                          color: t.inkTertiary,
+                                        ),
+                                        filled: false,
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        disabledBorder: InputBorder.none,
+                                        isCollapsed: true,
+                                        contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                                      ),
                                     ),
-                                    filled: false,
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    disabledBorder: InputBorder.none,
-                                    isCollapsed: true,
-                                    contentPadding: const EdgeInsets.symmetric(vertical: 8),
                                   ),
                                 ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            if (hasOptions) ...[
-                              _ExpandOptionsButton(
-                                expanded: widget.expanded,
-                                onPressed: () =>
-                                    widget.onExpandedChanged?.call(!widget.expanded),
-                              ),
-                              const SizedBox(width: 4),
-                            ],
-                            ValueListenableBuilder<TextEditingValue>(
-                              valueListenable: widget.textController,
-                              builder: (context, textValue, _) {
-                                final canSend =
-                                    baseCanSend && textValue.text.trim().isNotEmpty;
-                                return _ComposerActionButton(
-                                  isRunning: widget.isRunning,
-                                  isSubmitting: widget.isSubmitting,
-                                  canSend: canSend,
-                                  onSend: () {
-                                    unawaited(HapticFeedback.lightImpact());
-                                    _triggerSend();
+                                SizedBox(width: widget.showUsage ? 4 : 8),
+                                if (widget.showUsage) ...[
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: (availableWidth * 0.35).clamp(0.0, 220.0).toDouble(),
+                                    ),
+                                    child: ContextUsagePill(
+                                      statistics: widget.statistics,
+                                      extendedLabel: !widget.compactMode && availableWidth >= 520,
+                                      onTap: () => showContextUsagePanel(
+                                        context,
+                                        widget.statistics,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                if (hasOptions) ...[
+                                  _ExpandOptionsButton(
+                                    expanded: widget.expanded,
+                                    onPressed: () =>
+                                        widget.onExpandedChanged?.call(!widget.expanded),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: widget.textController,
+                                  builder: (context, textValue, _) {
+                                    final canSend =
+                                        baseCanSend && textValue.text.trim().isNotEmpty;
+                                    return _ComposerActionButton(
+                                      isRunning: widget.isRunning,
+                                      isSubmitting: widget.isSubmitting,
+                                      canSend: canSend,
+                                      onSend: () {
+                                        unawaited(HapticFeedback.lightImpact());
+                                        _triggerSend();
+                                      },
+                                      onStop: () {
+                                        unawaited(HapticFeedback.mediumImpact());
+                                        widget.onStop();
+                                      },
+                                    );
                                   },
-                                  onStop: () {
-                                    unawaited(HapticFeedback.mediumImpact());
-                                    widget.onStop();
-                                  },
-                                );
-                              },
-                            ),
-                          ],
+                                ),
+                              ],
+                            );
+                          },
                         ),
                       ),
                       // Expandable 2nd row: full-width Run Target + Model pills
@@ -277,18 +298,6 @@ class _ComposerCardState extends State<ComposerCard> {
                                                   useCompact && widget.hasNonDefaultVariant,
                                               onTap: widget.onTapModel,
                                             ),
-                                          if (widget.showUsage) ...[
-                                            if (widget.targetLabel != null ||
-                                                widget.modelLabel != null)
-                                              const SizedBox(width: 6),
-                                            ContextUsagePill(
-                                              statistics: widget.statistics,
-                                              onTap: () => showContextUsagePanel(
-                                                context,
-                                                widget.statistics,
-                                              ),
-                                            ),
-                                          ],
                                         ],
                                       ),
                                     );
