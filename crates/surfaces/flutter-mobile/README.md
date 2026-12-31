@@ -16,6 +16,12 @@ Cross-platform mobile client (Android & iOS) for **microcrab-server 0.7.1**.
 
 `microcrab-server` validates the `Origin` header strictly against `auth.allowed_origins` (exact string match; the server's own origin is not automatically added unless listed). Make sure the **Origin Header** configured in the mobile app matches an entry in your server's `auth.allowed_origins`.
 
+## Android Network Security
+
+The main manifest references `android/app/src/main/res/xml/network_security_config.xml`, which applies to release builds (minimum SDK 29). Cleartext HTTP is explicitly permitted because users can connect to arbitrary LAN or development servers, and Android network security domain rules cannot restrict cleartext traffic to private IP ranges. Use HTTPS for any server outside a trusted local network.
+
+HTTPS traffic on the Android platform, including the login WebView, trusts only system CAs, not user-installed CAs. The Dart HTTP and WebSocket clients retain strict certificate validation and optional SHA-256 certificate pinning.
+
 ## Development & Testing
 
 ```bash

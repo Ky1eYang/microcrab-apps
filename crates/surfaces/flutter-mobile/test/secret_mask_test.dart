@@ -182,6 +182,18 @@ void main() {
   });
 
   group('masked secret rendering', () {
+    testWidgets('percent-encoded placeholder-style secret link renders a labeled masked chip', (tester) async {
+      expect(parseSecretDestination('secret:%7B%7Bsecret:TESTER_DUMMY%7D%7D'), '{{secret:TESTER_DUMMY}}');
+      expect(parseSecretDestination('secret:%ZZ'), isNull);
+      expect(parseSecretDestination('secret:%FF'), isNull);
+      await tester.pumpWidget(_wrap(const MarkdownText(
+        'Stored secret: [TESTER_DUMMY](secret:{{secret:TESTER_DUMMY}})',
+      )));
+      expect(_chip('{{secret:TESTER_DUMMY}}'), findsOneWidget);
+      expect(find.text('TESTER_DUMMY'), findsOneWidget);
+      expect(find.textContaining('{{secret:TESTER_DUMMY}}', findRichText: true), findsNothing);
+    });
+
     testWidgets('secret: link renders a masked chip with its label', (tester) async {
       await tester.pumpWidget(_wrap(const MarkdownText(
         'Use [GEMINI_API_KEY](secret:mc_vault_key_a1b2c3d4) to call the API.',

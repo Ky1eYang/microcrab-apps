@@ -26,7 +26,19 @@ final RegExp kBareSecretTokenPattern = RegExp(
 /// Returns the secret token referenced by a link destination, or null.
 String? parseSecretDestination(String? href) {
   if (href == null) return null;
-  final m = _secretDestination.firstMatch(href.trim());
+  var destination = href.trim();
+  // The Markdown parser percent-encodes destination characters, including the
+  // braces in secret:{{secret:NAME}}.
+  if (destination.startsWith('secret:') && destination.contains('%')) {
+    try {
+      destination = Uri.decodeComponent(destination);
+    } on ArgumentError {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
+  final m = _secretDestination.firstMatch(destination);
   return m?.group(1);
 }
 

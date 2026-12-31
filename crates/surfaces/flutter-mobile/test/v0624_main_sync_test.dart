@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:microcrab_mobile/ui/screens/trace_inspector.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:microcrab_mobile/auth/cookie_extractor.dart';
 import 'package:microcrab_mobile/auth/credential_store.dart';
@@ -665,6 +666,115 @@ void main() {
       expect(find.text('SystemOne Decision'), findsNothing);
       expect(find.text('OpenAI Decision'), findsNothing);
       expect(find.text('Google Decision'), findsNothing);
+      c.dispose();
+    });
+
+    testWidgets('opening and closing Trace inspector and ModelPickerSheet does not notify during build', (tester) async {
+      const profile = ServerProfile(
+        id: 'srv-m',
+        label: 'Models',
+        serverUrl: 'http://127.0.0.1:4096',
+        originHeader: 'http://127.0.0.1:4096',
+      );
+      var modelCalls = 0;
+      final http = _FakeHttp((method, uri, body) async {
+        if (uri.path == '/api/v1/identity') {
+          return const HttpResponseData(statusCode: 200, body: '{"id":"u1","user_id":"u1"}');
+        }
+        if (uri.path == '/api/v1/projects') {
+          return const HttpResponseData(statusCode: 200, body: '{"items":[]}');
+        }
+        if (uri.path == '/api/v1/sessions') {
+          return const HttpResponseData(statusCode: 200, body: '{"items":[],"complete":true,"unavailable":[]}');
+        }
+        if (uri.path == '/api/v1/models') {
+          modelCalls++;
+          return HttpResponseData(
+            statusCode: 200,
+            body: jsonEncode({
+              'items': [
+                {'id': 'claude-sonnet-4', 'name': 'Claude Sonnet 4', 'provider_id': 'anthropic', 'protocol': 'anthropic', 'variants': ['default']},
+                {'id': 'sys1', 'name': 'SystemOne Decision', 'provider_id': 'decision', 'protocol': 'systemone', 'variants': []},
+                {'id': 'oai-dec', 'name': 'OpenAI Decision', 'provider_id': 'openai', 'protocol': 'openai-decision', 'variants': []},
+                {'id': 'goog-dec', 'name': 'Google Decision', 'provider_id': 'google', 'protocol': 'google-decision', 'variants': []},
+              ],
+            }),
+          );
+        }
+        return const HttpResponseData(statusCode: 200, body: '{}');
+      });
+
+      final connector = _FakeConnector((uri, raw, conn) {
+        final frame = jsonDecode(raw) as Map<String, dynamic>;
+        final reqId = frame['request_id']?.toString();
+        if (reqId != null) {
+          scheduleMicrotask(() => conn.push({'type': 'result', 'v': 1, 'request_id': reqId, 'ok': true, 'data': {}}));
+        }
+      });
+
+      final store = MemoryCredentialStore();
+      await store.saveProfiles([profile]);
+      await store.saveActiveServerId(profile.id);
+      final c = AppController(
+        credentialStore: store,
+        cookieExtractor: _NoopCookies(),
+        httpTransportFactory: () => http,
+        wsConnector: connector,
+      );
+      await c.initialize();
+      await c.loadModels(force: true);
+
+      final before = modelCalls;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: McTheme.light(),
+          home: ListenableBuilder(
+            listenable: c,
+            builder: (context, _) => Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  children: [
+                    TextButton(
+                      onPressed: () => showTraceInspectorSheet(
+                        context,
+                        controller: c,
+                        sessionId: 'sess-1',
+                      ),
+                      child: const Text('Open trace'),
+                    ),
+                    TextButton(
+                      onPressed: () => showModelPickerSheet(context, controller: c),
+                      child: const Text('Open models'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Open models'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(ModelPickerSheet), findsOneWidget);
+      expect(modelCalls, before + 1);
+      expect(find.text('Claude Sonnet 4'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byType(ModelPickerSheet), findsNothing);
+
+      await tester.tap(find.text('Open trace'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(TraceInspectorView), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byType(TraceInspectorView), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
       c.dispose();
     });
 

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Users choose their own microcrab server, which may be a LAN or development
+  server reached over plain HTTP. Cleartext is therefore explicitly permitted.
+  Use an HTTPS server whenever traffic leaves a trusted network.
+  HTTPS always validates against the system CA store; user-installed CAs are
+  not trusted. The Dart client keeps strict TLS and optional SHA-256 pinning.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

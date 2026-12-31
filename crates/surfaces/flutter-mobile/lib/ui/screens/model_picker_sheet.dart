@@ -42,7 +42,12 @@ class _ModelPickerSheetState extends State<ModelPickerSheet> {
     _initialSelection = widget.controller.effectiveModelSelection;
     _pendingSelection = _initialSelection;
     widget.controller.addListener(_onControllerChanged);
-    widget.controller.loadModels(force: true);
+    // Loading notifies listeners immediately, which is not allowed while the
+    // sheet is being mounted.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.controller.loadModels(force: true);
+    });
   }
 
   @override
