@@ -12,6 +12,7 @@ import 'global_ws_client.dart';
 import 'models.dart';
 import 'session_reducer.dart';
 import 'session_ws_client.dart';
+import 'vault_key.dart';
 import 'ws_transport.dart';
 
 enum AppAuthStage {
@@ -140,6 +141,10 @@ bool _isHostOfflineError(ApiException e) {
 /// messages without exposing raw `ApiException(...)` strings.
 String friendlyErrorMessage(Object error, {String? fallback}) {
   if (error is ApiException) {
+    if (error.code == 'vault_locked') {
+      return 'Session secrets are locked on this device (vault_locked). '
+          'Secrets sealed by another client, such as a Web browser, cannot be unlocked here.';
+    }
     if (error.isOriginNotAllowed) {
       return 'Server rejected this app origin (403). Check allowed_origins on the server.';
     }
@@ -174,10 +179,31 @@ class AppController extends ChangeNotifier {
     this._hostBackend,
     this._allowAndroidSandbox,
     this.sandboxBaseDir,
-  });
+    CallerVaultKeyStore? vaultKeyStore,
+  }) : _vaultKeyStore = vaultKeyStore ?? CallerVaultKeyStore();
 
   /// Overrides the app-private sandbox base directory (tests).
   final Directory? sandboxBaseDir;
+
+  /// Per-(server, owner) caller Vault key (mobile-generated seed).
+  final CallerVaultKeyStore _vaultKeyStore;
+
+  Future<String?> callerVaultKeyHex() async {
+    final profile = _activeProfile;
+    final identity = _identity;
+    if (profile == null || identity == null) return null;
+    final owner = identity.id.isNotEmpty ? identity.id : identity.userId;
+    if (owner.isEmpty) return null;
+    try {
+      return await _vaultKeyStore.keyHex(
+        serverId: profile.id,
+        apiBase: profile.baseUri,
+        owner: owner,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
   Directory? _sandboxBase;
   final AndroidHostBackend? _hostBackend;
   final bool? _allowAndroidSandbox;
@@ -821,6 +847,7 @@ class AppController extends ChangeNotifier {
         profile: updated,
         sessionCookie: _sessionCookie,
         transport: _createHttpTransport(updated),
+        vaultKeyProvider: callerVaultKeyHex,
       );
       try {
         await _connectGlobalWs();
@@ -1109,6 +1136,7 @@ class AppController extends ChangeNotifier {
       profile: profile,
       sessionCookie: cookie,
       transport: _createHttpTransport(profile),
+      vaultKeyProvider: callerVaultKeyHex,
     );
 
     _errors.clear();
@@ -1722,6 +1750,7 @@ class AppController extends ChangeNotifier {
       clientId: clientId,
       initialHistoryLineage: _transcript.historyLineage,
       initialState: carry,
+      vaultKeyProvider: callerVaultKeyHex,
       connector: _createWsConnector(profile),
       onStateChanged: (next) {
         if (_disposed || !identical(_sessionWs, ws)) return;

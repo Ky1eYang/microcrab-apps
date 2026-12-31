@@ -1,4 +1,5 @@
 import 'models.dart';
+import 'session_vault.dart';
 
 enum SettledInteractionKind {
   permission,
@@ -109,6 +110,7 @@ class SessionTranscriptState {
     this.slashFeedback,
     this.slashFeedbackSeq = 0,
     this.statistics,
+    this.vault,
   });
 
   final String? sessionId;
@@ -139,6 +141,9 @@ class SessionTranscriptState {
   /// Latest session `statistics` object from `statistics.updated` (context
   /// bytes by category, latest prompt token measurement, model window, usage).
   final Map<String, dynamic>? statistics;
+
+  /// Latest `session.vault` projection (status, sealed box, public surrogates).
+  final SessionVaultState? vault;
 
   bool get hasActiveTurn =>
       (sessionMeta?.isRunning ?? false) ||
@@ -175,6 +180,7 @@ class SessionTranscriptState {
     String? slashFeedback,
     int? slashFeedbackSeq,
     Map<String, dynamic>? statistics,
+    SessionVaultState? vault,
   }) {
     return SessionTranscriptState(
       sessionId: sessionId ?? this.sessionId,
@@ -199,6 +205,7 @@ class SessionTranscriptState {
       slashFeedback: slashFeedback ?? this.slashFeedback,
       slashFeedbackSeq: slashFeedbackSeq ?? this.slashFeedbackSeq,
       statistics: statistics ?? this.statistics,
+      vault: vault ?? this.vault,
     );
   }
 }
@@ -206,6 +213,20 @@ class SessionTranscriptState {
 /// Pure reducer for microcrab session WebSocket (`?protocol=2`) frames.
 class SessionStateReducer {
   const SessionStateReducer();
+
+  /// Records a non-success `vault.unlock` status in session diagnostics
+  /// without raising an error banner.
+  SessionTranscriptState appendVaultDiagnostic(SessionTranscriptState state, String status) {
+    return _appendDiagnostic(
+      state,
+      SessionDiagnosticEvent(
+        kind: 'vault_status',
+        summary: 'Session vault: $status',
+        detail: vaultStatusDescription(status),
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+  }
 
   SessionTranscriptState applyFrame(
     SessionTranscriptState state,
@@ -449,6 +470,8 @@ class SessionStateReducer {
             ? _slashCatalogFrom(Map<String, dynamic>.from(meta['session'] as Map))
             : null);
 
+    final vault = meta is Map ? SessionVaultState.fromSession(meta['session']) : null;
+
     final incomingId = frame['session_id']?.toString() ?? state.sessionId;
     final switched = state.sessionId != null &&
         incomingId != null &&
@@ -459,6 +482,7 @@ class SessionStateReducer {
       diagnosticEvents: switched ? const <SessionDiagnosticEvent>[] : state.diagnosticEvents,
       sessionId: frame['session_id']?.toString() ?? state.sessionId,
       sessionMeta: sessionMeta,
+      vault: vault,
       catalogDigest: catalogDigest,
       messages: resetHistory ? const [] : state.messages,
       pendingPermissions: permissions,
@@ -572,11 +596,13 @@ class SessionStateReducer {
         final catalog = _slashCatalogFrom(data) ?? _slashCatalogFrom(rawSession);
         if (rawSession['id'] != null) {
           final nextMeta = NativeSession.fromJson(rawSession);
+          final nextVault = SessionVaultState.fromSession(rawSession);
           final clearTerminalControl = !nextMeta.isRunning &&
               state.controlModel != null &&
               !state.controlModel!.isActive;
           return state.copyWith(
             sessionMeta: nextMeta,
+            vault: nextVault,
             slashCatalog: catalog ?? state.slashCatalog,
             streamingPreview: nextMeta.isRunning
                 ? state.streamingPreview
@@ -1221,3 +1247,17 @@ String? slashTurnFeedback(Map<String, dynamic> data) {
   if (lines.isEmpty) return null;
   return lines.join('\n');
 }
+
+/// Human-readable explanation of a Vault unlock status.
+String vaultStatusDescription(String status) => switch (status) {
+      'unlocked' => 'Secrets are unlocked for this device.',
+      'awaiting_caller_key' =>
+        'The session vault is sealed and waiting for a caller key.',
+      'caller_key_mismatch' =>
+        'This device\'s vault key does not match the key that sealed this session (for example secrets created in a Web browser).',
+      'expired_process_incarnation' =>
+        'Secrets sealed before a server restart expired and must be submitted again.',
+      'scope_or_integrity_mismatch' =>
+        'The session vault failed its scope or integrity check.',
+      _ => 'Unknown vault status.',
+    };

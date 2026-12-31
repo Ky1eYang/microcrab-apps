@@ -3,6 +3,8 @@ import 'dart:async';
 import '../auth/server_profile.dart';
 import 'models.dart';
 import 'session_reducer.dart';
+import 'session_vault.dart';
+import 'vault_key.dart';
 import 'wire_fragment.dart';
 import 'ws_transport.dart';
 
@@ -33,6 +35,7 @@ class SessionWsClient {
     this.onStateChanged,
     this.onDisconnected,
     SessionTranscriptState? initialState,
+    this.vaultKeyProvider,
   })  : _connector = connector ?? DartIoWsConnector(profile: profile),
         _reducer = reducer ?? const SessionStateReducer(),
         _state = initialState ??
@@ -51,6 +54,11 @@ class SessionWsClient {
   final SessionStateReducer _reducer;
   final void Function(SessionTranscriptState state)? onStateChanged;
   final void Function()? onDisconnected;
+
+  /// Supplies the caller Vault key; when set, `vault.unlock` is sent after
+  /// every `subscribed` frame (initial subscribe, reconnect/resubscribe, and
+  /// reopening a session that was hibernated while idle).
+  final VaultKeyProvider? vaultKeyProvider;
 
   final WireFragmentReassembler _reassembler = WireFragmentReassembler();
   final WireFragmentSplitter _splitter = WireFragmentSplitter();
@@ -74,6 +82,41 @@ class SessionWsClient {
 
   /// Resolves when client_tools.bind has completed for this connection.
   Future<void> get clientToolsBindSettled => _clientToolsBindSettled.future;
+
+  SessionVaultState? _vaultUnlockResult;
+
+  /// Vault state returned by the latest `vault.unlock` reply on this connection.
+  SessionVaultState? get vaultUnlockResult => _vaultUnlockResult;
+
+  Future<void> _unlockVault() async {
+    final provider = vaultKeyProvider;
+    if (provider == null) return;
+    try {
+      final key = await provider();
+      if (key == null || key.isEmpty || _connection == null || _disposed) return;
+      final result = await sendCommand('vault.unlock', {'key_hex': key});
+      final status = result['vault_status']?.toString();
+      if (status == null) return;
+      _vaultUnlockResult = SessionVaultState(
+        status: status,
+        sealedVault: result['sealed_vault'] is String ? result['sealed_vault'] as String : null,
+        surrogates: result['surrogates'] is List
+            ? (result['surrogates'] as List)
+                .whereType<Map>()
+                .map((m) => VaultSurrogateInfo.fromJson(Map<String, dynamic>.from(m)))
+                .toList()
+            : const [],
+      );
+      if (_disposed) return;
+      if (status != 'unlocked' && status != 'expired_process_incarnation') {
+        _updateState(_reducer.appendVaultDiagnostic(_state, status));
+      } else if (_state.vault?.status != status) {
+        _updateState(_state.copyWith(vault: _vaultUnlockResult));
+      }
+    } catch (_) {
+      // Best-effort unlock never tears down the session subscription.
+    }
+  }
 
   /// Clears a stale `hostDetached` flag on cached reducer state after the
   /// Android Sandbox recovers so subsequent WS events do not re-assert it.
@@ -315,6 +358,10 @@ class SessionWsClient {
           _sendFireAndForgetCommand('display.ack', {'applied': progress});
         }
       }
+    }
+
+    if (type == 'subscribed') {
+      unawaited(_unlockVault());
     }
 
     // Auto-bind client tools once subscribed if server advertises a catalog_digest.

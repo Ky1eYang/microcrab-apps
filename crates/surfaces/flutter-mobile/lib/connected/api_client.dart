@@ -5,6 +5,7 @@ import '../auth/cookie_extractor.dart';
 import '../auth/server_profile.dart';
 import '../auth/tls_pin.dart';
 import 'models.dart';
+import 'vault_key.dart';
 
 class HttpResponseData {
   const HttpResponseData({
@@ -92,11 +93,16 @@ class MicrocrabApiClient {
     required this.profile,
     this.sessionCookie,
     HttpTransport? transport,
+    this.vaultKeyProvider,
   }) : _transport = transport ?? DartIoHttpTransport(profile: profile);
 
   final ServerProfile profile;
   String? sessionCookie;
   final HttpTransport _transport;
+
+  /// Optional caller Vault key provider; when set, authenticated owner `/api/v1/`
+  /// calls (except health and A2A) carry `X-MicroCrab-Vault-Key`.
+  VaultKeyProvider? vaultKeyProvider;
 
   void close() => _transport.close();
 
@@ -486,13 +492,27 @@ class MicrocrabApiClient {
   }) async {
     final includeJson = method != 'GET' && body != null;
     try {
+      final headers = buildHeaders(
+        includeJsonContentType: includeJson,
+        overrideCookie: overrideCookie,
+      );
+      final provider = vaultKeyProvider;
+      if (provider != null &&
+          path.startsWith('/api/v1/') &&
+          path != '/api/v1/health' &&
+          !path.startsWith('/api/v1/a2a/') &&
+          overrideCookie == null) {
+        try {
+          final key = await provider();
+          if (key != null && key.isNotEmpty) headers['X-MicroCrab-Vault-Key'] = key;
+        } catch (_) {
+          // Vault key is best-effort; never block the request.
+        }
+      }
       return await _transport.send(
         method: method,
         uri: profile.endpointUri(path, queryParameters),
-        headers: buildHeaders(
-          includeJsonContentType: includeJson,
-          overrideCookie: overrideCookie,
-        ),
+        headers: headers,
         body: body != null ? jsonEncode(body) : null,
         timeout: timeout,
       );
