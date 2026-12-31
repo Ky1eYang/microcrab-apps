@@ -85,7 +85,7 @@ const List<Map<String, dynamic>> kMobileClientToolDefinitions = [
     'interaction': {
       'mode_pointer': '/blocking_mode',
       'wait_timeout_ms': 300000,
-      'secret_writes': {'keys_pointer': '/secrets/*/key', 'max_keys': 8},
+      'secret_writes': {'keys_pointer': '/secrets', 'max_keys': 8},
     },
     'parameters': {
       'type': 'object',

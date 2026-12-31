@@ -11,6 +11,29 @@ import 'ws_transport.dart';
 ///
 /// Supports `sessions.watch` and Android Sandbox `conversation.binding` / `conversation.attach`.
 /// Commands on `/api/v1/ws` intentionally omit `session_id`.
+
+/// Ensures a `recovery` response carries the bare receipt array the server
+/// deserializes (`Vec<OperationReceipt>`). Older Android host builds answered
+/// with `{receipts: [...], active_operations: [...]}`, which the server rejects
+/// with "invalid Host recovery receipts". Such an object is unwrapped to its
+/// `receipts` array; any other shape is passed through unchanged.
+Map<String, dynamic> normalizeRecoveryReply(Map<String, dynamic> reply) {
+  if (reply['kind'] != 'response') return reply;
+  final result = reply['result'];
+  if (result is! Map) return reply;
+  final ok = result['Ok'];
+  if (ok is Map && ok['receipts'] is List) {
+    return <String, dynamic>{
+      ...reply,
+      'result': <String, dynamic>{
+        ...Map<String, dynamic>.from(result),
+        'Ok': ok['receipts'],
+      },
+    };
+  }
+  return reply;
+}
+
 class GlobalWsClient {
   GlobalWsClient({
     required this.profile,
@@ -22,9 +45,10 @@ class GlobalWsClient {
     this.onDisconnected,
     this.onError,
     this.onSandboxRecovered,
-  })  : _connector = connector ?? DartIoWsConnector(profile: profile);
+  }) : _connector = connector ?? DartIoWsConnector(profile: profile);
 
   final ServerProfile profile;
+
   /// Session cookie token, or null/empty for no-auth servers (no Cookie header).
   final String? sessionCookie;
   final WsConnector _connector;
@@ -33,6 +57,7 @@ class GlobalWsClient {
   final void Function()? onResyncRequired;
   final void Function()? onDisconnected;
   final void Function(String message)? onError;
+
   /// Called after the local Android Sandbox host answers a server `recovery`
   /// request successfully, i.e. host reconciliation completed.
   final void Function(String conversationId)? onSandboxRecovered;
@@ -138,12 +163,14 @@ class GlobalWsClient {
     final conn = _connection;
     if (conn == null) return;
     // conversation_host replies are sent as plain envelopes, never wire.part.
-    conn.sendText(jsonEncode({
-      'lane': 'conversation_host',
-      'conversation_id': conversationId,
-      'connection_generation': connectionGeneration,
-      'frame': frame,
-    }));
+    conn.sendText(
+      jsonEncode({
+        'lane': 'conversation_host',
+        'conversation_id': conversationId,
+        'connection_generation': connectionGeneration,
+        'frame': frame,
+      }),
+    );
   }
 
   void _onHostLane(Map<String, dynamic> envelope) {
@@ -157,31 +184,41 @@ class GlobalWsClient {
     if (attachment.generation == null) {
       final method = body['method'];
       final methodName = method is Map ? method['method']?.toString() : null;
-      final early = body['lease_generation'] == attachment.host.lease &&
+      final early =
+          body['lease_generation'] == attachment.host.lease &&
           (body['kind'] == 'ping' ||
               body['kind'] == 'status' ||
               (body['kind'] == 'request' &&
-                  (methodName == 'recovery' || methodName == 'process_inventory')));
+                  (methodName == 'recovery' ||
+                      methodName == 'process_inventory')));
       if (!early) return;
     } else if (attachment.generation != generation) {
       return;
     }
     final method = body['method'];
     final isRecovery =
-        body['kind'] == 'request' && method is Map && method['method'] == 'recovery';
-    unawaited(attachment.host
-        .handle(body, attachment.scope, (reply) async {
-          sendHostFrame(id, generation, reply);
-          if (isRecovery &&
-              reply['kind'] == 'response' &&
-              reply['result'] is Map &&
-              (reply['result'] as Map).containsKey('Ok')) {
-            onSandboxRecovered?.call(id);
-          }
-        })
-        .catchError((Object e) {
-          onError?.call('Sandbox host error: $e');
-        }));
+        body['kind'] == 'request' &&
+        method is Map &&
+        method['method'] == 'recovery';
+    unawaited(
+      attachment.host
+          .handle(body, attachment.scope, (reply) async {
+            sendHostFrame(
+              id,
+              generation,
+              isRecovery ? normalizeRecoveryReply(reply) : reply,
+            );
+            if (isRecovery &&
+                reply['kind'] == 'response' &&
+                reply['result'] is Map &&
+                (reply['result'] as Map).containsKey('Ok')) {
+              onSandboxRecovered?.call(id);
+            }
+          })
+          .catchError((Object e) {
+            onError?.call('Sandbox host error: $e');
+          }),
+    );
   }
 
   Future<Map<String, dynamic>> sendCommand(
@@ -233,16 +270,23 @@ class GlobalWsClient {
       if (completer == null || completer.isCompleted) return;
       if (frame['ok'] == true) {
         final data = frame['data'];
-        completer.complete(data is Map<String, dynamic> ? data : const <String, dynamic>{});
+        completer.complete(
+          data is Map<String, dynamic> ? data : const <String, dynamic>{},
+        );
       } else {
         final err = frame['error'];
-        final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
-        completer.completeError(ApiException(
-          statusCode: 400,
-          code: (errMap['code'] ?? 'ws_command_failed').toString(),
-          message: (errMap['message'] ?? 'WebSocket command failed').toString(),
-          kind: AuthFailureKind.serverError,
-        ));
+        final errMap = err is Map<String, dynamic>
+            ? err
+            : const <String, dynamic>{};
+        completer.completeError(
+          ApiException(
+            statusCode: 400,
+            code: (errMap['code'] ?? 'ws_command_failed').toString(),
+            message: (errMap['message'] ?? 'WebSocket command failed')
+                .toString(),
+            kind: AuthFailureKind.serverError,
+          ),
+        );
       }
       return;
     }
@@ -250,7 +294,8 @@ class GlobalWsClient {
     if (type == 'error') {
       final err = frame['error'];
       final msg = err is Map
-          ? (err['message'] ?? err['code'] ?? 'Global WebSocket error').toString()
+          ? (err['message'] ?? err['code'] ?? 'Global WebSocket error')
+                .toString()
           : 'Global WebSocket error';
       onError?.call(msg);
       return;

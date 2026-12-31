@@ -610,9 +610,12 @@ class AndroidHostSupervisor(
                         receipts.put(r)
                     }
                 }
-                JSONObject()
-                    .put("receipts", receipts)
-                    .put("active_operations", JSONArray(state.activeOperations.toList()))
+                // The server deserializes the recovery result as
+                // Vec<OperationReceipt> (proxy reconciliation), the same bare
+                // array the browser and native hosts return. An object such as
+                // {receipts, active_operations} is rejected with
+                // "invalid Host recovery receipts".
+                receipts
             }
             "settle_unknown" -> {
                 val opId = params.optString("operation_id", "")
