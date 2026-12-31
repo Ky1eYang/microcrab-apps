@@ -52,6 +52,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
     required this.danger,
     required this.info,
     required this.scrim,
+    required this.ctxSystem,
+    required this.ctxTools,
+    required this.ctxConversation,
+    required this.ctxToolResults,
+    required this.ctxFraming,
   });
 
   final Color canvas;
@@ -72,6 +77,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
   final Color danger;
   final Color info;
   final Color scrim;
+  final Color ctxSystem;
+  final Color ctxTools;
+  final Color ctxConversation;
+  final Color ctxToolResults;
+  final Color ctxFraming;
 
   /// Legacy aliases preserved for smooth migration.
   Color get border => hairline;
@@ -99,6 +109,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
     danger: Color(0xFFF08A80),
     info: Color(0xFF7FB3FF),
     scrim: Color(0x73000000),
+    ctxSystem: Color(0xFF8FA5C4),
+    ctxTools: Color(0xFFB3A3C9),
+    ctxConversation: Color(0xFF8FB5A6),
+    ctxToolResults: Color(0xFFC9B48F),
+    ctxFraming: Color(0xFF8A8A8A),
   );
 
   static const light = McThemeTokens(
@@ -120,6 +135,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
     danger: Color(0xFFB42318),
     info: Color(0xFF2F5FD0),
     scrim: Color(0x52000000),
+    ctxSystem: Color(0xFF4F6A91),
+    ctxTools: Color(0xFF75629A),
+    ctxConversation: Color(0xFF4F7D6C),
+    ctxToolResults: Color(0xFF94783F),
+    ctxFraming: Color(0xFF767676),
   );
 
   static McThemeTokens of(BuildContext context) =>
@@ -158,6 +178,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
     Color? danger,
     Color? info,
     Color? scrim,
+    Color? ctxSystem,
+    Color? ctxTools,
+    Color? ctxConversation,
+    Color? ctxToolResults,
+    Color? ctxFraming,
   }) {
     return McThemeTokens(
       canvas: canvas ?? this.canvas,
@@ -178,6 +203,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
       danger: danger ?? this.danger,
       info: info ?? this.info,
       scrim: scrim ?? this.scrim,
+      ctxSystem: ctxSystem ?? this.ctxSystem,
+      ctxTools: ctxTools ?? this.ctxTools,
+      ctxConversation: ctxConversation ?? this.ctxConversation,
+      ctxToolResults: ctxToolResults ?? this.ctxToolResults,
+      ctxFraming: ctxFraming ?? this.ctxFraming,
     );
   }
 
@@ -204,6 +234,11 @@ class McThemeTokens extends ThemeExtension<McThemeTokens> {
       danger: c(danger, other.danger),
       info: c(info, other.info),
       scrim: c(scrim, other.scrim),
+      ctxSystem: c(ctxSystem, other.ctxSystem),
+      ctxTools: c(ctxTools, other.ctxTools),
+      ctxConversation: c(ctxConversation, other.ctxConversation),
+      ctxToolResults: c(ctxToolResults, other.ctxToolResults),
+      ctxFraming: c(ctxFraming, other.ctxFraming),
     );
   }
 }

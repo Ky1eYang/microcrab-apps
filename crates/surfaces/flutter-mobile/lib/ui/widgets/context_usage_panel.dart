@@ -1,15 +1,24 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../connected/context_usage.dart';
 import '../theme.dart';
 
-const _groupColors = <ContextGroupKey, Color>{
-  ContextGroupKey.system: Color(0xFF6366F1),
-  ContextGroupKey.tools: Color(0xFF0EA5E9),
-  ContextGroupKey.conversation: Color(0xFF10B981),
-  ContextGroupKey.toolResults: Color(0xFFF59E0B),
-  ContextGroupKey.framing: Color(0xFF94A3B8),
-};
+Map<ContextGroupKey, Color> _groupColors(McThemeTokens t) => {
+      ContextGroupKey.system: t.ctxSystem,
+      ContextGroupKey.tools: t.ctxTools,
+      ContextGroupKey.conversation: t.ctxConversation,
+      ContextGroupKey.toolResults: t.ctxToolResults,
+      ContextGroupKey.framing: t.ctxFraming,
+    };
+
+String? _levelLabel(UsageLevel? level) => switch (level) {
+      UsageLevel.warn => 'Near limit',
+      UsageLevel.critical => 'Almost full',
+      UsageLevel.over => 'Over window',
+      _ => null,
+    };
 
 Color _levelColor(UsageLevel? level, McThemeTokens t) => switch (level) {
       UsageLevel.warn => t.warning,
@@ -26,6 +35,7 @@ Future<void> showContextUsagePanel(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
+    constraints: const BoxConstraints(maxWidth: 560),
     builder: (ctx) => SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
@@ -104,18 +114,55 @@ class ContextUsagePanel extends StatelessWidget {
     final children = <Widget>[
       Row(
         children: [
+          Text(
+            'Context window',
+            key: const Key('context-usage-title'),
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: t.inkPrimary),
+          ),
+          const SizedBox(width: 8),
           Expanded(
-            child: Text(
-              'Context window',
-              key: const Key('context-usage-title'),
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: t.inkPrimary),
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (s.isStale)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      StatusDot(
+                        key: const Key('context-usage-stale-dot'),
+                        color: t.warning,
+                        size: 6,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          'Changed since last request',
+                          style: TextStyle(fontSize: 12, color: t.inkSecondary),
+                        ),
+                      ),
+                    ],
+                  ),
+                if (_levelLabel(s.level) != null)
+                  Text(
+                    _levelLabel(s.level)!,
+                    key: const Key('context-usage-level'),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: s.level == UsageLevel.warn ? t.warning : t.danger,
+                    ),
+                  ),
+              ],
             ),
           ),
-          if (s.isStale)
-            Text('May be outdated', style: TextStyle(fontSize: 12, color: t.warning)),
         ],
       ),
-      const SizedBox(height: 14),
+      const SizedBox(height: 12),
+      Divider(key: const Key('context-usage-header-divider'), height: 1, color: t.hairline),
+      const SizedBox(height: 12),
     ];
 
     if (s.used == null) {
@@ -198,7 +245,7 @@ class ContextUsagePanel extends StatelessWidget {
         final shareOfUsed = s.window == null || s.over;
         children.add(Row(
           children: [
-            Expanded(child: Text('Breakdown', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.inkPrimary))),
+            Expanded(child: Text('Breakdown', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.inkSecondary))),
             Text(shareOfUsed ? 'of used' : 'of window', style: TextStyle(fontSize: 11, color: t.inkTertiary)),
           ],
         ));
@@ -209,7 +256,7 @@ class ContextUsagePanel extends StatelessWidget {
             padding: const EdgeInsets.symmetric(vertical: 3),
             child: Row(
               children: [
-                Container(width: 10, height: 10, decoration: BoxDecoration(color: _groupColors[g.key], borderRadius: BorderRadius.circular(2))),
+                Container(key: ValueKey('context-usage-dot-${g.key.name}'), width: 8, height: 8, decoration: BoxDecoration(color: _groupColors(t)[g.key], shape: BoxShape.circle)),
                 const SizedBox(width: 8),
                 Expanded(child: Text(g.key.label, style: TextStyle(fontSize: 13, color: t.inkPrimary))),
                 Text('~${formatTokensCompact(g.tokens)}', style: TextStyle(fontSize: 13, color: t.inkPrimary)),
@@ -239,21 +286,33 @@ class ContextUsagePanel extends StatelessWidget {
         style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.inkPrimary)));
     children.add(const SizedBox(height: 8));
     Widget cell(String label, String value) => Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(label, style: TextStyle(fontSize: 11.5, color: t.inkSecondary)),
-              Text(value, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: t.inkPrimary)),
+              Flexible(child: Text(label, style: TextStyle(fontSize: 11.5, color: t.inkTertiary))),
+              const SizedBox(width: 4),
+              Text(
+                value,
+                textAlign: TextAlign.right,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  color: t.inkPrimary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
             ],
           ),
         );
     children.add(Row(children: [
       cell('Cache hit rate', s.cacheHitRate == null ? '—' : formatPercent(s.cacheHitRate!)),
+      const SizedBox(width: 16),
       cell('Input', _exact(s.totalInput)),
     ]));
     children.add(const SizedBox(height: 8));
     children.add(Row(children: [
       cell('Output', _exact(s.totalOutput)),
+      const SizedBox(width: 16),
       cell('Total', _exact(s.totalAll)),
     ]));
 
@@ -269,29 +328,76 @@ class ContextUsagePanel extends StatelessWidget {
     final groups = s.groups;
     final ratio = s.usedRatio;
     final shareOfUsed = s.window == null || s.over;
-    final segments = <Widget>[];
+    final colors = _groupColors(t);
+
+    Widget content;
     if (groups != null) {
+      final parts = <({ContextGroupKey key, double share})>[];
       for (final g in groups) {
         final share = shareOfUsed ? g.usedShare : (g.windowShare ?? 0);
-        final flex = (share * 10000).round();
-        if (flex <= 0) continue;
-        segments.add(Expanded(flex: flex, child: Container(color: _groupColors[g.key])));
+        if (share > 0) parts.add((key: g.key, share: share));
       }
-      if (!shareOfUsed && ratio != null && ratio < 1) {
-        final rest = ((1 - ratio) * 10000).round();
-        if (rest > 0) segments.add(Expanded(flex: rest, child: const SizedBox.shrink()));
+      content = LayoutBuilder(
+        builder: (context, constraints) {
+          if (parts.isEmpty) return const SizedBox.shrink();
+          final width = constraints.maxWidth;
+          final gapCount = parts.length - 1;
+          final gapTotal = gapCount * 1.0;
+          final fraction = shareOfUsed ? 1.0 : (ratio ?? 0).clamp(0.0, 1.0).toDouble();
+          final target = math.max(width * fraction, math.min(width, parts.length * 2.0 + gapTotal));
+          final available = math.max(0.0, target - gapTotal);
+          final widths = List<double>.filled(parts.length, 0);
+          var active = List<int>.generate(parts.length, (i) => i);
+          var remaining = available;
+          while (active.isNotEmpty) {
+            final total = active.fold<double>(0, (sum, i) => sum + parts[i].share);
+            for (final i in active) {
+              widths[i] = total > 0 ? remaining * parts[i].share / total : 0;
+            }
+            final small = active.where((i) => widths[i] < 2).toList();
+            if (small.isEmpty) break;
+            for (final i in small) {
+              widths[i] = 2;
+              remaining = math.max(0.0, remaining - 2);
+            }
+            active = active.where((i) => !small.contains(i)).toList();
+          }
+          return Row(
+            children: [
+              for (var i = 0; i < parts.length; i++) ...[
+                if (i > 0)
+                  SizedBox(
+                    key: ValueKey('context-usage-gap-$i'),
+                    width: 1,
+                    height: 10,
+                    child: ColoredBox(color: t.surfaceRaised),
+                  ),
+                SizedBox(
+                  key: ValueKey('context-usage-segment-${parts[i].key.name}'),
+                  width: widths[i],
+                  height: 10,
+                  child: ColoredBox(color: colors[parts[i].key]!),
+                ),
+              ],
+            ],
+          );
+        },
+      );
+    } else {
+      final segments = <Widget>[];
+      if (ratio != null) {
+        final used = (ratio.clamp(0, 1) * 10000).round();
+        if (used > 0) segments.add(Expanded(flex: used, child: Container(color: _levelColor(s.level, t))));
+        if (used < 10000) segments.add(Expanded(flex: 10000 - used, child: const SizedBox.shrink()));
       }
-    } else if (ratio != null) {
-      final used = (ratio.clamp(0, 1) * 10000).round();
-      if (used > 0) segments.add(Expanded(flex: used, child: Container(color: _levelColor(s.level, t))));
-      if (used < 10000) segments.add(Expanded(flex: 10000 - used, child: const SizedBox.shrink()));
+      content = segments.isEmpty ? const SizedBox.shrink() : Row(children: segments);
     }
     return ClipRRect(
       borderRadius: BorderRadius.circular(5),
       child: Container(
         height: 10,
         color: t.surfacePressed,
-        child: segments.isEmpty ? null : Row(children: segments),
+        child: content,
       ),
     );
   }

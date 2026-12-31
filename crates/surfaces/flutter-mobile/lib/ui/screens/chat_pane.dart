@@ -411,13 +411,14 @@ class _ChatPaneState extends State<ChatPane> {
             ? '${_targetLabel(null)} · ${_agentLabel(null)}'
             : session.displayTitle;
 
+        final vaultLocked = l1ComposerError?.code == 'vault_locked';
+        final canRetrySend = !vaultLocked && widget.controller.failedSendText != null;
         final Widget? inlineNotice = l1ComposerError != null
             ? InlineErrorStrip(
                 message: l1ComposerError.message,
-                actionLabel: widget.controller.failedSendText != null ? 'Retry' : null,
-                onAction: widget.controller.failedSendText != null
-                    ? widget.controller.retryFailedSend
-                    : null,
+                maxLines: vaultLocked ? 4 : 2,
+                actionLabel: canRetrySend ? 'Retry' : null,
+                onAction: canRetrySend ? widget.controller.retryFailedSend : null,
                 onDismiss: () => widget.controller.clearUiError(UiErrorScope.composer),
               )
             : null;
@@ -1200,7 +1201,7 @@ class _TurnTraceHint extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = McThemeTokens.of(context);
     final text = label ??
-        (stepCount == 1 ? 'Completed · 1 step' : 'Completed · $stepCount steps');
+        (stepCount == 1 ? 'View trace · 1 step' : 'View trace · $stepCount steps');
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: InkWell(

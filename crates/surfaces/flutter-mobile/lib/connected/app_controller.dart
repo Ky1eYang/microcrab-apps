@@ -61,6 +61,7 @@ class UiError {
     this.detail,
     this.sessionId,
     this.cardId,
+    this.code,
     this.count = 1,
   });
 
@@ -69,12 +70,14 @@ class UiError {
   final String? detail;
   final String? sessionId;
   final String? cardId;
+  final String? code;
   final int count;
 
   UiError increment() => UiError(
         scope: scope,
         message: message,
         detail: detail,
+        code: code,
         sessionId: sessionId,
         cardId: cardId,
         count: count + 1,
@@ -142,8 +145,7 @@ bool _isHostOfflineError(ApiException e) {
 String friendlyErrorMessage(Object error, {String? fallback}) {
   if (error is ApiException) {
     if (error.code == 'vault_locked') {
-      return 'Session secrets are locked on this device (vault_locked). '
-          'Secrets sealed by another client, such as a Web browser, cannot be unlocked here.';
+      return "Secrets in this session are locked on this device. Secrets saved by another client, such as a web browser, can't be unlocked here.";
     }
     if (error.isOriginNotAllowed) {
       return 'Server rejected this app origin (403). Check allowed_origins on the server.';
@@ -490,6 +492,7 @@ class AppController extends ChangeNotifier {
     String? detail,
     String? sessionId,
     String? cardId,
+    String? code,
   }) {
     final existing = _errors[scope];
     if (existing != null &&
@@ -504,6 +507,7 @@ class AppController extends ChangeNotifier {
         detail: detail,
         sessionId: sessionId,
         cardId: cardId,
+        code: code,
       );
     }
     if (scope == UiErrorScope.toast) {
@@ -2103,11 +2107,15 @@ class AppController extends ChangeNotifier {
               (e is ApiException && _isHostOfflineError(e)));
       final deferred = e is ApiException &&
           (e.code == 'agent_init_deferred' || e.message.contains('agent_init_deferred'));
+      final vaultLocked = e is ApiException && e.code == 'vault_locked';
       _setUiError(
         UiErrorScope.composer,
-        offlineProject && (deferred || (e is ApiException && _isHostOfflineError(e)))
+        vaultLocked
+            ? friendlyErrorMessage(e)
+            : offlineProject && (deferred || (e is ApiException && _isHostOfflineError(e)))
             ? kProjectHostOfflineMessage
             : 'Couldn\'t send message. ${friendlyErrorMessage(e)}',
+        code: e is ApiException ? e.code : null,
         detail: e.toString(),
         sessionId: sessionId,
       );

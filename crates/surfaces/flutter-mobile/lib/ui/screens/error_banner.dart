@@ -275,9 +275,11 @@ class InlineErrorStrip extends StatelessWidget {
     this.actionLabel,
     this.onAction,
     this.onDismiss,
+    this.maxLines = 2,
   });
 
   final String message;
+  final int maxLines;
   final String? actionLabel;
   final VoidCallback? onAction;
   final VoidCallback? onDismiss;
@@ -300,7 +302,7 @@ class InlineErrorStrip extends StatelessWidget {
           Expanded(
             child: Text(
               message,
-              maxLines: 2,
+              maxLines: maxLines,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 13, color: t.inkPrimary),
             ),

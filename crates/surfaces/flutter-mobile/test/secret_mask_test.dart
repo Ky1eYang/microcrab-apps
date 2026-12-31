@@ -175,8 +175,8 @@ void main() {
 
     test('masked label prefers link label, then kind', () {
       expect(maskedSecretLabel('mc_vault_key_a1b2c3d4', label: 'GEMINI_API_KEY'), 'GEMINI_API_KEY');
-      expect(maskedSecretLabel('mc_vault_key_a1b2c3d4', label: 'mc_vault_key_a1b2c3d4'), 'key');
-      expect(maskedSecretLabel('mc_vault_token_00ff00ff'), 'token');
+      expect(maskedSecretLabel('mc_vault_key_a1b2c3d4', label: 'mc_vault_key_a1b2c3d4'), 'Secret · key');
+      expect(maskedSecretLabel('mc_vault_token_00ff00ff'), 'Secret · token');
       expect(vaultSurrogateKind('mc_vault_key_a1b2c3d4'), 'key');
     });
   });
@@ -209,7 +209,7 @@ void main() {
         'The token mc_vault_token_00ff00ff is stored.',
       )));
       expect(_chip('mc_vault_token_00ff00ff'), findsOneWidget);
-      expect(find.text('token'), findsOneWidget);
+      expect(find.text('Secret · token'), findsOneWidget);
       expect(find.textContaining('mc_vault_token_00ff00ff'), findsNothing);
     });
 
