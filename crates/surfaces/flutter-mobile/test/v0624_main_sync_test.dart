@@ -167,8 +167,8 @@ class _NoopCookies implements CookieExtractor {
 
 void main() {
   group('v0.6.24 version & metadata', () {
-    test('kAppVersion is 0.6.26', () {
-      expect(kAppVersion, '0.6.26');
+    test('kAppVersion is 0.6.27', () {
+      expect(kAppVersion, '0.6.27');
     });
   });
 
