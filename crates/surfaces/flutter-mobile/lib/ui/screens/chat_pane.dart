@@ -630,6 +630,8 @@ class _ChatPaneState extends State<ChatPane> {
                   targetLabel: _targetLabel(session),
                   modelLabel: widget.controller.currentModelLabel,
                   hasNonDefaultVariant: widget.controller.hasNonDefaultModelVariant,
+                  statistics: transcript.statistics,
+                  showUsage: session != null,
                   compactMode: widget.compactComposer,
                   expanded: _composerExpanded,
                   onExpandedChanged: (v) => setState(() => _composerExpanded = v),

@@ -4,6 +4,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'context_usage_panel.dart';
+
 import '../theme.dart';
 
 /// 24dp rounded floating bottom composer card (v0.6.22 Sections 2.1 & 2.2).
@@ -39,6 +41,8 @@ class ComposerCard extends StatefulWidget {
     this.pendingInteractionNotice,
     this.onTapPendingInteraction,
     this.onHeightChanged,
+    this.statistics,
+    this.showUsage = false,
   });
 
   final TextEditingController textController;
@@ -64,6 +68,12 @@ class ComposerCard extends StatefulWidget {
   final VoidCallback? onTapPendingInteraction;
   final ValueChanged<double>? onHeightChanged;
 
+  /// Latest session statistics (`statistics.updated`) for the token usage panel.
+  final Map<String, dynamic>? statistics;
+
+  /// Shows the context token usage pill in the expandable options row.
+  final bool showUsage;
+
   @override
   State<ComposerCard> createState() => _ComposerCardState();
 }
@@ -84,7 +94,8 @@ class _ComposerCardState extends State<ComposerCard> {
         !widget.isSubmitting &&
         !widget.isRunning &&
         widget.isConnected;
-    final hasOptions = widget.targetLabel != null || widget.modelLabel != null;
+    final hasOptions =
+        widget.targetLabel != null || widget.modelLabel != null || widget.showUsage;
 
     final content = SafeArea(
       top: false,
@@ -266,6 +277,18 @@ class _ComposerCardState extends State<ComposerCard> {
                                                   useCompact && widget.hasNonDefaultVariant,
                                               onTap: widget.onTapModel,
                                             ),
+                                          if (widget.showUsage) ...[
+                                            if (widget.targetLabel != null ||
+                                                widget.modelLabel != null)
+                                              const SizedBox(width: 6),
+                                            ContextUsagePill(
+                                              statistics: widget.statistics,
+                                              onTap: () => showContextUsagePanel(
+                                                context,
+                                                widget.statistics,
+                                              ),
+                                            ),
+                                          ],
                                         ],
                                       ),
                                     );

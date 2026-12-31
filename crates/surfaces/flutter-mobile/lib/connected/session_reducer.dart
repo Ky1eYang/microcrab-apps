@@ -108,6 +108,7 @@ class SessionTranscriptState {
     this.diagnosticEvents = const [],
     this.slashFeedback,
     this.slashFeedbackSeq = 0,
+    this.statistics,
   });
 
   final String? sessionId;
@@ -134,6 +135,10 @@ class SessionTranscriptState {
   final String? slashFeedback;
   /// Monotonic counter incremented for every new [slashFeedback].
   final int slashFeedbackSeq;
+
+  /// Latest session `statistics` object from `statistics.updated` (context
+  /// bytes by category, latest prompt token measurement, model window, usage).
+  final Map<String, dynamic>? statistics;
 
   bool get hasActiveTurn =>
       (sessionMeta?.isRunning ?? false) ||
@@ -169,6 +174,7 @@ class SessionTranscriptState {
     List<SessionDiagnosticEvent>? diagnosticEvents,
     String? slashFeedback,
     int? slashFeedbackSeq,
+    Map<String, dynamic>? statistics,
   }) {
     return SessionTranscriptState(
       sessionId: sessionId ?? this.sessionId,
@@ -192,6 +198,7 @@ class SessionTranscriptState {
       diagnosticEvents: diagnosticEvents ?? this.diagnosticEvents,
       slashFeedback: slashFeedback ?? this.slashFeedback,
       slashFeedbackSeq: slashFeedbackSeq ?? this.slashFeedbackSeq,
+      statistics: statistics ?? this.statistics,
     );
   }
 }
@@ -486,8 +493,13 @@ class SessionStateReducer {
         return _applyBlocksUpsert(state, data);
       case 'model_observation':
         return _applyModelObservation(state, data);
-      case 'display.dirty':
       case 'statistics.updated':
+        final stats = data['statistics'] is Map
+            ? Map<String, dynamic>.from(data['statistics'] as Map)
+            : data;
+        if (stats.isEmpty) return state;
+        return state.copyWith(statistics: stats);
+      case 'display.dirty':
       case 'audit.available':
         return state;
       case 'executions.updated':
