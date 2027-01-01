@@ -9,8 +9,11 @@ The official Web xtask validates and installs prepared assets into frontend/publ
 Vite copies public/ into dist/, which tauri.conf.json embeds in the desktop binary.
 """
 import argparse
+import base64
+import hashlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -95,32 +98,56 @@ def prepare_legacy_assets(assets: Path, destination: Path, pins_path: Path | Non
 
 
 
-DESKTOP_CSP = (
-    "default-src 'self' asset: https://asset.localhost; "
-    "img-src 'self' data: blob: asset: https://asset.localhost; "
-    "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
-    "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; "
-    "frame-src 'self' blob: data:;"
-)
+def realm_script_sha256(front: Path = frontend) -> str | None:
+    """Compute the CSP sha256 source for the verified browser-host realm bootstrap script."""
+    current = front / "dist/browser-host/split/current.json"
+    if not current.is_file():
+        return None
+    identity = json.loads(current.read_text(encoding="utf-8")).get("hash")
+    if not isinstance(identity, str):
+        return None
+    realm = front / "dist/browser-host/split" / identity / "light/realm.html"
+    if not realm.is_file():
+        return None
+    match = re.search(r"<script>(.*?)</script>", realm.read_text(encoding="utf-8"), re.S)
+    if not match:
+        return None
+    digest = base64.b64encode(hashlib.sha256(match.group(1).encode("utf-8")).digest()).decode("ascii")
+    return f"'sha256-{digest}'"
 
 
-def apply_desktop_csp(index: Path) -> None:
+def desktop_csp(realm_hash: str | None = None) -> str:
+    extra = f" {realm_hash}" if realm_hash else ""
+    return (
+        "default-src 'self' asset: https://asset.localhost; "
+        "img-src 'self' data: blob: asset: https://asset.localhost; "
+        "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+        f"script-src 'self' 'wasm-unsafe-eval' blob:{extra}; worker-src 'self' blob:; "
+        "frame-src 'self' blob: data:;"
+    )
+
+
+def apply_desktop_csp(index: Path, realm_hash: str | None = None) -> None:
     """Put the desktop CSP on index.html only.
 
     Tauri rewrites every embedded .html file when app.security.csp is set, and
     that rewrite changes browser-host realm.html so its pinned SHA-256 fails.
     A meta policy on the application document keeps the same restrictions
-    without modifying the hashed browser-host assets.
+    without modifying the hashed browser-host assets. The policy also allows
+    blob: scripts and the exact sha256 of the verified realm.html bootstrap
+    script because blob: execution realms inherit their creator's CSP.
     """
     text = index.read_text(encoding="utf-8")
-    marker = 'http-equiv="Content-Security-Policy"'
-    if marker in text:
+    policy = desktop_csp(realm_hash)
+    meta_tag = f'<meta http-equiv="Content-Security-Policy" content="{policy}" />'
+    existing = re.compile(r'<meta\s+http-equiv="Content-Security-Policy"[^>]*/>')
+    if existing.search(text):
+        index.write_text(existing.sub(meta_tag, text, count=1), encoding="utf-8")
         return
     needle = '<meta charset="UTF-8" />'
     if needle not in text:
         raise BrowserHostError(f"cannot place desktop CSP in {index}")
-    meta = f'{needle}\n    <meta http-equiv="Content-Security-Policy" content="{DESKTOP_CSP}" />'
-    index.write_text(text.replace(needle, meta, 1), encoding="utf-8")
+    index.write_text(text.replace(needle, f"{needle}\n    {meta_tag}", 1), encoding="utf-8")
 
 
 def main():
@@ -143,7 +170,7 @@ def main():
                     ], cwd=repo / "microcrab-web", check=True)
             verify(frontend / "public")
             subprocess.run(["npm", "run", "build"], cwd=frontend, check=True)
-        apply_desktop_csp(frontend / "dist" / "index.html")
+        apply_desktop_csp(frontend / "dist" / "index.html", realm_script_sha256(frontend))
         identity = verify_dist()
         print(f"desktop frontend browser Host verified: {identity}")
     except (BrowserHostError, OSError, ValueError, subprocess.CalledProcessError) as error:

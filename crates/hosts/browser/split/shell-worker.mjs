@@ -82,11 +82,14 @@ async function read(path) {
 }
 
 async function boot({ bridge, wasm, files }) {
-  const url = URL.createObjectURL(new Blob([bridge], { type: 'text/javascript' }));
-  try {
-    const { createShell } = await import(url);
-    shell = await createShell(wasm, dispatch, 100000);
-  } finally { URL.revokeObjectURL(url); }
+  let factory = typeof createShell === 'function' ? createShell : null;
+  if (!factory) {
+    const url = URL.createObjectURL(new Blob([bridge], { type: 'text/javascript' }));
+    try {
+      ({ createShell: factory } = await import(url));
+    } finally { URL.revokeObjectURL(url); }
+  }
+  shell = await factory(wasm, dispatch, 100000);
   await invoke({ Directory: { path: '/workspace', create: true } });
   initial = new Map(files.map(row => [row.path, row]));
   for (const { path, kind, data } of files) {

@@ -169,7 +169,14 @@ export class BrowserHost {
       if (data.type === 'terminated' && data.nonce === this.terminationNonce) { this.terminationResolve?.(); return; }
       if (data.type === 'realm_ready') {
         if (light) {
-          this.port.postMessage({ type: 'start', source: decoder.decode(light.get('light/shell-worker.mjs')),
+          // Inline verified shell.mjs into the classic Worker source so opaque-origin
+          // WebKitGTK Workers do not have to fetch a nested blob:null/ URL.
+          const bridgeSource = decoder.decode(light.get('light/shell.mjs')).replace(
+            /\bexport\s+async\s+function\s+createShell\b/,
+            'async function createShell',
+          );
+          const workerSource = bridgeSource + '\n' + decoder.decode(light.get('light/shell-worker.mjs'));
+          this.port.postMessage({ type: 'start', source: workerSource,
             boot: { type: 'boot', bridge: light.get('light/shell.mjs'), wasm: light.get('light/shell.wasm'), files } });
           return;
         }
