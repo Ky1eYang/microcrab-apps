@@ -1,3 +1,4 @@
+import { isTauriDesktop } from "./transport";
 import { reportDiagnostic } from "./diagnostics";
 import { normalizeBaseUrl, resolveApiBase } from "./api/routes";
 import { pluginsDisabled } from "./build-identity";
@@ -156,6 +157,10 @@ export function validAuthReturnRoute(value: unknown): value is string {
 
 /** The dedicated page owns probes, automatic OAuth attempts and retry UI. */
 export function navigateLoginPage(_base: string, search = "") {
+  if (isTauriDesktop()) {
+    window.dispatchEvent(new CustomEvent("microcrab-desktop-auth-required", { detail: { search } }));
+    return;
+  }
   const target = pluginsDisabled
     ? new URL(location.pathname, location.origin)
     : new URL("/login", location.origin);

@@ -77,9 +77,98 @@ function target(input) {
   return path;
 }
 
+
+const fallbackLocks = new Map();
+async function requestFallbackLock(lockName, options, callback) {
+  if (options?.ifAvailable && fallbackLocks.has(lockName)) {
+    return callback(null);
+  }
+  const prev = fallbackLocks.get(lockName) ?? Promise.resolve();
+  let release;
+  const next = new Promise(resolve => { release = resolve; });
+  const tail = prev.then(() => next);
+  fallbackLocks.set(lockName, tail);
+  await prev;
+  try {
+    return await callback({ name: lockName });
+  } finally {
+    release();
+    if (fallbackLocks.get(lockName) === tail) fallbackLocks.delete(lockName);
+  }
+}
+
+function createIdbBlobDir(db, key) {
+  const blobRange = () => IDBKeyRange.bound([key, ''], [key, '\uffff']);
+  const makeHandle = (name) => ({
+    kind: 'file',
+    async getFile() {
+      const rec = await request(db.transaction('blobs').objectStore('blobs').get([key, name]));
+      if (!rec) throw new DOMException('File not found: ' + name, 'NotFoundError');
+      const bytes = rec.data instanceof Uint8Array ? rec.data : new Uint8Array(rec.data);
+      return {
+        size: bytes.byteLength,
+        async arrayBuffer() {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+      };
+    },
+    async createWritable() {
+      const chunks = [];
+      let aborted = false;
+      return {
+        async write(data) {
+          if (aborted) throw new Error('Writable stream aborted');
+          const bytes = data instanceof Uint8Array
+            ? data
+            : data instanceof ArrayBuffer
+              ? new Uint8Array(data)
+              : ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                : new Uint8Array(await new Blob([data]).arrayBuffer());
+          chunks.push(bytes.slice());
+        },
+        async close() {
+          if (aborted) return;
+          const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let offset = 0;
+          for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+          const tx = db.transaction('blobs', 'readwrite');
+          const done = complete(tx);
+          tx.objectStore('blobs').put({ namespace: key, name, data: merged });
+          await done;
+        },
+        async abort() { aborted = true; chunks.length = 0; },
+      };
+    },
+  });
+  return {
+    async *entries() {
+      const rows = await request(db.transaction('blobs').objectStore('blobs').getAll(blobRange()));
+      for (const row of rows) yield [row.name, makeHandle(row.name)];
+    },
+    async getFileHandle(name, opts) {
+      if (!opts?.create) {
+        const rec = await request(db.transaction('blobs').objectStore('blobs').get([key, name]));
+        if (!rec) throw new DOMException('File not found: ' + name, 'NotFoundError');
+      }
+      return makeHandle(name);
+    },
+    async removeEntry(name) {
+      const tx = db.transaction('blobs', 'readwrite');
+      const done = complete(tx);
+      tx.objectStore('blobs').delete([key, name]);
+      await done;
+    },
+  };
+}
+
 async function requestSharedLock(lockName, options) {
   const ready = Promise.withResolvers(), release = Promise.withResolvers();
-  const held = navigator.locks.request(lockName, options, lock => {
+  const requestLock = navigator.locks
+    ? (name, opts, cb) => navigator.locks.request(name, opts, cb)
+    : requestFallbackLock;
+  const held = requestLock(lockName, options, lock => {
     if (!lock) {
       ready.reject(fault('conflict', 'sandbox_owned_by_another_tab'));
       return;
@@ -132,7 +221,7 @@ async function acquire(key, forceTakeover = false) {
   }
   let db;
   try {
-    const opening = indexedDB.open('microcrab.browser-host.shared.v1', 2);
+    const opening = indexedDB.open('microcrab.browser-host.shared.v1', 3);
     opening.onupgradeneeded = () => {
       const db = opening.result;
       if (!db.objectStoreNames.contains('files'))
@@ -143,11 +232,18 @@ async function acquire(key, forceTakeover = false) {
         db.createObjectStore('receipts', { keyPath: ['namespace', 'operation_id'] });
       if (!db.objectStoreNames.contains('pyenv'))
         db.createObjectStore('pyenv', { keyPath: ['namespace', 'name'] });
+      if (!db.objectStoreNames.contains('blobs'))
+        db.createObjectStore('blobs', { keyPath: ['namespace', 'name'] });
     };
     db = await request(opening);
-    const root = await navigator.storage.getDirectory();
-    const parent = await root.getDirectoryHandle('microcrab-browser-host-v1', { create: true });
-    const dir = await parent.getDirectoryHandle(key, { create: true });
+    let dir;
+    if (navigator.storage?.getDirectory) {
+      const root = await navigator.storage.getDirectory();
+      const parent = await root.getDirectoryHandle('microcrab-browser-host-v1', { create: true });
+      dir = await parent.getDirectoryHandle(key, { create: true });
+    } else {
+      dir = createIdbBlobDir(db, key);
+    }
     const owner = { key, db, dir, held, release, tail: Promise.resolve(), pending: 0, epoch: 0, pools: new Map() };
     await sweep(owner, await index(owner));
     const packages = await request(db.transaction('pyenv').objectStore('pyenv').getAll(range(key)));
@@ -257,8 +353,8 @@ async function publish(store, snapshot, updates, state, receipt, output, signal)
 
 export class OpfsWorkspaceStore {
   static async open({ backend, owner, browserId, conversationId, workspaceId, scope, forceTakeover = false }) {
-    if (!globalThis.indexedDB || !navigator.locks || !navigator.storage?.getDirectory)
-      throw fault('unsupported', 'Shared workspace requires Web Locks, IndexedDB and OPFS');
+    if (!globalThis.indexedDB)
+      throw fault('unsupported', 'Shared workspace requires IndexedDB');
     const identity = [backend, owner, browserId];
     const binding = [workspaceId, conversationId, scope?.backend_id, scope?.binding_id];
     if (![...identity, ...binding].every(v => typeof v === 'string' && v.length > 0) ||

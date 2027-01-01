@@ -284,7 +284,27 @@ export interface ClientTransport {
 - Linux 发布包把 `microcrab-server` 和 `agents/coding.wasm` 放入 `/usr/lib/microcrab-desktop/`。便携压缩包把二者放在桌面程序旁边。
 - 验证：桌面单元测试 10 项、守护进程生命周期测试 6 项、真实 stdio 守护进程集成测试 2 项、服务端 stdio 单元测试 2 项均通过。打包后的 0.1.2 在 Xvfb 首次启动时拉起了随包安装的守护进程，侧栏和状态栏显示“运行中”。
 
+### 已完成：P2 对话接入（desktop 0.1.3，2027-01-02 UTC+8）
+
+桌面主窗口已接入共享的 Web 对话界面，本机守护进程模式下输入框可以就绪、创建会话并完成真实模型回复。
+
+根因与修复：
+
+- **登录页重载循环**：账号偏好接口只接受浏览器 Cookie。stdio 守护进程原先给每个请求注入 `Authorization: Bearer`，偏好请求返回 401，共享前端随后跳转 `/login`。在 Tauri 里这会整页重载，工作区准备被反复打断。现在守护进程改为附带 `microcrab_session` Cookie，不再发送 `Authorization`，Cookie 专用接口可以识别本机身份，服务端对普通 Bearer 的限制保持不变。桌面端的 `navigateLoginPage` 也不再执行 `location.replace`，避免认证失败时再次整页重载。
+- **浏览器宿主资源哈希**：`app.security.csp` 非空时，`tauri-codegen` 会解析并重新序列化 `frontendDist` 里的每个 HTML，包括 `browser-host` 的 `realm.html`。重写后的字节与清单中的 SHA-256 不一致，默认插件安装失败，输入框停在“正在准备浏览器工作区”。现在 `app.security.csp` 为 `null`，由 `build-frontend.py` 只在 `dist/index.html` 写入同等的 `<meta http-equiv="Content-Security-Policy">`，不改写带哈希的 `realm.html`。
+- **OPFS 不可用**：Linux WebKitGTK 在 `tauri://localhost` 下没有 `navigator.storage.getDirectory`。`opfs.mjs` 在缺少 OPFS 时改用 IndexedDB 的 `blobs` 存储，并在缺少 Web Locks 时使用进程内锁回退。
+- **stdio 守护进程的嵌入宿主**：`--stdio-daemon` 曾通过 `application_with_host` 带上启动目录的本地文件系统宿主，会话因此按嵌入模式运行，浏览器沙箱执行器无法绑定。现在改为 `application()`，由浏览器宿主承担工作区。
+
+验证：
+
+- Xvfb 本机模式：输入框离开“正在准备浏览器工作区”，可以选择 `coding · plan` 和模型。新建会话后真实模型回复 `desktop-e2e-ok`。
+- 工具调用：`wasmsh` 弹出权限审核，点击“允许本次”后调用结束，但 shell 宿主超时，没有返回 `echo` 输出。模型回复无法确认命令是否执行。工具在桌面 WebView 中的实际执行仍未通过。
+- 测试：桌面单元测试 10 项、守护进程生命周期 6 项、服务端 stdio 集成测试 2 项、服务端 stdio 单元测试 2 项、打包测试 8 项通过。前端 `tsc -b` 通过；`biome lint` 仍有既有 warning。
+- 发布包：`microcrab-desktop-0.1.3-linux-x86_64`、`microcrab-server-0.1.3-linux-x86_64`、`.deb` 和 `.tar.gz`。便携包在 Xvfb 首次启动时拉起随包的 stdio 守护进程，输入框就绪。
+
 ### 尚未完成
-- **P2 剩余**：桌面主窗口的对话区仍是占位界面，尚未把本机守护进程接入完整对话、工具调用和审批流程。
+
+- **P2 剩余**：本机浏览器宿主里的 shell 工具在批准后超时，没有返回命令输出。
 - **P3**：三栏响应式布局与窗口状态、完整检查器与差异视图、任务总览、系统通知、插件隔离验证、快捷键和无障碍；证书指纹等自定义 TLS 校验的完整落实。
+- **P4**：Linux、macOS、Windows 的 CI 打包与签名、自动更新及性能优化。
 - **P4**：Linux、macOS、Windows 的 CI 打包与签名、自动更新及性能优化。

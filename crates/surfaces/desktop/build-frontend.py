@@ -94,6 +94,35 @@ def prepare_legacy_assets(assets: Path, destination: Path, pins_path: Path | Non
     return assets
 
 
+
+DESKTOP_CSP = (
+    "default-src 'self' asset: https://asset.localhost; "
+    "img-src 'self' data: blob: asset: https://asset.localhost; "
+    "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+    "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; "
+    "frame-src 'self' blob: data:;"
+)
+
+
+def apply_desktop_csp(index: Path) -> None:
+    """Put the desktop CSP on index.html only.
+
+    Tauri rewrites every embedded .html file when app.security.csp is set, and
+    that rewrite changes browser-host realm.html so its pinned SHA-256 fails.
+    A meta policy on the application document keeps the same restrictions
+    without modifying the hashed browser-host assets.
+    """
+    text = index.read_text(encoding="utf-8")
+    marker = 'http-equiv="Content-Security-Policy"'
+    if marker in text:
+        return
+    needle = '<meta charset="UTF-8" />'
+    if needle not in text:
+        raise BrowserHostError(f"cannot place desktop CSP in {index}")
+    meta = f'{needle}\n    <meta http-equiv="Content-Security-Policy" content="{DESKTOP_CSP}" />'
+    index.write_text(text.replace(needle, meta, 1), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--assets-dir", type=Path, help="prepared pinned Browser Host assets")
@@ -114,6 +143,7 @@ def main():
                     ], cwd=repo / "microcrab-web", check=True)
             verify(frontend / "public")
             subprocess.run(["npm", "run", "build"], cwd=frontend, check=True)
+        apply_desktop_csp(frontend / "dist" / "index.html")
         identity = verify_dist()
         print(f"desktop frontend browser Host verified: {identity}")
     except (BrowserHostError, OSError, ValueError, subprocess.CalledProcessError) as error:

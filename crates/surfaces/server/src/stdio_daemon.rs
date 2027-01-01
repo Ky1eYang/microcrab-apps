@@ -198,9 +198,12 @@ fn request_headers(ctx: &Context, headers: &Value) -> Res<HeaderMap> {
             result.append(name, HeaderValue::from_str(&pair.1)?);
         }
     }
+    // Present the parent-owned local identity as the browser session cookie.
+    // Cookie-only account routes reject any Authorization header, and a 401
+    // there made the shared web UI navigate to /login and reload the desktop page.
     result.insert(
-        "authorization",
-        HeaderValue::from_str(&format!("Bearer {}", ctx.token))?,
+        "cookie",
+        HeaderValue::from_str(&format!("microcrab_session={}", ctx.token))?,
     );
     result.insert("origin", HeaderValue::from_static(ORIGIN));
     Ok(result)
@@ -377,8 +380,7 @@ pub fn read_bounded_line<R: std::io::BufRead>(reader: &mut R) -> std::io::Result
 }
 
 pub async fn serve(config: Config) -> Res<()> {
-    let host = crate::host::startup_local_host(&config)?;
-    let (router, state) = crate::application_with_host(config, host).await?;
+    let (router, state) = crate::application(config).await?;
     let token = state.auth.issue_desktop_daemon()?;
     let (out, mut output) = mpsc::channel::<Value>(256);
     std::thread::spawn(move || {
