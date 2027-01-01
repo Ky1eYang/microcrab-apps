@@ -17,7 +17,6 @@ pub struct DesktopOAuthStartResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DesktopExchangeResponse {
     pub access_token: String,
     pub token_type: String,

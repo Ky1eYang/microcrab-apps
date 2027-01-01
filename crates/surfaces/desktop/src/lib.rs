@@ -11,7 +11,7 @@ use state::{DesktopSnapshot, DesktopState, ServerAuthState, ServerProfile, WorkM
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{State, ipc::Channel};
+use tauri::{Manager, State, ipc::Channel};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use transport::{
@@ -417,6 +417,18 @@ pub fn run() {
         .manage(DesktopState::default())
         .manage(TransportManager::new())
         .manage(OAuthCancels::default())
+        .setup(|app| {
+            if let Ok(hash) = std::env::var("MICROCRAB_DESKTOP_INITIAL_HASH") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let js = format!(
+                        "window.location.hash = {};",
+                        serde_json::to_string(&hash).unwrap_or_else(|_| String::from("\"\""))
+                    );
+                    let _ = win.eval(&js);
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             desktop_get_snapshot,
             desktop_get_work_mode,
