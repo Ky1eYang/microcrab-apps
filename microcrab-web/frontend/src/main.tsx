@@ -34,6 +34,9 @@ import { HomePage } from "./shell/HomePage";
 import { RightRail } from "./features/rightRail";
 import { PopupView } from "./features/popups";
 
+const DesktopShell = lazy(() =>
+  import("./features/desktop/DesktopShell").then((m) => ({ default: m.DesktopShell })),
+);
 const LoginPage = lazy(() =>
   import("./login").then((m) => ({ default: m.LoginPage })),
 );
@@ -479,6 +482,15 @@ export function MicrocrabWebRoot() {
       syncLocaleFromPreference(preference("locale", "zh-CN"));
     }
   }, [isLoginView]);
+  if (isTauriDesktop()) {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={null}>
+          <DesktopShell />
+        </Suspense>
+      </ErrorBoundary>
+    );
+  }
   return (
     <ErrorBoundary>
       {isLoginView ? (
