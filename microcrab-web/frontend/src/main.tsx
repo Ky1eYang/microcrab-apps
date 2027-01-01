@@ -27,6 +27,8 @@ import { RecoveredDrafts } from "./features/RecoveredDrafts";
 import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { AppProvider, useAppFields, useAppSelector, useAppStore } from "./state";
+import { useAppDispatch } from "./state/context";
+import type { DesktopWorkspaceProps } from "./features/desktop/navigation";
 import { Icon, useMenuEscape } from "./features/shared";
 import { SessionRail } from "./shell/SessionRail";
 import { Header } from "./shell/Header";
@@ -472,6 +474,44 @@ class ErrorBoundary extends Component<
     return this.props.children;
   }
 }
+function DesktopWebNavigation({ navigation }: DesktopWorkspaceProps) {
+  const dispatch = useAppDispatch();
+  const handled = useRef(0);
+  useEffect(() => {
+    if (!navigation || handled.current === navigation.seq) return;
+    handled.current = navigation.seq;
+    switch (navigation.action) {
+      case "new":
+        void dispatch({ type: "NewChat" });
+        break;
+      case "search":
+        void dispatch({ type: "OpenSearch" });
+        break;
+      case "dashboard":
+        void dispatch({ type: "OpenDashboard" });
+        break;
+      case "session":
+        if (navigation.sessionId) {
+          void dispatch({ type: "Attach", value: navigation.sessionId });
+        }
+        break;
+    }
+  }, [dispatch, navigation]);
+  return null;
+}
+
+function DesktopWebWorkspace({ navigation }: DesktopWorkspaceProps) {
+  return (
+    <ErrorBoundary>
+      <AppProvider>
+        <DesktopWebNavigation navigation={navigation} />
+        <Layout />
+        <RecoveredDrafts />
+      </AppProvider>
+    </ErrorBoundary>
+  );
+}
+
 export function MicrocrabWebRoot() {
   const isLoginView =
     typeof location !== "undefined" &&
@@ -486,7 +526,7 @@ export function MicrocrabWebRoot() {
     return (
       <ErrorBoundary>
         <Suspense fallback={null}>
-          <DesktopShell />
+          <DesktopShell WebWorkspace={DesktopWebWorkspace} />
         </Suspense>
       </ErrorBoundary>
     );

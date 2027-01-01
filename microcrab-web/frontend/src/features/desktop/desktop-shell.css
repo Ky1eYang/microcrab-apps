@@ -490,3 +490,28 @@
   justify-content: space-between;
   gap: 12px;
 }
+
+.mc-desk-web-workspace {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.mc-desk-web-workspace[hidden] {
+  display: none;
+}
+.mc-desk-web-content {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  contain: layout;
+  transform: translateZ(0);
+}
+.mc-desk-web-content .shell {
+  height: 100%;
+  min-height: 0;
+}

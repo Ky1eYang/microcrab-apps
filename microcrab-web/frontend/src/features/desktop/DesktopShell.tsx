@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState, type ComponentType } from "react";
+import { desktopWorkspaceBinding, bindDesktopSnapshot } from "./workspace";
+import type { DesktopNavigation, DesktopNavigationAction, DesktopWorkspaceProps } from "./navigation";
 import { syncLocaleFromPreference, t } from "../../i18n";
 import { preference } from "../../client/storage";
 import {
@@ -12,7 +14,6 @@ import { DesktopSettingsPage } from "./DesktopSettingsPage";
 import "./desktop-shell.css";
 
 type DesktopView = "workspace" | "settings" | "login";
-type InspectorTab = "changes" | "trace" | "artifacts" | "subagents" | "plugins";
 
 const DEFAULT_SNAPSHOT: DesktopSnapshot = {
   workMode: "local_daemon",
@@ -39,8 +40,13 @@ function serverSidebarStatus(state?: ServerAuthState): string {
   }
 }
 
-export function DesktopShell() {
+export function DesktopShell({
+  WebWorkspace,
+}: {
+  WebWorkspace: ComponentType<DesktopWorkspaceProps>;
+}) {
   const [snapshot, setSnapshot] = useState<DesktopSnapshot>(DEFAULT_SNAPSHOT);
+  const [loaded, setLoaded] = useState(false);
   const [view, setView] = useState<DesktopView>(() => {
     if (typeof location !== "undefined" && location.hash === "#settings") {
       return "settings";
@@ -48,10 +54,12 @@ export function DesktopShell() {
     return "workspace";
   });
   const [loginServerId, setLoginServerId] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("changes");
-  const [draft, setDraft] = useState("");
+  const [navigation, setNavigation] = useState<DesktopNavigation | null>(null);
+  const navigate = (action: DesktopNavigationAction, sessionId?: string) => {
+    setView("workspace");
+    setNavigation((previous) => ({ action, sessionId, seq: (previous?.seq ?? 0) + 1 }));
+  };
   const [exitConfirm, setExitConfirm] = useState(false);
-  const [viewedSession, setViewedSession] = useState<string | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -68,7 +76,9 @@ export function DesktopShell() {
   const refresh = useCallback(async () => {
     try {
       const next = await desktopBridge.getSnapshot();
+      bindDesktopSnapshot(next);
       setSnapshot(next);
+      setLoaded(true);
     } catch {
       // Keep default snapshot if bridge is still initializing
     }
@@ -90,6 +100,15 @@ export function DesktopShell() {
   }, []);
 
   const isLocal = snapshot.workMode === "local_daemon";
+  const workspaceBinding = loaded ? desktopWorkspaceBinding(snapshot) : null;
+  const workspaceKey = workspaceBinding
+    ? [
+        workspaceBinding.mode,
+        workspaceBinding.serverId ?? "",
+        workspaceBinding.base,
+        isLocal ? (snapshot.daemon?.pid ?? "") : "",
+      ].join(":")
+    : null;
   const loginServer = snapshot.servers.find((s) => s.id === loginServerId) ?? null;
 
   return (
@@ -102,11 +121,11 @@ export function DesktopShell() {
               type="button"
               className="mc-desk-nav-row"
               data-selected={view === "workspace"}
-              onClick={() => setView("workspace")}
+              onClick={() => navigate("new")}
             >
               {t("desktop.nav.newSession")}
             </button>
-            <button type="button" className="mc-desk-nav-row" onClick={() => setView("workspace")}>
+            <button type="button" className="mc-desk-nav-row" onClick={() => navigate("search")}>
               {t("desktop.nav.search")}
             </button>
             <button type="button" className="mc-desk-nav-row" onClick={() => setView("workspace")}>
@@ -179,7 +198,7 @@ export function DesktopShell() {
           </div>
 
           <footer className="mc-desk-sidebar-footer">
-            <button type="button" className="mc-desk-nav-row" onClick={() => setView("workspace")}>
+            <button type="button" className="mc-desk-nav-row" onClick={() => navigate("dashboard")}>
               {t("desktop.nav.dashboard")}
             </button>
             <button
@@ -194,7 +213,7 @@ export function DesktopShell() {
         </aside>
 
         <main className="mc-desk-main">
-          {view === "settings" ? (
+          {view === "settings" && (
             <DesktopSettingsPage
               snapshot={snapshot}
               runningTasksCount={0}
@@ -204,7 +223,8 @@ export function DesktopShell() {
                 setView("login");
               }}
             />
-          ) : view === "login" && loginServer ? (
+          )}
+          {view === "login" && loginServer && (
             <DesktopLoginPanel
               server={loginServer}
               authState={snapshot.authStates[loginServer.id] ?? { kind: "signed_out" }}
@@ -219,80 +239,62 @@ export function DesktopShell() {
               onEnterSession={() => setView("workspace")}
               onBack={() => setView("settings")}
             />
-          ) : (
-            <div className="mc-desk-workspace">
-              <div className="mc-desk-conversation">
-                <header className="mc-desk-topbar">
-                  <span>
-                    {isLocal
-                      ? t("desktop.main.breadcrumbLocal")
-                      : t("desktop.main.breadcrumbRemote")}
-                  </span>
-                  <button
-                    type="button"
-                    className="mc-desk-btn"
-                    onClick={() => setView("settings")}
-                  >
-                    {t("desktop.settings.title")}
-                  </button>
-                </header>
-
-                <div className="mc-desk-thread">
-                  <h2>{viewedSession && isLocal
-                ? t("desktop.daemon.session", { id: viewedSession })
-                : t("desktop.main.emptyTitle")}</h2>
-                  <p className="mc-desk-muted">
-                    {isLocal
-                      ? t("desktop.main.emptyLocalDesc")
-                      : t("desktop.main.emptyRemoteDesc")}
-                  </p>
+          )}
+          <div
+            className="mc-desk-web-workspace"
+            data-testid="desktop-web-workspace"
+            hidden={view === "settings" || (view === "login" && loginServer !== null)}
+          >
+            <header className="mc-desk-topbar">
+              <span>
+                {isLocal
+                  ? t("desktop.main.breadcrumbLocal")
+                  : t("desktop.main.breadcrumbRemote")}
+              </span>
+              <button type="button" className="mc-desk-btn" onClick={() => setView("settings")}>
+                {t("desktop.settings.title")}
+              </button>
+            </header>
+            {loaded && workspaceKey ? (
+              <div className="mc-desk-web-content">
+                <Suspense fallback={null}>
+                  <WebWorkspace key={workspaceKey} navigation={navigation} />
+                </Suspense>
+              </div>
+            ) : (
+              <div className="mc-desk-thread">
+                <p className="mc-desk-muted">
+                  {!loaded
+                    ? t("desktop.workspace.loading")
+                    : isLocal && snapshot.daemonStatus === "starting"
+                      ? t("desktop.statusbar.starting")
+                      : isLocal
+                        ? daemonStatusText(snapshot.daemonStatus)
+                        : snapshot.activeServerId
+                          ? t("desktop.status.needsLogin")
+                          : t("desktop.workspace.noServer")}
+                </p>
+                {loaded && (!isLocal || snapshot.daemonStatus !== "starting") && (
                   <button
                     type="button"
                     className="mc-desk-btn-primary"
-                    onClick={() => setView("settings")}
+                    onClick={() => {
+                      if (!isLocal && snapshot.activeServerId) {
+                        setLoginServerId(snapshot.activeServerId);
+                        setView("login");
+                      } else {
+                        setView("settings");
+                      }
+                    }}
                   >
-                    {t("desktop.main.openSettings")}
+                    {!isLocal && snapshot.activeServerId
+                      ? t("desktop.workspace.login")
+                      : t("desktop.main.openSettings")}
                   </button>
-                </div>
-
-                <div className="mc-desk-composer">
-                  <textarea
-                    rows={2}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    placeholder={t("desktop.main.composerPlaceholder")}
-                  />
-                  <button type="button" className="mc-desk-btn-primary" disabled={!draft.trim()}>
-                    {t("desktop.main.send")}
-                  </button>
-                </div>
+                )}
               </div>
-
-              <aside className="mc-desk-inspector" aria-label={t("desktop.inspector.changes")}>
-                <div className="mc-desk-tabs" role="tablist">
-                  {(["changes", "trace", "artifacts", "subagents", "plugins"] as InspectorTab[]).map(
-                    (tab) => (
-                      <button
-                        key={tab}
-                        type="button"
-                        role="tab"
-                        aria-selected={inspectorTab === tab}
-                        className="mc-desk-tab"
-                        onClick={() => setInspectorTab(tab)}
-                      >
-                        {t(`desktop.inspector.${tab}`)}
-                      </button>
-                    ),
-                  )}
-                </div>
-                <div className="mc-desk-inspector-body">
-                  {inspectorTab === "changes" && (
-                    <p className="mc-desk-muted">{t("desktop.inspector.changesHeader")}</p>
-                  )}
-                </div>
-              </aside>
-            </div>
-          )}
+            )}
+          </div>
         </main>
       </div>
 
@@ -324,8 +326,7 @@ export function DesktopShell() {
             <span>{t("desktop.daemon." + n.kind)}</span>
             <div className="mc-desk-actions">
               <button type="button" className="mc-desk-btn" onClick={() => {
-                setViewedSession(n.sessionId);
-                setView("workspace");
+                navigate("session", n.sessionId);
                 void desktopBridge.dismissDaemonNotification(n.id).then(refresh);
               }}>{t("desktop.daemon.view")}</button>
               <button type="button" className="mc-desk-btn" onClick={() => {

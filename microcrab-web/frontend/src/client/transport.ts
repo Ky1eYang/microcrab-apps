@@ -107,7 +107,66 @@ function serializeHeaders(headersInit?: HeadersInit): [string, string][] {
   return out;
 }
 
+export interface DesktopTransportBinding {
+  mode: "local_daemon" | "remote_server";
+  /** Logical HTTP base used by the shared web UI. Local mode never connects to this address. */
+  base: string;
+  serverId: string | null;
+}
+
+// Identifier only: the Tauri transport maps every local API request to the stdio daemon.
+export const DESKTOP_LOCAL_API_BASE = "http://127.0.0.1:4096/";
+let desktopBinding: DesktopTransportBinding | null = null;
+
+export function setDesktopTransportBinding(binding: DesktopTransportBinding | null): void {
+  desktopBinding = binding;
+}
+
+export function getDesktopTransportBinding(): DesktopTransportBinding | null {
+  return isTauriDesktop() ? desktopBinding : null;
+}
+
+function routedDesktopRequest(
+  raw: string,
+  serverId: string | undefined,
+  websocket: boolean,
+): { url: string; serverId?: string } {
+  const binding = desktopBinding;
+  if (!binding) return { url: raw, serverId };
+  const page = typeof location !== "undefined" ? location.href : binding.base;
+  const parsed = new URL(raw, page);
+  const httpOrigin = (u: URL) =>
+    u.protocol.replace(/^ws/, "http") + "//" + u.host;
+  const targetBase = new URL(binding.base);
+  const isPage =
+    parsed.protocol === "tauri:" ||
+    parsed.hostname === "tauri.localhost" ||
+    (typeof location !== "undefined" && parsed.origin === location.origin);
+  const apiPath = parsed.pathname === "/api" || parsed.pathname.startsWith("/api/");
+  const sameTarget = httpOrigin(parsed) === httpOrigin(targetBase);
+  if (!isPage && !sameTarget) {
+    if (binding.mode === "local_daemon") {
+      throw new Error("External API requests are not available in local desktop mode");
+    }
+    return { url: raw, serverId };
+  }
+  if (!apiPath) throw new Error("Only API requests can be sent through the desktop transport");
+  const path = parsed.pathname + parsed.search;
+  if (binding.mode === "local_daemon") {
+    return { url: path, serverId: undefined };
+  }
+  const url = new URL(path, binding.base);
+  if (websocket) url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return { url: url.toString(), serverId: serverId ?? binding.serverId ?? undefined };
+}
+
 function isLocalAssetUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw, typeof location !== "undefined" ? location.href : "http://localhost");
+    if (parsed.pathname === "/api" || parsed.pathname.startsWith("/api/")) return false;
+  } catch {
+    return false;
+  }
   if (raw.startsWith("/plugins/") || raw.startsWith("./") || raw.startsWith("assets/")) {
     return true;
   }
@@ -319,16 +378,21 @@ class TauriClientTransport implements ClientTransport {
   constructor(private readonly internals: TauriInternals) {}
 
   async fetch(input: string | URL, init?: TransportFetchInit): Promise<Response> {
-    const rawUrl = typeof input === "string" ? input : input.toString();
+    const originalUrl = typeof input === "string" ? input : input.toString();
+    let rawUrl = originalUrl;
     if (isLocalAssetUrl(rawUrl)) {
       const { serverId: _serverId, ...rest } = init ?? {};
       return window.fetch(input, rest);
     }
     init?.signal?.throwIfAborted();
+    const binding = desktopBinding;
+    const routed = routedDesktopRequest(rawUrl, init?.serverId, false);
+    rawUrl = routed.url;
     const method = (init?.method ?? "GET").toUpperCase();
     const headers = serializeHeaders(init?.headers);
     const bodyBase64 = await encodeBodyBase64(init?.body);
     init?.signal?.throwIfAborted();
+    if (binding !== desktopBinding) throw new Error("Desktop work mode changed");
 
     const payload = await this.internals.invoke<TauriHttpResponsePayload>("transport_http", {
       request: {
@@ -336,7 +400,7 @@ class TauriClientTransport implements ClientTransport {
         method,
         headers,
         bodyBase64,
-        serverId: init?.serverId ?? null,
+        serverId: routed.serverId ?? null,
       },
     });
     init?.signal?.throwIfAborted();
@@ -358,11 +422,12 @@ class TauriClientTransport implements ClientTransport {
   }
 
   openWebSocket(url: string | URL, protocols?: string | string[], serverId?: string): WebSocket {
+    const routed = routedDesktopRequest(url.toString(), serverId, true);
     return new TauriWebSocketAdapter(
       this.internals,
-      typeof url === "string" ? url : url.toString(),
+      routed.url,
       protocols,
-      serverId,
+      routed.serverId,
     ) as unknown as WebSocket;
   }
 }

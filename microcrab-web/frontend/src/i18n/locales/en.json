@@ -2966,5 +2966,8 @@
   "desktop.daemon.session": "Session {id}",
   "desktop.daemon.exitTitle": "Quit MicroCrab?",
   "desktop.statusbar.starting": "Starting local daemon · stdio",
-  "desktop.statusbar.failed": "Local daemon failed to start or exited unexpectedly · stdio"
+  "desktop.statusbar.failed": "Local daemon failed to start or exited unexpectedly · stdio",
+  "desktop.workspace.loading": "Loading workspace…",
+  "desktop.workspace.noServer": "Add a server to open its conversations.",
+  "desktop.workspace.login": "Sign in to server"
 }

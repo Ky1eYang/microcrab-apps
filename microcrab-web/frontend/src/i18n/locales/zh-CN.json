@@ -2966,5 +2966,8 @@
   "desktop.daemon.session": "会话 {id}",
   "desktop.daemon.exitTitle": "退出 MicroCrab？",
   "desktop.statusbar.starting": "正在启动本机守护进程 · 标准输入输出",
-  "desktop.statusbar.failed": "启动失败或守护进程意外退出 · 标准输入输出"
+  "desktop.statusbar.failed": "启动失败或守护进程意外退出 · 标准输入输出",
+  "desktop.workspace.loading": "正在加载工作区…",
+  "desktop.workspace.noServer": "添加服务器后即可打开该服务器上的会话。",
+  "desktop.workspace.login": "登录服务器"
 }

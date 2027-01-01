@@ -1,4 +1,5 @@
 import { t } from "../../i18n";
+import { DESKTOP_LOCAL_API_BASE, getDesktopTransportBinding, isTauriDesktop } from "../transport";
 import type { HostDescriptor } from "../host";
 import type { NativeHostStateDetails, NativeOwnerEvent } from "../types";
 
@@ -28,6 +29,9 @@ export function normalizeBaseUrl(raw: string) {
 }
 
 export function defaultApiBase() {
+  if (isTauriDesktop()) {
+    return getDesktopTransportBinding()?.base ?? DESKTOP_LOCAL_API_BASE;
+  }
   return typeof location === "undefined"
     ? "http://127.0.0.1:4096/"
     : normalizeBaseUrl(location.origin);
@@ -57,6 +61,7 @@ export function saveConfiguredApiBase(raw: string | null): string {
 }
 
 export function resolveApiBase() {
+  if (isTauriDesktop()) return defaultApiBase();
   return readConfiguredApiBase() ?? defaultApiBase();
 }
 
