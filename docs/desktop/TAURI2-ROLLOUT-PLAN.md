@@ -244,7 +244,7 @@ export interface ClientTransport {
 | --- | --- | --- |
 | **P0：骨架与基础契约** | `crates/surfaces/desktop` Tauri 2 骨架（加载 `microcrab-web/frontend/dist`）；`ClientTransport` 抽象与 Web 零回归；v3 桌面端主题 CSS 令牌接入；服务端 `desktop/login` + `desktop/exchange` + Bearer 认证与单测。 | `cargo build` + `microcrab-web build` + server auth 单测全绿；桌面二进制可构建。 |
 | **P1：服务器模式闭环** | Rust 多服务器 HTTP/WS 连接池（Bearer + Origin + Vault Header）；OAuth2 Loopback 登录 5 状态（06a–06e）；OS Keychain 凭据与 Vault Seed 管理；多服务器侧栏树与“设置 → 工作方式与账号”。 | 连真实 `dev-oidc` server 完成登录、会话收发、流式输出、登出与过期恢复。 |
-| **P2：本机守护进程模式** | `microcrab-server` `--stdio-daemon` 模式与 NDJSON 桥接；Desktop 守护进程生命周期管理、stderr 日志查看、工作方式互斥切换（含运行中任务确认与失败回退）。 | 默认首次启动进入本机模式，完整跑通对话、工具调用、审批与模式切换。 |
+| **P2：本机守护进程模式** | `microcrab-server` `--stdio-daemon` 本机守护进程与 stdin/stdout NDJSON 桥接（不启动本机回环 HTTP 服务）；Desktop 守护进程生命周期管理、stderr 日志查看、工作方式互斥切换（含运行中任务确认与失败回退）。 | 默认首次启动进入本机模式，完整跑通对话、工具调用、审批与模式切换。 |
 | **P3：检查器、差异、任务总览与通知** | 三栏响应式桌面布局（两行/窄屏单行输入框、窗口状态记忆）；5 检查器标签与只读单栏/并排差异视图；任务总览与批量停止确认；前台应用内提示条 + 后台系统通知；插件 CSP 原型验证与降级保护；快捷键与无障碍。 | 对照 `mockups/v3/` 13 张效果图逐项核对通过。 |
 | **P4：打包、签名与发布** | Linux（deb/AppImage）、macOS（dmg + notarization）、Windows（NSIS/msi）CI 流水线；自动更新签名与发布清单；性能与体积瘦身。 | 三端安装包可安装运行、签名有效、更新校验通过。 |
 
@@ -260,4 +260,23 @@ export interface ClientTransport {
 ### 后续阶段（P4 前）需用户提供/拍板的外部事项
 1. **代码签名与公证凭据**：macOS Apple Developer ID + App-Specific Password（Notarization）、Windows 代码签名证书（若需正式对外分发）。
 2. **自动更新托管地址与公钥**：更新清单（`latest.json`）发布位置（如 GitHub Releases / 自有域名）及 Ed25519 公私钥管理方式。
-3. **Linux 无 Keychain 时的降级体验**：确认是否允许用户在显式弹窗同意后使用“仅本次会话内存保存（退出即销毁）”模式。
+3. **Linux 无 Keychain 时的降级体验（待最终确认 / pending final sign-off）**：当前采用临时默认行为：用户显式同意后仅在本次会话内存中保存凭据，退出即销毁；不静默写入明文文件。该默认行为仍待用户最终确认。
+
+---
+
+## 12. 实施进度（desktop 0.1.1，2027-01-02 UTC+8）
+
+### 已完成：P0 与 P1
+- **P0**：Tauri 2 桌面骨架、可替换 `ClientTransport`、v3 桌面主题，以及服务端桌面登录与 Bearer 认证。
+- **认证复用**：`7d5b33a` 中的 `/token` 和 `/jwks` 仅属于模拟 IdP 测试服务；开发模式下另有 `/api/dev/oidc/token` 和 `/api/dev/oidc/jwks`。生产 `microcrab-server` 的会话 JWT 由现有 `Auth::issue_identity` / `Auth::issue_local` 使用 HS256 签发。桌面端复用这些签发、验证和吊销逻辑，没有新增并行签名机制，也不与原有路由冲突。
+- **托管本地账号**：`authority_kind=local` 时，`GET /api/auth/desktop/login` 跳转到 `/login?desktop_state=...`；`/login` 页面提交 `POST /api/auth/local/login`，服务端校验浏览器绑定后生成一次性 `desktop_code`，通过回环地址返回桌面端，再由 `POST /api/auth/desktop/exchange` 使用 PKCE S256 换取 Bearer 令牌。该流程已有服务端单元测试；本次未另行启动托管本地账号实例进行实时端到端测试。
+- **P1 界面**：桌面端侧栏列出本机和已保存服务器；“工作方式与账号”提供互斥模式、服务器管理及高级 Origin / 证书指纹设置；实现 06a–06e 五种登录状态和模式切换确认、失败重试或切回。首次启动默认为本机模式且不要求登录。桌面界面仅在 Tauri 环境启用，Web 行为保持不变。
+- **凭据**：Bearer Token 与 Vault Seed 使用 Rust `keyring` 存入系统凭据库。Linux 无 Secret Service 时，用户明确同意后仅保存在会话内存中；此默认策略待最终确认。
+- **实时端到端**：`crates/surfaces/desktop/examples/desktop_e2e.rs` 驱动 `TransportManager` 的 HTTP 和 WebSocket，对 `127.0.0.1:18580` 上的 `dev_oidc` 服务完成回环登录、PKCE 交换、Bearer 会话、创建会话、带正确 Origin 的 WS 对话流、Vault Header 解锁及登出吊销。Chat Only 已移除；当前项目外会话使用 `browser_sandbox`（Android 为 `android_sandbox`）。测试调用 WebView 使用的同一个 `BrowserHost.prototype.descriptor()` 生成描述信息和摘要，连接可用的 `browser_sandbox`。无头测试仅响应初始恢复请求，并完成一次无需工具的真实模型对话；正常桌面服务器模式仍由 WebView 中的浏览器宿主执行文件和进程操作。
+- **运行端到端测试**：启动配置了 `auth.dev_oidc=true` 和 Agent 的 `microcrab-server`，然后在仓库根目录执行 `cargo run --manifest-path crates/surfaces/desktop/Cargo.toml --example desktop_e2e -- http://127.0.0.1:18580`（需要 Node.js）。
+- **发布产物**：Linux x86_64 的 `microcrab-desktop_0.1.1_amd64.deb`、独立二进制及 SHA256 校验文件；GUI 在 Xvfb 下截图验证主窗口、设置页和登录界面。
+
+### 尚未完成
+- **P2**：按第 5 节实现 `microcrab-server --stdio-daemon`，桌面端只通过子进程 stdin/stdout 的 NDJSON 与本机守护进程通信，stderr 用于日志；不使用本机回环 HTTP 服务。还包括启动、健康检查、优雅停止、崩溃恢复，以及将本机守护进程接入完整对话和工具流程。
+- **P3**：三栏响应式布局与窗口状态、完整检查器与差异视图、任务总览、系统通知、插件隔离验证、快捷键和无障碍；证书指纹等自定义 TLS 校验的完整落实。
+- **P4**：Linux、macOS、Windows 的 CI 打包与签名、自动更新及性能优化。
