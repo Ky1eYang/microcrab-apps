@@ -106,8 +106,11 @@ export const desktopBridge = {
     invokeDesktop<void>("desktop_delete_server", { serverId }),
   acceptMemoryOnlySecrets: () =>
     invokeDesktop<DesktopSnapshot>("desktop_accept_memory_only_secrets"),
-  testConnection: (origin: string) =>
-    invokeDesktop<ConnectionTestResult>("desktop_test_server_connection", { origin }),
+  testConnection: (origin: string, certSha256Pin?: string | null) =>
+    invokeDesktop<ConnectionTestResult>("desktop_test_server_connection", {
+      origin,
+      certSha256Pin: certSha256Pin ?? null,
+    }),
   startOAuth: (serverId: string, openBrowser: boolean) =>
     invokeDesktop<OAuthStartPayload>("desktop_oauth_start", { serverId, openBrowser }),
   cancelOAuth: (serverId: string) =>

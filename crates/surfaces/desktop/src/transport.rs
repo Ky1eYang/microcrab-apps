@@ -204,7 +204,15 @@ impl TransportManager {
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|_| format!("invalid HTTP method: {}", req.method))?;
 
-        let mut builder = self.http.request(method, target_url).headers(headers);
+        let pin = state
+            .get_server(req.server_id.as_deref())
+            .and_then(|s| s.cert_sha256_pin);
+        let client = if crate::tls::normalize_optional_pin(pin.as_deref()).is_some() {
+            crate::tls::build_http_client(pin.as_deref(), None)?
+        } else {
+            self.http.clone()
+        };
+        let mut builder = client.request(method, target_url).headers(headers);
         if let Some(body_b64) = req.body_base64 {
             let bytes = STANDARD
                 .decode(body_b64)
@@ -269,9 +277,14 @@ impl TransportManager {
             }
         }
 
-        let (ws_stream, response) = tokio_tungstenite::connect_async(ws_req)
-            .await
-            .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+        let pin = state
+            .get_server(req.server_id.as_deref())
+            .and_then(|s| s.cert_sha256_pin);
+        let connector = crate::tls::build_ws_connector(pin.as_deref())?;
+        let (ws_stream, response) =
+            tokio_tungstenite::connect_async_tls_with_config(ws_req, None, false, connector)
+                .await
+                .map_err(|e| format!("WebSocket connect failed: {e}"))?;
 
         let negotiated_protocol = response
             .headers()

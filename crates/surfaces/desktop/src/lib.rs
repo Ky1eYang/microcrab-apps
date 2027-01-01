@@ -6,6 +6,7 @@ pub mod keychain;
 pub mod oauth;
 pub mod state;
 pub mod stdio_frame;
+pub mod tls;
 pub mod transport;
 
 use serde::Serialize;
@@ -105,7 +106,7 @@ async fn desktop_set_work_mode(
         state.set_work_mode(mode.clone());
         daemon.persist(&mode)?;
         if let Some(server) = state.get_server(None) {
-            let result = desktop_test_server_connection(server.origin).await;
+            let result = desktop_test_server_connection(server.origin, server.cert_sha256_pin).await;
             if !result.reachable {
                 return Err(format!("could not connect to server: {}", result.message));
             }
@@ -141,22 +142,31 @@ fn desktop_accept_memory_only_secrets(state: State<'_, DesktopState>) -> Desktop
 }
 
 #[tauri::command]
-async fn desktop_test_server_connection(origin: String) -> ConnectionTestResult {
+async fn desktop_test_server_connection(
+    origin: String,
+    cert_sha256_pin: Option<String>,
+) -> ConnectionTestResult {
     let start = Instant::now();
     let health_url = format!("{}/api/health", origin.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    let client = match tls::build_http_client(
+        cert_sha256_pin.as_deref(),
+        Some(std::time::Duration::from_secs(6)),
+    ) {
         Ok(c) => c,
         Err(e) => {
+            let kind = if e.to_ascii_lowercase().contains("pin")
+                || e.to_ascii_lowercase().contains("tls")
+            {
+                "certificate"
+            } else {
+                "network"
+            };
             return ConnectionTestResult {
                 reachable: false,
                 status: None,
                 latency_ms: start.elapsed().as_millis() as u64,
-                error_kind: Some("network".into()),
-                message: e.to_string(),
+                error_kind: Some(kind.into()),
+                message: e,
             };
         }
     };
@@ -253,6 +263,7 @@ async fn desktop_oauth_start(
 
     let state_bg = state.inner().clone();
     let server_origin = profile.origin.clone();
+    let server_pin = profile.cert_sha256_pin.clone();
     let sid_bg = server_id.clone();
     let redirect_bg = redirect_uri.clone();
     tokio::spawn(async move {
@@ -284,10 +295,10 @@ async fn desktop_oauth_start(
         };
 
         let exchange_url = format!("{}/api/auth/desktop/exchange", server_origin.trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
+        let client = tls::build_http_client(
+            server_pin.as_deref(),
+            Some(std::time::Duration::from_secs(15)),
+        );
         let client = match client {
             Ok(c) => c,
             Err(e) => {
