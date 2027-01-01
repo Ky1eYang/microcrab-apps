@@ -439,3 +439,54 @@
   font-size: 11px;
   color: var(--color-ink-muted, #464c57);
 }
+
+.mc-desk-daemon-details {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.mc-desk-daemon-details dd { margin: 0; overflow-wrap: anywhere; }
+.mc-desk-daemon-form, .mc-desk-daemon-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.mc-desk-daemon-logs {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  border: 1px solid var(--color-line, #d9dce2);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.mc-desk-daemon-error {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.mc-desk-notices {
+  position: fixed;
+  right: 16px;
+  bottom: 42px;
+  width: min(440px, calc(100vw - 32px));
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mc-desk-notices > * {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  background: var(--color-surface-raised, #ffffff);
+}
+.mc-desk-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}

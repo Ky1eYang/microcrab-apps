@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { t } from "../../i18n";
+import { DesktopDaemonPanel, daemonStatusText } from "./DesktopDaemonPanel";
 import {
   desktopBridge,
   type ConnectionTestResult,
@@ -48,10 +49,14 @@ export function DesktopSettingsPage({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult | "testing">>({});
 
-  const commitModeSwitch = async (target: WorkMode, previous: WorkMode) => {
+  const [switching, setSwitching] = useState(false);
+  const runningTasks = runningTasksCount + (snapshot.daemon?.runningTasks ?? 0);
+
+  const commitModeSwitch = async (target: WorkMode, previous: WorkMode, confirmed = false) => {
+    setSwitching(true);
     try {
       setSwitchError(null);
-      await desktopBridge.setWorkMode(target);
+      await desktopBridge.setWorkMode(target, confirmed);
       await onRefresh();
     } catch (err) {
       setSwitchError({
@@ -59,16 +64,23 @@ export function DesktopSettingsPage({
         previous,
         message: err instanceof Error ? err.message : String(err),
       });
+      if (String(err).includes("confirmation_required")) {
+        setSwitchError(null);
+        setPendingMode(target);
+      }
+      await onRefresh();
+    } finally {
+      setSwitching(false);
     }
   };
 
   const requestModeSwitch = (target: WorkMode) => {
-    if (target === snapshot.workMode) return;
-    if (runningTasksCount > 0) {
+    if (target === snapshot.workMode || switching) return;
+    if (runningTasks > 0) {
       setPendingMode(target);
       return;
     }
-    void commitModeSwitch(target, snapshot.workMode);
+    void commitModeSwitch(target, snapshot.workMode, false);
   };
 
   const handleSaveServer = async () => {
@@ -158,9 +170,9 @@ export function DesktopSettingsPage({
               <div className="mc-desk-mode-title">
                 <span>{t("desktop.local.daemonTitle")}</span>
                 <span className="mc-desk-badge">
-                  {snapshot.daemonStatus === "running"
-                    ? t("desktop.local.status.running")
-                    : t("desktop.local.status.stopped")}
+                  {snapshot.workMode === "local_daemon"
+                    ? daemonStatusText(snapshot.daemonStatus)
+                    : t("desktop.status.disabled")}
                 </span>
               </div>
               <p className="mc-desk-muted">{t("desktop.local.daemonDesc")}</p>
@@ -184,6 +196,8 @@ export function DesktopSettingsPage({
           </label>
         </div>
       </section>
+
+      <DesktopDaemonPanel snapshot={snapshot} onRefresh={onRefresh} />
 
       <section className="mc-desk-section">
         <div className="mc-desk-section-head">

@@ -80,6 +80,7 @@ pub struct DesktopSnapshot {
     pub keychain_status: KeychainStatus,
     pub memory_only_consented: bool,
     pub daemon_status: String,
+    pub daemon: Option<crate::daemon::DaemonInfo>,
 }
 
 #[derive(Default)]
@@ -126,7 +127,16 @@ impl DesktopState {
             keychain_status: self.secret_store.status(),
             memory_only_consented: self.secret_store.memory_only_consented(),
             daemon_status: g.daemon_status.clone(),
+            daemon: None,
         }
+    }
+
+    /// Local vault access never silently falls back to plaintext storage.
+    pub fn local_vault_key(&self) -> Option<String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let seed = self.secret_store.ensure_vault_seed("local:desktop-local-user").ok()?;
+        let bytes = STANDARD.decode(seed).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     pub fn secret_store(&self) -> &SecretStore {

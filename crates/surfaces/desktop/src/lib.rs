@@ -1,5 +1,7 @@
 //! MicroCrab Desktop (Tauri 2) host library.
 
+pub mod daemon;
+pub mod daemon_commands;
 pub mod keychain;
 pub mod oauth;
 pub mod state;
@@ -62,8 +64,11 @@ fn open_system_browser(url: &str) {
 }
 
 #[tauri::command]
-fn desktop_get_snapshot(state: State<'_, DesktopState>) -> DesktopSnapshot {
-    state.snapshot()
+fn desktop_get_snapshot(
+    state: State<'_, DesktopState>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
+) -> DesktopSnapshot {
+    daemon_commands::snapshot(&state, &daemon)
 }
 
 #[tauri::command]
@@ -72,8 +77,41 @@ fn desktop_get_work_mode(state: State<'_, DesktopState>) -> WorkMode {
 }
 
 #[tauri::command]
-fn desktop_set_work_mode(state: State<'_, DesktopState>, mode: WorkMode) {
-    state.set_work_mode(mode);
+async fn desktop_set_work_mode(
+    state: State<'_, DesktopState>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
+    transport: State<'_, TransportManager>,
+    mode: WorkMode,
+    confirmed: Option<bool>,
+) -> Result<(), String> {
+    let _guard = daemon.mode_lock.lock().await;
+    let previous = state.work_mode();
+    let retry = previous == mode;
+    let running = daemon.info().running_tasks;
+    if !retry && running > 0 && confirmed != Some(true) {
+        return Err("confirmation_required".into());
+    }
+    if previous == WorkMode::LocalDaemon && !retry {
+        daemon.stop().await;
+    }
+    if mode == WorkMode::LocalDaemon {
+        if previous == WorkMode::RemoteServer {
+            transport.close_all();
+        }
+        state.set_work_mode(mode.clone());
+        daemon.persist(&mode)?;
+        daemon.start().await?;
+    } else {
+        state.set_work_mode(mode.clone());
+        daemon.persist(&mode)?;
+        if let Some(server) = state.get_server(None) {
+            let result = desktop_test_server_connection(server.origin).await;
+            if !result.reachable {
+                return Err(format!("could not connect to server: {}", result.message));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -370,7 +408,11 @@ async fn transport_http(
     request: HttpRequestPayload,
     state: State<'_, DesktopState>,
     transport: State<'_, TransportManager>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
 ) -> Result<HttpResponsePayload, String> {
+    if state.work_mode() == WorkMode::LocalDaemon {
+        return daemon.execute_http(request, state.local_vault_key()).await;
+    }
     let resp = transport.execute_http(request, &state).await?;
     Ok(resp)
 }
@@ -381,7 +423,11 @@ async fn transport_ws_open(
     on_event: Channel<WsEvent>,
     state: State<'_, DesktopState>,
     transport: State<'_, TransportManager>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
 ) -> Result<u64, String> {
+    if state.work_mode() == WorkMode::LocalDaemon {
+        return daemon.open_ws(&request.url, std::sync::Arc::new(move |e| { let _ = on_event.send(e); })).await;
+    }
     transport.open_ws(request, on_event, &state).await
 }
 
@@ -390,7 +436,9 @@ fn transport_ws_send(
     id: u64,
     frame: WsOutboundFrame,
     transport: State<'_, TransportManager>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
 ) -> Result<(), String> {
+    if daemon::is_local_ws(id) { return daemon.send_ws(id, frame); }
     transport.send_ws(id, frame)
 }
 
@@ -400,7 +448,9 @@ fn transport_ws_close(
     code: u16,
     reason: String,
     transport: State<'_, TransportManager>,
+    daemon: State<'_, std::sync::Arc<daemon::DaemonSupervisor>>,
 ) -> Result<(), String> {
+    if daemon::is_local_ws(id) { return daemon.close_ws(id, code, reason); }
     transport.close_ws(id, code, reason)
 }
 
@@ -417,7 +467,9 @@ pub fn run() {
         .manage(DesktopState::default())
         .manage(TransportManager::new())
         .manage(OAuthCancels::default())
+        .manage(std::sync::Arc::new(daemon::DaemonSupervisor::default()))
         .setup(|app| {
+            daemon_commands::setup(app.handle())?;
             if let Ok(hash) = std::env::var("MICROCRAB_DESKTOP_INITIAL_HASH") {
                 if let Some(win) = app.get_webview_window("main") {
                     let js = format!(
@@ -431,6 +483,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_get_snapshot,
+            daemon_commands::desktop_daemon_start,
+            daemon_commands::desktop_daemon_stop,
+            daemon_commands::desktop_daemon_restart,
+            daemon_commands::desktop_daemon_logs,
+            daemon_commands::desktop_daemon_check_executable,
+            daemon_commands::desktop_daemon_configure,
+            daemon_commands::desktop_daemon_dismiss_notification,
+            daemon_commands::desktop_exit,
+            daemon_commands::desktop_focus_window,
             desktop_get_work_mode,
             desktop_set_work_mode,
             desktop_set_active_server,

@@ -19,7 +19,34 @@ export type KeychainStatus =
   | { status: "available" }
   | { status: "unavailable"; reason: string };
 
+export interface DaemonSettings {
+  executable?: string | null;
+  workDir?: string | null;
+  config?: string | null;
+}
+
+export interface DaemonNotification {
+  id: number;
+  sessionId: string;
+  kind: string;
+  background: boolean;
+}
+
+export interface DaemonInfo {
+  status: string;
+  pid: number | null;
+  executable: string | null;
+  workDir: string | null;
+  config: string | null;
+  error: string | null;
+  exitCode: number | null;
+  runningTasks: number;
+  settings: DaemonSettings;
+  notifications: DaemonNotification[];
+}
+
 export interface DesktopSnapshot {
+  daemon?: DaemonInfo | null;
   workMode: WorkMode;
   activeServerId: string | null;
   servers: ServerProfile[];
@@ -58,7 +85,19 @@ function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Promise<
 
 export const desktopBridge = {
   getSnapshot: () => invokeDesktop<DesktopSnapshot>("desktop_get_snapshot"),
-  setWorkMode: (mode: WorkMode) => invokeDesktop<void>("desktop_set_work_mode", { mode }),
+  setWorkMode: (mode: WorkMode, confirmed = false) =>
+    invokeDesktop<void>("desktop_set_work_mode", { mode, confirmed }),
+  daemonStart: () => invokeDesktop<void>("desktop_daemon_start"),
+  daemonStop: (confirmed = false) => invokeDesktop<void>("desktop_daemon_stop", { confirmed }),
+  daemonRestart: (confirmed = false) =>
+    invokeDesktop<void>("desktop_daemon_restart", { confirmed }),
+  daemonLogs: () => invokeDesktop<string[]>("desktop_daemon_logs"),
+  daemonCheckExecutable: () => invokeDesktop<string>("desktop_daemon_check_executable"),
+  daemonConfigure: (settings: DaemonSettings) =>
+    invokeDesktop<void>("desktop_daemon_configure", { settings }),
+  dismissDaemonNotification: (id: number) =>
+    invokeDesktop<void>("desktop_daemon_dismiss_notification", { id }),
+  exit: () => invokeDesktop<void>("desktop_exit"),
   setActiveServer: (serverId: string | null) =>
     invokeDesktop<void>("desktop_set_active_server", { serverId }),
   upsertServer: (profile: ServerProfile) =>

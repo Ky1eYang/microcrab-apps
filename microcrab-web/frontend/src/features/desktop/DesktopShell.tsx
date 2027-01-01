@@ -7,6 +7,7 @@ import {
   type ServerAuthState,
 } from "./bridge";
 import { DesktopLoginPanel } from "./DesktopLoginPanel";
+import { daemonStatusText } from "./DesktopDaemonPanel";
 import { DesktopSettingsPage } from "./DesktopSettingsPage";
 import "./desktop-shell.css";
 
@@ -49,6 +50,15 @@ export function DesktopShell() {
   const [loginServerId, setLoginServerId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("changes");
   const [draft, setDraft] = useState("");
+  const [exitConfirm, setExitConfirm] = useState(false);
+  const [viewedSession, setViewedSession] = useState<string | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const confirmExit = () => setExitConfirm(true);
+    window.addEventListener("microcrab-confirm-exit", confirmExit);
+    return () => window.removeEventListener("microcrab-confirm-exit", confirmExit);
+  }, []);
 
   useEffect(() => {
     syncLocaleFromPreference(preference("locale", "zh-CN"));
@@ -118,11 +128,7 @@ export function DesktopShell() {
               <span className="mc-desk-dot" data-hollow={!isLocal} />
               <span className="mc-desk-host-title">{t("desktop.local.name")}</span>
               <span className="mc-desk-host-status">
-                {isLocal
-                  ? snapshot.daemonStatus === "running"
-                    ? t("desktop.local.status.running")
-                    : t("desktop.local.status.stopped")
-                  : t("desktop.status.disabled")}
+                {isLocal ? daemonStatusText(snapshot.daemonStatus) : t("desktop.status.disabled")}
               </span>
             </button>
 
@@ -232,7 +238,9 @@ export function DesktopShell() {
                 </header>
 
                 <div className="mc-desk-thread">
-                  <h2>{t("desktop.main.emptyTitle")}</h2>
+                  <h2>{viewedSession && isLocal
+                ? t("desktop.daemon.session", { id: viewedSession })
+                : t("desktop.main.emptyTitle")}</h2>
                   <p className="mc-desk-muted">
                     {isLocal
                       ? t("desktop.main.emptyLocalDesc")
@@ -288,12 +296,71 @@ export function DesktopShell() {
         </main>
       </div>
 
+      <div className="mc-desk-notices">
+        {isLocal && snapshot.daemonStatus === "failed" && (
+          <div className="mc-desk-banner mc-desk-banner-danger" role="alert">
+            <div className="mc-desk-banner-title">{t("desktop.local.status.failed")}</div>
+            <pre className="mc-desk-daemon-error">{daemonError ?? snapshot.daemon?.error}</pre>
+            <div className="mc-desk-actions">
+              <button type="button" className="mc-desk-btn-primary" onClick={() => {
+                setDaemonError(null);
+                void desktopBridge.daemonStart().then(refresh).catch((e: unknown) => {
+                  setDaemonError(e instanceof Error ? e.message : String(e));
+                  return refresh();
+                });
+              }}>{t("desktop.settings.switchRetry")}</button>
+              <button type="button" className="mc-desk-btn" onClick={() => {
+                setView("settings");
+                window.setTimeout(() => window.dispatchEvent(new Event("microcrab-daemon-logs")), 0);
+              }}>{t("desktop.local.action.logs")}</button>
+              <button type="button" className="mc-desk-btn" onClick={() => setView("settings")}>
+                {t("desktop.daemon.check")}
+              </button>
+            </div>
+          </div>
+        )}
+        {snapshot.daemon?.notifications.filter((n) => !n.background).map((n) => (
+          <div className="mc-desk-banner mc-desk-notice" role="status" key={n.id}>
+            <span>{t("desktop.daemon." + n.kind)}</span>
+            <div className="mc-desk-actions">
+              <button type="button" className="mc-desk-btn" onClick={() => {
+                setViewedSession(n.sessionId);
+                setView("workspace");
+                void desktopBridge.dismissDaemonNotification(n.id).then(refresh);
+              }}>{t("desktop.daemon.view")}</button>
+              <button type="button" className="mc-desk-btn" onClick={() => {
+                void desktopBridge.dismissDaemonNotification(n.id).then(refresh);
+              }}>{t("desktop.daemon.close")}</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {exitConfirm && (
+        <div className="mc-desk-modal-backdrop" role="alertdialog" aria-modal="true">
+          <div className="mc-desk-modal">
+            <h3>{t("desktop.daemon.exitTitle")}</h3>
+            <p>{t("desktop.daemon.stopConfirmBody", { count: String(snapshot.daemon?.runningTasks ?? 0) })}</p>
+            <div className="mc-desk-actions">
+              <button type="button" className="mc-desk-btn" autoFocus onClick={() => setExitConfirm(false)}>
+                {t("desktop.daemon.cancel")}
+              </button>
+              <button type="button" className="mc-desk-btn-primary" onClick={() => void desktopBridge.exit()}>
+                {t("desktop.daemon.confirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <footer className="mc-desk-statusbar" role="status">
         <span>
           {isLocal
             ? snapshot.daemonStatus === "running"
               ? t("desktop.statusbar.localRunning")
-              : t("desktop.statusbar.localStopped")
+              : (snapshot.daemonStatus === "starting"
+                  ? t("desktop.statusbar.starting")
+                  : snapshot.daemonStatus === "failed"
+                    ? t("desktop.statusbar.failed")
+                    : t("desktop.statusbar.localStopped"))
             : t("desktop.statusbar.remoteMode", { count: String(snapshot.servers.length) })}
         </span>
       </footer>

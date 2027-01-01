@@ -384,6 +384,13 @@ impl TransportManager {
             .map_err(|_| "WebSocket writer closed".to_owned())
     }
 
+    pub fn close_all(&self) {
+        let ids: Vec<u64> = self.sockets.lock().map(|s| s.keys().copied().collect()).unwrap_or_default();
+        for id in ids {
+            let _ = self.close_ws(id, 1000, "work mode changed".into());
+        }
+    }
+
     pub fn close_ws(&self, id: u64, code: u16, reason: String) -> Result<(), String> {
         let tx = self
             .sockets
