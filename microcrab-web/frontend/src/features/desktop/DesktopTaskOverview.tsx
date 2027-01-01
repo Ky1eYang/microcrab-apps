@@ -25,7 +25,13 @@ function statusText(s: SessionView): string {
   }
 }
 
-export function DesktopTaskOverview({ onClose }: { onClose: () => void }) {
+export function DesktopTaskOverview({
+  onClose,
+  onSelectSession,
+}: {
+  onClose: () => void;
+  onSelectSession?: () => void;
+}) {
   const { state, dispatch } = useApp();
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [confirmBatchStop, setConfirmBatchStop] = useState(false);
@@ -145,6 +151,7 @@ export function DesktopTaskOverview({ onClose }: { onClose: () => void }) {
                     type="button"
                     className="mc-desk-btn"
                     onClick={() => {
+                      onSelectSession?.();
                       void dispatch({ type: "Attach", value: s.id });
                       onClose();
                     }}

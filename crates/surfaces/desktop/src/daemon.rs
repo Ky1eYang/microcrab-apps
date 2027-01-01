@@ -32,6 +32,8 @@ pub struct DaemonNotification {
     pub session_id: String,
     pub kind: String,
     pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -666,6 +668,7 @@ impl DaemonSupervisor {
                                 session_id: v["session_id"].as_str().unwrap_or("").into(),
                                 kind: v["kind"].as_str().unwrap_or("").into(),
                                 background: false,
+                                request_id: v["request_id"].as_str().map(str::to_owned),
                             };
                             if owner.is_current(generation) {
                                 if let Some(cb) = callback {
@@ -673,6 +676,14 @@ impl DaemonSupervisor {
                                 } else {
                                     owner.record_notification(notification);
                                 }
+                            }
+                        }
+                    }
+                    "daemon.notification_resolved" => {
+                        if let Some(owner) = owner.upgrade() {
+                            if owner.is_current(generation) {
+                                let mut g = owner.inner.lock().unwrap();
+                                resolve_notifications(&mut g.info.notifications, &v);
                             }
                         }
                     }
@@ -832,6 +843,15 @@ impl DaemonSupervisor {
 
     pub fn record_notification(&self, notification: DaemonNotification) {
         let mut g = self.inner.lock().unwrap();
+        if notification.request_id.is_some()
+            && g.info.notifications.iter().any(|existing| {
+                existing.session_id == notification.session_id
+                    && existing.kind == notification.kind
+                    && existing.request_id == notification.request_id
+            })
+        {
+            return;
+        }
         g.info.notifications.push(notification);
         if g.info.notifications.len() > 20 {
             g.info.notifications.remove(0);
@@ -1050,6 +1070,28 @@ pub fn notification_route_for(focused: bool, kind: &str) -> NotificationRoute {
     }
 }
 
+fn resolve_notifications(notifications: &mut Vec<DaemonNotification>, event: &Value) {
+    let Some(session) = event["session_id"].as_str() else {
+        return;
+    };
+    notifications.retain(|n| {
+        if n.session_id != session || !matches!(n.kind.as_str(), "approval" | "question") {
+            return true;
+        }
+        if let Some(kind) = event["kind"].as_str() {
+            if n.kind != kind {
+                return true;
+            }
+            match (n.request_id.as_deref(), event["request_id"].as_str()) {
+                (Some(existing), Some(resolved)) => existing != resolved,
+                _ => true,
+            }
+        } else {
+            false
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,5 +1126,34 @@ mod tests {
             "/api/v1/sessions?a=1"
         );
         assert!(local_path("/private").is_err());
+    }
+    #[test]
+    fn resolving_an_interaction_keeps_other_notifications() {
+        let make = |id: u64, session: &str, kind: &str, request: Option<&str>| DaemonNotification {
+            id,
+            session_id: session.into(),
+            kind: kind.into(),
+            background: false,
+            request_id: request.map(str::to_owned),
+        };
+        let mut list = vec![
+            make(1, "s1", "approval", Some("permission:a")),
+            make(2, "s1", "approval", Some("permission:b")),
+            make(3, "s2", "approval", Some("permission:a")),
+            make(4, "s1", "failed", None),
+            make(5, "s1", "question", Some("client_tool:c")),
+        ];
+        resolve_notifications(
+            &mut list,
+            &json!({
+                "session_id":"s1", "kind":"approval", "request_id":"permission:a"
+            }),
+        );
+        assert_eq!(
+            list.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        resolve_notifications(&mut list, &json!({"session_id":"s1"}));
+        assert_eq!(list.iter().map(|n| n.id).collect::<Vec<_>>(), vec![3, 4]);
     }
 }

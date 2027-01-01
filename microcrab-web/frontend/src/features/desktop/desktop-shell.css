@@ -942,3 +942,22 @@
 .mc-desk-statusbar-right {
   font-variant-numeric: tabular-nums;
 }
+
+.mc-desk-retained-layout {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.mc-desk-retained-layout[hidden] {
+  display: none !important;
+}
+.mc-desk-notices {
+  max-height: calc(100vh - 140px);
+  overflow-y: auto;
+}
+.mc-desk-notices > * {
+  flex-shrink: 0;
+}

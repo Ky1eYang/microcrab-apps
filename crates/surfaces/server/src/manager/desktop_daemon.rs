@@ -30,7 +30,9 @@ impl Manager {
                     }
                     continue;
                 };
-                let Some(managed) = active.as_ref() else { continue };
+                let Some(managed) = active.as_ref() else {
+                    continue;
+                };
                 if managed.hub.operation().is_some() || managed.session.inbox_snapshot().active {
                     running += 1;
                 }
@@ -48,11 +50,42 @@ impl Manager {
                     match receiver.try_recv() {
                         Ok(n) => {
                             if let Some(kind) = notification_kind(&n.event) {
-                                let _ = out.try_send(json!({
+                                let mut message = json!({
                                     "type":"daemon.notification",
                                     "session_id":id,
                                     "kind":kind
-                                }));
+                                });
+                                if let Some(request) = request_key(&n.event) {
+                                    message["request_id"] = json!(request);
+                                }
+                                let _ = out.try_send(message);
+                            } else if let Some((kind, request)) = settled_notification(&n.event) {
+                                if out
+                                    .send(json!({
+                                        "type":"daemon.notification_resolved",
+                                        "session_id":id,
+                                        "kind":kind,
+                                        "request_id":request
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            } else if matches!(n.event, hub::SessionRuntimeEvent::Turn(ref data)
+                                if matches!(data["status"].as_str(),
+                                    Some("completed" | "succeeded" | "success" | "failed" | "error" | "cancelled" | "canceled" | "interrupted")))
+                            {
+                                if out
+                                    .send(json!({
+                                        "type":"daemon.notification_resolved",
+                                        "session_id":id
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         Err(TryRecvError::Lagged(_)) => continue,
@@ -82,5 +115,78 @@ fn notification_kind(event: &hub::SessionRuntimeEvent) -> Option<&'static str> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn keyed(prefix: &str, value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{prefix}:{s}"))
+}
+
+fn request_key(event: &hub::SessionRuntimeEvent) -> Option<String> {
+    use hub::SessionRuntimeEvent as E;
+    match event {
+        E::PermissionRequested(data) => keyed("permission", &data["request"]["request_id"]),
+        E::RoundLimitRequested(data) => keyed("round_limit", &data["request"]["request_id"]),
+        E::ClientToolRequested(data) => keyed("client_tool", &data["call"]["invocation_id"]),
+        _ => None,
+    }
+}
+
+fn settled_notification(event: &hub::SessionRuntimeEvent) -> Option<(&'static str, String)> {
+    use hub::SessionRuntimeEvent as E;
+    match event {
+        E::PermissionSettled(data) => {
+            keyed("permission", &data["request_id"]).map(|id| ("approval", id))
+        }
+        E::RoundLimitSettled(data) => {
+            keyed("round_limit", &data["request_id"]).map(|id| ("question", id))
+        }
+        E::ClientToolSettled(data) => {
+            keyed("client_tool", &data["call"]["invocation_id"]).map(|id| ("question", id))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub::SessionRuntimeEvent as E;
+
+    #[test]
+    fn settled_interactions_match_their_notification_requests() {
+        let pairs = [
+            (
+                E::PermissionRequested(json!({"request":{"request_id":"a"}})),
+                E::PermissionSettled(json!({"request_id":"a"})),
+                "approval",
+            ),
+            (
+                E::RoundLimitRequested(json!({"request":{"request_id":"a"}})),
+                E::RoundLimitSettled(json!({"request_id":"a"})),
+                "question",
+            ),
+            (
+                E::ClientToolRequested(json!({"call":{"invocation_id":"a"}})),
+                E::ClientToolSettled(json!({"call":{"invocation_id":"a"}})),
+                "question",
+            ),
+        ];
+        for (requested, settled, kind) in pairs {
+            let key = request_key(&requested).unwrap();
+            assert_eq!(notification_kind(&requested), Some(kind));
+            assert_eq!(settled_notification(&settled), Some((kind, key)));
+        }
+        assert_ne!(
+            request_key(&E::PermissionRequested(
+                json!({"request":{"request_id":"a"}})
+            )),
+            request_key(&E::PermissionRequested(
+                json!({"request":{"request_id":"b"}})
+            ))
+        );
     }
 }

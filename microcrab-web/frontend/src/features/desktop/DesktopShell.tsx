@@ -27,6 +27,7 @@ import { DesktopLoginPanel } from "./DesktopLoginPanel";
 import { daemonStatusText } from "./DesktopDaemonPanel";
 import { DesktopSettingsPage } from "./DesktopSettingsPage";
 import { DesktopShortcutsModal } from "./DesktopShortcutsModal";
+import { DesktopNotices } from "./DesktopNotices";
 import "./desktop-shell.css";
 
 type DesktopView = "workspace" | "settings" | "login";
@@ -689,7 +690,7 @@ export function DesktopShell({
         </main>
       </div>
 
-      <div className="mc-desk-notices">
+      <DesktopNotices>
         {isLocal && snapshot.daemonStatus === "failed" && (
           <div className="mc-desk-banner mc-desk-banner-danger" role="alert">
             <div className="mc-desk-banner-title">{t("desktop.local.status.failed")}</div>
@@ -753,7 +754,7 @@ export function DesktopShell({
             </div>
           </div>
         ))}
-      </div>
+      </DesktopNotices>
 
       {showShortcuts && <DesktopShortcutsModal onClose={() => setShowShortcuts(false)} />}
 

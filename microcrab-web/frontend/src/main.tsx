@@ -31,6 +31,7 @@ import type { DesktopWorkspaceProps } from "./features/desktop/navigation";
 import { desktopBridge } from "./features/desktop/bridge";
 import { DesktopInspector } from "./features/desktop/DesktopInspector";
 import { DesktopTaskOverview } from "./features/desktop/DesktopTaskOverview";
+import { DesktopOverviewRestore } from "./features/desktop/DesktopOverviewRestore";
 import { Icon, useMenuEscape } from "./features/shared";
 import { SessionRail } from "./shell/SessionRail";
 import { Header } from "./shell/Header";
@@ -548,6 +549,7 @@ function DesktopWebNavigation({
 }
 
 function DesktopWebWorkspace(props: DesktopWorkspaceProps) {
+  const selectedOverviewSession = useRef(false);
   return (
     <ErrorBoundary>
       <AppProvider>
@@ -555,12 +557,28 @@ function DesktopWebWorkspace(props: DesktopWorkspaceProps) {
           navigation={props.navigation}
           onSessionStats={props.onSessionStats}
         />
+        <DesktopOverviewRestore
+          open={props.showTaskOverview}
+          navigation={props.navigation}
+          selected={selectedOverviewSession}
+        />
         <div className="mc-desk-workspace-split">
           <div className="mc-desk-workspace-center">
-            {props.showTaskOverview ? (
-              <DesktopTaskOverview onClose={props.onCloseTaskOverview} />
-            ) : (
+            <div
+              className="mc-desk-retained-layout"
+              hidden={props.showTaskOverview}
+              inert={props.showTaskOverview || undefined}
+              aria-hidden={props.showTaskOverview || undefined}
+            >
               <Layout />
+            </div>
+            {props.showTaskOverview && (
+              <DesktopTaskOverview
+                onClose={props.onCloseTaskOverview}
+                onSelectSession={() => {
+                  selectedOverviewSession.current = true;
+                }}
+              />
             )}
           </div>
           <DesktopInspector

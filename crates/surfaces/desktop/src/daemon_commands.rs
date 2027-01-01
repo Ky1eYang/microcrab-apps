@@ -258,9 +258,14 @@ pub fn desktop_daemon_dismiss_notification(d: D<'_>, id: u64) {
 pub fn desktop_notify_event(
     app: tauri::AppHandle,
     d: D<'_>,
+    state: State<'_, DesktopState>,
     session_id: String,
     kind: String,
 ) -> Result<(), String> {
+    // The local daemon already publishes these events for every session.
+    if state.work_mode() == WorkMode::LocalDaemon {
+        return Ok(());
+    }
     let focused = app
         .get_webview_window("main")
         .and_then(|w| w.is_focused().ok())
@@ -277,6 +282,7 @@ pub fn desktop_notify_event(
                 session_id,
                 kind,
                 background: false,
+                request_id: None,
             });
         }
         NotificationRoute::System => {
@@ -286,6 +292,7 @@ pub fn desktop_notify_event(
                 session_id,
                 kind,
                 background: true,
+                request_id: None,
             });
         }
     }
