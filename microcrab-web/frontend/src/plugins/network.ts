@@ -1,3 +1,4 @@
+import { openTransportWebSocket } from "../client/transport";
 import { deliverHttpSse, readHttpResponse } from "./http-response";
 import { executePluginHttpFetch } from "../client/plugin-network";
 import type { PluginResources } from "./resources";
@@ -219,7 +220,7 @@ export class PluginNetwork {
           protocols.some((x) => typeof x !== "string"))
       )
         throw new Error("invalid WebSocket protocols");
-      const socket = new WebSocket(url, protocols as string[] | undefined);
+      const socket = openTransportWebSocket(url, protocols as string[] | undefined);
       this.sockets.set(id, socket);
       this.scopes.set(id, scope);
       const current = () => {

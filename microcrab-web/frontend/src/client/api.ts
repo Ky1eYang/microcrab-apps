@@ -1,3 +1,4 @@
+import { transportFetch, openTransportWebSocket } from "./transport";
 import { validateExecutionHistory } from "./execution-history";
 import { parseStateInspection } from "./state-inspection";
 import {
@@ -104,7 +105,7 @@ export async function probeBackendHealth(
     5000,
   );
   try {
-    const response = await fetch(new URL("api/health", base).toString(), {
+    const response = await transportFetch(new URL("api/health", base).toString(), {
       method: "GET",
       credentials: "include",
       cache: "no-store",
@@ -363,7 +364,7 @@ export class ApiClient {
     this.httpPending.add(controller);
     let status: number | undefined;
     try {
-      const response = await fetch(this.url("api/auth/session"), {
+      const response = await transportFetch(this.url("api/auth/session"), {
         credentials: "include",
         headers: { "x-client-tab-id": this.tabId },
         signal: controller.signal,
@@ -443,7 +444,7 @@ export class ApiClient {
     this.clearHostCredentials();
     let status: number | undefined;
     try {
-      const response = await fetch(this.url("api/auth/logout"), {
+      const response = await transportFetch(this.url("api/auth/logout"), {
         method: "POST",
         credentials: "include",
         headers: {
@@ -478,7 +479,7 @@ export class ApiClient {
     if (this.stopped) return;
     const url = new URL(this.url("api/v1/ws"));
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(url);
+    const socket = openTransportWebSocket(url);
     socket.binaryType = "arraybuffer";
     const reader = new ApplicationFrameReader(true);
     const writer = new ApplicationFrameWriter(socket);
@@ -1188,7 +1189,7 @@ export class ApiClient {
       const vaultKey = attachVaultKey
         ? await this.callerVaultKeyHex().catch(() => null)
         : null;
-      const response = await fetch(url, {
+      const response = await transportFetch(url, {
         method,
         credentials: "include",
         cache: "no-store",

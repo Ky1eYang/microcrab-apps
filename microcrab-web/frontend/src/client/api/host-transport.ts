@@ -1,3 +1,4 @@
+import { openTransportWebSocket } from "../transport";
 import { reportDiagnostic } from "../diagnostics";
 import { CommandError } from "../errors";
 import type {
@@ -615,7 +616,7 @@ export class HostTransportController {
     ) => void,
     options: { directory?: string; onlyIfUnattached?: boolean },
   ): Promise<HostAttachResult> {
-    const bridge = new WebSocket(bridgeUrl);
+    const bridge = openTransportWebSocket(bridgeUrl);
     bridge.binaryType = "arraybuffer";
     let established = false;
     const opened = new Promise<void>((resolve, reject) => {

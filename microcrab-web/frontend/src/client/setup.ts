@@ -1,3 +1,4 @@
+import { transportFetch } from "./transport";
 /** Managed first-visit setup and local login HTTP client.
  * Never persists credentials, API keys, or database passwords in URLs or Web Storage. */
 
@@ -183,7 +184,7 @@ export async function fetchSetupStatus(
   signal?: AbortSignal,
 ): Promise<SetupStatusResponse | null> {
   try {
-    const response = await fetch(apiUrl(apiBase, "/api/v1/setup/status"), {
+    const response = await transportFetch(apiUrl(apiBase, "/api/v1/setup/status"), {
       method: "GET",
       credentials: "include",
       cache: "no-store",
@@ -217,7 +218,7 @@ async function setupPost<T>(
   payload: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<{ ok: true; status: number; data: T } | { ok: false; error: SetupApiError; data: Record<string, unknown> | null }> {
-  const response = await fetch(apiUrl(apiBase, path), {
+  const response = await transportFetch(apiUrl(apiBase, path), {
     method: "POST",
     credentials: "include",
     cache: "no-store",
@@ -335,7 +336,7 @@ export async function fetchSetupReview(
   apiBase: string,
   signal?: AbortSignal,
 ): Promise<{ ok: true; data: SetupReviewResponse } | { ok: false; error: SetupApiError }> {
-  const response = await fetch(apiUrl(apiBase, "/api/v1/setup/review"), {
+  const response = await transportFetch(apiUrl(apiBase, "/api/v1/setup/review"), {
     method: "GET",
     credentials: "include",
     cache: "no-store",
@@ -364,7 +365,7 @@ export async function fetchSetupOperation(
   operationId: string,
   signal?: AbortSignal,
 ): Promise<{ ok: true; data: SetupOperationResponse } | { ok: false; error: SetupApiError }> {
-  const response = await fetch(
+  const response = await transportFetch(
     apiUrl(apiBase, `/api/v1/setup/operations/${encodeURIComponent(operationId)}`),
     {
       method: "GET",
@@ -389,7 +390,7 @@ export async function localLogin(
   username: string,
   password: string,
 ): Promise<{ ok: true } | { ok: false; error: SetupApiError }> {
-  const response = await fetch(apiUrl(apiBase, "/api/auth/local/login"), {
+  const response = await transportFetch(apiUrl(apiBase, "/api/auth/local/login"), {
     method: "POST",
     credentials: "include",
     cache: "no-store",

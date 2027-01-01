@@ -1,3 +1,4 @@
+import { transportFetch } from "./transport";
 import { readWispConfig } from "./wisp-config";
 
 export interface HttpTransportOptions {
@@ -38,7 +39,7 @@ export async function executeHttpFetch(
   if (options.openPolicy === true) {
     throw Error("Wisp configuration changed before request dispatch");
   }
-  return fetch(url, {
+  return transportFetch(url, {
     ...options,
     mode: "cors",
     redirect: "error",

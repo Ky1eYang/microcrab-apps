@@ -1,3 +1,4 @@
+import { transportFetch } from "./transport";
 /** Admin-only instance management HTTP client (`/api/v1/instance/*`).
  * Never stores secrets, passwords, or raw PostgreSQL URLs in Web Storage or state. */
 import { apiUrl, parseJsonSafe } from "./setup";
@@ -90,7 +91,7 @@ async function getJson<T>(
   path: string,
   signal?: AbortSignal,
 ): Promise<{ ok: true; data: T } | { ok: false; error: InstanceApiError }> {
-  const response = await fetch(apiUrl(base, path), {
+  const response = await transportFetch(apiUrl(base, path), {
     method: "GET",
     credentials: "include",
     cache: "no-store",
@@ -110,7 +111,7 @@ async function postJson<T>(
   payload: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<{ ok: true; data: T } | { ok: false; error: InstanceApiError; data: Record<string, unknown> | null }> {
-  const response = await fetch(apiUrl(base, path), {
+  const response = await transportFetch(apiUrl(base, path), {
     method: "POST",
     credentials: "include",
     cache: "no-store",
@@ -509,7 +510,7 @@ export async function uploadInstanceAgent(
   });
   if (params.allow_clear_default) qs.set("allow_clear_default", "true");
   if (params.display_name) qs.set("display_name", params.display_name);
-  const response = await fetch(apiUrl(base, `/api/v1/instance/agents/upload?${qs.toString()}`), {
+  const response = await transportFetch(apiUrl(base, `/api/v1/instance/agents/upload?${qs.toString()}`), {
     method: "POST",
     credentials: "include",
     cache: "no-store",

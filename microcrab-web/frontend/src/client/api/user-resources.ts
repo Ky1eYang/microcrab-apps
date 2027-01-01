@@ -1,3 +1,4 @@
+import { transportFetch } from "../transport";
 import {
   childTurnPath,
   validateChildOperationId,
@@ -353,7 +354,7 @@ export class UserResourceClient {
   }
 
   async fetchMessageImage(url: string, signal: AbortSignal): Promise<Response> {
-    return fetch(url, {
+    return transportFetch(url, {
       signal,
       credentials: "include",
       cache: "no-store",
@@ -375,7 +376,7 @@ export class UserResourceClient {
       history_lineage: lineage,
       epoch: String(epoch),
     }).toString();
-    return fetch(url, {
+    return transportFetch(url, {
       credentials: "include",
       cache: "no-store",
       redirect: "error",

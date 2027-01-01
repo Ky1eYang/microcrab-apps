@@ -1,3 +1,4 @@
+import { openTransportWebSocket } from "./transport";
 import { CommandError } from "./errors";
 
 export interface OutboundOffer {
@@ -37,7 +38,7 @@ export function signalOutbound(
   current: () => boolean,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const signal = new WebSocket(locator);
+    const signal = openTransportWebSocket(locator);
     let settled = false;
     const finish = (error?: Error) => {
       if (settled) return;

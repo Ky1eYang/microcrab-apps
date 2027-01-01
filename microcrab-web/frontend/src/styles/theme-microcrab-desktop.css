@@ -1,0 +1,183 @@
+/* MicroCrab Desktop v3 design tokens (source of truth: mockups/v3/theme-microcrab-desktop.css)
+ * Scoped strictly to [data-style="microcrab-desktop"] so microcrab-web default styling is unchanged.
+ */
+/*!
+ * micro-crab 桌面端 · 基于 enterprise-trust，对齐 Winc 的中性色、密度与圆角，强调色使用灰阶
+ * @contract 1
+ * @scheme light + dark
+ * Load after base.css. Activate with <html data-style="microcrab-desktop">.
+ * data-scheme="light" | "dark"；不设置 data-scheme 时跟随系统。
+ */
+@layer theme {
+  :where(:root:not([data-style]), [data-style="microcrab-desktop"]) {
+    --theme-contract: 1;
+    --theme-name: "microcrab-desktop";
+    --theme-surface-sunken-light: #E9EBEF;
+    --theme-surface-sunken-dark: #15171C;
+    --theme-surface-light: #FBFBFC;
+    --theme-surface-dark: #1B1E24;
+    --theme-surface-raised-light: #FFFFFF;
+    --theme-surface-raised-dark: #23272E;
+    --theme-ink-light: #24272E;
+    --theme-ink-dark: #D4D8DF;
+    --theme-ink-muted-light: #464C57;
+    --theme-ink-muted-dark: #AEB4BF;
+    --theme-ink-subtle-light: #464C57;
+    --theme-ink-subtle-dark: #AEB4BF;
+    --theme-line-light: #D9DCE2;
+    --theme-line-dark: #30343D;
+    --theme-line-strong-light: #787D88;
+    --theme-line-strong-dark: #777D89;
+    --theme-accent-light: #33363D;
+    --theme-accent-dark: #D4D8DF;
+    --theme-accent-ink-light: #FBFBFC;
+    --theme-accent-ink-dark: #1B1E24;
+    --theme-primary-light: #33363D;
+    --theme-primary-dark: #D4D8DF;
+    --theme-primary-ink-light: #FBFBFC;
+    --theme-primary-ink-dark: #1B1E24;
+    --theme-success-light: #316B4D;
+    --theme-success-dark: #8DBFA3;
+    --theme-warning-light: #805706;
+    --theme-warning-dark: #DDBD7C;
+    --theme-danger-light: #B53832;
+    --theme-danger-dark: #F08A84;
+    --theme-info-light: #50545C;
+    --theme-info-dark: #B0B4BC;
+    --theme-focus-light: #33363D;
+    --theme-focus-dark: #E4E6EA;
+
+    --font-display: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    --font-heading: var(--font-display);
+    --font-body: var(--font-display);
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono CJK SC", monospace;
+    --font-label: var(--font-body);
+    --font-button: var(--font-body);
+    --font-numeric: var(--font-mono);
+    --case-label: none;
+    --tracking-label: 0;
+    --tracking-display: 0;
+    --text-xs: 11px;
+    --text-sm: 12px;
+    --text-md: 13px;
+    --text-lg: 16px;
+    --leading-body: 20px;
+    --radius-control: 6px;
+    --radius-card: 10px;
+    --radius-badge: 6px;
+    --radius-media: 6px;
+    --shadow-card: none;
+    --shadow-media: none;
+    --shadow-raised: 0 4px 14px color-mix(in srgb, #000 16%, transparent);
+    --eyebrow-ink: var(--color-ink-muted);
+    --stat-ink: var(--color-ink);
+    --mc-row-height: 24px;
+    --mc-control-height: 28px;
+    --mc-control-height-sm: 24px;
+    --mc-topbar-height: 40px;
+    --mc-status-height: 26px;
+    --mc-panel-gap: 6px;
+    --mc-code-size: 12px;
+    --theme-mc-accent-hover-light: #454851;
+    --theme-mc-accent-hover-dark: #E4E6EA;
+    --theme-mc-accent-active-light: #24272E;
+    --theme-mc-accent-active-dark: #BFC3CB;
+    --theme-mc-selected-light: #DDE0E5;
+    --theme-mc-selected-dark: #34363B;
+    --theme-mc-text-selection-light: #C8CCD3;
+    --theme-mc-text-selection-dark: #3D4149;
+    --theme-mc-hover-light: #EFF0F3;
+    --theme-mc-hover-dark: #252830;
+    --theme-mc-secondary-button-light: #E6E8EC;
+    --theme-mc-secondary-button-dark: #2D3038;
+    --theme-mc-diff-add-light: #E6F0E9;
+    --theme-mc-diff-add-dark: #21352D;
+    --theme-mc-diff-add-word-light: #CBE1D1;
+    --theme-mc-diff-add-word-dark: #294638;
+    --theme-mc-diff-add-ink-light: #316B4D;
+    --theme-mc-diff-add-ink-dark: #8DBFA3;
+    --theme-mc-diff-mod-light: #F1ECDD;
+    --theme-mc-diff-mod-dark: #363126;
+    --theme-mc-diff-mod-word-light: #E4D9B9;
+    --theme-mc-diff-mod-word-dark: #47402B;
+    --theme-mc-diff-mod-ink-light: #725A25;
+    --theme-mc-diff-mod-ink-dark: #CDB783;
+    --theme-mc-diff-del-light: #E7E8EB;
+    --theme-mc-diff-del-dark: #2B2E34;
+    --theme-mc-diff-del-word-light: #D3D5DA;
+    --theme-mc-diff-del-word-dark: #3A3D44;
+    --theme-mc-diff-del-ink-light: #50545C;
+    --theme-mc-diff-del-ink-dark: #B0B4BC;
+    --theme-mc-trace-model-light: #858994;
+    --theme-mc-trace-model-dark: #747985;
+    --theme-mc-trace-tool-light: #A5A8B0;
+    --theme-mc-trace-tool-dark: #555A64;
+  }
+}
+
+@layer extension {
+  :where(:root:not([data-style]), [data-style="microcrab-desktop"]) {
+    --mc-accent-hover: light-dark(var(--theme-mc-accent-hover-light), var(--theme-mc-accent-hover-dark));
+    --mc-accent-active: light-dark(var(--theme-mc-accent-active-light), var(--theme-mc-accent-active-dark));
+    --mc-selected: light-dark(var(--theme-mc-selected-light), var(--theme-mc-selected-dark));
+    --mc-text-selection: light-dark(var(--theme-mc-text-selection-light), var(--theme-mc-text-selection-dark));
+    --mc-hover: light-dark(var(--theme-mc-hover-light), var(--theme-mc-hover-dark));
+    --mc-secondary-button: light-dark(var(--theme-mc-secondary-button-light), var(--theme-mc-secondary-button-dark));
+    --mc-diff-add: light-dark(var(--theme-mc-diff-add-light), var(--theme-mc-diff-add-dark));
+    --mc-diff-add-word: light-dark(var(--theme-mc-diff-add-word-light), var(--theme-mc-diff-add-word-dark));
+    --mc-diff-add-ink: light-dark(var(--theme-mc-diff-add-ink-light), var(--theme-mc-diff-add-ink-dark));
+    --mc-diff-mod: light-dark(var(--theme-mc-diff-mod-light), var(--theme-mc-diff-mod-dark));
+    --mc-diff-mod-word: light-dark(var(--theme-mc-diff-mod-word-light), var(--theme-mc-diff-mod-word-dark));
+    --mc-diff-mod-ink: light-dark(var(--theme-mc-diff-mod-ink-light), var(--theme-mc-diff-mod-ink-dark));
+    --mc-diff-del: light-dark(var(--theme-mc-diff-del-light), var(--theme-mc-diff-del-dark));
+    --mc-diff-del-word: light-dark(var(--theme-mc-diff-del-word-light), var(--theme-mc-diff-del-word-dark));
+    --mc-diff-del-ink: light-dark(var(--theme-mc-diff-del-ink-light), var(--theme-mc-diff-del-ink-dark));
+    --mc-trace-model: light-dark(var(--theme-mc-trace-model-light), var(--theme-mc-trace-model-dark));
+    --mc-trace-tool: light-dark(var(--theme-mc-trace-tool-light), var(--theme-mc-trace-tool-dark));
+    --color-accent-subtle: var(--mc-selected);
+    --color-selection: var(--mc-text-selection);
+  }
+  :where([data-scheme="light"])[data-style="microcrab-desktop"], :where([data-scheme="light"]:not([data-style])) {
+    --mc-accent-hover: var(--theme-mc-accent-hover-light);
+    --mc-accent-active: var(--theme-mc-accent-active-light);
+    --mc-selected: var(--theme-mc-selected-light);
+    --mc-text-selection: var(--theme-mc-text-selection-light);
+    --mc-hover: var(--theme-mc-hover-light);
+    --mc-secondary-button: var(--theme-mc-secondary-button-light);
+    --mc-diff-add: var(--theme-mc-diff-add-light);
+    --mc-diff-add-word: var(--theme-mc-diff-add-word-light);
+    --mc-diff-add-ink: var(--theme-mc-diff-add-ink-light);
+    --mc-diff-mod: var(--theme-mc-diff-mod-light);
+    --mc-diff-mod-word: var(--theme-mc-diff-mod-word-light);
+    --mc-diff-mod-ink: var(--theme-mc-diff-mod-ink-light);
+    --mc-diff-del: var(--theme-mc-diff-del-light);
+    --mc-diff-del-word: var(--theme-mc-diff-del-word-light);
+    --mc-diff-del-ink: var(--theme-mc-diff-del-ink-light);
+    --mc-trace-model: var(--theme-mc-trace-model-light);
+    --mc-trace-tool: var(--theme-mc-trace-tool-light);
+    --color-accent-subtle: var(--mc-selected);
+    --color-selection: var(--mc-text-selection);
+  }
+  :where([data-scheme="dark"])[data-style="microcrab-desktop"] {
+    --mc-accent-hover: var(--theme-mc-accent-hover-dark);
+    --mc-accent-active: var(--theme-mc-accent-active-dark);
+    --mc-selected: var(--theme-mc-selected-dark);
+    --mc-text-selection: var(--theme-mc-text-selection-dark);
+    --mc-hover: var(--theme-mc-hover-dark);
+    --mc-secondary-button: var(--theme-mc-secondary-button-dark);
+    --mc-diff-add: var(--theme-mc-diff-add-dark);
+    --mc-diff-add-word: var(--theme-mc-diff-add-word-dark);
+    --mc-diff-add-ink: var(--theme-mc-diff-add-ink-dark);
+    --mc-diff-mod: var(--theme-mc-diff-mod-dark);
+    --mc-diff-mod-word: var(--theme-mc-diff-mod-word-dark);
+    --mc-diff-mod-ink: var(--theme-mc-diff-mod-ink-dark);
+    --mc-diff-del: var(--theme-mc-diff-del-dark);
+    --mc-diff-del-word: var(--theme-mc-diff-del-word-dark);
+    --mc-diff-del-ink: var(--theme-mc-diff-del-ink-dark);
+    --mc-trace-model: var(--theme-mc-trace-model-dark);
+    --mc-trace-tool: var(--theme-mc-trace-tool-dark);
+    --color-accent-subtle: var(--mc-selected);
+    --color-selection: var(--mc-text-selection);
+  }
+}
+

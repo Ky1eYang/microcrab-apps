@@ -1,6 +1,11 @@
 import "./client/crypto";
 import "./styles/tokens.css";
 import "./styles/base.css";
+import "./styles/theme-microcrab-desktop.css";
+import { isTauriDesktop } from "./client/transport";
+if (isTauriDesktop() && typeof document !== "undefined") {
+  document.documentElement.dataset.style = "microcrab-desktop";
+}
 import { useClientPlugins } from "./state";
 import {
   hasActiveSessionSidebarPlugin,

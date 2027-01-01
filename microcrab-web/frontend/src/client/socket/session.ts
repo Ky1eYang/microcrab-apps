@@ -1,3 +1,4 @@
+import { openTransportWebSocket } from "../transport";
 import {
   retainPermissionDecisions,
   validatePermissionDecision,
@@ -278,7 +279,7 @@ export class SessionSocket {
       }
       if (query.history_lineage)
         url.searchParams.set("history_lineage", query.history_lineage);
-      const socket = new WebSocket(url);
+      const socket = openTransportWebSocket(url);
       const reader = new ApplicationFrameReader();
       const writer = new ApplicationFrameWriter(socket);
       this.socket = socket;
