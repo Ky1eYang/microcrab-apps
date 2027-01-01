@@ -1147,7 +1147,7 @@ test("typed normalization rejects legacy strings, separates state write grants a
   expect(actual.output.vars_patch).toEqual({ count: 1 });
 });
 
-test("exact bundled predecessor replacement preserves KV choices priority and unrelated tombstones", async ({
+test("bundled startup never overwrites an explicitly replaced plugin and preserves KV choices priority and tombstones", async ({
   page,
 }) => {
   const actual = await page.evaluate(async () => {
@@ -1174,14 +1174,7 @@ test("exact bundled predecessor replacement preserves KV choices priority and un
       await store.writeKV(id, "kept", "data");
       await registry.remove("microcrab.variables-injector");
       registry.dispose();
-      const hash = [
-        ...new Uint8Array(await crypto.subtle.digest("SHA-256", previous)),
-      ]
-        .map((x) => x.toString(16).padStart(2, "0"))
-        .join("");
       const index = await (await originalFetch("/plugins/current.json")).json();
-      const entry = index.plugins.find((p: any) => p.id === id);
-      entry.supersedes = [hash];
       window.fetch = async (input, init) =>
         String(input) === "/plugins/current.json"
           ? Response.json(index)
@@ -1189,15 +1182,15 @@ test("exact bundled predecessor replacement preserves KV choices priority and un
       registry = new PluginRegistry(options);
       await registry.initialize();
       await registry.setSession("kept");
-      const upgraded = registry
+      const retained = registry
           .getSnapshot()
           .find((p: any) => p.manifest.id === id),
         prefs = await store.preferences();
       return {
-        current:
-          upgraded.bytes.length === p.bytes.length &&
-          upgraded.bytes.every((x: number, i: number) => x === p.bytes[i]),
-        priority: upgraded.priority,
+        retained:
+          retained.bytes.length === previous.length &&
+          retained.bytes.every((x: number, i: number) => x === previous[i]),
+        priority: retained.priority,
         enabled: registry.isEnabled(id),
         kv: await store.kv(id),
         tombstones: prefs.tombstones,
@@ -1208,7 +1201,7 @@ test("exact bundled predecessor replacement preserves KV choices priority and un
       store.close();
     }
   });
-  expect(actual.current).toBe(true);
+  expect(actual.retained).toBe(true);
   expect(actual.priority).toBe(-31);
   expect(actual.enabled).toBe(false);
   expect(actual.kv).toEqual({ kept: "data" });

@@ -24,3 +24,18 @@ pub struct RelayKeyRow {
     pub rev: u64,
     pub credential_bytes: Vec<u8>,
 }
+
+/// Non-identifying aggregate session counts across all owners (excludes retired sessions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAggregateCounts {
+    pub total: u64,
+    pub active: u64,
+    pub archived: u64,
+}
+
+/// Non-identifying cross-owner dashboard event projection (excludes owner, session_ref, source_id).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateDashboardEventRow {
+    pub occurred_ms: u64,
+    pub metrics_bytes: Vec<u8>,
+}

@@ -674,12 +674,19 @@ pub(super) fn normalize(mut selection: ModelSelection) -> ModelSelection {
     }
     selection
 }
-pub(super) fn default_selection(config: &Config) -> ModelSelection {
-    ModelSelection {
-        provider_id: config.default_provider_id().to_owned(),
-        model: config.provider.model.clone(),
+pub(super) fn selection_required() -> WireError {
+    WireError::new(
+        "model_selection_required",
+        "No model is selected; configure a provider and select a model before starting a model turn",
+    )
+}
+pub(super) fn default_selection(config: &Config) -> Option<ModelSelection> {
+    let (provider_id, model) = config.default_provider_and_model()?;
+    Some(ModelSelection {
+        provider_id,
+        model,
         variant: None,
-    }
+    })
 }
 pub(super) fn validate(config: &Config, selection: &ModelSelection) -> Result<(), WireError> {
     config
@@ -1077,7 +1084,9 @@ impl Manager {
         if record.model_selection.is_some() {
             return Ok(record);
         }
-        let selection = default_selection(&self.config);
+        let Some(selection) = default_selection(&self.config) else {
+            return Ok(record);
+        };
         validate(&self.config, &selection)?;
         let revision = record.revision;
         record.model_selection = Some(selection);
@@ -1181,13 +1190,109 @@ pub(super) async fn select(
     } else {
         "idle"
     };
-    let mut session =
-        super::view::session(manager, &record, &manager.config.provider.model, status);
+    let mut session = super::view::session(manager, &record, manager.config.legacy_model(), status);
     super::view::project_live_session(&mut session, &managed.session).map_err(super::safe)?;
     project_route(managed, &record, &mut session);
     snapshot["session"] = session.clone();
     managed.hub.session(session);
     Ok(snapshot)
+}
+
+/// Select a validated model on a dormant session without requiring an active
+/// runtime or a configured shared default provider. Returns `Ok(None)` if the
+/// session is active so the caller falls through to the live `select` path.
+pub(super) async fn select_dormant(
+    manager: &Manager,
+    owner: &str,
+    id: &str,
+    command: &microcrab_protocol::application::Command,
+) -> Result<Option<serde_json::Value>, WireError> {
+    let params: super::commands::ModelSetting = super::commands::parse(command)?;
+    // Fast pre-check before resolving provider/target: avoid duplicate work on
+    // active sessions and return archived/revision_conflict ahead of model errors.
+    let pre_slot = manager
+        .registry
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(id)
+        .cloned();
+    if let Some(slot) = pre_slot
+        && slot.active.lock().await.is_some()
+    {
+        return Ok(None);
+    }
+    let pre_record = manager
+        .directory
+        .get(owner, id)
+        .await
+        .map_err(super::safe)?
+        .ok_or_else(super::unavailable)?;
+    if pre_record.archived {
+        return Err(WireError::new("archived", "Session is archived"));
+    }
+    if pre_record.revision != params.expected_revision {
+        return Err(WireError::new(
+            "revision_conflict",
+            "Session revision changed",
+        ));
+    }
+    let selection = normalize(ModelSelection {
+        provider_id: params.provider_id,
+        model: params.model,
+        variant: params.variant,
+    });
+    let resolved = super::providers::resolve(manager, owner, &selection).await?;
+    if resolved.resolved.provider.protocol.is_decision() {
+        return Err(WireError::new(
+            "invalid_params",
+            "Native Decision models can only be assigned to functional_decision",
+        ));
+    }
+    let _prepared = target(manager, owner, &selection, Arc::new(Hub::new()))
+        .await
+        .map_err(super::safe)?;
+    let _activation = manager.journal_open_gate(id).lock_owned().await;
+    let slot = manager
+        .registry
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(id)
+        .cloned();
+    if let Some(slot) = slot
+        && slot.active.lock().await.is_some()
+    {
+        return Ok(None);
+    }
+    let record = manager
+        .directory
+        .get(owner, id)
+        .await
+        .map_err(super::safe)?
+        .ok_or_else(super::unavailable)?;
+    if record.archived {
+        return Err(WireError::new("archived", "Session is archived"));
+    }
+    if record.revision != params.expected_revision {
+        return Err(WireError::new(
+            "revision_conflict",
+            "Session revision changed",
+        ));
+    }
+    let mut next = record.clone();
+    next.model_selection = Some(selection);
+    next.revision = params
+        .expected_revision
+        .checked_add(1)
+        .ok_or_else(|| WireError::new("revision_conflict", "Session revision exhausted"))?;
+    next.updated_at_ms = super::now().max(record.updated_at_ms);
+    let saved = manager
+        .directory
+        .replace(owner, params.expected_revision, next)
+        .await
+        .map_err(super::safe)?;
+    let mut result = super::view::session(manager, &saved, manager.config.legacy_model(), "idle");
+    super::view::project_pending_resolution(manager, &saved, &mut result).await?;
+    Ok(Some(result))
 }
 
 pub(super) fn project_route(

@@ -1,0 +1,57 @@
+# Two-file self-hosted MicroCrab deployment (261230-15).
+# Place only `Dockerfile` and `compose.yaml` in an empty directory and run:
+#   docker compose up -d --build
+#
+# By default, the container binds to host loopback (127.0.0.1:4096) with no
+# required .env file, hand-authored JSON, or external database.
+#
+# FIRST-ACCESS WARNING: On a fresh volume, the first visitor who completes the
+# setup transaction claims the administrator identity. Keep the port bound to
+# loopback or behind a trusted proxy/VPN until initial setup is finished.
+
+services:
+  microcrab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Replace or pass pinned release versions & SHA-256 digests from published
+      # GitHub Release *-SHA256SUMS.txt before building:
+      # args:
+      #   SERVER_VERSION: "0.9.10"
+      #   WEB_VERSION: "0.7.21"
+      #   RUNTIME_BUNDLE_VERSION: "<published-bundle-version>"
+      #   SERVER_AMD64_SHA256: "<64-hex-sha256>"
+      #   SERVER_ARM64_SHA256: "<64-hex-sha256>"
+      #   WEB_ARCHIVE_SHA256: "<64-hex-sha256>"
+      #   RUNTIME_BUNDLE_SHA256: "<64-hex-sha256>"
+    image: microcrab-server:local
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ports:
+      # Default loopback-only host binding for safe initial setup.
+      - "127.0.0.1:4096:4096"
+      # For trusted LAN/NAS access (prefer placing behind an HTTPS reverse proxy):
+      # - "4096:4096"
+    volumes:
+      # Persistent private instance state (instance.sqlite, local keyring, managed
+      # Agent blobs, and default SQLite business database).
+      - microcrab_data:/data
+      # Optional explicit unattended `--config` override (mutually exclusive with
+      # `--managed`). The mounted file must be readable by UID 10001, set
+      # `"listen": "0.0.0.0:4096"` and `"data_dir": "/data/.microcrab"`, and use
+      # a separate volume from any instance previously initialized by `--managed`.
+      # - ./config.jsonc:/run/microcrab/config.jsonc:ro
+    # command:
+    #   - "--work-dir"
+    #   - "/opt/microcrab"
+    #   - "--config"
+    #   - "/run/microcrab/config.jsonc"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://127.0.0.1:4096/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  microcrab_data:

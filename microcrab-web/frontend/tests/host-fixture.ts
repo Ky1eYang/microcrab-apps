@@ -5,13 +5,15 @@ export async function connectHostUI(
   expectedStatus: string | RegExp = /已就绪|Ready/,
 ) {
   await page.getByTestId("header-host-connection").click();
-  if (await page.getByLabel(/^(Host WebSocket 地址|Host WebSocket address)$/).count())
-    await page
-      .getByLabel(/^(Host WebSocket 地址|Host WebSocket address)$/)
-      .fill("ws://127.0.0.1:8788/host");
-  await page.getByLabel(/一次性配对码|One-time pairing code/).fill(code);
-  await page
-    .getByRole("dialog")
+  const dialog = page.getByRole("dialog");
+  const codeInput = dialog.getByLabel(/一次性配对码|One-time pairing code/);
+  await expect(codeInput).toBeVisible();
+  const addrInput = dialog.getByLabel(
+    /^(Host WebSocket 地址|Host WebSocket address)$/,
+  );
+  if (await addrInput.count()) await addrInput.fill("ws://127.0.0.1:8788/host");
+  await codeInput.fill(code);
+  await dialog
     .getByRole("button", {
       name: code
         ? /^(配对并连接 Host|Pair and connect Host)$/

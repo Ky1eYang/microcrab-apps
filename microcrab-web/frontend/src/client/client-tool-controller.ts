@@ -72,7 +72,29 @@ export class ClientToolController {
   private rebinding: Promise<void> | null = null;
   private leaseRefreshRequested = false;
   private bindingEpoch = 0;
+  private leaseGeneration = 0;
+  private readonly onSettled?: (
+    call: Readonly<ClientInvocation>,
+    lease: { leaseId: string | null; leaseGeneration: number },
+  ) => void;
+  private readonly onLeaseChange?: (lease: {
+    role: ClientBinding["role"] | null;
+    leaseId: string | null;
+    leaseGeneration: number;
+    sessionId: string | null;
+    catalogDigest: string | null;
+  }) => void;
+  private emitLeaseChange() {
+    this.onLeaseChange?.({
+      role: this.binding?.role ?? null,
+      leaseId: this.binding?.lease_id ?? null,
+      leaseGeneration: this.leaseGeneration,
+      sessionId: this.sessionId,
+      catalogDigest: this.binding?.catalog_digest ?? null,
+    });
+  }
   private revokeBinding() {
+    this.leaseGeneration++;
     if (this.binding) {
       const {
         lease_id: _lease,
@@ -83,6 +105,7 @@ export class ClientToolController {
     }
     for (const controller of this.active.values()) controller.abort();
     this.active.clear();
+    this.emitLeaseChange();
     this.changed();
   }
   private releaseBuffer(buffered: { kind: string; call: ClientInvocation }[]) {
@@ -112,6 +135,9 @@ export class ClientToolController {
       }
       return [...records.values()];
     };
+    const priorById = new Map(
+      this.binding.calls.map((call) => [call.invocation_id, call]),
+    );
     const mergedCalls = mergeCalls(this.binding.calls, incoming.calls ?? []);
     const callById = new Map(
       mergedCalls.map((call) => [call.invocation_id, call]),
@@ -129,6 +155,15 @@ export class ClientToolController {
       !!incoming.calls_truncated &&
       mergedCalls.length < (incoming.total_calls ?? Infinity);
     this.binding.pending_truncated = !!incoming.pending_truncated;
+    for (const call of mergedCalls) {
+      const prior = priorById.get(call.invocation_id);
+      if (prior && unsettled(prior) && !unsettled(call)) {
+        this.onSettled?.(Object.freeze(structuredClone(call)), {
+          leaseId: this.binding.lease_id ?? null,
+          leaseGeneration: this.leaseGeneration,
+        });
+      }
+    }
     for (const call of mergedPending) {
       if (
         ["ask_user_question", "request_secret"].includes(call.tool) &&
@@ -167,9 +202,29 @@ export class ClientToolController {
       args: unknown,
       signal: AbortSignal,
       invocation: Readonly<ClientInvocation>,
+      meta?: {
+        leaseId: string;
+        leaseGeneration: number;
+        definitions: readonly ClientToolDefinition[];
+      },
     ) => Promise<unknown>,
+    lifecycle?: {
+      onSettled?: (
+        call: Readonly<ClientInvocation>,
+        lease: { leaseId: string | null; leaseGeneration: number },
+      ) => void;
+      onLeaseChange?: (lease: {
+        role: ClientBinding["role"] | null;
+        leaseId: string | null;
+        leaseGeneration: number;
+        sessionId: string | null;
+        catalogDigest: string | null;
+      }) => void;
+    },
   ) {
     this.getApi = typeof api === "function" ? api : () => api;
+    this.onSettled = lifecycle?.onSettled;
+    this.onLeaseChange = lifecycle?.onLeaseChange;
   }
   reset() {
     for (const controller of this.active.values()) controller.abort();
@@ -195,6 +250,8 @@ export class ClientToolController {
     this.leaseRefreshRequested = false;
     this.buffered = null;
     this.bufferSession = null;
+    this.leaseGeneration++;
+    this.emitLeaseChange();
     this.changed();
   }
   /** Closing the carrier retires its lease, not the selected receipt identities. */
@@ -263,6 +320,8 @@ export class ClientToolController {
       }
       this.sessionId = sessionId;
       this.binding = binding;
+      this.leaseGeneration++;
+      this.emitLeaseChange();
       // Only questions are recoverable. Reconnection never executes mutations again.
       const buffered = this.buffered ?? [];
       const live = new Set(
@@ -389,6 +448,12 @@ export class ClientToolController {
       ),
       ...(unsettled(call) ? [call] : []),
     ];
+    if (!unsettled(call)) {
+      this.onSettled?.(Object.freeze(structuredClone(call)), {
+        leaseId: this.binding.lease_id ?? null,
+        leaseGeneration: this.leaseGeneration,
+      });
+    }
     this.changed();
     if (
       kind === "client_tool.requested" &&
@@ -508,6 +573,11 @@ export class ClientToolController {
         privateCall.arguments,
         controller.signal,
         Object.freeze(structuredClone(call)),
+        {
+          leaseId: lease,
+          leaseGeneration: this.leaseGeneration,
+          definitions: this.binding.definitions,
+        },
       );
     } finally {
       clearTimeout(timer);

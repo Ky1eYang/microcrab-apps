@@ -31,6 +31,7 @@ pub(super) struct Identity {
     pub subject: String,
     pub display_name: String,
     pub id_token: String,
+    pub raw_claims: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct IdClaims {
@@ -248,10 +249,12 @@ impl Auth {
         if !presentable(&display_name) {
             return Err(AuthError::Unauthorized);
         }
+        let raw_claims: serde_json::Value = jwt::payload(token)?;
         Ok(Identity {
             subject: claims.sub,
             display_name,
             id_token: token.to_owned(),
+            raw_claims,
         })
     }
     async fn identity_key(&self, kid: &str) -> Result<RS256PublicKey, AuthError> {

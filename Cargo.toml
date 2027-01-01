@@ -56,20 +56,20 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-microcrab-protocol = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
-microcrab-permission = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
-microcrab-auditor = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
-microcrab-generate-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
-microcrab-host-api = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
-microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-protocol = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85", default-features = false }
+microcrab-permission = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
+microcrab-auditor = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
+microcrab-generate-transport = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
+microcrab-host-api = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85", default-features = false }
+microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
 
-microcrab-agent-types = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-agent-types = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
 
-microcrab-session = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3" }
+microcrab-session = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85" }
 
-microcrab-storage = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
+microcrab-storage = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85", default-features = false }
 
-microcrab-creator = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "94e6bc90349c535052a83fc83d384ea2473464b3", default-features = false }
+microcrab-creator = { git = "https://github.com/Ky1eYang/microcrab-core", rev = "a5744342f9279d7f88077c0055d8a39165631a85", default-features = false }
 
 microcrab-host-protocol = { path = "crates/hosts/protocol" }
 

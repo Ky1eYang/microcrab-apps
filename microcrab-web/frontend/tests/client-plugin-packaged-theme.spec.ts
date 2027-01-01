@@ -1,8 +1,6 @@
 import { selectSidebarPlugin } from "./plugin-sidebar-selection";
 import { expect, test, type Page } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { packagedPlugin } from "./packaged-plugin";
 import { nativeBackend } from "./native-fixture";
 import { stateInspection } from "./state-inspection-fixture";
@@ -84,32 +82,30 @@ test("assembled Variables Injector follows the packaged host theme and retains i
   expect(errors).toEqual([]);
 });
 
-test("assembled exact predecessor upgrades without resetting choices and manager never inspects State", async ({
+test("assembled bundled plugin preserves installed bytes and choices on reload and manager never inspects State", async ({
   page,
 }) => {
   const reads = await setup(page);
   const {
     index,
     plugin: current,
-    directory,
+    bytes: currentBytes,
   } = await packagedPlugin(page, "microcrab.mcp-bridge");
-  // Use a real, verified predecessor from the assembled index. Only the
-  // current artifact is copied to Vite public during ordinary test setup.
-  const previous = current.supersedes?.[0];
-  if (!previous) throw new Error("MCP Bridge has no packaged predecessor");
-  expect(previous).toMatch(/^[a-f0-9]{64}$/);
+  // Simulate an older bundled pointer on initial install; switching current.json
+  // back later must not silently overwrite the already-installed artifact.
+  const previousBytesWithSection = Buffer.concat([
+    currentBytes,
+    Buffer.from([0, 4, 3, 111, 108, 100]),
+  ]);
+  const previous = createHash("sha256")
+    .update(previousBytesWithSection)
+    .digest("hex");
   const file = [current.id, previous, "plugin.wasm"].join("/");
-  const packaged = resolve(directory, file);
-  const previousBytes = readFileSync(
-    existsSync(packaged)
-      ? packaged
-      : resolve(import.meta.dirname, "../../../../public/plugins", file),
-  );
-  expect(createHash("sha256").update(previousBytes).digest("hex")).toBe(
-    previous,
-  );
   await page.route("**/plugins/" + file, (route) =>
-    route.fulfill({ body: previousBytes, contentType: "application/wasm" }),
+    route.fulfill({
+      body: previousBytesWithSection,
+      contentType: "application/wasm",
+    }),
   );
   await page.route("**/plugins/current.json", (route) =>
     route.fulfill({
@@ -120,7 +116,6 @@ test("assembled exact predecessor upgrades without resetting choices and manager
             ? {
                 ...plugin,
                 sha256: previous,
-                supersedes: [],
                 file: `${plugin.id}/${previous}/plugin.wasm`,
               }
             : plugin,
@@ -162,7 +157,7 @@ test("assembled exact predecessor upgrades without resetting choices and manager
   await manager.locator(`[data-plugin-nav-id="${current.id}"]`).click();
   await expect(bridge).toHaveAttribute("data-status", "ready");
   await expect(bridge.locator(".client-plugin-hash-value")).toHaveText(
-    current.sha256.slice(0, 16) + "…",
+    previous.slice(0, 16) + "…",
   );
   await page.evaluate(() => {
     Object.defineProperty(navigator, "clipboard", {
@@ -177,7 +172,7 @@ test("assembled exact predecessor upgrades without resetting choices and manager
   await bridge.locator(".client-plugin-sha256").getByRole("button").click();
   await expect
     .poll(() => page.evaluate(() => (window as any).copiedChecksum))
-    .toBe(current.sha256);
+    .toBe(previous);
   await expect(bridge.getByLabel("优先级", { exact: true })).toHaveValue("7");
   await expect(
     bridge.getByLabel("新会话默认启用", { exact: true }),

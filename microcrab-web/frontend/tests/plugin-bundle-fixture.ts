@@ -9,7 +9,6 @@ const MAINTAINED_PLUGIN_DESCRIPTORS = new Map<
     id: string;
     component: string;
     defaultEnabled: boolean;
-    supersedes: string[];
   }
 >([
   [
@@ -18,13 +17,6 @@ const MAINTAINED_PLUGIN_DESCRIPTORS = new Map<
       id: "microcrab.mcp-bridge",
       component: "mcp-bridge",
       defaultEnabled: true,
-      supersedes: [
-        "6b56abae400bcc091aeba05944d7ef41d980579058b4587a401ffcd7b853d369",
-        "036744cc7b63ff0bb431e5ab81a8e9fd562e06b2b70073f68e05d51d55d575f7",
-        "71645aa1670d6ae3166d709085fdccb34a23e8d6e6aaeb1fed5717723fb51edf",
-        "147f9cca848c112b056a44acdaac459593ee29e3a29c4f3d6ff10bc20cf8e2b0",
-        "c9d9c401dbebbb9b51931a9411d755edaee3f37a46d0ad3ef9d04a41b4796960",
-      ],
     },
   ],
   [
@@ -33,7 +25,6 @@ const MAINTAINED_PLUGIN_DESCRIPTORS = new Map<
       id: "microcrab.variables-injector",
       component: "variables-injector",
       defaultEnabled: true,
-      supersedes: [],
     },
   ],
 ]);
@@ -51,11 +42,7 @@ function readFixturePluginDescriptor(componentRoot: string) {
   const enabled = /^default-enabled\s*=\s*(true|false)/m.exec(metadata)?.[1];
   if (!id || !component || !enabled)
     throw new Error("Invalid maintained plugin metadata: fixture");
-  const predecessors = /supersedes\s*=\s*\[([^\]]*)\]/s.exec(metadata)?.[1];
-  const supersedes = predecessors
-    ? [...predecessors.matchAll(/"([a-f0-9]{64})"/g)].map((match) => match[1]!)
-    : [];
-  return { id, component, defaultEnabled: enabled === "true", supersedes };
+  return { id, component, defaultEnabled: enabled === "true" };
 }
 
 export function readBuiltPlugin(component: string) {
@@ -81,13 +68,18 @@ export async function maintainedPluginBundle(page: Page) {
         : MAINTAINED_PLUGIN_DESCRIPTORS.get(name);
     if (!descriptor)
       throw new Error(`Missing maintained plugin descriptor: ${name}`);
-    const { id, component, defaultEnabled, supersedes } = descriptor;
+    const { id, component, defaultEnabled } = descriptor;
     const bytes = readBuiltPlugin(component);
     if (
       !bytes
         .subarray(0, 8)
         .equals(Buffer.from([0, 97, 115, 109, 13, 0, 1, 0])) ||
-      !bytes.includes(Buffer.from("microcrab:client-plugin/view-types@0.4.0"))
+      (!bytes.includes(
+        Buffer.from("microcrab:client-plugin/view-types@0.4.0"),
+      ) &&
+        !bytes.includes(
+          Buffer.from("microcrab:client-plugin/view-types@0.4.1"),
+        ))
     )
       throw new Error(
         `Expected built ABI 0.4 Component: ${component}; rebuild maintained plugin assets`,
@@ -100,7 +92,6 @@ export async function maintainedPluginBundle(page: Page) {
         file: `${id}/${sha256}/plugin.wasm`,
         sha256,
         default_enabled: defaultEnabled,
-        ...(supersedes.length ? { supersedes } : {}),
       },
     };
   });

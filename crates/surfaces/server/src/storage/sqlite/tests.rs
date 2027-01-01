@@ -7,6 +7,7 @@ use super::*;
 use crate::storage::domain::operations::{
     OperationPhase, OwnerOutcomePayload, OwnerReceipt, RequestBinding, TargetKind,
 };
+use std::collections::BTreeSet;
 use tempfile::TempDir;
 
 async fn admit_ready(store: &SqliteStorageInstance, owner: &str, sid: &str, op_id: &str) {
@@ -662,7 +663,7 @@ async fn v3_pragmas_wal_governance_and_index_audit() {
             |r| r.get(0),
         )
         .expect("format");
-    assert_eq!(format, 3);
+    assert_eq!(format, 4);
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .expect("journal_mode");

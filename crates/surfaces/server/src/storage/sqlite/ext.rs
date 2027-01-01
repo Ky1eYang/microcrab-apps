@@ -366,6 +366,61 @@ impl ServerExtensionPort for SqliteStorageInstance {
         .await
     }
 
+    async fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow>> {
+        self.run_read(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT occurred, metrics \
+                     FROM dashboard_events WHERE occurred >= ?1 \
+                     ORDER BY occurred DESC, source DESC, origin DESC LIMIT ?2",
+                )
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            let mut rows = stmt
+                .query(params![cutoff_ms as i64, limit as i64])
+                .map_err(map_sql_err)?;
+            while let Some(r) = rows.next().map_err(map_sql_err)? {
+                out.push(
+                    crate::storage::domain::server_rows::AggregateDashboardEventRow {
+                        occurred_ms: r.get::<_, i64>(0).map_err(map_sql_err)? as u64,
+                        metrics_bytes: r.get(1).map_err(map_sql_err)?,
+                    },
+                );
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn count_sessions_aggregate(
+        &self,
+    ) -> StoreResult<crate::storage::domain::server_rows::SessionAggregateCounts> {
+        self.run_read(move |conn| {
+            let (total, active, archived): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), \
+                            COALESCE(SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END), 0), \
+                            COALESCE(SUM(CASE WHEN archived != 0 THEN 1 ELSE 0 END), 0) \
+                     FROM sessions WHERE state != 'retired'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(map_sql_err)?;
+            Ok(
+                crate::storage::domain::server_rows::SessionAggregateCounts {
+                    total: total.max(0) as u64,
+                    active: active.max(0) as u64,
+                    archived: archived.max(0) as u64,
+                },
+            )
+        })
+        .await
+    }
+
     async fn prune_dashboard_events(&self, cutoff_ms: u64) -> StoreResult<u64> {
         self.run_write(move |tx| {
             let n = tx

@@ -246,13 +246,13 @@ pub(in crate::manager) async fn create(
         .unwrap_or_else(|| super::super::prompt_defaults::resolve(&creation_settings))
         .validate()
         .map_err(safe)?;
-    let model_selection = super::super::model::normalize(
-        params
-            .model_selection
-            .clone()
-            .or_else(|| defaults.model_selection.clone())
-            .unwrap_or_else(|| super::super::model::default_selection(&manager.config)),
-    );
+    let model_selection = params
+        .model_selection
+        .clone()
+        .or_else(|| defaults.model_selection.clone())
+        .or_else(|| super::super::model::default_selection(&manager.config))
+        .map(super::super::model::normalize)
+        .ok_or_else(super::super::model::selection_required)?;
     let resolved_main = super::super::providers::resolve(manager, owner, &model_selection).await?;
     if resolved_main.resolved.provider.protocol.is_decision() {
         return Err(invalid(
@@ -568,7 +568,7 @@ pub(in crate::manager) async fn create(
     let deferred = record.pending_resolution.is_some()
         && super::super::agent_init::defer_for_record(manager, &record);
     let (status, result) = if deferred {
-        let mut result = view::session(manager, &record, &manager.config.provider.model, "idle");
+        let mut result = view::session(manager, &record, manager.config.legacy_model(), "idle");
         result["component"] = json!(component_digest);
         ("completed", result)
     } else {
@@ -619,8 +619,7 @@ pub(in crate::manager) async fn create(
     {
         Ok(managed) => {
             let record = managed.record.lock().await;
-            let mut result =
-                view::session(manager, &record, &manager.config.provider.model, "idle");
+            let mut result = view::session(manager, &record, manager.config.legacy_model(), "idle");
             result["component"] = json!(component_digest);
             view::project_initialization(&mut result, &managed);
             drop(record);
@@ -745,7 +744,7 @@ pub(super) async fn rename_dormant(
     super::super::naming::suppress_record(&saved, manager.directory.as_ref())
         .await
         .map_err(safe)?;
-    let mut result = view::session(manager, &saved, &manager.config.provider.model, "idle");
+    let mut result = view::session(manager, &saved, manager.config.legacy_model(), "idle");
     view::project_pending_resolution(manager, &saved, &mut result).await?;
     Ok(Some(result))
 }

@@ -14,6 +14,14 @@ mod guard;
 mod host;
 mod http;
 mod images;
+#[cfg(feature = "storage-sqlite")]
+pub(crate) mod instance;
+#[cfg(feature = "storage-sqlite")]
+mod instance_agents;
+#[cfg(feature = "storage-sqlite")]
+mod instance_ops;
+#[cfg(feature = "storage-sqlite")]
+mod instance_providers;
 mod library;
 mod preferences;
 pub(crate) mod project;
@@ -24,6 +32,8 @@ pub(crate) mod relay;
 mod relay_keys;
 pub(crate) mod session;
 mod settings;
+#[cfg(feature = "storage-sqlite")]
+pub(crate) mod setup;
 mod skills;
 mod socket;
 pub(crate) mod system;
@@ -131,26 +141,187 @@ async fn vary_accept_encoding(
     response
 }
 
+fn is_exact_localhost_host(host: &str) -> Option<&str> {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" {
+        return Some("");
+    }
+    let port_suffix = lower.strip_prefix("localhost:")?;
+    (!port_suffix.is_empty() && port_suffix.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| &host["localhost".len()..])
+}
+
+fn request_is_https(req: &axum::extract::Request) -> bool {
+    if req
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if req
+        .headers()
+        .get_all("x-forwarded-proto")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    req.headers()
+        .get_all(axum::http::header::FORWARDED)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .flat_map(|v| v.split(','))
+        .any(|pair| {
+            let p = pair.trim();
+            p.len() >= 6
+                && p[..6].eq_ignore_ascii_case("proto=")
+                && p[6..]
+                    .trim()
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("https")
+        })
+}
+
 async fn normalize_loopback_host(
     req: axum::extract::Request,
     next: middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if !matches!(req.uri().path(), "/v1")
-        && !req.uri().path().starts_with("/v1/")
+    let path = req.uri().path();
+    let skip_path = path == "/v1"
+        || path.starts_with("/v1/")
+        || path.starts_with("/api/auth/")
+        || path == "/api/v1/setup"
+        || path.starts_with("/api/v1/setup/")
+        || path == "/api/v1/instance"
+        || path.starts_with("/api/v1/instance/");
+    if !skip_path
+        && !request_is_https(&req)
         && !req.headers().contains_key(axum::http::header::ORIGIN)
         && req.method() == axum::http::Method::GET
         && let Some(host) = req
             .headers()
             .get(axum::http::header::HOST)
             .and_then(|h| h.to_str().ok())
-        && host.starts_with("localhost")
+        && let Some(port) = is_exact_localhost_host(host)
     {
-        let port = host.strip_prefix("localhost").unwrap_or("");
         let uri = req.uri();
         let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
         let target = format!("http://127.0.0.1{port}{path_and_query}");
         return axum::response::Redirect::temporary(&target).into_response();
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod normalize_host_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::get,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn normalize_loopback_host_only_redirects_plain_http_exact_localhost() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/api/auth/callback", get(|| async { "cb" }))
+            .route("/api/v1/setup/status", get(|| async { "setup" }))
+            .route("/api/v1/instance/status", get(|| async { "instance" }))
+            .layer(middleware::from_fn(normalize_loopback_host));
+
+        // Plain HTTP exact localhost:4096 redirects 307 -> http://127.0.0.1:4096/
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(axum::http::header::HOST, "localhost:4096")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            res.headers().get(axum::http::header::LOCATION).unwrap(),
+            "http://127.0.0.1:4096/"
+        );
+
+        // localhost.example.com must NOT redirect
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(axum::http::header::HOST, "localhost.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // HTTPS via x-forwarded-proto must NOT redirect
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(axum::http::header::HOST, "localhost:4096")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // /api/auth/callback must NOT redirect
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/callback")
+                    .header(axum::http::header::HOST, "localhost:4096")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // /api/v1/setup/status must NOT redirect
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/setup/status")
+                    .header(axum::http::header::HOST, "localhost:4096")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // /api/v1/instance/status must NOT redirect
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instance/status")
+                    .header(axum::http::header::HOST, "localhost:4096")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
 }

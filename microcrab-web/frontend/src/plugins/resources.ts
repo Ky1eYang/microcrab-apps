@@ -33,6 +33,7 @@ export class PluginResources {
       this.revoked = true;
       for (const c of this.controllers.values()) c.abort();
       this.controllers.clear();
+      this.onChange?.({ all: true });
     }
   };
   constructor(
@@ -40,6 +41,10 @@ export class PluginResources {
     ownerId: string,
     pluginId: string,
     private readonly artifact: string,
+    private readonly onChange?: (event: {
+      resourceId?: string;
+      all?: boolean;
+    }) => void,
   ) {
     this.key = `microcrab.plugin.resources.v1:${JSON.stringify([new URL(serverOrigin).origin, ownerId, pluginId])}`;
     let raw: string | null;
@@ -226,6 +231,7 @@ export class PluginResources {
       this.controllers.get(id)?.abort();
       this.controllers.delete(id);
       this.configs = next;
+      this.onChange?.({ resourceId: id });
       return this.list();
     };
     const approval = approvalDetails
@@ -287,6 +293,12 @@ export class PluginResources {
         c.enabled,
     };
   }
+  getEnabledRevision(id: string): string | null {
+    if (this.revoked) return null;
+    const c = this.configs.find((item) => item.id === id);
+    if (!c || !c.enabled || c.grant_artifact !== this.artifact) return null;
+    return c.config_pin;
+  }
   /** History changes retire work, not the owner's exact-artifact saved grants.
    * Revocation/close remain permanent; this method never reauthorizes them. */
   retireRequests(): void {
@@ -298,6 +310,7 @@ export class PluginResources {
     globalThis.removeEventListener("storage", this.storageChanged);
     this.revoked = true;
     this.retireRequests();
+    this.onChange?.({ all: true });
   }
   static reset(serverOrigin: string, ownerId: string, pluginId: string): void {
     const key = `microcrab.plugin.resources.v1:${JSON.stringify([new URL(serverOrigin).origin, ownerId, pluginId])}`;

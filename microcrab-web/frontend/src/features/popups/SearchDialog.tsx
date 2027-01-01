@@ -437,6 +437,17 @@ export function ModelDialog() {
               />
               <p className="empty-title">{t("search.model.none")}</p>
               <p className="empty-hint">{t("search.model.noneHint")}</p>
+              <button
+                type="button"
+                className="secondary-btn"
+                data-testid="search-model-configure-provider"
+                onClick={() => {
+                  dispatch({ type: "DismissPopup" });
+                  location.hash = "#/dashboard/settings/providers";
+                }}
+              >
+                {t("search.model.configureProvider")}
+              </button>
             </div>
           ) : !providers.length ? (
             <div className="search-empty-state">

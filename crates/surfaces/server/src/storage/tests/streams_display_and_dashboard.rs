@@ -664,3 +664,130 @@ async fn dashboard_520_aggregates_do_not_starve_usage_postgres() {
         .unwrap();
     res.unwrap();
 }
+
+async fn check_cross_owner_instance_aggregate(s: &AppStorage, label: &str) {
+    let dir = AppDirectory::new(s.clone());
+    let s1 = dir
+        .create(sample_session(
+            "owner-a",
+            &format!("a-active-{label}"),
+            1_000,
+        ))
+        .await
+        .unwrap();
+    let mut s2 = sample_session("owner-a", &format!("a-arch-{label}"), 1_001);
+    s2.archived = true;
+    dir.create(s2).await.unwrap();
+    dir.create(sample_session(
+        "owner-b",
+        &format!("b-active-{label}"),
+        1_002,
+    ))
+    .await
+    .unwrap();
+    let counts = s.backend().count_sessions_aggregate().await.unwrap();
+    assert_eq!(counts.total, 3, "{label}: total");
+    assert_eq!(counts.active, 2, "{label}: active");
+    assert_eq!(counts.archived, 1, "{label}: archived");
+
+    let mut row_a = crate::storage::orchestrator::dashboard::AppDashboardStore::build_row(
+        "owner-a",
+        "relay",
+        &format!("ev-a-{label}"),
+        2_000,
+        None,
+        s1.id.clone(),
+        b"{\"ev\":\"a\"}".to_vec(),
+        86_400_000,
+    );
+    let row_b = crate::storage::orchestrator::dashboard::AppDashboardStore::build_row(
+        "owner-b",
+        "relay",
+        &format!("ev-b-{label}"),
+        3_000,
+        None,
+        "key-b".into(),
+        b"{\"ev\":\"b\"}".to_vec(),
+        86_400_000,
+    );
+    row_a.owner = "owner-a".into();
+    s.backend()
+        .record_dashboard_events(&OwnerScope::new("owner-a").unwrap(), vec![row_a], 0, 100)
+        .await
+        .unwrap();
+    s.backend()
+        .record_dashboard_events(&OwnerScope::new("owner-b").unwrap(), vec![row_b], 0, 100)
+        .await
+        .unwrap();
+    let all = s.backend().read_all_dashboard_events(0, 10).await.unwrap();
+    assert_eq!(all.len(), 2, "{label}: cross-owner events");
+    assert_eq!(all[0].occurred_ms, 3_000, "{label}: descending order");
+    assert_eq!(all[1].occurred_ms, 2_000, "{label}: descending order");
+    let limited = s.backend().read_all_dashboard_events(0, 1).await.unwrap();
+    assert_eq!(limited.len(), 1, "{label}: bounded limit");
+}
+
+#[tokio::test]
+async fn instance_cross_owner_aggregate_memory() {
+    let s = AppStorage::open_memory("iom", CAP);
+    check_cross_owner_instance_aggregate(&s, "memory").await;
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn instance_cross_owner_aggregate_file() {
+    let dir = TempDir::new().unwrap();
+    let s = AppStorage::open_file(dir.path(), "iof", CAP).unwrap();
+    check_cross_owner_instance_aggregate(&s, "file").await;
+    s.drain().await.unwrap();
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn instance_cross_owner_aggregate_sqlite() {
+    let dir = TempDir::new().unwrap();
+    let s = AppStorage::open_sqlite(dir.path().join("ios.sqlite"), "ios", CAP).unwrap();
+    check_cross_owner_instance_aggregate(&s, "sqlite").await;
+    s.drain().await.unwrap();
+}
+
+#[cfg(feature = "storage-postgres")]
+#[tokio::test]
+#[ignore = "requires MICROCRAB_TEST_POSTGRES_URL"]
+async fn instance_cross_owner_aggregate_postgres() {
+    let url = std::env::var("MICROCRAB_TEST_POSTGRES_URL").unwrap();
+    let schema = format!("mc_io_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let s = AppStorage::open_postgres(PostgresOpenOptions {
+        url,
+        schema: schema.clone(),
+        namespace: "iop".into(),
+        frame_cap: CAP,
+        max_conns: 8,
+        read_only: false,
+    })
+    .await
+    .unwrap();
+    let runner = s.clone();
+    let res =
+        tokio::spawn(
+            async move { check_cross_owner_instance_aggregate(&runner, "postgres").await },
+        )
+        .await;
+    s.drain().await.unwrap();
+    drop(s);
+    admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    res.unwrap();
+}

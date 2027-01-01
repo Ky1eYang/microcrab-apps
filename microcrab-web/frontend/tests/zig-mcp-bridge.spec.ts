@@ -278,14 +278,14 @@ window.zigReady=true;
   });
   expect(plugin.manifest).toMatchObject({
     id,
-    version: "0.4.1",
+    version: "0.4.2",
     targets: ["sidebar", "setting-page"],
   });
   expect(plugin.artifact).toBe(sha256);
   expect(plugin.imports).toEqual(
     expect.arrayContaining([
-      "microcrab:client-plugin/net@0.4.0",
-      "microcrab:client-plugin/resources@0.4.0",
+      "microcrab:client-plugin/net@0.4.1",
+      "microcrab:client-plugin/resources@0.4.1",
     ]),
   );
   return page.getByTestId("plugin-webview").contentFrame();
@@ -579,7 +579,7 @@ for (const version of [null, "1", "2"] as const) {
           params: {
             protocolVersion: "2025-11-25",
             capabilities: {},
-            clientInfo: { name: "microcrab-mcp-bridge", version: "0.4.1" },
+            clientInfo: { name: "microcrab-mcp-bridge", version: "0.4.2" },
           },
         });
         await expect(frame.getByTestId("server-row")).toContainText(

@@ -219,8 +219,14 @@ pub(super) fn auth_error(error: crate::auth::AuthError) -> Response {
         crate::auth::AuthError::Unauthorized | crate::auth::AuthError::UnauthorizedReason(_) => {
             "unauthenticated"
         }
+        crate::auth::AuthError::InvalidCredentials => "invalid_credentials",
+        crate::auth::AuthError::TooManyRequests(_) => "rate_limited",
         crate::auth::AuthError::Forbidden => "origin_not_allowed",
+        crate::auth::AuthError::AccessDenied => "forbidden",
+        crate::auth::AuthError::Conflict => "conflict",
         crate::auth::AuthError::InvalidRequest => "invalid_request",
+        crate::auth::AuthError::NotFound => "not_found",
+        crate::auth::AuthError::UnsupportedMediaType => "unsupported_media_type",
     };
     let mut response = error.into_response();
     response.extensions_mut().insert(ErrorCode(code.into()));

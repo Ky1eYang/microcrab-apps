@@ -109,6 +109,21 @@ impl Auth {
     }
 
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
+        let (principal, role) = self.authenticate_principal_and_role(headers, false)?;
+        let _ = role;
+        Ok(principal)
+    }
+    pub(crate) fn authenticate_with_role(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(Principal, super::groups::EffectiveRole), AuthError> {
+        self.authenticate_principal_and_role(headers, true)
+    }
+    fn authenticate_principal_and_role(
+        &self,
+        headers: &HeaderMap,
+        include_role: bool,
+    ) -> Result<(Principal, super::groups::EffectiveRole), AuthError> {
         let token = cookie(headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
         let header = super::jwt::header(&token)?;
         if header.alg != "HS256" || header.typ.as_deref() != Some("JWT") {
@@ -150,8 +165,95 @@ impl Auth {
             jti: claims.jti,
             generation: claims.generation,
         };
-        self.check_active(&principal)?;
-        Ok(principal)
+        if include_role {
+            let role = self.resolve_active_role(&principal)?;
+            Ok((principal, role))
+        } else {
+            self.check_active(&principal)?;
+            Ok((
+                principal,
+                super::groups::EffectiveRole {
+                    role: "personal",
+                    source: "unmapped",
+                    evaluated_at_ms: None,
+                    policy_revision: None,
+                },
+            ))
+        }
+    }
+    pub(crate) fn resolve_active_role(
+        &self,
+        principal: &Principal,
+    ) -> Result<super::groups::EffectiveRole, AuthError> {
+        let current = now()?;
+        if principal.expires_at <= current || principal.generation != PERSISTENT_BROWSER_LOGIN {
+            return Err(AuthError::Unauthorized);
+        }
+        let id = uuid::Uuid::parse_str(&principal.jti).map_err(|_| AuthError::Unauthorized)?;
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(local) = &self.inner.local {
+            let (subject, updated_at_ms) = local
+                .store
+                .lookup_local_grant_with_account(id, &principal.owner)
+                .map_err(|_| AuthError::UnavailableReason("local grant lookup failed"))?
+                .ok_or(AuthError::Unauthorized)?;
+            let expected = owner(
+                &crate::instance::store::local_issuer(local.store.installation_id()),
+                &subject,
+            )?;
+            if principal.owner != expected {
+                return Err(AuthError::AccessDenied);
+            }
+            return Ok(super::groups::EffectiveRole {
+                role: "admin",
+                source: "local_account",
+                evaluated_at_ms: Some(updated_at_ms),
+                policy_revision: None,
+            });
+        }
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(store) = &self.inner.oidc_store {
+            let (grant, active_policy) = store
+                .lookup_oidc_grant_with_active_policy(id, &principal.owner)
+                .map_err(|_| AuthError::UnavailableReason("oidc grant lookup failed"))?;
+            let grant = grant.ok_or(AuthError::Unauthorized)?;
+            if grant.revoked_at_ms.is_some() {
+                return Err(AuthError::Unauthorized);
+            }
+            let is_active_admin = grant.is_admin
+                && active_policy.as_ref().is_some_and(|p| {
+                    p.issuer == grant.issuer && Some(p.revision) == grant.policy_revision
+                });
+            let source = if grant.is_admin && !is_active_admin {
+                "downgraded"
+            } else {
+                match grant.eval_source.as_str() {
+                    "id_token" => "id_token",
+                    "downgraded" => "downgraded",
+                    _ => "unmapped",
+                }
+            };
+            return Ok(super::groups::EffectiveRole {
+                role: if is_active_admin { "admin" } else { "personal" },
+                source,
+                evaluated_at_ms: Some(grant.evaluated_at_ms),
+                policy_revision: grant.policy_revision,
+            });
+        }
+        let sessions = self
+            .inner
+            .browser_sessions
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?;
+        if !sessions.active.contains(&id) {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(super::groups::EffectiveRole {
+            role: "personal",
+            source: "unmapped",
+            evaluated_at_ms: None,
+            policy_revision: None,
+        })
     }
     /// Call on each command and before outbound socket delivery.
     pub fn check_active(&self, principal: &Principal) -> Result<(), AuthError> {
@@ -160,6 +262,28 @@ impl Auth {
             return Err(AuthError::Unauthorized);
         }
         let id = uuid::Uuid::parse_str(&principal.jti).map_err(|_| AuthError::Unauthorized)?;
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(local) = &self.inner.local {
+            let active = local
+                .store
+                .is_local_grant_active(id, &principal.owner)
+                .map_err(|_| AuthError::UnavailableReason("local grant lookup failed"))?;
+            return if active {
+                Ok(())
+            } else {
+                Err(AuthError::Unauthorized)
+            };
+        }
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(store) = &self.inner.oidc_store {
+            let grant = store
+                .lookup_oidc_login_grant(id, &principal.owner)
+                .map_err(|_| AuthError::UnavailableReason("oidc grant lookup failed"))?;
+            return match grant {
+                Some(g) if g.revoked_at_ms.is_none() => Ok(()),
+                _ => Err(AuthError::Unauthorized),
+            };
+        }
         let sessions = self
             .inner
             .browser_sessions
@@ -173,11 +297,87 @@ impl Auth {
     pub(super) fn revoke(&self, principal: &Principal) -> Result<(), AuthError> {
         self.check_active(principal)?;
         let id = uuid::Uuid::parse_str(&principal.jti).map_err(|_| AuthError::Unauthorized)?;
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(local) = &self.inner.local {
+            let now_ms =
+                i64::try_from(now()?.saturating_mul(1000)).map_err(|_| AuthError::Unavailable)?;
+            return local
+                .store
+                .revoke_local_grant(id, now_ms)
+                .map_err(|_| AuthError::UnavailableReason("local grant revoke failed"));
+        }
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(store) = &self.inner.oidc_store {
+            let now_ms =
+                i64::try_from(now()?.saturating_mul(1000)).map_err(|_| AuthError::Unavailable)?;
+            return store
+                .revoke_oidc_login_grant(id, now_ms)
+                .map_err(|_| AuthError::UnavailableReason("oidc grant revoke failed"));
+        }
         self.inner
             .browser_sessions
             .lock()
             .map_err(|_| AuthError::Unavailable)?
             .update(id, false)
+    }
+    #[cfg(feature = "storage-sqlite")]
+    pub(super) fn issue_local(
+        &self,
+        subject: String,
+        display_name: String,
+        credential_version: i64,
+    ) -> Result<(String, Principal), AuthError> {
+        let Some(local) = &self.inner.local else {
+            return Err(AuthError::NotFound);
+        };
+        if subject.is_empty()
+            || subject.len() > 1024
+            || display_name.len() > 256
+            || display_name.chars().any(char::is_control)
+        {
+            return Err(AuthError::Unauthorized);
+        }
+        let current = now()?;
+        let now_ms =
+            i64::try_from(current.saturating_mul(1000)).map_err(|_| AuthError::Unavailable)?;
+        let config = &self.inner.config;
+        let id = uuid::Uuid::new_v4();
+        let owner_id = owner(&config.issuer, &subject)?;
+        let claims = Claims {
+            iss: config.jwt_issuer.clone(),
+            aud: config.jwt_audience.clone(),
+            provider_issuer: config.issuer.clone(),
+            owner: owner_id.clone(),
+            sub: subject.clone(),
+            name: display_name.clone(),
+            iat: current,
+            nbf: current,
+            exp: None,
+            jti: id.to_string(),
+            generation: PERSISTENT_BROWSER_LOGIN.into(),
+        };
+        let token = super::jwt::sign_hs256(&claims, config.jwt_secret.as_bytes())?;
+        local
+            .store
+            .issue_local_grant(id, &owner_id, credential_version, now_ms)
+            .map_err(|e| {
+                if e.code == "credential_version_conflict" || e.code == "owner_mismatch" {
+                    AuthError::Unauthorized
+                } else {
+                    AuthError::UnavailableReason("local grant write failed")
+                }
+            })?;
+        Ok((
+            token,
+            Principal {
+                owner: owner_id,
+                subject,
+                display_name,
+                expires_at: PERSISTENT_PRINCIPAL_EXPIRY,
+                jti: id.to_string(),
+                generation: PERSISTENT_BROWSER_LOGIN.into(),
+            },
+        ))
     }
     #[cfg(test)]
     pub(super) fn issue(&self, subject: String, display_name: String) -> Result<String, AuthError> {
@@ -185,8 +385,17 @@ impl Auth {
             .map(|(token, _)| token)
     }
     /// Keep the IdP token server-side for logout hints while it remains useful.
-    pub(super) fn issue_identity(&self, identity: Identity) -> Result<String, AuthError> {
-        let (token, claims) = self.issue_claims(identity.subject, identity.display_name)?;
+    pub(super) fn issue_identity(
+        &self,
+        identity: Identity,
+        expected_policy_revision: Option<i64>,
+    ) -> Result<String, AuthError> {
+        let (token, claims) = self.issue_claims_with_raw(
+            identity.subject,
+            identity.display_name,
+            Some(&identity.raw_claims),
+            expected_policy_revision,
+        )?;
         let current = now()?;
         let mut tokens = self
             .inner
@@ -208,10 +417,20 @@ impl Auth {
         let mut tokens = self.inner.id_tokens.lock().ok()?;
         tokens.remove(&principal.jti).map(|(token, _)| token)
     }
+    #[cfg(test)]
     fn issue_claims(
         &self,
         subject: String,
         display_name: String,
+    ) -> Result<(String, Claims), AuthError> {
+        self.issue_claims_with_raw(subject, display_name, None, None)
+    }
+    fn issue_claims_with_raw(
+        &self,
+        subject: String,
+        display_name: String,
+        raw_claims: Option<&serde_json::Value>,
+        expected_policy_revision: Option<i64>,
     ) -> Result<(String, Claims), AuthError> {
         if subject.is_empty()
             || subject.len() > 1024
@@ -223,12 +442,13 @@ impl Auth {
         let current = now()?;
         let config = &self.inner.config;
         let id = uuid::Uuid::new_v4();
+        let owner_id = owner(&config.issuer, &subject)?;
         let claims = Claims {
             iss: config.jwt_issuer.clone(),
             aud: config.jwt_audience.clone(),
             provider_issuer: config.issuer.clone(),
-            owner: owner(&config.issuer, &subject)?,
-            sub: subject,
+            owner: owner_id.clone(),
+            sub: subject.clone(),
             name: display_name,
             iat: current,
             nbf: current,
@@ -237,6 +457,30 @@ impl Auth {
             generation: PERSISTENT_BROWSER_LOGIN.into(),
         };
         let token = super::jwt::sign_hs256(&claims, config.jwt_secret.as_bytes())?;
+        #[cfg(feature = "storage-sqlite")]
+        if let Some(store) = &self.inner.oidc_store {
+            let now_ms =
+                i64::try_from(current.saturating_mul(1000)).map_err(|_| AuthError::Unavailable)?;
+            store
+                .record_oidc_login_grant_evaluated(
+                    id,
+                    &owner_id,
+                    &config.issuer,
+                    &subject,
+                    expected_policy_revision,
+                    raw_claims,
+                    now_ms,
+                )
+                .map_err(|e| match e.code {
+                    "policy_revision_changed" => AuthError::UnauthorizedReason(
+                        "authentication policy changed during sign-in; retry login",
+                    ),
+                    "issuer_change_forbidden" => AuthError::AccessDenied,
+                    _ => AuthError::UnavailableReason("oidc grant write failed"),
+                })?;
+            return Ok((token, claims));
+        }
+        let _ = (raw_claims, expected_policy_revision);
         self.inner
             .browser_sessions
             .lock()
@@ -245,7 +489,7 @@ impl Auth {
         Ok((token, claims))
     }
 }
-fn owner(issuer: &str, subject: &str) -> Result<String, AuthError> {
+pub(crate) fn owner(issuer: &str, subject: &str) -> Result<String, AuthError> {
     let identity = serde_json::to_vec(&("microcrab-owner-v1", issuer, subject))
         .map_err(|_| AuthError::Unavailable)?;
     Ok(format!("{:x}", Sha256::digest(&identity)))

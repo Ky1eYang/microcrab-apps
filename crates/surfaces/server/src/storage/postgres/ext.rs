@@ -380,6 +380,61 @@ impl ServerExtensionPort for PostgresStorageInstance {
         Ok(out)
     }
 
+    async fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow>> {
+        let client = self.acquire().await?;
+        let cutoff_i = cutoff_ms as i64;
+        let lim_i = limit as i64;
+        let rows = client
+            .query(
+                "SELECT occurred, metrics \
+                 FROM dashboard_events WHERE occurred >= $1 \
+                 ORDER BY occurred DESC, source DESC, origin DESC LIMIT $2",
+                &[&cutoff_i, &lim_i],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(
+                crate::storage::domain::server_rows::AggregateDashboardEventRow {
+                    occurred_ms: r.get::<_, i64>(0) as u64,
+                    metrics_bytes: r.get(1),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    async fn count_sessions_aggregate(
+        &self,
+    ) -> StoreResult<crate::storage::domain::server_rows::SessionAggregateCounts> {
+        let client = self.acquire().await?;
+        let row = client
+            .query_one(
+                "SELECT COUNT(*)::bigint, \
+                        COALESCE(SUM(CASE WHEN NOT archived THEN 1 ELSE 0 END), 0)::bigint, \
+                        COALESCE(SUM(CASE WHEN archived THEN 1 ELSE 0 END), 0)::bigint \
+                 FROM sessions WHERE state != 'retired'",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let total: i64 = row.get(0);
+        let active: i64 = row.get(1);
+        let archived: i64 = row.get(2);
+        Ok(
+            crate::storage::domain::server_rows::SessionAggregateCounts {
+                total: total.max(0) as u64,
+                active: active.max(0) as u64,
+                archived: archived.max(0) as u64,
+            },
+        )
+    }
+
     async fn prune_dashboard_events(&self, cutoff_ms: u64) -> StoreResult<u64> {
         self.ensure_writable()?;
         let mut client = self.acquire().await?;

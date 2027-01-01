@@ -118,8 +118,9 @@ fn test_config(root: &std::path::Path) -> crate::config::Config {
     raw["auth"]["jwt_secret"] = json!("test-only-secret-at-least-thirty-two-characters");
     let mut config: crate::config::Config = serde_json::from_value(raw).unwrap();
     config.resolve(root).unwrap();
-    config.provider.endpoint = "https://provider.example.org/v1/chat/completions".into();
-    config.provider.model = "test-model".into();
+    let provider = config.provider.as_mut().unwrap();
+    provider.endpoint = "https://provider.example.org/v1/chat/completions".into();
+    provider.model = "test-model".into();
     config.relay.enabled = true;
     config.relay.validate().unwrap();
     config
@@ -535,7 +536,7 @@ async fn relay_reframes_large_fixed_length_json_and_native_sse() {
     let mut config = test_config(root.path());
     config.max_frame_bytes = FRAME_BYTES;
     config.relay.allow_http_loopback = true;
-    config.provider.endpoint = format!("http://{addr}/v1/chat/completions");
+    config.provider.as_mut().unwrap().endpoint = format!("http://{addr}/v1/chat/completions");
     let auth = crate::auth::Auth::new(config.auth.clone()).unwrap();
     let manager = crate::manager::Manager::new(config).await.unwrap();
     let key = manager
@@ -672,4 +673,149 @@ fn chat_preserves_large_media_and_catalogs_across_former_local_caps() {
     assert!(
         matches!(parts.as_slice(), [InputPart::Image { source: ImageSource::Data { data: actual, .. } }] if actual == &data)
     );
+}
+
+#[tokio::test]
+async fn relay_without_shared_provider_lists_empty_then_serves_owner_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "id": "mock",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }))
+            }
+        }),
+    );
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = test_config(root.path());
+    config.provider = None;
+    config.provider_catalog = None;
+    config.available_models.clear();
+    config.relay.allow_http_loopback = true;
+    config.relay.allow_user_providers = true;
+    let auth = crate::auth::Auth::new(config.auth.clone()).unwrap();
+    let manager = crate::manager::Manager::new(config).await.unwrap();
+    let key = manager
+        .relay_keys
+        .create("owner", Default::default())
+        .await
+        .unwrap();
+    let app = router(Arc::new(Application {
+        auth,
+        manager: manager.clone(),
+    }));
+    let auth_header = format!("Bearer {}", key.secret);
+
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header(header::AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(body["data"], json!([]));
+
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, &auth_header)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "configured/test-model",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    crate::manager::providers::command(
+        &manager,
+        "owner",
+        "provider.set",
+        json!({
+            "provider_id": "user:personal",
+            "expected_revision": 0,
+            "provider": {
+                "name": "Personal",
+                "protocol": "openai-compatible",
+                "auth": "bearer",
+                "endpoint": format!("http://{addr}/v1/chat/completions"),
+                "timeout_ms": 10000,
+                "models": [{"id": "relay-model"}]
+            },
+            "api_key": "relay-secret"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header(header::AUTHORIZATION, &auth_header)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(body["data"][0]["id"], "user:personal/relay-model");
+
+    let res = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, &auth_header)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "user:personal/relay-model",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    upstream_task.abort();
+    manager.close().await.unwrap();
 }

@@ -76,7 +76,7 @@ impl microcrab_session::Client for Admission {
             start_admitted(
                 managed,
                 manager.directory.clone(),
-                manager.config.provider.model.clone(),
+                manager.config.legacy_model().map(str::to_owned),
                 input,
                 manager.instance.clone(),
             )
@@ -266,7 +266,7 @@ pub(super) async fn suppress_record(
 pub(super) async fn start(
     managed: Arc<Managed>,
     directory: Arc<dyn Directory>,
-    model: String,
+    model: Option<String>,
     input: SessionInput,
     instance: String,
 ) {
@@ -279,7 +279,7 @@ pub(super) async fn start(
 pub(super) async fn start_admitted(
     managed: Arc<Managed>,
     directory: Arc<dyn Directory>,
-    model: String,
+    model: Option<String>,
     input: SessionInput,
     instance: String,
 ) {
@@ -347,7 +347,7 @@ pub(super) async fn wait_for_title(managed: &Managed) {
 struct Store {
     managed: Arc<Managed>,
     directory: Arc<dyn Directory>,
-    model: String,
+    model: Option<String>,
     instance: String,
     claim: Arc<Mutex<Option<OperationRecord>>>,
     claim_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -463,7 +463,7 @@ impl AutoNamingStore for Store {
                 next.updated_at_ms = now().max(record.updated_at_ms);
                 *record = directory.replace(&record.owner, revision, next).await?;
                 drop(record);
-                let _ = super::view::refresh(directory.as_ref(), &managed, &model).await;
+                let _ = super::view::refresh(directory.as_ref(), &managed, model.as_deref()).await;
                 Ok(())
             }
             .await;
@@ -552,7 +552,7 @@ pub(super) fn start_guest_rename(managed: Arc<Managed>, manager: Arc<super::Mana
                 let _ = super::view::refresh(
                     manager.directory.as_ref(),
                     &managed,
-                    &manager.config.provider.model,
+                    manager.config.legacy_model(),
                 )
                 .await;
             }
@@ -669,7 +669,7 @@ pub(super) async fn load_child_title(
 pub(super) async fn run(
     managed: Arc<Managed>,
     directory: Arc<dyn Directory>,
-    model: String,
+    model: Option<String>,
     input: SessionInput,
     instance: String,
 ) {
@@ -689,7 +689,7 @@ pub(super) async fn run(
 async fn run_cancellable(
     managed: Arc<Managed>,
     directory: Arc<dyn Directory>,
-    model: String,
+    model: Option<String>,
     input: SessionInput,
     instance: String,
     cancellation: CancellationToken,

@@ -1206,9 +1206,9 @@ async fn repair_regressions_sqlite_and_negative_schema() {
     store.drain().await.unwrap();
     drop(store);
 
-    // Negative open-time schema check: drop a partial index on a same-name schema.
+    // Negative open-time version check: mismatched store_meta.format refuses without mutating bytes.
     let raw = rusqlite::Connection::open(&db_path).unwrap();
-    raw.execute_batch("DROP INDEX uq_client_catalogs_configured;")
+    raw.execute("UPDATE store_meta SET format = 3 WHERE singleton = 1", [])
         .unwrap();
     drop(raw);
     let before = std::fs::read(&db_path).unwrap();
@@ -1261,10 +1261,10 @@ async fn repair_regressions_postgres_and_negative_schema() {
     store.drain().await.unwrap();
     drop(store);
 
-    // Negative open-time catalog validation: drop a required unique index on the same schema.
+    // Negative open-time format validation: mismatched store_meta.format fails closed.
     admin
         .batch_execute(&format!(
-            "DROP INDEX \"{schema}\".uq_client_catalogs_configured"
+            "UPDATE \"{schema}\".store_meta SET format = 3 WHERE singleton = 1"
         ))
         .await
         .unwrap();
@@ -1272,86 +1272,32 @@ async fn repair_regressions_postgres_and_negative_schema() {
         crate::storage::postgres::PostgresStorageInstance::open(&url, &schema, "rep-pg", CAP, 4)
             .await
             .is_err(),
-        "open must reject schema missing required partial unique index"
+        "open must reject schema with unsupported store_meta.format"
     );
-    // Negative CHECK expression validation: literal case mutation AND weaker bound.
-    let weak_schema = format!("mc_chk_{}", uuid::Uuid::new_v4().simple());
-    admin
-        .batch_execute(&format!("CREATE SCHEMA \"{weak_schema}\""))
-        .await
-        .unwrap();
-    let weak_store = AppStorage::open_postgres(PostgresOpenOptions {
-        url: url.clone(),
-        schema: weak_schema.clone(),
-        namespace: "rep-chk".into(),
-        frame_cap: CAP,
-        max_conns: 4,
-        read_only: false,
-    })
-    .await
-    .unwrap();
-    weak_store.drain().await.unwrap();
-    drop(weak_store);
-    let kind_chk: String = admin
-        .query_one(
-            "SELECT c.conname::text FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relname='history_nodes' AND c.contype='c' AND pg_get_constraintdef(c.oid) LIKE '%session_patch%' LIMIT 1",
-            &[&weak_schema],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    // Negative check: non-empty schema missing store_meta fails closed before any write.
+    let foreign_schema = format!("mc_foreign_{}", uuid::Uuid::new_v4().simple());
     admin
         .batch_execute(&format!(
-            "ALTER TABLE \"{weak_schema}\".history_nodes DROP CONSTRAINT \"{kind_chk}\"; ALTER TABLE \"{weak_schema}\".history_nodes ADD CONSTRAINT \"{kind_chk}\" CHECK (kind IN ('epoch_baseline','SESSION_PATCH','skip_baseline'));"
+            "CREATE SCHEMA \"{foreign_schema}\"; CREATE TABLE \"{foreign_schema}\".unrelated(id bigint PRIMARY KEY);"
         ))
         .await
         .unwrap();
     assert!(
         crate::storage::postgres::PostgresStorageInstance::open(
             &url,
-            &weak_schema,
-            "rep-chk",
+            &foreign_schema,
+            "rep-foreign",
             CAP,
             4
         )
         .await
         .is_err(),
-        "open must reject CHECK enum literal case change ('session_patch' -> 'SESSION_PATCH')"
-    );
-    admin
-        .batch_execute(&format!(
-            "ALTER TABLE \"{weak_schema}\".history_nodes DROP CONSTRAINT \"{kind_chk}\"; ALTER TABLE \"{weak_schema}\".history_nodes ADD CONSTRAINT \"{kind_chk}\" CHECK (kind IN ('epoch_baseline','session_patch','skip_baseline'));"
-        ))
-        .await
-        .unwrap();
-    let chk_name: String = admin
-        .query_one(
-            "SELECT c.conname::text FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relname='inbox_heads' AND c.contype='c' AND pg_get_constraintdef(c.oid) LIKE '%>= 1%' LIMIT 1",
-            &[&weak_schema],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    admin
-        .batch_execute(&format!(
-            "ALTER TABLE \"{weak_schema}\".inbox_heads DROP CONSTRAINT \"{chk_name}\"; ALTER TABLE \"{weak_schema}\".inbox_heads ADD CONSTRAINT \"{chk_name}\" CHECK (next_ordinal >= 0);"
-        ))
-        .await
-        .unwrap();
-    assert!(
-        crate::storage::postgres::PostgresStorageInstance::open(
-            &url,
-            &weak_schema,
-            "rep-chk",
-            CAP,
-            4
-        )
-        .await
-        .is_err(),
-        "open must reject weaker CHECK expression of the same count"
+        "open must reject non-empty foreign schema without store_meta"
     );
     let _ = admin
-        .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{weak_schema}\" CASCADE"))
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS \"{foreign_schema}\" CASCADE"
+        ))
         .await;
     let _ = admin
         .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
@@ -1687,7 +1633,7 @@ async fn format_v2_sqlite_fails_closed_without_mutating_bytes() {
     let db = dir.path().join("legacy-v2.sqlite");
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        // Create v3 DDL first, swap store_meta.format to 2 and contents CHECK back to v2.
+        // Create v4 DDL first, swap store_meta.format to 2 and contents CHECK back to v2.
         let mut ddl = crate::storage::schema::render_ddl(crate::storage::schema::Engine::Sqlite);
         ddl = ddl.replace(
             "length(inline_bytes) >= 1 AND length(inline_bytes) <= length + 1",
@@ -1702,18 +1648,18 @@ async fn format_v2_sqlite_fails_closed_without_mutating_bytes() {
     }
     let before = std::fs::read(&db).unwrap();
     let err = match AppStorage::open_sqlite(&db, "ns-v2", CAP) {
-        Ok(_) => panic!("v2 sqlite store must fail closed under format v3"),
+        Ok(_) => panic!("v2 sqlite store must fail closed under format v4"),
         Err(e) => e,
     };
     let msg = err.to_string();
     assert!(matches!(err, StoreError::Unsupported(_)));
     assert!(
-        msg.contains("format 2") && msg.contains("expected 3"),
-        "expected actionable format 2->3 diagnostic, got: {msg}"
+        msg.contains("format 2") && msg.contains("expected 4"),
+        "expected actionable format 2->4 diagnostic, got: {msg}"
     );
     let ro_err =
         match crate::storage::sqlite::SqliteStorageInstance::open_readonly(&db, "ns-v2", CAP) {
-            Ok(_) => panic!("v2 sqlite store must fail closed read-only under format v3"),
+            Ok(_) => panic!("v2 sqlite store must fail closed read-only under format v4"),
             Err(e) => e,
         };
     assert!(matches!(ro_err, StoreError::Unsupported(_)));
@@ -1726,9 +1672,9 @@ async fn format_v2_sqlite_fails_closed_without_mutating_bytes() {
 
 #[cfg(feature = "storage-file")]
 #[tokio::test]
-async fn file_storage_stays_decoupled_at_format_v2() {
+async fn file_storage_stays_decoupled_at_format_v3() {
     let dir = TempDir::new().unwrap();
-    let store = AppStorage::open_file(dir.path(), "file-v2", CAP).unwrap();
+    let store = AppStorage::open_file(dir.path(), "file-v3", CAP).unwrap();
     let scope = ContentDomain::OwnerLibrary {
         owner: "file-owner".into(),
     };
@@ -1739,11 +1685,12 @@ async fn file_storage_stays_decoupled_at_format_v2() {
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap();
     assert_eq!(
-        meta["format"], 2,
-        "FileStorageInstance must remain decoupled at format 2"
+        meta["format"], 3,
+        "FileStorageInstance must remain decoupled at format 3"
     );
+    assert!(meta["binding"].is_null());
 
-    let reopened = AppStorage::open_file(dir.path(), "file-v2", CAP).unwrap();
+    let reopened = AppStorage::open_file(dir.path(), "file-v3", CAP).unwrap();
     assert_eq!(
         reopened
             .backend()

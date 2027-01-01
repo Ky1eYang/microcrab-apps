@@ -311,7 +311,7 @@ async fn guest_trap_is_reported_when_discovery_has_no_usable_candidate() {
     let outcome = component_catalog(&config, host.clone(), false)
         .await
         .unwrap();
-    let (listed, unavailable) = main_components(config.configured_agents().cloned().collect());
+    let (listed, unavailable) = main_components(config.configured_agents());
     assert_eq!(unavailable, 0);
     assert_eq!(listed.len(), 1);
     assert!(listed[0].main_agent("fixture").is_some());
@@ -386,21 +386,20 @@ async fn browser_real_component_is_cataloged_from_its_imports() {
     let (create_catalog, create_unavailable) = main_components(
         config
             .configured_agents()
+            .into_iter()
             .filter(|source| !source.restore_only)
-            .cloned()
             .collect(),
     );
     assert_eq!(create_unavailable, 0);
     assert!(create_catalog.is_empty());
-    let (restore_catalog, restore_unavailable) =
-        main_components(config.configured_agents().cloned().collect());
+    let (restore_catalog, restore_unavailable) = main_components(config.configured_agents());
     assert_eq!(restore_unavailable, 0);
     assert_eq!(
         restore_catalog.first().map(|entry| entry.digest.as_str()),
         Some(fixture_digest.as_str())
     );
     let (restored_pinned, _) = load_pinned(
-        config.configured_agents().cloned().collect(),
+        config.configured_agents(),
         &fixture_digest,
         host.clone(),
         Some(("browser-use", "observe")),

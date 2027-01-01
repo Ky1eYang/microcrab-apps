@@ -93,8 +93,9 @@ async fn refreshed_metadata_is_durable_and_failure_preserves_full_snapshot() {
 async fn mixed_case_gateway_model_enriches_capacity_without_changing_route_identity() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = configuration(directory.path());
-    config.provider.model = "GeMiNi-TeSt".into();
-    config.available_models[0].id = config.provider.model.clone();
+    let provider = config.provider.as_mut().unwrap();
+    provider.model = "GeMiNi-TeSt".into();
+    config.available_models[0].id = provider.model.clone();
     let metadata = ModelMetadata::with_source(&config, source()).await.unwrap();
     metadata.refresh().await.unwrap();
     let choices = metadata.choices(&config);
@@ -150,8 +151,9 @@ async fn approximate_variant_capacity_enriches_choices_and_statistics_without_re
 {
     let directory = tempfile::tempdir().unwrap();
     let mut config = configuration(directory.path());
-    config.provider.model = "gemini-3.8-flash-high".into();
-    config.available_models[0].id = config.provider.model.clone();
+    let provider = config.provider.as_mut().unwrap();
+    provider.model = "gemini-3.8-flash-high".into();
+    config.available_models[0].id = provider.model.clone();
     let mut value = (*source().value).clone();
     value.models = vec![
         serde_json::from_value(json!({

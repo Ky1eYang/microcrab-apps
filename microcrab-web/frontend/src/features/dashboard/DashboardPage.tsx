@@ -1,4 +1,11 @@
-import React, { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type {
   ConsoleSettingsSection,
   DashboardSubTab,
@@ -38,6 +45,36 @@ const ConsoleSettingsView = lazy(() =>
     default: m.ConsoleSettingsView,
   })),
 );
+const InstanceOverviewView = lazy(() =>
+  import("./views/InstanceOverviewView").then((m) => ({
+    default: m.InstanceOverviewView,
+  })),
+);
+const InstanceSettingsView = lazy(() =>
+  import("./views/InstanceSettingsView").then((m) => ({
+    default: m.InstanceSettingsView,
+  })),
+);
+const InstanceProvidersView = lazy(() =>
+  import("./views/InstanceProvidersView").then((m) => ({
+    default: m.InstanceProvidersView,
+  })),
+);
+const InstanceAgentsView = lazy(() =>
+  import("./views/InstanceAgentsView").then((m) => ({
+    default: m.InstanceAgentsView,
+  })),
+);
+const InstanceLimitsView = lazy(() =>
+  import("./views/InstanceLimitsView").then((m) => ({
+    default: m.InstanceLimitsView,
+  })),
+);
+const InstanceHistoryView = lazy(() =>
+  import("./views/InstanceHistoryView").then((m) => ({
+    default: m.InstanceHistoryView,
+  })),
+);
 
 export const DashboardPage: React.FC = () => {
   const { state, dispatch } = useAppFields([
@@ -66,6 +103,13 @@ export const DashboardPage: React.FC = () => {
   const owner = state.authSession?.authenticated
     ? state.authSession.principal?.owner
     : undefined;
+  const apiBase = store.api.base;
+  const handleInstanceUnauthorized = useCallback(() => {
+    store.confirmInstanceUnauthorized(owner, apiBase);
+  }, [store, owner, apiBase]);
+  const isAdmin =
+    state.authSession?.authenticated === true &&
+    state.authSession.effective_role?.role === "admin";
 
   const navigateDashboard = (next: {
     tab: DashboardTab;
@@ -127,6 +171,36 @@ export const DashboardPage: React.FC = () => {
     }
     if (tab === "agents") {
       return <UserAgentsView owner={owner} />;
+    }
+    if (
+      tab === "instance-overview" ||
+      tab === "instance-limits" ||
+      tab === "instance-history" ||
+      tab === "instance-agents" ||
+      tab === "instance-providers" ||
+      tab === "instance-settings"
+    ) {
+      if (!isAdmin) {
+        return (
+          <div className="sb-view-container">
+            <div className="sb-card p-6 text-xs text-neutral-400" role="alert">
+              {t("instance.error.adminRequired")}
+            </div>
+          </div>
+        );
+      }
+      const props = {
+        key: owner ?? "anon",
+        apiBase,
+        refreshSignal: refreshTick,
+        onUnauthorized: handleInstanceUnauthorized,
+      };
+      if (tab === "instance-overview") return <InstanceOverviewView {...props} />;
+      if (tab === "instance-limits") return <InstanceLimitsView {...props} />;
+      if (tab === "instance-history") return <InstanceHistoryView {...props} />;
+      if (tab === "instance-agents") return <InstanceAgentsView {...props} />;
+      if (tab === "instance-providers") return <InstanceProvidersView {...props} />;
+      return <InstanceSettingsView {...props} />;
     }
     return (
       <ConsoleSettingsView

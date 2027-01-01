@@ -833,7 +833,7 @@ export function writePath(
 export function renderOutput(value: unknown): PluginResult {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error(
-      "ABI 0.4.0 render-view must return a typed view-output record",
+      "ABI 0.4 render-view must return a typed view-output record",
     );
   const r = value as Record<string, unknown>;
   if (

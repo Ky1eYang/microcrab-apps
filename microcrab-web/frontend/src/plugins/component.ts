@@ -1,6 +1,9 @@
 import { LIMITS, type PluginManifest } from "./types";
 import { manifest } from "./schema";
-export const CLIENT_PLUGIN_ABI = "0.4.0";
+export const SUPPORTED_CLIENT_PLUGIN_ABIS = ["0.4.0", "0.4.1"] as const;
+export type ClientPluginAbi = (typeof SUPPORTED_CLIENT_PLUGIN_ABIS)[number];
+export const CLIENT_PLUGIN_ABI: ClientPluginAbi = "0.4.1";
+export const TOOL_TREE_EXPORT = "microcrab:client-plugin/tool-tree@0.4.1";
 export const CAPABILITIES = [
   "session-state",
   "session-state-write",
@@ -29,11 +32,46 @@ export class PluginImportError extends Error {
   }
 }
 export interface Inspection {
+  abi: ClientPluginAbi;
   imports: string[];
   providesTools: boolean;
+  providesLegacyTools: boolean;
+  providesToolTree: boolean;
   files: [string, Uint8Array][];
   sourceKind: "core" | "component";
   normalizedBytes?: Uint8Array;
+}
+function isSupportedAbi(version: string): version is ClientPluginAbi {
+  return (SUPPORTED_CLIENT_PLUGIN_ABIS as readonly string[]).includes(version);
+}
+export function abiFromImports(imports: readonly string[]): ClientPluginAbi {
+  let detected: ClientPluginAbi | undefined;
+  for (const name of imports) {
+    const match = /^microcrab:client-plugin\/[a-z-]+@(.+)$/.exec(name);
+    if (!match)
+      throw new Error(
+        `unsupported Component import: ${name}; this runtime supports client-plugin@${SUPPORTED_CLIENT_PLUGIN_ABIS.join("|")} only.`,
+      );
+    const version = match[1];
+    if (!version || !isSupportedAbi(version))
+      throw new Error(
+        `unsupported Component import: ${name}; this runtime supports client-plugin@${SUPPORTED_CLIENT_PLUGIN_ABIS.join("|")} only. Rebuild/update the plugin; existing installed bytes and preferences are retained.`,
+      );
+    if (detected && detected !== version)
+      throw new Error(
+        `Component mixes incompatible client-plugin ABI versions: @${detected} and @${version}. Rebuild against one exact ABI version.`,
+      );
+    detected = version;
+  }
+  return detected ?? CLIENT_PLUGIN_ABI;
+}
+export function hasCapabilityImport(
+  imports: readonly string[],
+  capability: Capability,
+): boolean {
+  return SUPPORTED_CLIENT_PLUGIN_ABIS.some((version) =>
+    imports.includes(`microcrab:client-plugin/${capability}@${version}`),
+  );
 }
 /** Check the bounded input without compiling a guest on the browser thread. */
 export function wasmSourceKind(bytes: Uint8Array): "core" | "component" {
@@ -119,6 +157,7 @@ export function binaryImports(bytes: Uint8Array): string[] {
   let pos = 8,
     sectionEnd = bytes.length,
     importCount = 0;
+  let declaredAbi: ClientPluginAbi | undefined;
   const imports: string[] = [];
   const names = new Set<string>();
   const uint = () => {
@@ -184,15 +223,21 @@ export function binaryImports(bytes: Uint8Array): string[] {
           `unsupported Component import ${name}: expected capability interface instance or canonical view type`,
         );
       uint();
-      if (
-        !CAPABILITIES.some(
-          (c) => name === `microcrab:client-plugin/${c}@${CLIENT_PLUGIN_ABI}`,
-        ) &&
-        name !== `microcrab:client-plugin/view-types@${CLIENT_PLUGIN_ABI}`
-      )
+      const matched = SUPPORTED_CLIENT_PLUGIN_ABIS.find(
+        (version) =>
+          CAPABILITIES.some(
+            (c) => name === `microcrab:client-plugin/${c}@${version}`,
+          ) || name === `microcrab:client-plugin/view-types@${version}`,
+      );
+      if (!matched)
         throw new Error(
-          `unsupported Component import: ${name}; this runtime supports client-plugin@${CLIENT_PLUGIN_ABI} only. Rebuild/update the plugin; existing installed bytes and preferences are retained.`,
+          `unsupported Component import: ${name}; this runtime supports client-plugin@${SUPPORTED_CLIENT_PLUGIN_ABIS.join("|")} only. Rebuild/update the plugin; existing installed bytes and preferences are retained.`,
         );
+      if (declaredAbi && declaredAbi !== matched)
+        throw new Error(
+          `Component mixes incompatible client-plugin ABI versions: @${declaredAbi} and @${matched}. Rebuild against one exact ABI version.`,
+        );
+      declaredAbi = matched;
       imports.push(name);
     }
     if (pos !== end) throw new Error("invalid Component import section length");
@@ -226,63 +271,213 @@ export async function inspectComponent(bytes: Uint8Array): Promise<Inspection> {
     bytes = normalizedBytes;
   }
   const imports = binaryImports(bytes);
+  const abi = abiFromImports(imports);
   const { transpile } = await import("@bytecodealliance/jco/component");
   // Bindgen decodes the actual Component graph before any guest code runs.
   const generated = await transpile(bytes, {
     name: "plugin",
     instantiation: { tag: "async" },
-    noTypescript: true,
+    noTypescript: false,
     noNodejsCompat: true,
     base64Cutoff: 0,
     map: [...CAPABILITIES, "view-types"].map((c) => {
-      const name = `microcrab:client-plugin/${c}@${CLIENT_PLUGIN_ABI}`;
+      const name = `microcrab:client-plugin/${c}@${abi}`;
       return [name, name] as [string, string];
     }),
     asyncMode: { tag: "sync" },
   });
+  const suffix = `@${abi}`;
   for (const name of generated.imports)
     if (
       !imports.some(
         (original) =>
-          name === original || name === original.replace(/@0\.4\.0$/, ""),
+          name === original ||
+          (original.endsWith(suffix) &&
+            name === original.slice(0, -suffix.length)),
       )
     )
       throw new Error(`unexpected generated Component import: ${name}`);
-  for (const name of [
+  const requiredFns = [
     "manifest",
     "init",
     "render-view",
     "on-action",
     "on-phase",
-  ])
+  ];
+  const normalizeExport = (name: string) =>
+    name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+  for (const name of requiredFns)
     if (
       !generated.exports.some(
         ([n, k]) =>
-          (n === name ||
-            n ===
-              name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())) &&
-          k === "function",
+          (n === name || n === normalizeExport(name)) && k === "function",
       )
     )
       throw new Error(
-        `missing required Component export: ${name}; rebuild/update using client-plugin@${CLIENT_PLUGIN_ABI}. This runtime does not adapt older ABIs; installed bytes/preferences are retained.`,
+        `missing required Component export: ${name}; rebuild/update using client-plugin@${abi}. This runtime does not adapt older ABIs; installed bytes/preferences are retained.`,
       );
-  const has = (name: string) =>
+  const hasFn = (name: string) =>
     generated.exports.some(
       ([n, k]) =>
-        k === "function" &&
-        (n === name ||
-          n === name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())),
+        k === "function" && (n === name || n === normalizeExport(name)),
     );
-  if (has("start-tool") !== has("cancel-tool"))
+  if (hasFn("start-tool") !== hasFn("cancel-tool"))
     throw new Error("tool providers require both start-tool and cancel-tool");
+  const providesLegacyTools = hasFn("start-tool");
+
+  // Validate instance exports strictly: only exact `tool-tree@0.4.1` (and jco's
+  // paired `toolTree` alias) is allowed, and only when the Component ABI is 0.4.1.
+  let providesToolTree = false;
+  for (const [expName, expKind] of generated.exports) {
+    if (expKind === "function") {
+      const allowed = [
+        ...requiredFns,
+        "start-tool",
+        "cancel-tool",
+      ].some((n) => expName === n || expName === normalizeExport(n));
+      if (!allowed)
+        throw new Error(`unexpected Component function export: ${expName}`);
+      continue;
+    }
+    if (expKind === "instance") {
+      if (expName === TOOL_TREE_EXPORT || expName === "toolTree") {
+        if (abi !== "0.4.1")
+          throw new Error(
+            `Component mixes incompatible client-plugin ABI versions: imports @${abi} with export ${expName}`,
+          );
+        if (expName === TOOL_TREE_EXPORT) providesToolTree = true;
+        continue;
+      }
+      throw new Error(`unsupported Component instance export: ${expName}`);
+    }
+    throw new Error(
+      `unsupported Component export kind (${expKind}): ${expName}`,
+    );
+  }
+  if (
+    generated.exports.some(
+      ([n, k]) => k === "instance" && n === "toolTree",
+    ) &&
+    !providesToolTree
+  )
+    throw new Error(
+      `tool-tree export must use exact versioned instance ${TOOL_TREE_EXPORT}`,
+    );
+  if (providesToolTree) {
+    const dtsFile = generated.files.find(
+      ([name]) => name === "interfaces/microcrab-client-plugin-tool-tree.d.ts",
+    );
+    if (!dtsFile)
+      throw new Error(
+        `missing decoded WIT declaration for ${TOOL_TREE_EXPORT}`,
+      );
+    validateToolTreeDts(new TextDecoder().decode(dtsFile[1]));
+  }
   return {
+    abi,
     imports,
-    providesTools: has("start-tool"),
-    files: generated.files,
+    providesTools: providesLegacyTools || providesToolTree,
+    providesLegacyTools,
+    providesToolTree,
+    files: generated.files.filter(([name]) => !name.endsWith(".d.ts")),
     sourceKind,
     ...(normalizedBytes ? { normalizedBytes } : {}),
   };
+}
+const EXPECTED_TOOL_TREE_DECLS: Readonly<Record<string, string>> = {
+  "function start": "export function start(op: Request, ctx: string): Step;",
+  "function resume":
+    "export function resume(event: HostEvent, ctx: string): Step;",
+  "function execute":
+    "export function execute(op: Execution, ctx: string): Step;",
+  "function cancel": "export function cancel(ctx: string): string | undefined;",
+  "type Path": "export type Path = Array<string>;",
+  "type NodeKind": 'export type NodeKind = "directory" | "tool";',
+  "interface Entry":
+    "export interface Entry { segment: string, kind: NodeKind, summary: string, }",
+  "interface Browse":
+    "export interface Browse { at: Path, cursor?: string, limit: number, }",
+  "interface Page":
+    "export interface Page { entries: Array<Entry>, nextCursor?: string, }",
+  "interface ResourceRef":
+    "export interface ResourceRef { id: string, revision: string, }",
+  "interface Target":
+    "export interface Target { key: Uint8Array, resources: Array<ResourceRef>, }",
+  "interface Descriptor":
+    "export interface Descriptor { description: string, inputSchemaJson: string, outputSchemaJson?: string, hintsJson?: string, privateTarget: Target, }",
+  "type Request":
+    "export type Request = RequestBrowseDirectory | RequestDescribe | RequestPrepare;",
+  "interface RequestBrowseDirectory":
+    "export interface RequestBrowseDirectory { tag: 'browse-directory', val: Browse, }",
+  "interface RequestDescribe":
+    "export interface RequestDescribe { tag: 'describe', val: Path, }",
+  "interface RequestPrepare":
+    "export interface RequestPrepare { tag: 'prepare', val: Path, }",
+  "interface Execution":
+    "export interface Execution { at: Path, argumentsJson: string, }",
+  "type EffectOutcome":
+    'export type EffectOutcome = "not-dispatched" | "rejected" | "succeeded" | "failed" | "unknown";',
+  "interface Failure":
+    "export interface Failure { code: string, message: string, outcome: EffectOutcome, detailsJson?: string, }",
+  "type Progress":
+    "export type Progress = ProgressPending | ProgressListed | ProgressDescribed | ProgressPrepared | ProgressCompleted | ProgressFailed;",
+  "interface ProgressPending":
+    "export interface ProgressPending { tag: 'pending', }",
+  "interface ProgressListed":
+    "export interface ProgressListed { tag: 'listed', val: Page, }",
+  "interface ProgressDescribed":
+    "export interface ProgressDescribed { tag: 'described', val: Descriptor, }",
+  "interface ProgressPrepared":
+    "export interface ProgressPrepared { tag: 'prepared', val: Descriptor, }",
+  "interface ProgressCompleted":
+    "export interface ProgressCompleted { tag: 'completed', val: string, }",
+  "interface ProgressFailed":
+    "export interface ProgressFailed { tag: 'failed', val: Failure, }",
+  "interface Step":
+    "export interface Step { identityJson: string, state: Progress, varsPatchJson?: string, rerender: boolean, }",
+  "interface HostEvent":
+    "export interface HostEvent { requestId: number, terminal: boolean, response: Result<string, string>, }",
+  "type Result":
+    "export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };",
+};
+function normalizeDecl(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+function validateToolTreeDts(source: string): void {
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const decls = new Map<string, string>();
+  const re =
+    /export\s+(function|type|interface)\s+([A-Za-z0-9_]+)(?:<[^>]*>)?[\s\S]*?(?=\nexport\s|$)/g;
+  let match = re.exec(withoutComments);
+  while (match !== null) {
+    const kind = match[1];
+    const name = match[2];
+    if (!kind || !name) break;
+    const key = `${kind} ${name}`;
+    if (decls.has(key))
+      throw new Error(
+        `duplicate declaration '${key}' in ${TOOL_TREE_EXPORT} WIT signature`,
+      );
+    decls.set(key, normalizeDecl(match[0]));
+    match = re.exec(withoutComments);
+  }
+  for (const [key, expected] of Object.entries(EXPECTED_TOOL_TREE_DECLS)) {
+    const actual = decls.get(key);
+    if (!actual)
+      throw new Error(
+        `${TOOL_TREE_EXPORT} WIT signature mismatch: missing ${key}`,
+      );
+    if (actual !== expected)
+      throw new Error(
+        `${TOOL_TREE_EXPORT} WIT signature mismatch for ${key}: expected '${expected}', got '${actual}'`,
+      );
+  }
+  for (const key of decls.keys()) {
+    if (!Object.hasOwn(EXPECTED_TOOL_TREE_DECLS, key))
+      throw new Error(
+        `${TOOL_TREE_EXPORT} WIT signature mismatch: unexpected export ${key}`,
+      );
+  }
 }
 export function capabilityForKind(kind: string): Capability | undefined {
   if (["state-values", "state-metadata", "state-inspection"].includes(kind))
@@ -298,19 +493,22 @@ export function capabilityForKind(kind: string): Capability | undefined {
 }
 export function authorizeKind(imports: string[], kind: string): void {
   const capability = capabilityForKind(kind);
-  if (
-    !capability ||
-    !imports.includes(
-      `microcrab:client-plugin/${capability}@${CLIENT_PLUGIN_ABI}`,
-    )
-  )
+  if (!capability || !hasCapabilityImport(imports, capability))
     throw new Error(
-      `effect ${kind} requires actual Component import microcrab:client-plugin/${capability ?? "unsupported"}@${CLIENT_PLUGIN_ABI}`,
+      `effect ${kind} requires actual Component import microcrab:client-plugin/${capability ?? "unsupported"}@${SUPPORTED_CLIENT_PLUGIN_ABIS.join("|")}`,
     );
 }
+export type ToolTreeGuest = {
+  start: (op: unknown, ctx: string) => unknown;
+  resume: (event: unknown, ctx: string) => unknown;
+  execute: (op: unknown, ctx: string) => unknown;
+  cancel: (ctx: string) => unknown;
+};
 export type Guest = {
   startTool?: (request: string, ctx: string) => string;
   cancelTool?: (ctx: string) => string;
+  toolTree?: ToolTreeGuest;
+  [TOOL_TREE_EXPORT]?: ToolTreeGuest;
   manifest: () => unknown;
   init: (ctx: string) => string;
   renderView: (target: string, vars: string, ctx: string) => unknown;
@@ -388,6 +586,20 @@ export async function instantiate(
         return new WebAssembly.Instance(module, coreImports);
       },
     );
+    if (inspection.providesToolTree) {
+      const exported = guest[TOOL_TREE_EXPORT];
+      if (!exported || typeof exported !== "object")
+        throw new Error(
+          `Component declares ${TOOL_TREE_EXPORT} but did not export an instance object`,
+        );
+      for (const method of ["start", "resume", "execute", "cancel"] as const) {
+        if (typeof exported[method] !== "function")
+          throw new Error(
+            `Component ${TOOL_TREE_EXPORT} export is missing required method: ${method}`,
+          );
+      }
+      guest.toolTree = exported;
+    }
     return { guest, manifest: manifest(guest.manifest()) };
   } finally {
     URL.revokeObjectURL(url);

@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-server"
-version = "0.8.7"
+version = "0.9.20"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,9 +9,9 @@ repository.workspace = true
 default = ["storage-sqlite", "storage-file"]
 dev = ["dep:rsa"]
 storage-file = []
-storage-sqlite = ["dep:rusqlite"]
+storage-sqlite = ["dep:rusqlite", "dep:argon2", "dep:aes-gcm", "dep:zeroize"]
 storage-postgres = ["dep:tokio-postgres"]
-grpc = ["microcrab-host-protocol/grpc", "dep:tonic", "dep:tokio-stream", "dep:hyper", "dep:hyper-util", "dep:tower"]
+grpc = ["microcrab-host-protocol/grpc", "dep:tonic", "dep:tokio-stream", "dep:hyper", "dep:hyper-util"]
 ssh = ["grpc", "dep:microcrab-host-ssh"]
 
 [dependencies]
@@ -24,6 +24,9 @@ rsa = { version = "=0.9.10", optional = true, features = ["getrandom"] }
 url.workspace = true
 sha1.workspace = true
 sha2 = { workspace = true, features = ["std"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"], optional = true }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"], optional = true }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"], optional = true }
 getrandom = "0.4"
 rusqlite = { version = "0.32.1", optional = true }
 tokio-postgres = { version = "0.7", optional = true }
@@ -46,7 +49,7 @@ tokio-stream = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-tower = { workspace = true, optional = true }
+tower.workspace = true
 microcrab-protocol = { workspace = true, features = ["std"] }
 microcrab-permission.workspace = true
 microcrab-auditor.workspace = true
@@ -65,7 +68,6 @@ microcrab-creator = { workspace = true, default-features = false }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 wat = "1"
-tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 microcrab-host = { path = "../../hosts/host", features = ["test-support"] }
 

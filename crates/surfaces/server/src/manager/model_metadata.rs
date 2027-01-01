@@ -141,16 +141,18 @@ impl ModelMetadata {
         let selection = record
             .model_selection
             .clone()
-            .unwrap_or_else(|| super::model::default_selection(config));
+            .or_else(|| super::model::default_selection(config));
         let snapshot = self.snapshot();
-        let found = snapshot.find(&selection.provider_id, &selection.model);
-        let configured = config
-            .model_choices()
-            .into_iter()
-            .find(|choice| {
-                choice.provider_id == selection.provider_id && choice.id == selection.model
-            })
-            .and_then(|choice| choice.context_window_tokens);
+        let found = selection
+            .as_ref()
+            .and_then(|sel| snapshot.find(&sel.provider_id, &sel.model));
+        let configured = selection.as_ref().and_then(|sel| {
+            config
+                .model_choices()
+                .into_iter()
+                .find(|choice| choice.provider_id == sel.provider_id && choice.id == sel.model)
+                .and_then(|choice| choice.context_window_tokens)
+        });
         let model = &mut value["model"];
         let window = configured.or_else(|| found.as_ref().and_then(capacity));
         model["context_window_tokens"] = json!(window);

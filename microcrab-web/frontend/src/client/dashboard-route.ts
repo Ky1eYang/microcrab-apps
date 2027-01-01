@@ -6,6 +6,12 @@ export const DASHBOARD_TABS = [
   "plugins",
   "agents",
   "settings",
+  "instance-overview",
+  "instance-settings",
+  "instance-providers",
+  "instance-agents",
+  "instance-limits",
+  "instance-history",
 ] as const;
 
 export type DashboardTab = (typeof DASHBOARD_TABS)[number];
@@ -40,6 +46,27 @@ export function parseDashboardPath(raw: string): DashboardLocation | null {
   if (!clean.startsWith("dashboard/")) return null;
   const parts = clean.slice("dashboard/".length).split("/").filter(Boolean);
   const first = parts[0] ?? "dashboard";
+  if (first === "instance") {
+    if (parts.length === 2 && parts[1] === "overview") {
+      return { tab: "instance-overview", subTab: "overview", settings: "providers" };
+    }
+    if (parts.length === 1 || (parts.length === 2 && parts[1] === "settings")) {
+      return { tab: "instance-settings", subTab: "overview", settings: "providers" };
+    }
+    if (parts.length === 2 && parts[1] === "providers") {
+      return { tab: "instance-providers", subTab: "overview", settings: "providers" };
+    }
+    if (parts.length === 2 && parts[1] === "agents") {
+      return { tab: "instance-agents", subTab: "overview", settings: "providers" };
+    }
+    if (parts.length === 2 && parts[1] === "limits") {
+      return { tab: "instance-limits", subTab: "overview", settings: "providers" };
+    }
+    if (parts.length === 2 && parts[1] === "history") {
+      return { tab: "instance-history", subTab: "overview", settings: "providers" };
+    }
+    return { tab: "dashboard", subTab: "overview", settings: "providers" };
+  }
   if (first === "settings") {
     const sec = parts[1];
     if (sec === "agents") {
@@ -65,6 +92,24 @@ export function dashboardHash(
   }
   if (tab === "settings") {
     return `#/dashboard/settings/${options?.settings ?? "providers"}`;
+  }
+  if (tab === "instance-overview") {
+    return "#/dashboard/instance/overview";
+  }
+  if (tab === "instance-settings") {
+    return "#/dashboard/instance/settings";
+  }
+  if (tab === "instance-providers") {
+    return "#/dashboard/instance/providers";
+  }
+  if (tab === "instance-agents") {
+    return "#/dashboard/instance/agents";
+  }
+  if (tab === "instance-limits") {
+    return "#/dashboard/instance/limits";
+  }
+  if (tab === "instance-history") {
+    return "#/dashboard/instance/history";
   }
   return `#/dashboard/${tab}`;
 }

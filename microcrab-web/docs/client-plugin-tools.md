@@ -132,17 +132,35 @@ certified transient store; authorized guests may retain their own argument copie
 
 ## Explicit versioned ABI
 
-The runtime supports only `microcrab:client-plugin@0.4.0`, defined by the single
-canonical `crates/client/plugins/wit/client-plugin.wit`. Maintained Variables Injector,
-fixture and MCP guests bind to this directory. `view-target` includes `setting-page`.
-Both visual-only worlds and the optional `tool-plugin` world support settings
-surfaces; adding a target does not grant State, resource, network or tool authority.
+The runtime supports `microcrab:client-plugin@0.4.0` and additive `@0.4.1`, defined
+by the single canonical `crates/client/plugins/wit/client-plugin.wit` (byte-identical
+to the Zig mirror). Maintained unmodified `0.4.0` guests remain supported alongside
+`0.4.1` guests; a single Component must never mix `@0.4.0` and `@0.4.1` imports or
+exports. `view-target` includes `setting-page`. Both visual-only worlds and optional
+tool worlds support settings surfaces; adding a target does not grant State,
+resource, network or tool authority.
 
 The optional `tool-plugin` world adds `start-tool` and `cancel-tool`; both must be
-present together. Visual-only worlds do not gain mandatory tool exports. The
-inspector validates actual imports/exports and the Worker binds exact 0.4.0 imports.
-Production instantiation and WASM execution remain in a dedicated Worker. Type-only
-imports never grant effect capabilities.
+present together. ABI `0.4.1` adds the optional typed `tool-tree` export interface
+(`local-tool-tree`, `network-tool-tree`, `dual-network-tool-tree`). New sessions
+select the flat path-tree `plugin` schema (`action`: `list` | `describe` | `call`,
+`path`, optional `cursor`/`limit`/`arguments`) strictly at `session.create` when
+default-enabled tool providers support `tool-tree@0.4.1`; if any default-enabled
+tool provider is legacy-only `0.4.0`, the legacy `PLUGIN_META_TOOL_DEFINITION`
+catalog is retained and `legacyToolUpgradeNotice` names the providers requiring
+upgrade. Both tree and legacy short16 schemas satisfy `supportsShortPluginArtifacts`.
+The memory-only binding state machine partitions by full executor/session/history
+scope, requires strictly earlier settled `describe` observations (handling real
+Server `error: null` payloads), restricts `prepare`/`execute`/cleanup HTTP to the
+admitted target's grants, clips structured errors safely within 4,000 UTF-16 code
+units, and publishes coalesced same-identity change hints through the existing
+`plugins` variable using `state.inspection`, `session.variables.patch`, and
+`session.variables.operation` (`queued` | `applied` | `rejected` | `unknown`,
+`variable_conflict` CAS retry). Visual-only worlds do not gain mandatory tool exports. The inspector validates actual imports, export names, and
+`tool-tree@0.4.1` function/record/variant signatures, and the Worker binds exact
+imports for the Component's declared ABI version. Production instantiation and WASM
+execution remain in a dedicated Worker. Type-only imports never grant effect
+capabilities.
 
 HTML `render-view` envelopes may declare `view_state: {"$ref":"state"}` to bind
 an explicit plugin variable subtree. Only an exact single-key root object is a
@@ -160,7 +178,8 @@ Their bytes, preferences and KV remain retained; startup never silently upgrades
 unsupported ABI through bundled predecessor repair. Explicit owner replacement is
 required, and no mutation is replayed to migrate an old guest.
 
-From the Frontend repository root, run `npm --prefix frontend run test:plugin-abi`.
+From the Frontend repository root, run `npm --prefix frontend run test:plugin-abi`
+and `npm --prefix frontend run test:browser -- tests/client-plugin-tool-tree-abi.spec.ts --workers=1`.
 The gate exercises the current Zig Variables Injector and MCP Bridge and the Rust
 behavioral fixture through the inspector, jco instantiation, typed manifests,
 renders and tool exports. A current Component with an unsupported import must
@@ -326,9 +345,10 @@ defaults to ReleaseSmall. Zig registrations own IDs, worlds and assets, with
 cache-generated HTML. Direct `zig build install-frontend`
 aggregates both approved public directories; an explicit destination replaces these
 defaults. Installation preserves unrelated entries/defaults, verifies immutable bytes,
-and atomically merges one bounded pointer per destination under locks. Explicit
-adopt-current verifies the previous selected package before retaining its exact hash;
-no artifact hash is hardcoded. The legacy `wasm plugins` Rust package entry remains
+and atomically merges one bounded pointer per destination under locks. Bundled
+indexes emit only `id`, `file`, `sha256`, and `default_enabled` (no `supersedes`
+predecessor chains or automatic browser upgrades); fresh browsers seed defaults
+once without overwriting installed or removed plugins. The legacy `wasm plugins` Rust package entry remains
 for explicit behavioral fixtures and compatibility, never an implicit concurrent
 publisher. Generated bytes remain ignored release inputs, not source commits.
 
@@ -340,7 +360,7 @@ uses the real Zig Component and Worker for protocol/UI/cancellation/history gate
 The packaged MCP suite compares the served index, selected
 Component bytes and digest to the expected assembled directory. The default is
 `frontend/public/plugins`. Isolated preview configurations can set Playwright
-`metadata.packagedPluginDir` to the absolute candidate plugin directory. The MCP upgrade case requires the selected predecessor. Variables Injector uses
+`metadata.packagedPluginDir` to the absolute candidate plugin directory. Variables Injector uses
 its own identity and never inherits a Viewer installation or preferences.
 Retire the Viewer entry from a staged copy of the distribution index before
 assembly. Preserve all unrelated records and owner-installed bytes.

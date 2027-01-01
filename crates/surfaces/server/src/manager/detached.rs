@@ -1139,7 +1139,7 @@ impl Manager {
             Err(error) if lazy_history => {
                 let diagnostic = view::history_diagnostic(error, "recovery");
                 let status = "faulted";
-                let mut session = view::session(self, record, &self.config.provider.model, status);
+                let mut session = view::session(self, record, self.config.legacy_model(), status);
                 view::project_pending_resolution(self, record, &mut session).await?;
                 session["accepts_user_input"] = json!(false);
                 let lineage = format!("unavailable:{}:{}", self.instance, record.id);
@@ -1182,7 +1182,7 @@ impl Manager {
         let mut session = view::session(
             self,
             record,
-            &self.config.provider.model,
+            self.config.legacy_model(),
             if record.archived { "closed" } else { "idle" },
         );
         session["mode"] = if record.pending_resolution.is_some() {
@@ -1658,7 +1658,7 @@ impl Manager {
             let refresh = view::refresh_for_attach(
                 self.directory.as_ref(),
                 managed,
-                &self.config.provider.model,
+                self.config.legacy_model(),
             )
             .await;
             tracing::info!(

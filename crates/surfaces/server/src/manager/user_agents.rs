@@ -42,7 +42,7 @@ impl UserAgentsState {
 
 /// Read-only fallback host for probing components when no live Project Host is selected.
 /// WasmAgent::probe checks `supports()` and links WIT imports without invoking any Host effect.
-pub(in crate::manager) struct ReadOnlyProbeHost;
+pub(crate) struct ReadOnlyProbeHost;
 impl ProcessApi for ReadOnlyProbeHost {}
 impl FsApi for ReadOnlyProbeHost {}
 impl NetApi for ReadOnlyProbeHost {}
@@ -112,7 +112,7 @@ pub(crate) struct UserAgentItemView {
     pub(crate) probe: UserAgentProbeView,
 }
 
-fn check_reserved_tools_on_report(report: &mut WasmProbeReport) {
+pub(crate) fn check_reserved_tools_on_report(report: &mut WasmProbeReport) {
     if !report.healthy {
         return;
     }
@@ -367,7 +367,7 @@ impl Manager {
             result
         })
         .await
-        .unwrap_or_else(|_| self.config.configured_agents().cloned().collect())
+        .unwrap_or_else(|_| self.config.configured_agents())
     }
 
     pub(crate) async fn user_agents_list(

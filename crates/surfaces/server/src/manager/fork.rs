@@ -572,12 +572,7 @@ async fn execute_historical_turn_fork(
         saved.map_err(safe)?;
         closed.map_err(safe)?;
 
-        let mut value = view::session(
-            manager,
-            &destination,
-            &manager.config.provider.model,
-            "idle",
-        );
+        let mut value = view::session(manager, &destination, manager.config.legacy_model(), "idle");
         value["mode"] = json!(sanitized.state.selected_mode);
         value["component"] = json!(pinned_component);
         view::communication_identity(
@@ -850,12 +845,8 @@ pub(super) async fn execute(
         )
         .await?;
         if let Some(point) = pending {
-            let mut value = view::session(
-                manager,
-                &destination,
-                &manager.config.provider.model,
-                "idle",
-            );
+            let mut value =
+                view::session(manager, &destination, manager.config.legacy_model(), "idle");
             value["mode"] = json!(point.state.selected_mode);
             value["component"] = json!(source.component);
             view::communication_identity(
@@ -893,7 +884,7 @@ pub(super) async fn execute(
             )
             .await?;
         let record = managed.record.lock().await.clone();
-        let mut value = view::session(manager, &record, &manager.config.provider.model, "idle");
+        let mut value = view::session(manager, &record, manager.config.legacy_model(), "idle");
         view::project_live_session(&mut value, &managed.session).map_err(safe)?;
         view::project_initialization(&mut value, &managed);
         value["component"] = json!(managed.component);

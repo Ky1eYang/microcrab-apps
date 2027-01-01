@@ -562,7 +562,7 @@ async function bundledInjectorIndexes(page: Page) {
   return { previous, current };
 }
 
-test("a known bundled predecessor upgrades the real Injector while preserving preferences and KV", async ({
+test("bundled startup never overwrites an existing Injector installation and preserves preferences and KV", async ({
   page,
 }) => {
   await nativeBackend(page);
@@ -614,7 +614,7 @@ test("a known bundled predecessor upgrades the real Injector while preserving pr
   }, previous);
   activeIndex = {
     version: 1,
-    plugins: [{ ...current, supersedes: [previous.sha256] }] as any,
+    plugins: [current],
   };
   await page.reload();
   const upgraded = await page.evaluate(async (owner) => {
@@ -692,7 +692,7 @@ test("a known bundled predecessor upgrades the real Injector while preserving pr
       store.close();
     }
   }, owner);
-  expect(upgraded.hash).toBe(current.sha256);
+  expect(upgraded.hash).toBe(previous.sha256);
   expect(upgraded.preferences).toEqual({
     enabled: true,
     disabled: false,
@@ -758,7 +758,7 @@ test("bundled repairs preserve an unlisted installed hash and never reinstall a 
   }, previous);
   activeIndex = {
     version: 1,
-    plugins: [{ ...current, supersedes: ["0".repeat(64)] }] as any,
+    plugins: [current],
   };
   await page.reload();
   const unlistedHash = await page.evaluate(async (owner) => {
@@ -788,7 +788,7 @@ test("bundled repairs preserve an unlisted installed hash and never reinstall a 
   expect(unlistedHash).toBe(previous.sha256);
   activeIndex = {
     version: 1,
-    plugins: [{ ...current, supersedes: [previous.sha256] }] as any,
+    plugins: [current],
   };
   const reinstalled = await page.evaluate(async (owner) => {
     const path = "/src/plugins/registry.ts";
@@ -811,7 +811,7 @@ test("bundled repairs preserve an unlisted installed hash and never reinstall a 
   expect(reinstalled).toBe(false);
 });
 
-test("bundled supersedes lists reject malformed or excessive predecessor hashes", async ({
+test("bundled index rejects any supersedes field", async ({
   page,
 }) => {
   await nativeBackend(page);
@@ -823,13 +823,15 @@ test("bundled supersedes lists reject malformed or excessive predecessor hashes"
     }),
   );
   await page.goto("/");
-  for (const invalid of [
+  for (const rejected of [
+    [],
+    ["a".repeat(64)],
     "not-an-array",
     ["INVALID"],
     [7],
     Array(17).fill("a".repeat(64)),
   ]) {
-    supersedes = invalid;
+    supersedes = rejected;
     const installed = await page.evaluate(async () => {
       const path = "/src/plugins/registry.ts";
       const { PluginRegistry } = await import(path);

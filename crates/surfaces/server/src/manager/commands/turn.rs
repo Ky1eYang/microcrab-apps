@@ -289,7 +289,7 @@ pub(super) async fn settle_started_stream(
     };
     let response = serde_json::to_value(&operation).map_err(|_| serialization())?;
     let directory = manager.directory.clone();
-    let model = manager.config.provider.model.clone();
+    let model = manager.config.legacy_model().map(str::to_owned);
     let owned = managed.clone();
     let worker = tokio::spawn(async move {
         let mut stream = stream;
@@ -442,7 +442,7 @@ pub(super) async fn settle_started_stream(
             ));
         }
         drop(settlement_guard);
-        if let Err(error) = view::refresh(directory.as_ref(), &owned, &model).await
+        if let Err(error) = view::refresh(directory.as_ref(), &owned, model.as_deref()).await
             && !matches!(&error, Error::Busy)
         {
             // View publication runs after settlement and cannot invalidate its receipt.

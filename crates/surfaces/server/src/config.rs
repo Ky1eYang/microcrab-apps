@@ -3,7 +3,7 @@
 //! Public capability/session projections never serialize this structure.
 use crate::auth::AuthConfig;
 mod jsonc;
-mod provider;
+pub(crate) mod provider;
 pub(crate) mod relay;
 pub(crate) mod settings;
 
@@ -241,7 +241,8 @@ pub struct Config {
     #[serde(default = "frontend_dir")]
     pub frontend_dir: PathBuf,
     pub auth: AuthConfig,
-    pub provider: Provider,
+    #[serde(default)]
+    pub provider: Option<Provider>,
     #[serde(default)]
     pub available_models: Vec<ModelChoice>,
     #[serde(default)]
@@ -277,6 +278,15 @@ pub struct Config {
     pub(crate) private_paths: Vec<PathBuf>,
     #[serde(skip)]
     pub(crate) provider_catalog: Option<std::sync::Arc<provider::ResolvedCatalog>>,
+    #[serde(skip)]
+    pub(crate) live_provider_catalog: Option<
+        std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<provider::ResolvedCatalog>>>>,
+    >,
+    #[serde(skip)]
+    pub(crate) live_agents: Option<std::sync::Arc<std::sync::RwLock<Vec<Agent>>>>,
+    #[serde(skip)]
+    pub(crate) live_limit_ceilings:
+        Option<std::sync::Arc<std::sync::RwLock<microcrab_session::Limits>>>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -313,10 +323,10 @@ fn enabled() -> bool {
 fn listen() -> String {
     "127.0.0.1:4096".into()
 }
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     ".microcrab".into()
 }
-fn frontend_dir() -> PathBuf {
+pub(crate) fn frontend_dir() -> PathBuf {
     "public".into()
 }
 fn max_sessions() -> usize {
@@ -365,7 +375,7 @@ impl PostgresConfig {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Storage {
     #[cfg_attr(not(feature = "storage-sqlite"), default)]
@@ -558,8 +568,18 @@ impl Config {
             .unwrap_or_else(|| self.data_dir.join("host-bins"))
     }
 
-    pub(crate) fn configured_agents(&self) -> impl Iterator<Item = &Agent> {
-        self.agent.iter().chain(&self.agents)
+    pub(crate) fn configured_agents(&self) -> Vec<Agent> {
+        if let Some(live) = &self.live_agents {
+            return live.read().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        self.agent.iter().chain(&self.agents).cloned().collect()
+    }
+
+    pub(crate) fn active_limit_ceilings(&self) -> microcrab_session::Limits {
+        if let Some(live) = &self.live_limit_ceilings {
+            return live.read().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        self.limit_ceilings.clone()
     }
 
     /// Startup discovery precedes binary logging. Replay its bounded safe diagnostics
@@ -575,27 +595,93 @@ impl Config {
         }
     }
 
-    pub(crate) fn shared_providers(&self) -> Vec<(String, Provider)> {
-        self.provider_catalog
+    pub(crate) fn active_provider_catalog(
+        &self,
+    ) -> Option<std::sync::Arc<provider::ResolvedCatalog>> {
+        if let Some(live) = &self.live_provider_catalog {
+            return live.read().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        self.provider_catalog.clone()
+    }
+
+    pub fn has_shared_provider(&self) -> bool {
+        self.active_provider_catalog()
+            .is_some_and(|catalog| !catalog.providers.is_empty())
+            || self.provider.is_some()
+    }
+
+    pub(crate) fn legacy_model(&self) -> Option<&str> {
+        self.provider
             .as_ref()
-            .map(|catalog| {
-                catalog
-                    .providers
-                    .iter()
-                    .map(|(id, p)| (id.clone(), p.clone()))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![("configured".into(), self.provider.clone())])
+            .map(|provider| provider.model.as_str())
+    }
+
+    pub(crate) fn default_provider_and_model(&self) -> Option<(String, String)> {
+        if let Some(catalog) = self.active_provider_catalog() {
+            if catalog.providers.is_empty() || catalog.default_provider_id.is_empty() {
+                return None;
+            }
+            let model = catalog
+                .providers
+                .get(&catalog.default_provider_id)
+                .map(|provider| provider.model.clone())
+                .filter(|m| !m.is_empty())?;
+            return Some((catalog.default_provider_id.clone(), model));
+        }
+        self.provider
+            .as_ref()
+            .map(|provider| provider.model.clone())
+            .filter(|m| !m.is_empty())
+            .map(|model| ("configured".to_owned(), model))
+    }
+
+    pub(crate) fn validate_configured_provider(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(provider) = &mut self.provider else {
+            return Ok(());
+        };
+        if let Some(secret) = &mut provider.api_key {
+            *secret = resolve_secret(secret)?;
+        }
+        provider.validate_media_capability()?;
+        if provider.protocol.is_decision() {
+            return Err(Box::new(ConfigError::with_cause(
+                "provider",
+                "unsupported_capability",
+                "native Decision provider cannot be single default provider; configure under `providers` and assign to `functional_decision`",
+            )));
+        }
+        if self.provider_catalog.is_none() || !provider.model.is_empty() {
+            provider.validate_transport_route()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shared_providers(&self) -> Vec<(String, Provider)> {
+        if let Some(catalog) = self.active_provider_catalog() {
+            return catalog
+                .providers
+                .iter()
+                .map(|(id, p)| (id.clone(), p.clone()))
+                .collect();
+        }
+        match &self.provider {
+            Some(provider) => vec![("configured".into(), provider.clone())],
+            None => Vec::new(),
+        }
     }
     pub(crate) fn shared_provider_route(&self, provider_id: &str, model: &str) -> Option<Provider> {
-        if let Some(catalog) = &self.provider_catalog {
+        if let Some(catalog) = self.active_provider_catalog() {
             return catalog
                 .routes
                 .get(&(provider_id.to_owned(), model.to_owned()))
                 .cloned()
                 .or_else(|| catalog.providers.get(provider_id).cloned());
         }
-        (provider_id == "configured").then(|| self.provider.clone())
+        (provider_id == "configured")
+            .then(|| self.provider.clone())
+            .flatten()
     }
     pub(crate) fn discover_provider(
         provider: Provider,
@@ -603,32 +689,28 @@ impl Config {
     ) -> Result<Vec<ModelChoice>, ConfigError> {
         provider::discover_models(provider, id)
     }
-    pub(crate) fn default_provider_id(&self) -> &str {
-        self.provider_catalog
-            .as_ref()
-            .map(|catalog| catalog.default_provider_id.as_str())
-            .unwrap_or("configured")
-    }
 
     pub(crate) fn model_choices(&self) -> Vec<ModelChoice> {
-        self.provider_catalog
-            .as_ref()
-            .map(|catalog| catalog.models.clone())
-            .unwrap_or_else(|| {
-                let metadata = self.available_models.iter().find(|choice| {
-                    choice.provider_id == "configured" && choice.id == self.provider.model
-                });
-                vec![ModelChoice {
-                    id: self.provider.model.clone(),
-                    name: self.provider.model.clone(),
-                    provider_id: "configured".into(),
-                    protocol: self.provider.protocol,
-                    variants: vec!["default".into()],
-                    context_window_tokens: metadata.and_then(|choice| choice.context_window_tokens),
-                    max_output_tokens: metadata.and_then(|choice| choice.max_output_tokens),
-                    provider_output_token_limit: None,
-                }]
-            })
+        if let Some(catalog) = self.active_provider_catalog() {
+            return catalog.models.clone();
+        }
+        let Some(provider) = &self.provider else {
+            return Vec::new();
+        };
+        let metadata = self
+            .available_models
+            .iter()
+            .find(|choice| choice.provider_id == "configured" && choice.id == provider.model);
+        vec![ModelChoice {
+            id: provider.model.clone(),
+            name: provider.model.clone(),
+            provider_id: "configured".into(),
+            protocol: provider.protocol,
+            variants: vec!["default".into()],
+            context_window_tokens: metadata.and_then(|choice| choice.context_window_tokens),
+            max_output_tokens: metadata.and_then(|choice| choice.max_output_tokens),
+            provider_output_token_limit: None,
+        }]
     }
 
     pub(crate) fn resolve_selection(
@@ -638,7 +720,11 @@ impl Config {
         variant: Option<&str>,
     ) -> Result<ResolvedProviderSelection, ConfigError> {
         let variant = variant.filter(|value| !value.is_empty() && *value != "default");
-        let choices = self.model_choices();
+        let snapshot = self.active_provider_catalog();
+        let choices = match &snapshot {
+            Some(catalog) => catalog.models.clone(),
+            None => self.model_choices(),
+        };
         let choice = choices
             .iter()
             .find(|choice| choice.provider_id == provider_id && choice.id == model)
@@ -647,13 +733,16 @@ impl Config {
         {
             return Err(ConfigError::new("model_selection", "unsupported_variant"));
         }
-        let mut provider = match &self.provider_catalog {
+        let mut provider = match &snapshot {
             Some(catalog) => catalog
                 .routes
                 .get(&(provider_id.to_owned(), model.to_owned()))
                 .cloned()
                 .ok_or_else(|| ConfigError::new("model_selection", "model_route_not_found"))?,
-            None => self.provider.clone(),
+            None => self
+                .provider
+                .clone()
+                .ok_or_else(|| ConfigError::new("model_selection", "model_not_found"))?,
         };
         provider.validate_media_capability()?;
         if provider.protocol.is_decision() {
@@ -684,7 +773,7 @@ impl Config {
         Self::read_default_at(&startup)
     }
     pub fn read_default_in(work_dir: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
-        let work_dir = ensure_work_dir(work_dir.as_ref())?;
+        let work_dir = ensure_work_dir(work_dir.as_ref(), true)?;
         Self::read_default_at(&work_dir)
     }
     fn read_default_at(startup: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -699,7 +788,7 @@ impl Config {
         path: impl AsRef<Path>,
         work_dir: impl AsRef<Path>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let work_dir = ensure_work_dir(work_dir.as_ref())?;
+        let work_dir = ensure_work_dir(work_dir.as_ref(), false)?;
         Self::read_at(path.as_ref(), &work_dir)
     }
     fn read_at(path: &Path, startup: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -739,20 +828,14 @@ impl Config {
         if let Some(secret) = &mut config.auth.client_secret {
             *secret = resolve_secret(secret)?;
         }
-        if let Some(secret) = &mut config.provider.api_key {
-            *secret = resolve_secret(secret)?;
-        }
-        config.provider.validate_media_capability()?;
-        if config.provider.protocol.is_decision() {
+        if config.provider.is_none() && config.provider_catalog.is_none() {
             return Err(Box::new(ConfigError::with_cause(
-                "provider",
-                "unsupported_capability",
-                "native Decision provider cannot be single default provider; configure under `providers` and assign to `functional_decision`",
+                "configuration",
+                "invalid_fields",
+                "missing provider configuration",
             )));
         }
-        if config.provider_catalog.is_none() || !config.provider.model.is_empty() {
-            config.provider.validate_transport_route()?;
-        }
+        config.validate_configured_provider()?;
         config.resolve(startup).map_err(|error| {
             ConfigError::with_cause(
                 "configuration",
@@ -879,6 +962,22 @@ impl Config {
     }
 
     pub fn resolve(&mut self, startup: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        self.resolve_inner(startup, false)
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub(crate) fn resolve_managed(
+        &mut self,
+        startup: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.resolve_inner(startup, true)
+    }
+
+    fn resolve_inner(
+        &mut self,
+        startup: &Path,
+        managed: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         self.validate_frame_bytes()?;
         if self.public_origin.is_some() && self.advertised_origin().is_none() {
             return Err(ConfigError::with_cause(
@@ -902,8 +1001,32 @@ impl Config {
         self.startup_dir = startup.canonicalize()?;
         let startup = self.startup_dir.clone();
         let private = startup.join(".microcrab");
-        std::fs::create_dir_all(&private)?;
-        let private = private.canonicalize()?;
+        let resolved_data = if self.data_dir.is_absolute() {
+            self.data_dir.clone()
+        } else {
+            startup.join(&self.data_dir)
+        };
+        let needs_default_private = {
+            let mut norm = std::path::PathBuf::new();
+            for c in resolved_data.components() {
+                match c {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        norm.pop();
+                    }
+                    other => norm.push(other.as_os_str()),
+                }
+            }
+            norm.starts_with(&private)
+        };
+        if needs_default_private {
+            std::fs::create_dir_all(&private)?;
+        }
+        let private = if private.exists() {
+            private.canonicalize()?
+        } else {
+            private
+        };
         if !self.private_paths.contains(&private) {
             self.private_paths.push(private);
         }
@@ -915,8 +1038,13 @@ impl Config {
         if !self.data_dir.is_absolute() {
             self.data_dir = startup.join(&self.data_dir);
         }
-        std::fs::create_dir_all(&self.data_dir)?;
+        if !self.data_dir.is_dir() {
+            std::fs::create_dir_all(&self.data_dir)?;
+        }
         self.data_dir = self.data_dir.canonicalize()?;
+        if !managed {
+            crate::deployment::require_declarative_root(&self.data_dir)?;
+        }
         if let Some(bins_dir) = &mut self.ssh_host_bins_dir
             && !bins_dir.is_absolute()
         {
@@ -928,7 +1056,9 @@ impl Config {
         if !self.frontend_dir.is_absolute() {
             self.frontend_dir = startup.join(&self.frontend_dir);
         }
-        std::fs::create_dir_all(&self.frontend_dir)?;
+        if !self.frontend_dir.is_dir() {
+            std::fs::create_dir_all(&self.frontend_dir)?;
+        }
         self.frontend_dir = self.frontend_dir.canonicalize()?;
         if self
             .private_paths
@@ -959,11 +1089,21 @@ impl Config {
         Ok(())
     }
 }
-fn ensure_work_dir(work_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(work_dir)
-        .map_err(|error| ConfigError::io_source("configuration", &error))?;
-    std::fs::create_dir_all(work_dir.join(".microcrab"))
-        .map_err(|error| ConfigError::io_source("configuration", &error))?;
+fn ensure_work_dir(
+    work_dir: &Path,
+    create_default_private: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if !work_dir.is_dir() {
+        std::fs::create_dir_all(work_dir)
+            .map_err(|error| ConfigError::io_source("configuration", &error))?;
+    }
+    if create_default_private {
+        let private = work_dir.join(".microcrab");
+        if !private.is_dir() {
+            std::fs::create_dir_all(&private)
+                .map_err(|error| ConfigError::io_source("configuration", &error))?;
+        }
+    }
     work_dir
         .canonicalize()
         .map_err(|error| ConfigError::io_source("configuration", &error).into())

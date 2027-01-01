@@ -8,6 +8,7 @@ interface SocketScope {
     requestId: number,
     value: Json,
     current?: () => boolean,
+    terminal?: boolean,
   ) => void | Promise<void>;
 }
 
@@ -169,6 +170,7 @@ export class PluginNetwork {
                 ...(event.id !== undefined ? { id: redact(event.id) } : {}),
               },
               current,
+              false,
             );
             this.nextSseAt = performance.now() + SSE_INTERVAL_MS;
           });
@@ -273,22 +275,32 @@ export class PluginNetwork {
             socket.close(4009, "message quota");
             return;
           }
-          scope.event(requestId, {
-            type: "ws-message",
-            handle: id,
-            data: event.data,
-          });
+          scope.event(
+            requestId,
+            {
+              type: "ws-message",
+              handle: id,
+              data: event.data,
+            },
+            undefined,
+            false,
+          );
         };
         socket.onclose = (event) => {
           const deliver = !retired && scope.isCurrent();
           cleanup(`WebSocket closed before open: ${event.code}`);
           if (!deliver) return;
-          scope.event(requestId, {
-            type: "ws-close",
-            handle: id,
-            code: event.code,
-            reason: event.reason,
-          });
+          scope.event(
+            requestId,
+            {
+              type: "ws-close",
+              handle: id,
+              code: event.code,
+              reason: event.reason,
+            },
+            undefined,
+            false,
+          );
         };
       });
     }

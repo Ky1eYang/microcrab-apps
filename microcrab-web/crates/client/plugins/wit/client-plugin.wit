@@ -1,4 +1,4 @@
-package microcrab:client-plugin@0.4.0;
+package microcrab:client-plugin@0.4.1;
 
 interface view-types {
     enum view-target { sidebar, expanded-page, session-tab, block-slot, setting-page }
@@ -109,4 +109,110 @@ world tool-plugin {
     export cancel-tool: func(ctx: string) -> string;
     import net;
     import resources;
+}
+
+/// Typed virtual tool-tree provider contract. Exporting this interface grants no Host capabilities.
+/// Paths contain decoded, provider-relative segments. The empty path is the mount.
+interface tool-tree {
+    type path = list<string>;
+    enum node-kind { directory, tool }
+    record entry {
+        segment: string,
+        kind: node-kind,
+        summary: string,
+    }
+    record browse {
+        at: path,
+        cursor: option<string>,
+        limit: u32,
+    }
+    record page {
+        entries: list<entry>,
+        next-cursor: option<string>,
+    }
+
+    /// References to existing Host grants. Never endpoints or credentials.
+    record resource-ref {
+        id: string,
+        revision: string,
+    }
+    /// Stable semantic identity excluding changing data and per-request IDs.
+    /// The private key is a bounded canonical byte sequence, never a secret.
+    record target {
+        key: list<u8>,
+        resources: list<resource-ref>,
+    }
+    record descriptor {
+        description: string,
+        input-schema-json: string,
+        output-schema-json: option<string>,
+        hints-json: option<string>,
+        private-target: target,
+    }
+
+    /// Only the Host can initiate prepare, as part of a model call.
+    /// Prepare retains one continuation in the Guest under the exact identity.
+    variant request {
+        browse-directory(browse),
+        describe(path),
+        prepare(path),
+    }
+    /// The Host validates the live descriptor against the committed observation
+    /// before sending execute. The continuation is consumed exactly once.
+    record execution {
+        at: path,
+        arguments-json: string,
+    }
+    enum effect-outcome { not-dispatched, rejected, succeeded, failed, unknown }
+    record failure {
+        code: string,
+        message: string,
+        outcome: effect-outcome,
+        details-json: option<string>,
+    }
+    variant progress {
+        pending,
+        listed(page),
+        described(descriptor),
+        prepared(descriptor),
+        completed(string),
+        failed(failure),
+    }
+    /// Echo the exact tool_invocation from ctx. The optional UI patch is
+    /// validated separately and cannot contain a second completion or effects.
+    record step {
+        identity-json: string,
+        state: progress,
+        vars-patch-json: option<string>,
+        rerender: bool,
+    }
+    record host-event {
+        request-id: u32,
+        terminal: bool,
+        response: result<string, string>,
+    }
+    start: func(op: request, ctx: string) -> step;
+    resume: func(event: host-event, ctx: string) -> step;
+    execute: func(op: execution, ctx: string) -> step;
+    /// Cleanup may update UI but cannot settle the invocation a second time.
+    cancel: func(ctx: string) -> option<string>;
+}
+
+/// Minimal provider. No ambient Host imports beyond existing view types.
+world local-tool-tree {
+    include plugin-exports;
+    export tool-tree;
+}
+
+/// Composition for a provider that uses configured network resources.
+world network-tool-tree {
+    include local-tool-tree;
+    import net;
+    import resources;
+}
+
+/// Retain top-level start-tool and cancel-tool for frozen legacy catalogs.
+world dual-network-tool-tree {
+    include tool-plugin;
+    export tool-tree;
 }

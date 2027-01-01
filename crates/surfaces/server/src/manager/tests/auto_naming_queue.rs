@@ -323,7 +323,7 @@ async fn successful_commands(storage: &str) {
         super::super::naming::run(
             restored,
             reopened.directory.clone(),
-            "test".into(),
+            Some("test".into()),
             SessionInput::text("after restart"),
             reopened.instance.clone(),
         )

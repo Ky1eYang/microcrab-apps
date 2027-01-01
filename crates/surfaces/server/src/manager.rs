@@ -1,7 +1,7 @@
 //! Authenticated Session ownership. Accepted commands and activation are tracked;
 //! sockets own subscriptions only. Registry/admission locks never cover async IO.
 mod agent_init;
-mod assembly;
+pub(crate) mod assembly;
 #[cfg(test)]
 pub(crate) use assembly::test_child_journals;
 mod attachments;
@@ -153,34 +153,49 @@ struct ManagedFlags {
 pub(crate) async fn open_app_storage(
     config: &Config,
 ) -> Result<crate::storage::app::AppStorage, Error> {
+    open_app_storage_with_binding(config, None).await
+}
+
+pub(crate) async fn open_app_storage_with_binding(
+    config: &Config,
+    expected_binding: Option<&crate::storage::binding::TargetReceipt>,
+) -> Result<crate::storage::app::AppStorage, Error> {
     let namespace = config.data_dir.to_string_lossy().into_owned();
     let frame_cap = config.max_frame_bytes;
     let res = match config.storage {
         Storage::File => {
             #[cfg(feature = "storage-file")]
             {
-                crate::storage::app::AppStorage::open_file(
-                    config.data_dir.join("storage"),
-                    namespace,
-                    frame_cap,
-                )
+                let root = config.data_dir.join("storage");
+                match expected_binding {
+                    Some(binding) => crate::storage::app::AppStorage::open_file_managed(
+                        root, namespace, frame_cap, binding,
+                    ),
+                    None => crate::storage::app::AppStorage::open_file(root, namespace, frame_cap),
+                }
             }
             #[cfg(not(feature = "storage-file"))]
             {
+                let _ = expected_binding;
                 return Err(Error::config("File storage support is not compiled"));
             }
         }
         Storage::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                crate::storage::app::AppStorage::open_sqlite(
-                    config.data_dir.join("storage.sqlite"),
-                    namespace,
-                    frame_cap,
-                )
+                let path = config.data_dir.join("storage.sqlite");
+                match expected_binding {
+                    Some(binding) => crate::storage::app::AppStorage::open_sqlite_managed(
+                        path, namespace, frame_cap, binding,
+                    ),
+                    None => {
+                        crate::storage::app::AppStorage::open_sqlite(path, namespace, frame_cap)
+                    }
+                }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
+                let _ = expected_binding;
                 return Err(Error::config("SQLite support is not compiled"));
             }
         }
@@ -196,17 +211,21 @@ pub(crate) async fn open_app_storage(
                 let url = pg.resolved_url().map_err(|e| {
                     Error::config_with_private("Invalid postgres URL", e.to_string())
                 })?;
-                crate::storage::app::AppStorage::open_postgres(
-                    crate::storage::app::PostgresOpenOptions {
-                        url,
-                        schema: pg.schema.clone(),
-                        namespace,
-                        frame_cap,
-                        max_conns: pg.max_conns,
-                        read_only: false,
-                    },
-                )
-                .await
+                let options = crate::storage::app::PostgresOpenOptions {
+                    url,
+                    schema: pg.schema.clone(),
+                    namespace,
+                    frame_cap,
+                    max_conns: pg.max_conns,
+                    read_only: false,
+                };
+                match expected_binding {
+                    Some(binding) => {
+                        crate::storage::app::AppStorage::open_postgres_managed(options, binding)
+                            .await
+                    }
+                    None => crate::storage::app::AppStorage::open_postgres(options).await,
+                }
             }
             #[cfg(not(feature = "storage-postgres"))]
             {
@@ -814,6 +833,23 @@ impl Manager {
         let host = host.unwrap_or_else(|| Arc::new(crate::noop::NoopHost));
         Self::initialize(config, host, None, embedded, Some(deployment)).await
     }
+    #[cfg(feature = "storage-sqlite")]
+    pub(crate) async fn for_managed_application(
+        config: Config,
+        host: Option<Arc<dyn Host>>,
+        expected_binding: crate::storage::binding::TargetReceipt,
+    ) -> Result<Arc<Self>, Error> {
+        let embedded = host.is_some();
+        let host = host.unwrap_or_else(|| Arc::new(crate::noop::NoopHost));
+        config.validate_storage_namespace().map_err(|error| {
+            Error::config_with_private("Server storage namespace is invalid", error.to_string())
+        })?;
+        let storage = open_app_storage_with_binding(&config, Some(&expected_binding)).await?;
+        let directory: Arc<dyn Directory> = Arc::new(
+            crate::storage::orchestrator::directory::AppDirectory::new(storage.clone()),
+        );
+        Self::initialize_storage(config, host, None, embedded, storage, directory, None).await
+    }
     #[cfg(test)]
     pub(crate) async fn with_client(
         config: Config,
@@ -899,7 +935,7 @@ impl Manager {
         );
         config
             .session_defaults
-            .validate(&config.limit_ceilings)
+            .validate(&config.active_limit_ceilings())
             .map_err(|e| Error::Config(e.into()))?;
         let unowned = directory.unavailable_unowned_count().await?;
         if unowned != 0 {
@@ -1478,6 +1514,9 @@ impl Manager {
                 if already_live {
                     return Err(WireError::new("closed", "Session closed during activation; reopen it"));
                 }
+                if record.model_selection.is_none() {
+                    return Err(model::selection_required());
+                }
                 if let Some(route) = route { route.validate()?; }
                 let speaker_owner = record.owner.clone();
                 let speaker_project = record.project_id.clone();
@@ -1769,12 +1808,7 @@ impl Manager {
         serde_json::json!({"permissions": permissions, "round_limits": round_limits})
     }
     async fn refresh(&self, managed: &Managed) -> Result<Value, Error> {
-        view::refresh(
-            self.directory.as_ref(),
-            managed,
-            &self.config.provider.model,
-        )
-        .await
+        view::refresh(self.directory.as_ref(), managed, self.config.legacy_model()).await
     }
     pub fn stop_relay(&self) {
         self.relay_runtime.stop();
@@ -1836,6 +1870,16 @@ pub(crate) fn safe(error: Error) -> WireError {
             if reason.public_reason() == Some("session faulted; create a new session") =>
         {
             WireError::new("session_faulted", "Session recovery is required")
+        }
+        Error::Config(reason)
+            if reason
+                .public_reason()
+                .is_some_and(|r| r.starts_with("model_selection_required:")) =>
+        {
+            WireError::new(
+                "model_selection_required",
+                "No model is selected; configure a provider and select a model before starting a model turn",
+            )
         }
         Error::Config(_) => WireError::new("invalid_request", &description),
         Error::Denied(_) => WireError::new("permission_denied", &description),

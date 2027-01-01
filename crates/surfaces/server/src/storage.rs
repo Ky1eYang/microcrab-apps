@@ -5,6 +5,7 @@
 //! and the active `File`, `Sqlite`, or `Postgres` runtime authority (`app`).
 
 pub mod app;
+pub mod binding;
 pub mod content;
 pub mod domain;
 #[cfg(feature = "storage-file")]

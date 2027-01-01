@@ -16,17 +16,17 @@ pub mod owner;
 mod tests;
 
 mod recovery;
+use super::binding::{TargetReceipt, verify_open_binding};
 use super::content::{
     ContentAssembly, DEFAULT_CHUNK_BYTES, MAX_ENCODED_FRAME_OVERHEAD, checked_chunk_count,
     prepare_content,
 };
-use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
+use super::schema::{Engine, SCHEMA_FORMAT_VERSION, render_ddl};
 use crate::storage::domain::directory::DirectoryPort;
 use crate::storage::sql::codecs::parse_session_state;
 use async_trait::async_trait;
 use microcrab_storage::ir::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -73,11 +73,30 @@ pub struct SqliteStorageInstance {
 }
 
 impl SqliteStorageInstance {
-    /// Open or bootstrap a fresh writable 30-table SQLite database.
+    /// Open or bootstrap a fresh writable 30-table SQLite database (unmanaged declarative mode).
     pub fn open(
         db_path: impl AsRef<Path>,
         namespace: impl Into<String>,
         frame_cap: usize,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(db_path, namespace, frame_cap, None)
+    }
+
+    /// Open a managed SQLite database requiring an exact matching target-side binding receipt.
+    pub fn open_managed(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: &TargetReceipt,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(db_path, namespace, frame_cap, Some(expected_binding))
+    }
+
+    fn open_with_binding(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: Option<&TargetReceipt>,
     ) -> StoreResult<Self> {
         let db_path = db_path.as_ref().to_path_buf();
         let namespace = namespace.into();
@@ -91,17 +110,27 @@ impl SqliteStorageInstance {
                 "frame_cap must be positive".into(),
             ));
         }
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| StoreError::Unavailable(format!("create db parent failed: {e}")))?;
-        }
-        let mut conn = Connection::open(&db_path)
-            .map_err(|e| StoreError::Unavailable(format!("open sqlite failed: {e}")))?;
+        let mut conn = if expected_binding.is_some() {
+            // Managed opens must never create a parent directory or empty replacement DB file.
+            Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| StoreError::Unavailable(format!("open managed sqlite failed: {e}")))?
+        } else {
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    StoreError::Unavailable(format!("create db parent failed: {e}"))
+                })?;
+            }
+            Connection::open(&db_path)
+                .map_err(|e| StoreError::Unavailable(format!("open sqlite failed: {e}")))?
+        };
         configure_connection(&conn, true)?;
-        // Verify schema BEFORE mutating journal_mode/PRAGMAs so refused legacy DBs stay byte-identical.
-        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, true)?;
+        // Verify format and binding BEFORE mutating journal_mode/PRAGMAs so refused legacy DBs stay byte-identical.
+        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, true, expected_binding)?;
         configure_connection(&conn, false)?;
 
         let wal_path = {
@@ -186,7 +215,7 @@ impl SqliteStorageInstance {
         )
         .map_err(|e| StoreError::Unavailable(format!("open readonly sqlite failed: {e}")))?;
         configure_connection(&conn, true)?;
-        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, false)?;
+        let writer_epoch = bootstrap_or_verify(&mut conn, &namespace, false, None)?;
         Ok(Self {
             db_path,
             namespace,
@@ -459,27 +488,20 @@ fn bootstrap_or_verify(
     conn: &mut Connection,
     expected_namespace: &str,
     allow_bootstrap: bool,
+    expected_binding: Option<&TargetReceipt>,
 ) -> StoreResult<u64> {
-    let existing: BTreeSet<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(map_sql_err)?;
-        let mut out = BTreeSet::new();
-        for row in rows {
-            out.insert(row.map_err(map_sql_err)?);
-        }
-        out
-    };
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
 
-    if existing.is_empty() {
-        if !allow_bootstrap {
+    if table_count == 0 {
+        if !allow_bootstrap || expected_binding.is_some() {
             return Err(StoreError::Unsupported(
-                "empty database cannot be opened read-only without schema".into(),
+                "empty database cannot be opened without explicit bootstrap or binding".into(),
             ));
         }
         // Enable incremental auto_vacuum before creating the first table on fresh DBs.
@@ -489,7 +511,7 @@ fn bootstrap_or_verify(
         let tx = conn.transaction().map_err(map_sql_err)?;
         tx.execute_batch(&ddl).map_err(map_sql_err)?;
         tx.execute(
-            "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since) VALUES (1, ?1, ?2, 1, NULL)",
+            "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since, installation_id, binding_id, binding_operation_id) VALUES (1, ?1, ?2, 1, NULL, NULL, NULL, NULL)",
             params![expected_namespace, SCHEMA_FORMAT_VERSION],
         )
         .map_err(map_sql_err)?;
@@ -497,60 +519,28 @@ fn bootstrap_or_verify(
         return Ok(1);
     }
 
-    let expected_tables: BTreeSet<String> = TABLES.iter().map(|t| t.name.to_owned()).collect();
-    if existing != expected_tables {
+    let has_store_meta: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='store_meta'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if has_store_meta != 1 {
         return Err(StoreError::Unsupported(
-            "incompatible or mixed sqlite schema; refusing before any write".into(),
+            "incompatible or foreign sqlite database (missing store_meta); refusing before any write".into(),
         ));
     }
 
-    // Check store_meta.format BEFORE full DDL comparison so legacy v2 databases fail closed
-    // with an actionable upgrade/reset message without touching a single byte of the file.
-    if let Ok(Some(format)) = conn
+    let format: Option<i64> = conn
         .query_row(
             "SELECT format FROM store_meta WHERE singleton = 1",
             [],
             |r| r.get::<_, i64>(0),
         )
         .optional()
-        && format != SCHEMA_FORMAT_VERSION
-    {
-        return Err(StoreError::Unsupported(format!(
-            "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} SQLite store before starting microcrab-server)"
-        )));
-    }
-
-    // Compare the engine-normalized definitions, including checks and partial
-    // predicates. Do not execute DDL on the database under inspection.
-    fn definitions(db: &Connection) -> StoreResult<Vec<String>> {
-        let mut stmt = db.prepare(
-            "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY type,name"
-        ).map_err(map_sql_err)?;
-        stmt.query_map([], |r| r.get(0))
-            .map_err(map_sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_sql_err)
-    }
-    let reference = Connection::open_in_memory().map_err(map_sql_err)?;
-    reference
-        .execute_batch(&render_ddl(Engine::Sqlite))
         .map_err(map_sql_err)?;
-    if definitions(conn)? != definitions(&reference)? {
-        return Err(StoreError::Unsupported(
-            "SQLite schema differs from storage dictionary".into(),
-        ));
-    }
-
-    let meta: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT namespace, format FROM store_meta WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(map_sql_err)?;
-
-    let Some((ns, format)) = meta else {
+    let Some(format) = format else {
         return Err(StoreError::Corrupt(
             "store_meta singleton row missing in initialized schema".into(),
         ));
@@ -560,6 +550,24 @@ fn bootstrap_or_verify(
             "unsupported store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} SQLite store before starting microcrab-server)"
         )));
     }
+
+    let meta: Option<(String, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT namespace, format, installation_id, binding_id, binding_operation_id FROM store_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    let Some((ns, _format, inst, bind, op)) = meta else {
+        return Err(StoreError::Corrupt(
+            "store_meta singleton row missing in initialized schema".into(),
+        ));
+    };
+    let actual_binding =
+        TargetReceipt::from_bytes(inst.as_deref(), bind.as_deref(), op.as_deref())?;
+    verify_open_binding(actual_binding, expected_binding)?;
     if ns != expected_namespace {
         return Err(StoreError::DeniedScope(
             "store namespace does not match configured namespace".into(),

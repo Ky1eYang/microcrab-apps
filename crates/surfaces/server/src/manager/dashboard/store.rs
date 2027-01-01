@@ -30,6 +30,8 @@ fn projection_cutoff(now_ms: u64, observed_since_ms: u64) -> u64 {
 enum Command {
     Wake,
     Read(String, oneshot::Sender<Result<Snapshot, Error>>),
+    #[cfg(feature = "storage-sqlite")]
+    ReadAll(oneshot::Sender<Result<Snapshot, Error>>),
     BeforePurge(Vec<StreamKey>, oneshot::Sender<Result<(), Error>>),
     Close,
 }
@@ -393,21 +395,46 @@ impl Dashboard {
                         let _ = reply.send(result);
                         continue;
                     }
-                    if let Some(Command::Read(owner, reply)) = command {
-                        let result = drain_result.and_then(|()| rt.block_on(store.read(&owner, cutoff, CAPACITY))).and_then(
-                            |raw_rows| {
-                                let mut events = Vec::with_capacity(raw_rows.len());
-                                for r in raw_rows {
-                                    events.push(serde_json::from_slice::<Event>(&r.metrics_bytes)?);
-                                }
-                                Ok(Snapshot {
-                                    capacity_reached: events.len() >= CAPACITY,
-                                    rows: events,
-                                    observed_since_ms,
-                                })
-                            },
-                        );
-                        let _ = reply.send(result);
+                    match command {
+                        Some(Command::Read(owner, reply)) => {
+                            let result = drain_result
+                                .and_then(|()| rt.block_on(store.read(&owner, cutoff, CAPACITY)))
+                                .and_then(|raw_rows| {
+                                    let mut events = Vec::with_capacity(raw_rows.len());
+                                    for r in raw_rows {
+                                        events.push(serde_json::from_slice::<Event>(&r.metrics_bytes)?);
+                                    }
+                                    Ok(Snapshot {
+                                        capacity_reached: events.len() >= CAPACITY,
+                                        rows: events,
+                                        observed_since_ms,
+                                    })
+                                });
+                            let _ = reply.send(result);
+                        }
+                        #[cfg(feature = "storage-sqlite")]
+                        Some(Command::ReadAll(reply)) => {
+                            let result = drain_result
+                                .and_then(|()| rt.block_on(store.read_all(cutoff, CAPACITY)))
+                                .and_then(|raw_rows| {
+                                    let mut events = Vec::with_capacity(raw_rows.len());
+                                    for r in raw_rows {
+                                        let mut ev =
+                                            serde_json::from_slice::<Event>(&r.metrics_bytes)?;
+                                        ev.source_id.clear();
+                                        ev.source_label = None;
+                                        ev.request_id = None;
+                                        events.push(ev);
+                                    }
+                                    Ok(Snapshot {
+                                        capacity_reached: events.len() >= CAPACITY,
+                                        rows: events,
+                                        observed_since_ms,
+                                    })
+                                });
+                            let _ = reply.send(result);
+                        }
+                        _ => {}
                     }
                 }
             })?;
@@ -520,6 +547,23 @@ impl Dashboard {
         response
             .await
             .map_err(|_| Error::audit("Dashboard projection read was not acknowledged"))?
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub(super) async fn snapshot_all(&self) -> Result<Snapshot, Error> {
+        let (reply, response) = oneshot::channel();
+        self.0
+            .commands
+            .try_send(Command::ReadAll(reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => Error::Busy,
+                mpsc::TrySendError::Disconnected(_) => {
+                    Error::audit("Dashboard projection worker unavailable")
+                }
+            })?;
+        response
+            .await
+            .map_err(|_| Error::audit("Dashboard aggregate read was not acknowledged"))?
     }
 
     pub(in crate::manager) async fn close(&self) -> Result<(), Error> {

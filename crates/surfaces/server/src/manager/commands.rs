@@ -289,7 +289,7 @@ fn apply_sealed_vault_delta(
     let mut projection = view::session(
         manager,
         record,
-        &manager.config.provider.model,
+        manager.config.legacy_model(),
         if managed.hub.operation().is_some() {
             "running"
         } else {
@@ -888,7 +888,7 @@ async fn dispatch_session(
             return Ok(closed);
         } else {
             let mut closed =
-                view::session(manager, &record, &manager.config.provider.model, "closed");
+                view::session(manager, &record, manager.config.legacy_model(), "closed");
             view::project_pending_resolution(manager, &record, &mut closed).await?;
             return Ok(closed);
         }
@@ -920,6 +920,38 @@ async fn dispatch_session(
         && let Some(renamed) = lifecycle::rename_dormant(manager, owner, id, command).await?
     {
         return Ok(renamed);
+    }
+    if command.method == SESSION_SET_MODEL
+        && let Some(updated) = super::model::select_dormant(manager, owner, id, command).await?
+    {
+        return Ok(updated);
+    }
+    if record.model_selection.is_none()
+        && matches!(
+            command.method.as_str(),
+            SESSION_OPEN
+                | TURN_SUBMIT
+                | TURN_RETRY
+                | INBOX_RESUME
+                | TURN_QUEUE
+                | TURN_STEER
+                | SESSION_COMPACT
+                | SESSION_SLASH
+        )
+    {
+        let slot = manager
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(id)
+            .cloned();
+        let is_active = match slot {
+            Some(slot) => slot.active.lock().await.is_some(),
+            None => false,
+        };
+        if !is_active {
+            return Err(super::model::selection_required());
+        }
     }
     if record.pending_resolution.is_some()
         && matches!(command.method.as_str(), PERMISSION_GET | PERMISSION_SET)
@@ -1182,7 +1214,7 @@ async fn dispatch_active(
             let result = view::session(
                 manager,
                 &record,
-                &manager.config.provider.model,
+                manager.config.legacy_model(),
                 if managed.hub.operation().is_some() {
                     "running"
                 } else {
@@ -1317,7 +1349,7 @@ async fn dispatch_active(
                     "idle"
                 };
             let mut session =
-                view::session(manager, &record, &manager.config.provider.model, status);
+                view::session(manager, &record, manager.config.legacy_model(), status);
             // select_mode has returned successfully. Report the applied fact
             // from this exact runtime, not the just-written Directory selection.
             view::project_live_session(&mut session, &managed.session).map_err(safe)?;

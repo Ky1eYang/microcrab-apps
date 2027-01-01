@@ -413,7 +413,7 @@ pub(in crate::manager) async fn list_item(
             let mut value = view::session(
                 manager,
                 &record,
-                &manager.config.provider.model,
+                manager.config.legacy_model(),
                 if record.archived { "closed" } else { "idle" },
             );
             if !activating {

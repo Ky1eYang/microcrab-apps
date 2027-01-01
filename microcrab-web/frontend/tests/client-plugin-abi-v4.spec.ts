@@ -1,5 +1,4 @@
 import { expect, test } from "@playwright/test";
-import { createHash } from "node:crypto";
 import { maintainedPluginBundle } from "./plugin-bundle-fixture";
 
 test.setTimeout(180_000);
@@ -31,7 +30,7 @@ test("current Components execute their declared typed surfaces and tools", async
       const inspection = await inspectComponent(bytes);
       const effects: string[] = [];
       const host: Record<string, unknown> = {};
-      const v = "0.4.0";
+      const v = inspection.abi;
       host[`microcrab:client-plugin/view-types@${v}`] = {};
       for (const cap of [
         "session-state",
@@ -169,7 +168,6 @@ for (const rejected of [
       const offset = bytes.indexOf("microcrab:client-plugin/view-types@0.4.0");
       expect(offset).toBeGreaterThan(0);
       bytes.write(rejected, offset, "ascii");
-      const hash = createHash("sha256").update(bytes).digest("hex");
       await page.route("**" + invalidPath, (route) =>
         route.fulfill({ contentType: "application/wasm", body: bytes }),
       );
@@ -177,7 +175,7 @@ for (const rejected of [
         route.fulfill({
           json: {
             version: 1,
-            plugins: [{ ...replacement, supersedes: [hash] }],
+            plugins: [replacement],
           },
         }),
       );

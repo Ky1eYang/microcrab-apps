@@ -49,56 +49,22 @@ fn malformed_and_colliding_declarations_fail_without_building() {
     assert!(discover(&data, &BTreeSet::new()).is_err());
 }
 #[test]
-fn supersedes_discovery_and_install_records_preserve_optional_shape() {
-    let mut data = metadata();
+fn install_records_emit_only_canonical_fields_and_reject_supersedes() {
+    let data = metadata();
     let hash = "d758213d4827327b8c41df43152b46d0c2a78d9930b1fdd892481a8245e53587";
-    data["packages"][0]["metadata"]["microcrab"]["supersedes"] = json!([hash]);
     let plugins = discover(&data, &BTreeSet::new()).unwrap();
-    assert!(plugins[0].supersedes.is_empty());
-    assert_eq!(plugins[1].supersedes, vec![hash]);
     assert_eq!(
         installed_record(&plugins[0], "fixture.wasm", hash),
         json!({"id":"microcrab.fixture","file":"fixture.wasm","sha256":hash,"default_enabled":false})
     );
     assert_eq!(
         installed_record(&plugins[1], "panel.wasm", hash),
-        json!({"id":"microcrab.test-panel","file":"panel.wasm","sha256":hash,"default_enabled":true,"supersedes":[hash]})
+        json!({"id":"microcrab.test-panel","file":"panel.wasm","sha256":hash,"default_enabled":true})
     );
-    data["packages"][0]["metadata"]["microcrab"]["supersedes"] = json!([]);
-    let plugins = discover(&data, &BTreeSet::from(["panel".into()])).unwrap();
-    assert!(plugins[0].supersedes.is_empty());
-    assert!(
-        installed_record(&plugins[0], "panel.wasm", hash)
-            .get("supersedes")
-            .is_none()
-    );
-    data["packages"][0]["metadata"]["microcrab"]["supersedes"] = json!(vec![hash; 16]);
-    assert_eq!(
-        discover(&data, &BTreeSet::new()).unwrap()[1]
-            .supersedes
-            .len(),
-        16
-    );
-}
-#[test]
-fn malformed_supersedes_fail_discovery_even_before_selection() {
-    let hash = "a".repeat(64);
-    for value in [
-        Value::Null,
-        json!(hash),
-        json!({}),
-        json!(false),
-        json!([null]),
-        json!([42]),
-        json!(["a".repeat(63)]),
-        json!(["a".repeat(65)]),
-        json!(["A".repeat(64)]),
-        json!(["g".repeat(64)]),
-        json!(vec![hash; 17]),
-    ] {
-        let mut data = metadata();
-        data["packages"][0]["metadata"]["microcrab"]["supersedes"] = value.clone();
-        let error = discover(&data, &BTreeSet::from(["fixture".into()])).unwrap_err();
+    for value in [Value::Null, json!([]), json!([hash]), json!("bad")] {
+        let mut rejected = metadata();
+        rejected["packages"][0]["metadata"]["microcrab"]["supersedes"] = value.clone();
+        let error = discover(&rejected, &BTreeSet::from(["fixture".into()])).unwrap_err();
         assert!(error.to_string().contains("supersedes"), "{value}: {error}");
     }
 }

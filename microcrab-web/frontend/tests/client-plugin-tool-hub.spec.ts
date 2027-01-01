@@ -916,7 +916,9 @@ test("persisted inventory refreshes new operations while exact admitted input st
     // Exercise the canonical preprocess owner without a worker or server mock
     // manufacturing variables. This registry stub supplies only live discovery.
     plugins.registry = {
+      getSnapshot: () => [],
       toolInventory: () => inventory,
+      buildToolInventory: () => inventory,
       beforeSubmit: async (input: string) => ({
         input,
         variables: {

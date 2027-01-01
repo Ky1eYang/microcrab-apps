@@ -329,7 +329,7 @@ async fn dispatch_inner(
             return Ok(Some(json!({
                 "items": super::super::providers::choices(manager,owner).await?,
                 "metadata_status": manager.model_metadata.status(),
-                "default_model_selection": manager.effective_settings(owner,None,None).await?.0.model_selection.unwrap_or_else(||super::super::model::default_selection(&manager.config)),
+                "default_model_selection": manager.effective_settings(owner,None,None).await?.0.model_selection.or_else(||super::super::model::default_selection(&manager.config)),
             })));
         }
         "model.metadata" => {
@@ -348,7 +348,7 @@ async fn dispatch_inner(
             }
             let status = manager.model_metadata.refresh().await.map_err(safe)?;
             return Ok(Some(
-                json!({"metadata_status":status,"items":super::super::providers::choices(manager,owner).await?,"default_model_selection":manager.effective_settings(owner,None,None).await?.0.model_selection.unwrap_or_else(||super::super::model::default_selection(&manager.config))}),
+                json!({"metadata_status":status,"items":super::super::providers::choices(manager,owner).await?,"default_model_selection":manager.effective_settings(owner,None,None).await?.0.model_selection.or_else(||super::super::model::default_selection(&manager.config))}),
             ));
         }
         "conversation.binding" => {

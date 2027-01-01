@@ -118,38 +118,39 @@ impl Flavors {
     ) -> Result<Self, Error> {
         let flavors = Self::open(data)?;
         let grants = pins_store.conversation_grants().await?;
-        let mut guard = flavors.pins.lock().unwrap_or_else(|e| e.into_inner());
         for grant in grants {
-            if let Some(pin) = guard.get(&grant.conversation_id) {
-                if pin.grant != grant {
+            let existing = flavors
+                .pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&grant.conversation_id)
+                .map(|pin| pin.grant == grant);
+            if let Some(matches) = existing {
+                if !matches {
                     return Err(Error::config("conversation flavor grant differs"));
                 }
             } else if let Some(binding) = pins_store.conversation(&grant.conversation_id).await? {
-                if binding.workspace_root == "/chat" {
-                    guard.insert(
-                        grant.conversation_id.clone(),
-                        Pin {
-                            grant,
-                            host_flavor: HostFlavor::RetiredChatOnly,
-                        },
-                    );
+                let host_flavor = if binding.workspace_root == "/chat" {
+                    Some(HostFlavor::RetiredChatOnly)
                 } else if binding.workspace_root == "/workspace"
                     && binding.conversation_id == grant.conversation_id
                     && binding.owner == grant.owner
                     && binding.host_id == grant.browser_id
                     && binding.workspace_id == grant.workspace_id
                 {
-                    guard.insert(
-                        grant.conversation_id.clone(),
-                        Pin {
-                            grant,
-                            host_flavor: HostFlavor::BrowserSandbox,
-                        },
-                    );
+                    Some(HostFlavor::BrowserSandbox)
+                } else {
+                    None
+                };
+                if let Some(host_flavor) = host_flavor {
+                    flavors
+                        .pins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(grant.conversation_id.clone(), Pin { grant, host_flavor });
                 }
             }
         }
-        drop(guard);
         Ok(flavors)
     }
     pub(super) fn get(&self, owner: &str, id: &str) -> Option<HostFlavor> {

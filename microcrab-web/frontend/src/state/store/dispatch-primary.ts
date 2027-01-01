@@ -238,6 +238,9 @@ export async function handlePrimaryDispatch(
         state.sessionId ?? undefined,
       );
       ctx.update({ publicState: view ?? null, publicStateOmitted: false });
+      if (state.sessionId && view) {
+        ctx.plugins.onObservedState(view, state.sessionId);
+      }
       return view;
     }
     case "CreateProject": {

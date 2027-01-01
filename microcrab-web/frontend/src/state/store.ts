@@ -78,11 +78,13 @@ import {
   type ClientCatalog,
 } from "../client/client-tool-controller";
 import {
+  hasAuthReturn,
   navigateLoginPage,
   rememberAuthReturn,
   takeAuthReturn,
   clearAutomaticLogin,
 } from "../client/auth";
+import { fetchSetupStatus, isAdminSetupResumable } from "../client/setup";
 import {
   applySnapshot,
   applyEvent,
@@ -167,11 +169,13 @@ export class AppStore {
   readonly plugins = new ClientPlugins(
     () => this.api,
     (value, sessionId) => {
-      if (sessionId === this.state.sessionId)
+      if (sessionId === this.state.sessionId) {
         this.update({
           publicState: (value as AppState["publicState"]) ?? null,
           publicStateOmitted: false,
         });
+        this.plugins.onObservedState(value, sessionId);
+      }
     },
     (message) => this.toast(message, "error"),
   );
@@ -294,8 +298,13 @@ export class AppStore {
     () => this.api,
     () => this.projectClientTools(),
     (error) => this.toast(String(error)),
-    (name, args, signal, invocation) =>
-      this.plugins.execute(name, args, signal, invocation),
+    (name, args, signal, invocation, meta) =>
+      this.plugins.execute(name, args, signal, invocation, meta),
+    {
+      onSettled: (call, lease) =>
+        this.plugins.onToolInvocationSettled(call, lease),
+      onLeaseChange: (lease) => this.plugins.onToolLeaseChanged(lease),
+    },
   );
   private roundLimits = new RoundLimitController(
     () => this.api,
@@ -553,7 +562,10 @@ export class AppStore {
     return this.clientTools.observeSecret(requestId);
   }
   private toolDefinitions(): ClientToolDefinition[] {
-    return [...CLIENT_TOOL_DEFINITIONS];
+    const pluginDef = this.plugins.selectPluginToolDefinition().definition;
+    return CLIENT_TOOL_DEFINITIONS.map((def) =>
+      def.name === "plugin" ? pluginDef : def,
+    );
   }
   private listeners = new Set<() => void>();
   private subscription: NativeSubscription | null = null;
@@ -738,6 +750,7 @@ export class AppStore {
   private returnedComposer: string | null = null;
   private authTimer: ReturnType<typeof setTimeout> | undefined;
   private authCheck: Promise<void> | null = null;
+  private verifiedReadyScopes = new Set<string>();
   private scheduleAuthCheck() {
     clearTimeout(this.authTimer);
     const expires = this.state.authSession?.principal?.expires_at;
@@ -757,10 +770,12 @@ export class AppStore {
     if (changedOwner) {
       // A verified identity switch is not an expired same-owner session. Never
       // retain old-owner editor text or invoke its discarded leave continuation.
+      this.verifiedReadyScopes.clear();
       verifyRecoveredDraftOwner(verifiedOwner);
       takeAuthReturn(verifiedOwner);
     }
     if (this.state.authRequired) return;
+    this.verifiedReadyScopes.clear();
     const api = this.api;
     if (owner && !changedOwner) {
       rememberAuthReturn(
@@ -814,6 +829,31 @@ export class AppStore {
       )
         navigateLoginPage(api.base, location.search);
     });
+  }
+  /** Re-verify the active session after an instance endpoint returns 401 for the
+   * same authenticated owner and API base; stale requests never clear a newer login. */
+  confirmInstanceUnauthorized(
+    expectedOwner: string | undefined,
+    expectedApiBase: string,
+  ): void {
+    const matchesCurrentOwner = () =>
+      this.started &&
+      Boolean(expectedOwner) &&
+      this.api.base === expectedApiBase &&
+      this.state.authSession?.authenticated === true &&
+      this.state.authSession.principal?.owner === expectedOwner;
+    if (!matchesCurrentOwner()) return;
+    const inflight = this.authCheck;
+    if (inflight) {
+      // An in-flight probe may have started before revocation; run one fresh check after it settles.
+      void inflight.finally(() => {
+        if (matchesCurrentOwner() && !this.authCheck) {
+          void this.checkAuth();
+        }
+      });
+      return;
+    }
+    void this.checkAuth();
   }
   private checkAuth = (): Promise<void> => {
     if (!this.started || !this.state.authSession?.authenticated)
@@ -1275,6 +1315,36 @@ export class AppStore {
         this.requireAuth();
         return;
       }
+      // Resume managed setup for an authenticated instance administrator before
+      // opening business WebSockets or consuming any saved post-login return route.
+      if (
+        auth.effective_role?.role === "admin" &&
+        ownerScope &&
+        !this.verifiedReadyScopes.has(ownerScope)
+      ) {
+        const setup = await fetchSetupStatus(api.base);
+        if (cycle !== this.lifecycle || !this.started || api !== this.api) return;
+        if (isAdminSetupResumable(setup)) {
+          if (
+            auth.principal?.owner &&
+            (location.hash || (location.pathname && location.pathname !== "/")) &&
+            !hasAuthReturn(auth.principal.owner, api.base)
+          ) {
+            rememberAuthReturn(
+              auth.principal.owner,
+              location.pathname + location.hash,
+              this.state.composer,
+              api.base,
+            );
+          }
+          clearAutomaticLogin(api.base);
+          navigateLoginPage(api.base, location.search);
+          return;
+        }
+        if (setup?.phase === "ready") {
+          this.verifiedReadyScopes.add(ownerScope);
+        }
+      }
       this.update({ authSession: auth, authRequired: false });
       if (auth.principal) {
         verifyRecoveredDraftOwner(auth.principal.owner);
@@ -1285,7 +1355,13 @@ export class AppStore {
         }
       }
       const initialDashboard = parseLocation(location.pathname, location.hash).dashboard;
-      if (initialDashboard && this.state.page !== "dashboard") {
+      if (
+        initialDashboard &&
+        (this.state.page !== "dashboard" ||
+          initialDashboard.tab !== this.state.dashboardTab ||
+          initialDashboard.subTab !== this.state.dashboardSubTab ||
+          initialDashboard.settings !== this.state.consoleSettingsSection)
+      ) {
         this.showDashboard(initialDashboard);
       }
       this.scheduleAuthCheck();
@@ -1299,8 +1375,10 @@ export class AppStore {
           if (cycle === this.lifecycle && api === this.api) this.requireAuth();
         },
         open: () => {
-          if (cycle === this.lifecycle && api === this.api)
+          if (cycle === this.lifecycle && api === this.api) {
+            if (ownerScope) this.verifiedReadyScopes.add(ownerScope);
             void this.bootstrap(cycle).catch((e) => this.toast(String(e)));
+          }
         },
         close: () => {
           if (cycle !== this.lifecycle || api !== this.api) return;
@@ -1369,6 +1447,7 @@ export class AppStore {
     this.catalogRead++;
     this.sessionList.reset();
     this.authCheck = null;
+    this.verifiedReadyScopes.clear();
     this.details.bumpAllReads();
     this.inboxTurn.clearAll();
     this.permissions.reset();
@@ -1512,7 +1591,6 @@ export class AppStore {
     api.configureLimits(capabilities.limits);
     this.update({ capabilities, connection: "ws" });
     const interactionId = crypto.randomUUID();
-    const route = parseLocation(location.pathname, location.hash);
     traceEvent("bootstrap", { interactionId, outcome: "started" });
     let initialAttach: Promise<void> | undefined;
     const resumeSelection = (id: string) => this.attach(id, false, id === this.creationObserver);
@@ -1549,7 +1627,9 @@ export class AppStore {
               outcome: "succeeded",
               count: value.items.length,
             });
-            const id = this.state.sessionId ?? route.sessionId;
+            const id =
+              this.state.sessionId ??
+              parseLocation(location.pathname, location.hash).sessionId;
             await projectsLoaded.catch(() => {});
             if (current() &&
               id &&
@@ -1590,7 +1670,9 @@ export class AppStore {
         : "failed",
       count: results.filter((r) => r.status === "fulfilled").length,
     });
-    const activeId = this.state.sessionId ?? route.sessionId;
+    const activeId =
+      this.state.sessionId ??
+      parseLocation(location.pathname, location.hash).sessionId;
     let savedProject: string | null = null;
     try {
       savedProject = localStorage.getItem(
@@ -1650,8 +1732,9 @@ export class AppStore {
     this.loadAccountPreferences(cycle);
     await this.refreshDraftDefaults();
     if (!current()) return;
-    if (route.dashboard) this.showDashboard(route.dashboard);
-    const id = this.state.sessionId ?? route.sessionId;
+    const id =
+      this.state.sessionId ??
+      parseLocation(location.pathname, location.hash).sessionId;
     if (initialAttach) await initialAttach;
     else if (id && this.attaching === navigation) {
       if (!sessions || sessions.items.some((session) => session.id === id))
@@ -1938,6 +2021,9 @@ export class AppStore {
       this.clientTools.reconcileSnapshot(snapshot.client_tools as ClientBinding);
     }
     this.projectClientTools();
+    if (!snapshot.state_omitted && snapshot.state) {
+      this.plugins.onObservedState(snapshot.state, snapshot.session.id);
+    }
     this.compaction.syncCompact(snapshot);
     for (const receipt of snapshot.operations)
       this.inboxTurn.reconcileSubmission(receipt);

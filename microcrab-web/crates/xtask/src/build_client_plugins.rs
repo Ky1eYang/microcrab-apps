@@ -83,7 +83,6 @@ struct Plugin {
     component: String,
     id: String,
     default_enabled: bool,
-    supersedes: Vec<String>,
 }
 fn portable_name(value: &str) -> bool {
     !value.is_empty()
@@ -140,32 +139,11 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Plugin>
             let default_enabled = declaration["default-enabled"]
                 .as_bool()
                 .ok_or("client-plugin requires boolean default-enabled")?;
-            let supersedes = match declaration.get("supersedes") {
-                None => Vec::new(),
-                Some(value) => {
-                    let hashes = value
-                        .as_array()
-                        .filter(|hashes| hashes.len() <= 16)
-                        .ok_or("client-plugin supersedes must be an array of at most 16 hashes")?;
-                    hashes
-                        .iter()
-                        .map(|hash| {
-                            hash.as_str()
-                                .filter(|hash| {
-                                    hash.len() == 64
-                                        && hash.bytes().all(|b| {
-                                            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-                                        })
-                                })
-                                .map(str::to_owned)
-                                .ok_or_else(|| {
-                                    "client-plugin supersedes entries must be lowercase SHA-256 hashes"
-                                        .into()
-                                })
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                }
-            };
+            if declaration.get("supersedes").is_some() {
+                return Err(
+                    "client-plugin supersedes is unsupported and must be removed".into(),
+                );
+            }
             plugins.push(Plugin {
                 package: package["name"]
                     .as_str()
@@ -175,7 +153,6 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Plugin>
                 component: component.into(),
                 id: id.into(),
                 default_enabled,
-                supersedes,
             });
         }
     }
@@ -194,11 +171,7 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Plugin>
     Ok(plugins)
 }
 fn installed_record(plugin: &Plugin, file: &str, sha256: &str) -> Value {
-    let mut record = json!({"id":plugin.id,"file":file,"sha256":sha256,"default_enabled":plugin.default_enabled});
-    if !plugin.supersedes.is_empty() {
-        record["supersedes"] = json!(plugin.supersedes);
-    }
-    record
+    json!({"id":plugin.id,"file":file,"sha256":sha256,"default_enabled":plugin.default_enabled})
 }
 pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let Some(options) = parse(args)? else {

@@ -93,7 +93,7 @@ pub(super) fn retain_context_failures(operations: &mut Vec<OperationRecord>, mes
 pub(super) fn session(
     manager: &super::Manager,
     record: &SessionRecord,
-    legacy_model: &str,
+    legacy_model: Option<&str>,
     status: &str,
 ) -> Value {
     let mut value = base_session(record, legacy_model, status);
@@ -191,12 +191,12 @@ pub(super) fn project_live_session(
     });
     communication_session(value, session, None)
 }
-fn base_session(record: &SessionRecord, legacy_model: &str, status: &str) -> Value {
+fn base_session(record: &SessionRecord, legacy_model: Option<&str>, status: &str) -> Value {
     let model = record
         .model_selection
         .as_ref()
         .map(|selection| selection.model.as_str())
-        .unwrap_or(legacy_model);
+        .or(legacy_model);
     json!({"id":record.id,"title":record.title,"project_id":record.project_id,"status":status,"awaiting_interaction":false,"agent":record.agent,"mode":null,"configured_mode":record.mode,"model":model,"model_selection":record.model_selection,"created_at_ms":record.created_at_ms,"updated_at_ms":record.updated_at_ms,"revision":record.revision,"archived":record.archived})
 }
 /// Internal display evidence travels with the exact selected compaction contexts.
@@ -500,7 +500,7 @@ pub(super) fn runtime_status(managed: &Managed, inbox_active: bool) -> &'static 
 pub(super) async fn snapshot(
     managed: &Managed,
     record: &SessionRecord,
-    model: &str,
+    model: Option<&str>,
     operations: Vec<OperationRecord>,
     witness: &super::statistics::PublicationWitness,
     defer_history: bool,
@@ -680,7 +680,7 @@ pub(super) fn history_fields(
 pub(super) async fn refresh_for_attach(
     directory: &dyn Directory,
     managed: &Managed,
-    model: &str,
+    model: Option<&str>,
 ) -> Result<Value, Error> {
     Ok(refresh_view(directory, managed, model, true)
         .await?
@@ -703,7 +703,7 @@ pub(super) fn page(messages: Vec<Value>, before: Option<usize>, limit: usize) ->
 pub(super) async fn refresh(
     directory: &dyn Directory,
     managed: &Managed,
-    model: &str,
+    model: Option<&str>,
 ) -> Result<Value, Error> {
     Ok(refresh_view(directory, managed, model, false)
         .await?
@@ -714,7 +714,7 @@ pub(super) async fn refresh(
 pub(super) async fn refresh_for_observer(
     directory: &dyn Directory,
     managed: &Managed,
-    model: &str,
+    model: Option<&str>,
 ) -> Result<Value, Error> {
     refresh_view(directory, managed, model, false)
         .await?
@@ -724,7 +724,7 @@ pub(super) async fn refresh_for_observer(
 async fn refresh_view(
     directory: &dyn Directory,
     managed: &Managed,
-    model: &str,
+    model: Option<&str>,
     defer_history: bool,
 ) -> Result<Option<Value>, Error> {
     for _ in 0..3 {

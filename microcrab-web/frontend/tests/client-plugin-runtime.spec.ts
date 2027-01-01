@@ -42,7 +42,7 @@ test("real Component inspection rejects core bytes and an unsupported binary imp
     let replaced = false;
     for (let i = 0; i <= changed.length - needle.length; i++) {
       if (needle.every((b, j) => changed[i + j] === b)) {
-        changed[i + needle.length - 1] = 49;
+        changed[i + needle.length - 1] = 50;
         replaced = true;
       }
     }
@@ -63,7 +63,7 @@ test("real Component inspection rejects core bytes and an unsupported binary imp
     "microcrab:client-plugin/view-types@0.4.0",
   ]);
   expect(result.errors[0]).toContain("Component binary");
-  expect(result.errors[1]).toContain("session-state@0.4.1");
+  expect(result.errors[1]).toContain("session-state@0.4.2");
 });
 
 test("real fixture caches structure, updates variables, preprocesses deterministically and retains failure", async ({

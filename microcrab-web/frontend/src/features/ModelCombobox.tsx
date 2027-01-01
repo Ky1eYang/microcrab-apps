@@ -74,7 +74,9 @@ export function ModelCombobox({
   const catalog = models.map((model) => ({
     ...model,
     key: modelKey(model.value),
-    group: model.value.provider_id,
+    group: model.value.provider_id.startsWith("user:")
+      ? `${model.value.provider_id} (${t("provider.scope.personal")})`
+      : `${model.value.provider_id} (${t("provider.scope.shared")})`,
   }));
   const selected = catalog.find((model) => model.key === selectedKey);
   const fallback =

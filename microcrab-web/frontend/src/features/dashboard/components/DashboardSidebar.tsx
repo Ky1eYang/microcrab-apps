@@ -40,9 +40,12 @@ export function DashboardSidebar({
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
 }) {
-  const { state } = useAppFields(["railCollapsed", "resolvedLocale"]);
+  const { state } = useAppFields(["railCollapsed", "resolvedLocale", "authSession"]);
   const dispatch = useAppDispatch();
   const narrow = useNarrowViewport();
+  const isInstanceAdmin =
+    state.authSession?.authenticated === true &&
+    state.authSession.effective_role?.role === "admin";
 
   const pickTab = (id: DashboardTab) => {
     onSelectTab(id);
@@ -142,6 +145,75 @@ export function DashboardSidebar({
             ))}
           </div>
         </div>
+        {isInstanceAdmin ? (
+          <div className="rail-section-group" data-testid="dashboard-instance-group">
+            <div className="rail-section-header-row">
+              <span className="rail-section-title">{t("console.group.instance")}</span>
+            </div>
+            <div className="session-rail-subnav">
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-overview"}
+                data-testid="dashboard-nav-instance-overview"
+                onClick={() => pickTab("instance-overview")}
+              >
+                <Icon name="dashboard" size={15} />
+                <span>{t("console.nav.instance-overview")}</span>
+              </button>
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-settings"}
+                data-testid="dashboard-nav-instance-settings"
+                onClick={() => pickTab("instance-settings")}
+              >
+                <Icon name="settings" size={15} />
+                <span>{t("console.nav.instance-settings")}</span>
+              </button>
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-providers"}
+                data-testid="dashboard-nav-instance-providers"
+                onClick={() => pickTab("instance-providers")}
+              >
+                <Icon name="server" size={15} />
+                <span>{t("console.nav.instance-providers")}</span>
+              </button>
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-agents"}
+                data-testid="dashboard-nav-instance-agents"
+                onClick={() => pickTab("instance-agents")}
+              >
+                <Icon name="layers" size={15} />
+                <span>{t("console.nav.instance-agents")}</span>
+              </button>
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-limits"}
+                data-testid="dashboard-nav-instance-limits"
+                onClick={() => pickTab("instance-limits")}
+              >
+                <Icon name="shield" size={15} />
+                <span>{t("console.nav.instance-limits")}</span>
+              </button>
+              <button
+                className="subnav-item-btn"
+                type="button"
+                data-active={currentTab === "instance-history"}
+                data-testid="dashboard-nav-instance-history"
+                onClick={() => pickTab("instance-history")}
+              >
+                <Icon name="history" size={15} />
+                <span>{t("console.nav.instance-history")}</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
       <div className="session-rail-footer">
         <UserCard />

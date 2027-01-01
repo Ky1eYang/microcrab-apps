@@ -47,7 +47,7 @@ async fn retry_policy_preserves_provider_timeout_and_historical_limits() {
         });
         let (seed, _) = manager(model.clone(), "file").await;
         let mut config = seed.config.clone();
-        config.provider.timeout_ms = 30_000;
+        config.provider.as_mut().unwrap().timeout_ms = 30_000;
         seed.close().await.unwrap();
         drop(seed);
         let manager = Manager::with_client(config.clone(), model.clone())
@@ -64,7 +64,7 @@ async fn retry_policy_preserves_provider_timeout_and_historical_limits() {
             managed.session.state().limits.max_rounds,
             microcrab_session::Limits::default().max_rounds
         );
-        assert_eq!(manager.config.provider.timeout_ms, 30_000);
+        assert_eq!(manager.config.provider.as_ref().unwrap().timeout_ms, 30_000);
         let mut historical = managed.session.checkpoint().await.unwrap();
         historical.state.limits.max_rounds = historical_rounds;
         let context = serde_json::to_value(&historical.context).unwrap();
@@ -85,7 +85,7 @@ async fn retry_policy_preserves_provider_timeout_and_historical_limits() {
             .await
             .unwrap();
         assert_eq!(managed.session.state().limits.max_rounds, historical_rounds);
-        assert_eq!(manager.config.provider.timeout_ms, 30_000);
+        assert_eq!(manager.config.provider.as_ref().unwrap().timeout_ms, 30_000);
         assert_eq!(
             serde_json::to_value(managed.session.context_snapshot().unwrap()).unwrap(),
             context

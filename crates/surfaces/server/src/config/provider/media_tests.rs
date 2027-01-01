@@ -52,7 +52,13 @@ async fn catalog_capability_is_exact_model_opt_in_and_discovery_never_grants_it(
             }
         }),
     );
-    assert!(config.provider.google_function_response_media);
+    assert!(
+        config
+            .provider
+            .as_ref()
+            .unwrap()
+            .google_function_response_media
+    );
     for (model, expected) in [
         ("explicit", true),
         ("implicit", false),

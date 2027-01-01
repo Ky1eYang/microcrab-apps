@@ -17,16 +17,16 @@ pub mod owner;
 mod tests;
 
 mod recovery;
+use super::binding::{PgSchemaState, TargetReceipt, inspect_pg_schema, verify_open_binding};
 use super::content::{
     ContentAssembly, DEFAULT_CHUNK_BYTES, MAX_ENCODED_FRAME_OVERHEAD, checked_chunk_count,
     prepare_content,
 };
-use super::schema::{Engine, SCHEMA_FORMAT_VERSION, TABLES, render_ddl};
+use super::schema::{Engine, SCHEMA_FORMAT_VERSION, render_ddl};
 use crate::storage::domain::directory::DirectoryPort;
 use crate::storage::sql::codecs::parse_session_state;
 use async_trait::async_trait;
 use microcrab_storage::ir::*;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
@@ -111,14 +111,57 @@ pub(crate) fn validate_pg_schema(schema: &str) -> StoreResult<()> {
     Ok(())
 }
 
+/// Reject URLs/libpq strings requiring TLS when this adapter only connects with `NoTls`.
+pub(crate) fn reject_required_sslmode(url: &str) -> StoreResult<()> {
+    let check_pair = |pair: &str| -> StoreResult<()> {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("sslmode")
+            && matches!(
+                v.trim_matches(|c| c == '\'' || c == '"')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "require" | "verify-ca" | "verify-full"
+            )
+        {
+            return Err(StoreError::Unsupported(
+                "postgres url requests TLS (sslmode), but adapter uses NoTls".into(),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(after_q) = url.split('?').nth(1) {
+        let query = after_q.split('#').next().unwrap_or("");
+        for pair in query.split('&') {
+            check_pair(pair)?;
+        }
+    }
+    for token in url.split_whitespace() {
+        check_pair(token)?;
+    }
+    Ok(())
+}
+
+/// Produce a diagnostic message from a `tokio_postgres::Error` without echoing URLs/credentials.
+pub(crate) fn sanitize_pg_err(err: &tokio_postgres::Error) -> String {
+    if let Some(db) = err.as_db_error() {
+        return format!("postgres error {}: {}", db.code().code(), db.message());
+    }
+    let raw = err.to_string();
+    if raw.contains("://") || raw.contains('@') || raw.to_ascii_lowercase().contains("password=") {
+        return "postgres connection or URL error (details redacted)".into();
+    }
+    raw
+}
+
 /// Connect a single PostgreSQL client and pin `search_path` to `schema`.
 ///
 /// Transport security: uses `NoTls`, so this adapter is restricted to trusted
 /// loopback/local/VPN deployments unless TLS transport is configured explicitly.
 async fn connect_one(url: &str, schema: &str) -> StoreResult<Client> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls)
-        .await
-        .map_err(|e| StoreError::Unavailable(format!("postgres connect failed: {e}")))?;
+    reject_required_sslmode(url)?;
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await.map_err(|e| {
+        StoreError::Unavailable(format!("postgres connect failed: {}", sanitize_pg_err(&e)))
+    })?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -130,13 +173,44 @@ async fn connect_one(url: &str, schema: &str) -> StoreResult<Client> {
 }
 
 impl PostgresStorageInstance {
-    /// Open or bootstrap a fresh writable 30-table PostgreSQL schema.
+    /// Open or bootstrap a fresh writable 30-table PostgreSQL schema (unmanaged declarative mode).
     pub async fn open(
         url: impl Into<String>,
         schema: impl Into<String>,
         namespace: impl Into<String>,
         frame_cap: usize,
         max_conns: usize,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(url, schema, namespace, frame_cap, max_conns, None).await
+    }
+
+    /// Open a managed PostgreSQL schema requiring an exact matching target-side binding receipt.
+    pub async fn open_managed(
+        url: impl Into<String>,
+        schema: impl Into<String>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        max_conns: usize,
+        expected_binding: &TargetReceipt,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(
+            url,
+            schema,
+            namespace,
+            frame_cap,
+            max_conns,
+            Some(expected_binding),
+        )
+        .await
+    }
+
+    async fn open_with_binding(
+        url: impl Into<String>,
+        schema: impl Into<String>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        max_conns: usize,
+        expected_binding: Option<&TargetReceipt>,
     ) -> StoreResult<Self> {
         let url = url.into();
         let schema = schema.into();
@@ -153,7 +227,9 @@ impl PostgresStorageInstance {
             ));
         }
         let mut client = connect_one(&url, &schema).await?;
-        let writer_epoch = bootstrap_or_verify_pg(&mut client, &schema, &namespace, true).await?;
+        let writer_epoch =
+            bootstrap_or_verify_pg(&mut client, &schema, &namespace, true, expected_binding)
+                .await?;
         let pool = Arc::new(PoolInner {
             url,
             schema,
@@ -202,7 +278,8 @@ impl PostgresStorageInstance {
             ));
         }
         let mut client = connect_one(&url, &schema).await?;
-        let writer_epoch = bootstrap_or_verify_pg(&mut client, &schema, &namespace, false).await?;
+        let writer_epoch =
+            bootstrap_or_verify_pg(&mut client, &schema, &namespace, false, None).await?;
         let pool = Arc::new(PoolInner {
             url,
             schema,
@@ -293,434 +370,87 @@ impl PostgresStorageInstance {
     }
 }
 
-async fn verify_catalog(client: &Client, schema: &str) -> StoreResult<()> {
-    use super::schema::{ACCESS_INDEXES, ColType, PARTIAL_UNIQUE_INDEXES};
-    let invalid =
-        || StoreError::Unsupported("PostgreSQL catalog differs from storage dictionary".into());
-    let columns = client
-        .query(
-            "SELECT table_name::text, column_name::text, data_type::text,
-                is_nullable = 'YES', coalesce(collation_name::text,'')
-         FROM information_schema.columns WHERE table_schema = $1",
-            &[&schema],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let mut actual = columns
-        .into_iter()
-        .map(|r| {
-            (
-                r.get::<_, String>(0),
-                r.get::<_, String>(1),
-                r.get::<_, String>(2),
-                r.get::<_, bool>(3),
-                r.get::<_, String>(4),
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    for table in TABLES {
-        for col in table.columns {
-            let (kind, collation) = match col.ty {
-                ColType::Text => ("text", "C"),
-                ColType::Num | ColType::Millis => ("bigint", ""),
-                ColType::Bool => ("boolean", ""),
-                _ => ("bytea", ""),
-            };
-            if !actual.remove(&(
-                table.name.into(),
-                col.name.into(),
-                kind.into(),
-                col.nullable,
-                collation.into(),
-            )) {
-                return Err(invalid());
-            }
-        }
-    }
-    if !actual.is_empty() {
-        return Err(invalid());
-    }
-    let rows = client
-        .query(
-            "SELECT t.relname::text, c.contype::text, c.convalidated,
-          ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n,i)
-                JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.n ORDER BY k.i),
-          coalesce(ref.relname::text,''), c.confdeltype::text,
-          ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n,i)
-                JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.n ORDER BY k.i),
-          pg_get_constraintdef(c.oid)
-         FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
-         LEFT JOIN pg_class ref ON ref.oid=c.confrelid AND ref.relnamespace=t.relnamespace
-         JOIN pg_namespace n ON n.oid=t.relnamespace
-         WHERE n.nspname=$1 AND c.contype IN ('p','u','f','c')",
-            &[&schema],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let norm_check = |raw: &str| -> String {
-        fn tokenize_sql(input: &str) -> Vec<String> {
-            let mut out = Vec::new();
-            let mut chars = input.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c.is_whitespace() {
-                    continue;
-                }
-                if c == '\'' {
-                    let mut lit = String::from("'");
-                    while let Some(ch) = chars.next() {
-                        lit.push(ch);
-                        if ch == '\'' {
-                            if chars.peek() == Some(&'\'') {
-                                lit.push(chars.next().unwrap());
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    out.push(lit);
-                } else if c == ':' && chars.peek() == Some(&':') {
-                    // Strip PostgreSQL type cast `::type` (e.g. `::text`, `::character varying`).
-                    chars.next();
-                    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-                        chars.next();
-                    }
-                    let mut ty = String::new();
-                    while chars
-                        .peek()
-                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                    {
-                        ty.push(chars.next().unwrap().to_ascii_lowercase());
-                    }
-                    if ty == "character" {
-                        let save = chars.clone();
-                        while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-                            chars.next();
-                        }
-                        let mut next = String::new();
-                        while chars
-                            .peek()
-                            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                        {
-                            next.push(chars.next().unwrap().to_ascii_lowercase());
-                        }
-                        if next != "varying" {
-                            chars = save;
-                        }
-                    }
-                } else if c == '"' {
-                    let mut ident = String::new();
-                    while let Some(ch) = chars.next() {
-                        if ch == '"' {
-                            if chars.peek() == Some(&'"') {
-                                ident.push(chars.next().unwrap());
-                            } else {
-                                break;
-                            }
-                        } else {
-                            ident.push(ch.to_ascii_lowercase());
-                        }
-                    }
-                    out.push(ident);
-                } else if c.is_ascii_alphanumeric() || c == '_' {
-                    let mut word = String::from(c.to_ascii_lowercase());
-                    while chars
-                        .peek()
-                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                    {
-                        word.push(chars.next().unwrap().to_ascii_lowercase());
-                    }
-                    out.push(word);
-                } else if matches!(c, '>' | '<' | '!' | '=') && chars.peek() == Some(&'=') {
-                    chars.next();
-                    out.push(format!("{c}="));
-                } else if c == '<' && chars.peek() == Some(&'>') {
-                    chars.next();
-                    out.push("<>".into());
-                } else {
-                    out.push(c.to_string());
-                }
-            }
-            out
-        }
-        fn strip_redundant_parens(mut tokens: Vec<String>) -> Vec<String> {
-            fn match_close(t: &[String], open: usize) -> Option<usize> {
-                let mut depth = 0usize;
-                for (i, tok) in t.iter().enumerate().skip(open) {
-                    if tok == "(" {
-                        depth += 1;
-                    } else if tok == ")" {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                }
-                None
-            }
-            fn has_top_logical(t: &[String]) -> bool {
-                let mut depth = 0usize;
-                for tok in t {
-                    if tok == "(" {
-                        depth += 1;
-                    } else if tok == ")" {
-                        depth = depth.saturating_sub(1);
-                    } else if depth == 0 && (tok == "and" || tok == "or") {
-                        return true;
-                    }
-                }
-                false
-            }
-            fn is_fn_or_in(prev: Option<&str>) -> bool {
-                prev.is_some_and(|p| {
-                    p == "in"
-                        || (p != "and"
-                            && p != "or"
-                            && p != "not"
-                            && p != "("
-                            && p != ","
-                            && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                })
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                if tokens.first().map(String::as_str) == Some("(")
-                    && match_close(&tokens, 0) == Some(tokens.len() - 1)
-                {
-                    tokens.remove(tokens.len() - 1);
-                    tokens.remove(0);
-                    changed = true;
-                    continue;
-                }
-                let mut i = 0;
-                while i < tokens.len() {
-                    if tokens[i] == "("
-                        && let Some(close) = match_close(&tokens, i)
-                        && !is_fn_or_in(
-                            i.checked_sub(1)
-                                .and_then(|k| tokens.get(k))
-                                .map(String::as_str),
-                        )
-                    {
-                        let inner = &tokens[i + 1..close];
-                        let dup = inner.first().map(String::as_str) == Some("(")
-                            && match_close(inner, 0) == Some(inner.len() - 1);
-                        if dup || !has_top_logical(inner) {
-                            tokens.remove(close);
-                            tokens.remove(i);
-                            changed = true;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            tokens
-        }
-        let mut tokens = tokenize_sql(raw);
-        if tokens.first().map(String::as_str) == Some("check") {
-            tokens.remove(0);
-        }
-        // Normalize `= any ( array [ ... ] )` -> `in ( ... )` preserving literal casing.
-        let mut norm = Vec::with_capacity(tokens.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            if i + 4 < tokens.len()
-                && tokens[i] == "="
-                && tokens[i + 1] == "any"
-                && tokens[i + 2] == "("
-                && tokens[i + 3] == "array"
-                && tokens[i + 4] == "["
-            {
-                norm.push("in".into());
-                norm.push("(".into());
-                i += 5;
-                while i < tokens.len() && tokens[i] != "]" {
-                    norm.push(tokens[i].clone());
-                    i += 1;
-                }
-                if i < tokens.len() && tokens[i] == "]" {
-                    i += 1;
-                }
-                if i < tokens.len() && tokens[i] == ")" {
-                    i += 1;
-                }
-                norm.push(")".into());
-                continue;
-            }
-            // Normalize `deleted = true` -> `deleted`, `deleted = false` -> `not deleted`.
-            if i + 2 < tokens.len()
-                && tokens[i] == "deleted"
-                && tokens[i + 1] == "="
-                && (tokens[i + 2] == "true" || tokens[i + 2] == "false")
-            {
-                if tokens[i + 2] == "false" {
-                    norm.push("not".into());
-                }
-                norm.push("deleted".into());
-                i += 3;
-                continue;
-            }
-            norm.push(tokens[i].clone());
-            i += 1;
-        }
-        strip_redundant_parens(norm).join(" ")
-    };
-    for table in TABLES {
-        let mut actual_checks = std::collections::BTreeMap::<String, usize>::new();
-        let mut keys = 0;
-        for row in rows.iter().filter(|r| r.get::<_, &str>(0) == table.name) {
-            if !row.get::<_, bool>(2) {
-                return Err(invalid());
-            }
-            let cols = row.get::<_, Vec<String>>(3);
-            match row.get::<_, &str>(1) {
-                "c" => {
-                    let def: String = row.get(7);
-                    *actual_checks.entry(norm_check(&def)).or_insert(0) += 1;
-                }
-                "p" if cols == table.pk => keys += 1,
-                "u" if table.uniques.iter().any(|u| cols == *u) => keys += 1,
-                "f" if table.fks.iter().any(|fk| {
-                    cols == fk.cols
-                        && row.get::<_, &str>(4) == fk.ref_table
-                        && row.get::<_, &str>(5) == (if fk.cascade_delete { "c" } else { "r" })
-                        && row.get::<_, Vec<String>>(6) == fk.ref_cols
-                }) =>
-                {
-                    keys += 1
-                }
-                _ => return Err(invalid()),
-            }
-        }
-        let mut expected_checks = std::collections::BTreeMap::<String, usize>::new();
-        for expr in table.pg_checks {
-            *expected_checks.entry(norm_check(expr)).or_insert(0) += 1;
-        }
-        for col in table.columns {
-            match col.ty {
-                ColType::Hash32 => {
-                    *expected_checks
-                        .entry(norm_check(&format!("octet_length({}) = 32", col.name)))
-                        .or_insert(0) += 1;
-                }
-                ColType::Num | ColType::Millis => {
-                    *expected_checks
-                        .entry(norm_check(&format!("{} >= 0", col.name)))
-                        .or_insert(0) += 1;
-                }
-                _ => {}
-            }
-        }
-        if actual_checks != expected_checks {
-            return Err(StoreError::Unsupported(format!(
-                "PostgreSQL CHECK mismatch on {}: actual={actual_checks:?} expected={expected_checks:?}",
-                table.name
-            )));
-        }
-        if keys != 1 + table.uniques.len() + table.fks.len() {
-            return Err(invalid());
-        }
-    }
-    let indexes = client
-        .query(
-            "SELECT ix.relname::text, t.relname::text, i.indisunique, i.indpred IS NOT NULL,
-           ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(n,j)
-                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.n ORDER BY k.j),
-           coalesce(pg_get_expr(i.indpred, i.indrelid), '')
-         FROM pg_index i JOIN pg_class t ON t.oid=i.indrelid JOIN pg_class ix ON ix.oid=i.indexrelid
-         JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND i.indisvalid",
-            &[&schema],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let norm = |s: &str| {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    for (name, table, cols, partial, expected_pred) in ACCESS_INDEXES
-        .iter()
-        .map(|i| (i.name, i.table, i.cols, false, ""))
-        .chain(
-            PARTIAL_UNIQUE_INDEXES
-                .iter()
-                .map(|i| (i.name, i.table, i.cols, true, i.pg_where)),
-        )
-    {
-        if !indexes.iter().any(|r| {
-            r.get::<_, &str>(0) == name
-                && r.get::<_, &str>(1) == table
-                && r.get::<_, bool>(2) == partial
-                && r.get::<_, bool>(3) == partial
-                && r.get::<_, Vec<String>>(4) == cols
-                && (!partial || norm(r.get::<_, &str>(5)) == norm(expected_pred))
-        }) {
-            return Err(invalid());
-        }
-    }
-    Ok(())
-}
-
 async fn bootstrap_or_verify_pg(
     client: &mut Client,
     schema: &str,
     expected_namespace: &str,
     allow_bootstrap: bool,
+    expected_binding: Option<&TargetReceipt>,
 ) -> StoreResult<i64> {
-    let rows = client
-        .query(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE'",
-            &[&schema],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let existing: BTreeSet<String> = rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
-
-    if existing.is_empty() {
-        if !allow_bootstrap {
-            return Err(StoreError::Unsupported(
-                "empty postgres schema cannot be opened read-only".into(),
+    match inspect_pg_schema(client, schema).await? {
+        PgSchemaState::Missing => {
+            return Err(StoreError::NotFound(
+                "target postgres schema does not exist".into(),
             ));
         }
-        let ddl = render_ddl(Engine::Postgres);
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        tx.batch_execute(&ddl).await.map_err(map_pg_err)?;
-        tx.execute(
-            "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since) VALUES (1, $1, $2, 1, NULL)",
-            &[&expected_namespace, &SCHEMA_FORMAT_VERSION],
-        )
-        .await
-        .map_err(map_pg_err)?;
-        commit_write_pg(tx).await?;
-        return Ok(1);
+        PgSchemaState::Inaccessible(reason) => {
+            return Err(StoreError::DeniedScope(reason));
+        }
+        PgSchemaState::Empty { can_create } => {
+            if !allow_bootstrap || expected_binding.is_some() {
+                return Err(StoreError::Unsupported(
+                    "empty postgres schema cannot be opened without explicit bootstrap or binding"
+                        .into(),
+                ));
+            }
+            if !can_create {
+                return Err(StoreError::DeniedScope(
+                    "missing CREATE privilege on empty target postgres schema".into(),
+                ));
+            }
+            let ddl = render_ddl(Engine::Postgres);
+            let tx = client.transaction().await.map_err(map_pg_err)?;
+            tx.batch_execute(&ddl).await.map_err(map_pg_err)?;
+            tx.execute(
+                "INSERT INTO store_meta(singleton, namespace, format, writer_epoch, dashboard_since, installation_id, binding_id, binding_operation_id) VALUES (1, $1, $2, 1, NULL, NULL, NULL, NULL)",
+                &[&expected_namespace, &SCHEMA_FORMAT_VERSION],
+            )
+            .await
+            .map_err(map_pg_err)?;
+            commit_write_pg(tx).await?;
+            return Ok(1);
+        }
+        PgSchemaState::HasTables {
+            has_store_meta: false,
+            ..
+        } => {
+            return Err(StoreError::Unsupported(
+                "incompatible or foreign postgres schema (missing store_meta); refusing before any write".into(),
+            ));
+        }
+        PgSchemaState::HasTables {
+            has_store_meta: true,
+            can_read_store_meta: false,
+        } => {
+            return Err(StoreError::DeniedScope(
+                "missing SELECT privilege on target store_meta table".into(),
+            ));
+        }
+        PgSchemaState::HasTables {
+            has_store_meta: true,
+            can_read_store_meta: true,
+        } => {}
     }
 
-    let expected_tables: BTreeSet<String> = TABLES.iter().map(|t| t.name.to_owned()).collect();
-    if existing != expected_tables {
-        return Err(StoreError::Unsupported(
-            "incompatible or mixed postgres schema; refusing before any write".into(),
-        ));
-    }
-
-    // Check store_meta.format BEFORE full catalog verification so legacy v2 schemas fail closed
-    // with an actionable upgrade/reset message.
-    if let Ok(Some(meta)) = client
+    let format_row = client
         .query_opt("SELECT format FROM store_meta WHERE singleton = 1", &[])
         .await
-        && let Ok(format) = meta.try_get::<_, i64>(0)
-        && format != SCHEMA_FORMAT_VERSION
-    {
+        .map_err(map_pg_err)?;
+    let Some(format_meta) = format_row else {
+        return Err(StoreError::Corrupt(
+            "store_meta singleton row missing in postgres schema".into(),
+        ));
+    };
+    let format: i64 = format_meta.try_get(0).map_err(map_pg_err)?;
+    if format != SCHEMA_FORMAT_VERSION {
         return Err(StoreError::Unsupported(format!(
             "unsupported postgres store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} schema before starting microcrab-server)"
         )));
     }
 
-    verify_catalog(client, schema).await?;
     let row = client
         .query_opt(
-            "SELECT namespace, format, writer_epoch FROM store_meta WHERE singleton = 1",
+            "SELECT namespace, format, writer_epoch, installation_id, binding_id, binding_operation_id FROM store_meta WHERE singleton = 1",
             &[],
         )
         .await
@@ -731,13 +461,14 @@ async fn bootstrap_or_verify_pg(
         ));
     };
     let ns: String = meta.get(0);
-    let format: i64 = meta.get(1);
+    let _format: i64 = meta.get(1);
     let epoch: i64 = meta.get(2);
-    if format != SCHEMA_FORMAT_VERSION {
-        return Err(StoreError::Unsupported(format!(
-            "unsupported postgres store format {format}; expected {SCHEMA_FORMAT_VERSION} (archive or reset the v{format} schema before starting microcrab-server)"
-        )));
-    }
+    let inst: Option<Vec<u8>> = meta.get(3);
+    let bind: Option<Vec<u8>> = meta.get(4);
+    let op: Option<Vec<u8>> = meta.get(5);
+    let actual_binding =
+        TargetReceipt::from_bytes(inst.as_deref(), bind.as_deref(), op.as_deref())?;
+    verify_open_binding(actual_binding, expected_binding)?;
     if ns != expected_namespace {
         return Err(StoreError::DeniedScope(
             "postgres store namespace does not match".into(),
@@ -778,6 +509,7 @@ async fn commit_write_pg(tx: Transaction<'_>) -> StoreResult<()> {
 }
 
 pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> StoreError {
+    let msg = sanitize_pg_err(&err);
     if let Some(code) = err.code() {
         if *code == SqlState::UNIQUE_VIOLATION
             || *code == SqlState::FOREIGN_KEY_VIOLATION
@@ -785,10 +517,10 @@ pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> StoreError {
             || *code == SqlState::T_R_SERIALIZATION_FAILURE
             || *code == SqlState::T_R_DEADLOCK_DETECTED
         {
-            return StoreError::Conflict(err.to_string());
+            return StoreError::Conflict(msg);
         }
     }
-    StoreError::Unavailable(err.to_string())
+    StoreError::Unavailable(msg)
 }
 
 pub(crate) async fn ensure_owner_pg(

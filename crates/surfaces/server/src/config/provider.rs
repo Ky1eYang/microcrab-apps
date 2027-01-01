@@ -110,6 +110,37 @@ pub(crate) struct ResolvedCatalog {
     pub(super) warnings: Vec<(String, ConfigError)>,
 }
 
+impl ResolvedCatalog {
+    #[cfg(feature = "storage-sqlite")]
+    pub(crate) fn from_shared(
+        default_provider_id: String,
+        entries: BTreeMap<String, (Provider, Vec<ModelChoice>)>,
+    ) -> Self {
+        let mut providers = BTreeMap::new();
+        let mut routes = BTreeMap::new();
+        let mut models = Vec::new();
+        for (provider_id, (provider, choices)) in entries {
+            for choice in choices {
+                routes.insert((provider_id.clone(), choice.id.clone()), provider.clone());
+                models.push(choice);
+            }
+            if !provider.model.is_empty() {
+                routes
+                    .entry((provider_id.clone(), provider.model.clone()))
+                    .or_insert_with(|| provider.clone());
+            }
+            providers.insert(provider_id, provider);
+        }
+        Self {
+            default_provider_id,
+            providers,
+            routes,
+            models,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Debug for ResolvedCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedCatalog")

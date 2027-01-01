@@ -58,7 +58,7 @@ fn direct_provider_protocol_and_auth_are_effective_not_display_metadata() {
         "anthropic"
     );
     let config: Config = serde_json::from_value(example()).unwrap();
-    assert_eq!(config.provider.auth, AuthMode::Native);
+    assert_eq!(config.provider.as_ref().unwrap().auth, AuthMode::Native);
     let mut invalid = example();
     invalid["provider"]["auth"] = "arbitrary-header-policy".into();
     assert!(serde_json::from_value::<Config>(invalid).is_err());
@@ -79,7 +79,12 @@ fn single_provider_request_budget_maps_to_transport() {
             provider.insert("max_request_bytes".into(), setting);
         }
         let config: Config = serde_json::from_value(value).unwrap();
-        let transport = config.provider.try_client_transport_config().unwrap();
+        let transport = config
+            .provider
+            .as_ref()
+            .unwrap()
+            .try_client_transport_config()
+            .unwrap();
         assert_eq!(transport.max_request_bytes, expected);
         transport.validate().unwrap();
     }
@@ -90,6 +95,8 @@ fn single_provider_request_budget_maps_to_transport() {
     assert!(
         config
             .provider
+            .as_ref()
+            .unwrap()
             .try_client_transport_config()
             .unwrap()
             .validate()
@@ -129,6 +136,8 @@ fn startup_ignores_only_named_retired_provider_and_relay_keys() {
         assert_eq!(
             config
                 .provider
+                .as_ref()
+                .unwrap()
                 .try_client_transport_config()
                 .unwrap()
                 .max_request_bytes,
@@ -685,11 +694,12 @@ fn invalid_legacy_model_context_values_fail_with_safe_configuration_errors() {
 fn in_memory_zero_model_context_is_rejected_before_creating_private_directories() {
     let startup = tempfile::tempdir().unwrap();
     let mut config: Config = serde_json::from_value(example()).unwrap();
+    let provider = config.provider.as_ref().unwrap();
     config.available_models = vec![ModelChoice {
-        id: config.provider.model.clone(),
-        name: config.provider.model.clone(),
+        id: provider.model.clone(),
+        name: provider.model.clone(),
         provider_id: "configured".into(),
-        protocol: config.provider.protocol,
+        protocol: provider.protocol,
         variants: vec!["default".into()],
         context_window_tokens: Some(0),
         max_output_tokens: None,
@@ -844,4 +854,162 @@ fn advertised_origin_uses_only_canonical_server_addresses() {
             "invalid_public_origin"
         );
     }
+}
+
+#[test]
+fn unconfigured_shared_provider_has_no_synthesized_configured_fallback() {
+    let startup = tempfile::tempdir().unwrap();
+    let mut raw = example();
+    raw.as_object_mut().unwrap().remove("provider");
+    raw["available_models"] = serde_json::json!([]);
+    let mut config: Config = serde_json::from_value(raw).unwrap();
+    config.validate_configured_provider().unwrap();
+    config.resolve(startup.path()).unwrap();
+
+    assert!(config.provider.is_none());
+    assert!(!config.has_shared_provider());
+    assert!(config.legacy_model().is_none());
+    assert!(config.shared_providers().is_empty());
+    assert!(config.shared_provider_route("configured", "any").is_none());
+    assert!(config.provider_catalog.is_none());
+    assert!(config.default_provider_and_model().is_none());
+    assert!(config.model_choices().is_empty());
+    assert!(config.resolve_selection("configured", "any", None).is_err());
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn default_provider_and_model_uses_single_catalog_snapshot_and_declarative_fallback() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, RwLock};
+
+    let startup = tempfile::tempdir().unwrap();
+    let mut cfg: Config = serde_json::from_value(example()).unwrap();
+    cfg.validate_configured_provider().unwrap();
+    cfg.resolve(startup.path()).unwrap();
+
+    // Declarative fallback uses ("configured", provider.model).
+    let expected_model = cfg.provider.as_ref().unwrap().model.clone();
+    assert_eq!(
+        cfg.default_provider_and_model(),
+        Some(("configured".to_owned(), expected_model))
+    );
+
+    // Managed live catalog returns (provider_id, model) from one Arc<ResolvedCatalog> snapshot.
+    let make_provider = |model: &str| Provider {
+        protocol: crate::config::ProviderProtocol::Generate(Protocol::OpenaiCompatible),
+        auth: crate::config::AuthMode::Bearer,
+        endpoint: "https://api.example.com/v1/chat/completions".into(),
+        model: model.into(),
+        api_key: None,
+        timeout_ms: 30_000,
+        max_request_bytes: None,
+        headers: Default::default(),
+        google_function_response_media: false,
+    };
+    let make_catalog = |default_id: &str, id: &str, model: &str| {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            id.to_owned(),
+            (
+                make_provider(model),
+                vec![ModelChoice {
+                    id: model.to_owned(),
+                    name: model.to_owned(),
+                    provider_id: id.to_owned(),
+                    protocol: crate::config::ProviderProtocol::Generate(Protocol::OpenaiCompatible),
+                    variants: vec!["default".into()],
+                    context_window_tokens: None,
+                    max_output_tokens: None,
+                    provider_output_token_limit: None,
+                }],
+            ),
+        );
+        Arc::new(provider::ResolvedCatalog::from_shared(
+            default_id.to_owned(),
+            entries,
+        ))
+    };
+    let live = Arc::new(RwLock::new(Some(make_catalog("alpha", "alpha", "m-alpha"))));
+    cfg.live_provider_catalog = Some(live.clone());
+    assert_eq!(
+        cfg.default_provider_and_model(),
+        Some(("alpha".to_owned(), "m-alpha".to_owned()))
+    );
+
+    // Swap live catalog atomically -> pair always matches the new snapshot.
+    *live.write().unwrap() = Some(make_catalog("beta", "beta", "m-beta"));
+    assert_eq!(
+        cfg.default_provider_and_model(),
+        Some(("beta".to_owned(), "m-beta".to_owned()))
+    );
+
+    // Empty default_provider_id returns None.
+    *live.write().unwrap() = Some(make_catalog("", "beta", "m-beta"));
+    assert!(cfg.default_provider_and_model().is_none());
+
+    // Empty catalog returns None.
+    *live.write().unwrap() = Some(Arc::new(provider::ResolvedCatalog::from_shared(
+        String::new(),
+        BTreeMap::new(),
+    )));
+    assert!(cfg.default_provider_and_model().is_none());
+}
+
+#[test]
+fn declarative_config_rejects_missing_or_malformed_configured_provider() {
+    let startup = tempfile::tempdir().unwrap();
+
+    let mut missing = example();
+    missing.as_object_mut().unwrap().remove("provider");
+    let path = write_config(startup.path(), "missing-provider.jsonc", &missing);
+    assert_safe_error(
+        Config::read_at(&path, startup.path()).err().unwrap(),
+        "invalid_fields",
+        "missing provider configuration",
+    );
+
+    let mut missing_env = example();
+    missing_env["provider"]["api_key"] = serde_json::json!("env:MC_TEST_DEFINITELY_ABSENT_SECRET");
+    let path = write_config(startup.path(), "missing-env.jsonc", &missing_env);
+    let err = Config::read_at(&path, startup.path()).err().unwrap();
+    let err = err.downcast_ref::<ConfigError>().unwrap();
+    assert_eq!(err.stage, "secret_reference");
+    assert_eq!(err.code, "environment_reference_absent");
+
+    let mut bad_endpoint = example();
+    bad_endpoint["provider"]["endpoint"] = serde_json::json!("not-a-url");
+    let path = write_config(startup.path(), "bad-endpoint.jsonc", &bad_endpoint);
+    let err = Config::read_at(&path, startup.path()).err().unwrap();
+    let err = err.downcast_ref::<ConfigError>().unwrap();
+    assert_eq!(err.stage, "provider");
+    assert_eq!(err.code, "invalid_options");
+
+    let mut decision_single = example();
+    decision_single["provider"]["protocol"] = serde_json::json!("openai-decision");
+    let path = write_config(startup.path(), "decision-single.jsonc", &decision_single);
+    let err = Config::read_at(&path, startup.path()).err().unwrap();
+    let err = err.downcast_ref::<ConfigError>().unwrap();
+    assert_eq!(err.stage, "provider");
+    assert_eq!(err.code, "unsupported_capability");
+}
+
+#[test]
+fn read_in_does_not_create_default_private_dir_under_explicit_config() {
+    let work = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let public = tempfile::tempdir().unwrap();
+    let mut value = example();
+    value["data_dir"] = serde_json::json!(data.path());
+    value["frontend_dir"] = serde_json::json!(public.path());
+    let cfg_path = write_config(cfg_dir.path(), "explicit.jsonc", &value);
+
+    let cfg = Config::read_in(&cfg_path, work.path()).unwrap();
+    assert!(
+        !work.path().join(".microcrab").exists(),
+        "explicit --config with --work-dir must not create <work_dir>/.microcrab"
+    );
+    assert_eq!(cfg.frontend_dir, public.path().canonicalize().unwrap());
+    assert_eq!(cfg.data_dir, data.path().canonicalize().unwrap());
 }

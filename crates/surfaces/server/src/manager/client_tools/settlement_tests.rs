@@ -482,3 +482,46 @@ async fn long_close_reason_uses_interruption_without_failure_finish_bounds() {
     fixture.assert_no_framework_turn().await;
     fixture.session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn settle_all_on_retired_session_returns_closed_and_settles_producer() {
+    let fixture = Fixture::new().await;
+    let owner = microcrab_storage::ir::OwnerScope::new("owner").unwrap();
+    let backend = fixture.bridge.store.storage().backend();
+    let row = backend
+        .get_session(&owner, "deferred_session")
+        .await
+        .unwrap()
+        .unwrap();
+    backend
+        .retire_directory_session(&owner, "deferred_session", row.rev, 1)
+        .await
+        .unwrap();
+    let events_before = fixture.events.lock().unwrap().len();
+    let err = fixture
+        .bridge
+        .settle_all("session_closed")
+        .await
+        .expect_err("retired session must return Error::Closed");
+    assert!(
+        matches!(err, Error::Closed),
+        "expected Error::Closed, got {err:?}"
+    );
+    let settled = fixture.bridge.snapshot().await.calls[0].clone();
+    assert_eq!(settled.status, CallStatus::Interrupted);
+    assert_eq!(
+        fixture
+            .session
+            .executions()
+            .get(fixture.execution)
+            .unwrap()
+            .status,
+        ExecutionStatus::Interrupted
+    );
+    assert_eq!(
+        fixture.events.lock().unwrap().len(),
+        events_before,
+        "must not emit committed Settled event when DB write returned Error::Closed"
+    );
+    fixture.session.close().await.unwrap();
+}

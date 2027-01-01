@@ -131,8 +131,8 @@ test("real Rust core import persists normalized Component and reloads without wr
   expect(installed.sourceKind).toBe("core");
   expect(installed.header).toEqual([0, 97, 115, 109, 13, 0, 1, 0]);
   expect(installed.imports).toEqual([
-    "microcrab:client-plugin/conversation@0.4.0",
-    "microcrab:client-plugin/view-types@0.4.0",
+    "microcrab:client-plugin/conversation@0.4.1",
+    "microcrab:client-plugin/view-types@0.4.1",
   ]);
   expect(installed.persistedMatches).toBe(true);
   expect(installed.rendered).toBe(true);

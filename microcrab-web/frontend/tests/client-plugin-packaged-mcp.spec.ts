@@ -16,11 +16,14 @@ async function packagedSetup(page: Page) {
     localStorage.setItem("microcrab.ui.theme", "light");
   });
   const { plugin, bytes } = await packagedPlugin(page, pluginId);
-  expect(bytes.includes(Buffer.from("microcrab:client-plugin/net@0.4.0"))).toBe(
+  expect(bytes.includes(Buffer.from("microcrab:client-plugin/net@0.4.1"))).toBe(
     true,
   );
   expect(
-    bytes.includes(Buffer.from("microcrab:client-plugin/resources@0.4.0")),
+    bytes.includes(Buffer.from("microcrab:client-plugin/resources@0.4.1")),
+  ).toBe(true);
+  expect(
+    bytes.includes(Buffer.from("microcrab:client-plugin/tool-tree@0.4.1")),
   ).toBe(true);
   return plugin;
 }

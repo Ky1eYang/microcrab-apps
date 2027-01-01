@@ -205,3 +205,92 @@ async fn file_purge_preserves_unnotified_usage_and_restart_rejects_corruption() 
 async fn sqlite_purge_preserves_unnotified_usage_and_restart_rejects_corruption() {
     check_purge("sqlite").await;
 }
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_delete_active_session_with_uncheckpointed_usage_purges_cleanly() {
+    let model = Arc::new(Model {
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let (manager, _) = manager(model, "sqlite").await;
+    let created = commands::create(
+        &manager,
+        OWNER,
+        &command(
+            "session.create",
+            None,
+            serde_json::json!({"project_id":"project","operation_id":Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await
+    .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let record = manager.record(OWNER, &id).await.unwrap();
+    let managed = manager.active(record.clone(), true).await.unwrap();
+
+    // Publish 1 sample (< 16 checkpoint threshold) so `managed.ledger.close()` hits
+    // `advance_usage_checkpoint` after `remove_record` has already marked the session `retired`.
+    managed.ledger.publish_origin(
+        "active-delete-sample".into(),
+        microcrab_protocol::Usage {
+            samples: 1,
+            input_tokens: Some(11),
+            output_tokens: Some(7),
+            total_tokens: Some(18),
+            ..Default::default()
+        },
+    );
+    // Wait for the sample to commit to `stream_events` WITHOUT flushing a checkpoint
+    // (`since_checkpoint == 1 < 16`), so `managed.ledger.close()` hits `advance_usage_checkpoint`
+    // after `remove_record` has already marked the session `retired`.
+    let mut committed = false;
+    for _ in 0..100 {
+        if let Some(head) = StreamPort::get_head(&**manager.storage.backend(), &key(&id))
+            .await
+            .unwrap()
+            && head.seq >= 1
+        {
+            assert!(
+                head.checkpoint_seq.is_none(),
+                "test requires uncheckpointed usage sample before delete"
+            );
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(committed, "usage sample did not commit before delete");
+
+    let revision = manager
+        .directory
+        .get(OWNER, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let ack = deletion::delete_session(&manager, OWNER, &id, Some(revision))
+        .await
+        .unwrap();
+    assert_eq!(ack["deleted"], true);
+    assert!(
+        deletion::cleanup_settled(&manager, &id).await,
+        "cleanup must settle without Error::Closed turning into sticky failure: {:?}",
+        deletion::cleanup_outcome(&manager, &id)
+            .await
+            .map(|s| (s.state, s.failure))
+    );
+    let stone = deletion::cleanup_outcome(&manager, &id).await.unwrap();
+    assert_eq!(stone.state, deletion::tombstone::DELETED);
+    assert!(stone.failure.is_none());
+    assert!(!has_unpurged_storage(&manager, OWNER, &id).await);
+    assert!(
+        StreamPort::get_head(&**manager.storage.backend(), &key(&id))
+            .await
+            .unwrap()
+            .is_none(),
+        "usage stream must be purged after destructive close"
+    );
+    manager.close().await.unwrap();
+}

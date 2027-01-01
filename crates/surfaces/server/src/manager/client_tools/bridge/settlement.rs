@@ -751,17 +751,37 @@ impl ClientTools {
             }
             updated
         };
-        self.store
+        let persist = self
+            .store
             .commit_entry_async(ClientToolWalEntry::Calls(records.clone()))
-            .await?;
-        let mut state = self.state.lock().await;
-        for call in &records {
-            state.upsert_call(call.clone());
-            self.complete_producer(&mut state, call);
-            self.emit(ClientToolPhase::Settled, call.clone());
-            if let Some(sender) = state.waiters.remove(&call.invocation_id) {
-                let _ = sender.send(call.clone());
+            .await;
+        match persist {
+            Ok(()) => {
+                let mut state = self.state.lock().await;
+                for call in &records {
+                    state.upsert_call(call.clone());
+                    self.complete_producer(&mut state, call);
+                    self.emit(ClientToolPhase::Settled, call.clone());
+                    if let Some(sender) = state.waiters.remove(&call.invocation_id) {
+                        let _ = sender.send(call.clone());
+                    }
+                }
             }
+            Err(Error::Closed) => {
+                // The durable session is already retired; still settle in-memory
+                // producers and waiters so cleanup cannot hang without emitting
+                // a committed `Settled` event.
+                let mut state = self.state.lock().await;
+                for call in &records {
+                    state.upsert_call(call.clone());
+                    self.complete_producer(&mut state, call);
+                    if let Some(sender) = state.waiters.remove(&call.invocation_id) {
+                        let _ = sender.send(call.clone());
+                    }
+                }
+                return Err(Error::Closed);
+            }
+            Err(error) => return Err(error),
         }
         Ok(records)
     }

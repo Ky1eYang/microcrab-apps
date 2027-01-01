@@ -971,6 +971,54 @@ impl ServerStateKernel {
         rows
     }
 
+    pub fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow> {
+        let mut rows: Vec<_> = self
+            .dashboard_events
+            .values()
+            .filter(|r| r.occurred_ms >= cutoff_ms)
+            .collect();
+        rows.sort_unstable_by(|a, b| {
+            (b.occurred_ms, &b.source, &b.origin).cmp(&(a.occurred_ms, &a.source, &a.origin))
+        });
+        rows.truncate(limit);
+        rows.into_iter()
+            .map(
+                |r| crate::storage::domain::server_rows::AggregateDashboardEventRow {
+                    occurred_ms: r.occurred_ms,
+                    metrics_bytes: r.metrics_bytes.clone(),
+                },
+            )
+            .collect()
+    }
+
+    pub fn count_sessions_aggregate(
+        &self,
+    ) -> crate::storage::domain::server_rows::SessionAggregateCounts {
+        let mut total = 0u64;
+        let mut active = 0u64;
+        let mut archived = 0u64;
+        for desc in self.sessions.values() {
+            if desc.state == SessionStateKind::Retired {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if desc.archived {
+                archived = archived.saturating_add(1);
+            } else {
+                active = active.saturating_add(1);
+            }
+        }
+        crate::storage::domain::server_rows::SessionAggregateCounts {
+            total,
+            active,
+            archived,
+        }
+    }
+
     pub fn prepare_prune_dashboard_events(
         &self,
         cutoff_ms: u64,

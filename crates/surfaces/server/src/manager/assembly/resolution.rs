@@ -565,9 +565,11 @@ impl PreparedAgent {
                     microcrab_protocol::diagnostic::json_reason(&error),
                 )
             })?;
-        let limits =
-            crate::config::settings::limits(&settings.limits, &manager.config.limit_ceilings)
-                .map_err(|reason| WireError::new("invalid_params", &reason))?;
+        let limits = crate::config::settings::limits(
+            &settings.limits,
+            &manager.config.active_limit_ceilings(),
+        )
+        .map_err(|reason| WireError::new("invalid_params", &reason))?;
         let previous = manager
             .configuration
             .get(&record.owner, "session_prompt_provenance", &record.id)

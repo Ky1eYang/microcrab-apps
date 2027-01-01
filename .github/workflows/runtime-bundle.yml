@@ -1,0 +1,173 @@
+name: Runtime Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_version:
+        description: "Immutable companion runtime bundle tag suffix (e.g. 2026.12.31-1)"
+        type: string
+        required: true
+      server_compat:
+        description: "Compatible microcrab-server semver range (e.g. >=0.9.9)"
+        type: string
+        required: true
+      web_sha256:
+        description: "Associated pure microcrab-web meta microcrab-frontend-sha256 (64 lowercase hex)"
+        type: string
+        required: true
+      agent_version:
+        description: "Pinned universal.wasm version"
+        type: string
+        required: true
+      host_browser_version:
+        description: "Pinned microcrab-host-browser version"
+        type: string
+        required: true
+      sandbox_artifact_url:
+        description: "Immutable HTTPS URL to pre-staged schema-2 browser-host/split archive"
+        type: string
+        required: true
+      agent_artifact_url:
+        description: "Immutable HTTPS URL to pre-built universal.wasm Component"
+        type: string
+        required: true
+      plugins_artifact_url:
+        description: "Immutable HTTPS URL to pre-built client plugins archive (no microcrab.fixture or supersedes)"
+        type: string
+        required: true
+      plugin_allowlist:
+        description: "Comma-separated allowed plugin IDs"
+        type: string
+        required: true
+      licenses_artifact_url:
+        description: "Immutable HTTPS URL to redistribution licenses/notices archive"
+        type: string
+        required: true
+      dry_run:
+        description: "Rehearse staging and verification without creating tags or GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-runtime-bundle
+  cancel-in-progress: false
+
+jobs:
+  package-runtime-bundle:
+    name: Stage & Verify Companion Runtime Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflow inputs
+        env:
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+          SANDBOX_URL: ${{ inputs.sandbox_artifact_url }}
+          AGENT_URL: ${{ inputs.agent_artifact_url }}
+          PLUGINS_URL: ${{ inputs.plugins_artifact_url }}
+          LICENSES_URL: ${{ inputs.licenses_artifact_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUNDLE_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || [[ "$BUNDLE_VERSION" == *..* ]] || [[ "$BUNDLE_VERSION" == *. ]] || [[ "$BUNDLE_VERSION" == *.lock ]]; then
+            echo "::error::Invalid bundle_version: must match [0-9A-Za-z][0-9A-Za-z._-]* without '..', trailing '.', or '.lock'"
+            exit 1
+          fi
+          for url in "$SANDBOX_URL" "$AGENT_URL" "$PLUGINS_URL" "$LICENSES_URL"; do
+            if [[ "$url" != https://* ]]; then
+              echo "::error::Artifact URLs must use https://"
+              exit 1
+            fi
+          done
+      - name: Run packager self-tests
+        run: python3 scripts/test-runtime-bundle.py
+      - name: Collect immutable inputs, stage, and verify bundle
+        env:
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+          SERVER_COMPAT: ${{ inputs.server_compat }}
+          WEB_SHA256: ${{ inputs.web_sha256 }}
+          AGENT_VERSION: ${{ inputs.agent_version }}
+          HOST_BROWSER_VERSION: ${{ inputs.host_browser_version }}
+          SANDBOX_URL: ${{ inputs.sandbox_artifact_url }}
+          AGENT_URL: ${{ inputs.agent_artifact_url }}
+          PLUGINS_URL: ${{ inputs.plugins_artifact_url }}
+          PLUGIN_ALLOWLIST: ${{ inputs.plugin_allowlist }}
+          LICENSES_URL: ${{ inputs.licenses_artifact_url }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/runtime-inputs"
+          mkdir -p "$work" out
+          curl -fsSL --proto '=https' --retry 3 -o "$work/sandbox.tar.gz" "$SANDBOX_URL"
+          curl -fsSL --proto '=https' --retry 3 -o "$work/universal.wasm" "$AGENT_URL"
+          curl -fsSL --proto '=https' --retry 3 -o "$work/plugins.tar.gz" "$PLUGINS_URL"
+          curl -fsSL --proto '=https' --retry 3 -o "$work/notices.tar.gz" "$LICENSES_URL"
+          python3 scripts/package-runtime-bundle.py extract "$work/sandbox.tar.gz" "$work/sandbox"
+          python3 scripts/package-runtime-bundle.py extract "$work/plugins.tar.gz" "$work/plugins"
+          python3 scripts/package-runtime-bundle.py extract "$work/notices.tar.gz" "$work/notices"
+          archive="out/microcrab-runtime-bundle-v${BUNDLE_VERSION}.tar.gz"
+          python3 scripts/package-runtime-bundle.py stage \
+            --out-dir "$RUNNER_TEMP/staged-bundle" \
+            --archive "$archive" \
+            --sandbox-dir "$work/sandbox" \
+            --agent-wasm "$work/universal.wasm" \
+            --plugins-dir "$work/plugins" \
+            --licenses-dir "$work/notices" \
+            --bundle-version "$BUNDLE_VERSION" \
+            --server-compat "$SERVER_COMPAT" \
+            --web-sha256 "$WEB_SHA256" \
+            --agent-version "$AGENT_VERSION" \
+            --host-browser-version "$HOST_BROWSER_VERSION" \
+            --plugin-allowlist "$PLUGIN_ALLOWLIST"
+          python3 scripts/package-runtime-bundle.py verify "$archive"
+          cp "$RUNNER_TEMP/staged-bundle/runtime-bundle-manifest.json" "out/runtime-bundle-v${BUNDLE_VERSION}-manifest.json"
+          (cd out && sha256sum "microcrab-runtime-bundle-v${BUNDLE_VERSION}.tar.gz" "runtime-bundle-v${BUNDLE_VERSION}-manifest.json" > "runtime-bundle-v${BUNDLE_VERSION}-SHA256SUMS.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-runtime-bundle-${{ inputs.bundle_version }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-runtime-bundle:
+    name: Publish Immutable Runtime Bundle Release
+    needs: [package-runtime-bundle]
+    if: inputs.dry_run == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-runtime-bundle-${{ inputs.bundle_version }}
+          path: out
+      - name: Tag and publish release (refuse duplicates)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_VERSION: ${{ inputs.bundle_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUNDLE_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || [[ "$BUNDLE_VERSION" == *..* ]] || [[ "$BUNDLE_VERSION" == *. ]] || [[ "$BUNDLE_VERSION" == *.lock ]]; then
+            echo "::error::Invalid bundle_version"
+            exit 1
+          fi
+          TAG="runtime-bundle-v${BUNDLE_VERSION}"
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::Tag ${TAG} already exists; refusing duplicate or mutating publication"
+            exit 1
+          elif [ "$rc" -ne 2 ]; then
+            echo "::error::Failed to verify remote tag absence (git ls-remote exit ${rc})"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "MicroCrab runtime bundle ${TAG}"
+          git push origin "refs/tags/${TAG}"
+          gh release create "$TAG" --repo "${{ github.repository }}" --verify-tag \
+            --title "MicroCrab Runtime Bundle ${TAG}" \
+            --notes "Companion runtime bundle (schema-2 split Browser Sandbox, verified universal.wasm, allowlisted client plugins, and redistribution notices)." \
+            out/*

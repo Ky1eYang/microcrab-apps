@@ -2,6 +2,10 @@ import type { PluginNetwork } from "../network";
 import type { WorkerReply } from "../protocol";
 import type { PluginResources } from "../resources";
 import type {
+  ToolTreeDescriptor,
+  ToolTreeOperationKind,
+} from "../tool-tree-schema";
+import type {
   BlockSlot,
   HostEffectHandler,
   InstalledPlugin,
@@ -19,7 +23,6 @@ export interface BundledPlugin {
   file: string;
   sha256: string;
   default_enabled: boolean;
-  supersedes?: string[];
 }
 
 export interface Live {
@@ -54,6 +57,7 @@ export interface Pending {
   context: PluginContext;
   surfaceRevision?: number;
   isCurrent?: () => boolean;
+  isToolTree?: boolean;
   resolve: (r: WorkerReply) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -65,6 +69,9 @@ export interface CleanupToolEntry {
   controller: AbortController;
   expires: number;
   used: boolean;
+  isToolTree?: boolean;
+  allowedResources?: ReadonlyMap<string, string>;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 export interface ActiveToolEntry {
@@ -77,12 +84,34 @@ export interface ActiveToolEntry {
   controller: AbortController;
 }
 
+export interface ActiveToolTreeEntry {
+  pluginId: string;
+  instance: Live;
+  identity: PluginToolIdentity;
+  context: PluginContext;
+  signal: AbortSignal;
+  activeOp: ToolTreeOperationKind;
+  phase: "running" | "prepared";
+  pendingRequests: Set<number>;
+  steps: number;
+  controller: AbortController;
+  preparedPath?: string[];
+  preparedDescriptor?: ToolTreeDescriptor;
+  allowedResources?: ReadonlyMap<string, string>;
+  resolveCurrent?: (value: unknown) => void;
+  rejectCurrent?: (error: Error) => void;
+  cancelListener: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 export interface PluginEffectContext {
   isLive: (id: string, instance: Live) => boolean;
   currentContext: (instance: Live, context: PluginContext) => boolean;
   require: (id: string) => InstalledPlugin;
   getCleanupTool: (invocationId: string) => CleanupToolEntry | undefined;
   getTool: (invocationId: string) => ActiveToolEntry | undefined;
+  getToolTree: (invocationId: string) => ActiveToolTreeEntry | undefined;
+  registerToolTreeRequest: (invocationId: string, requestId: number) => void;
   getHistoryGeneration: () => number;
   getSessionId: () => string | null;
   markCancelOnSurfaceHide: (controller: AbortController) => void;
@@ -111,6 +140,7 @@ export interface PluginEffectContext {
     error?: string,
     origin?: PluginContext,
     current?: () => boolean,
+    terminal?: boolean,
   ) => void | Promise<void>;
   effectHandlerPayload?: (effect: PluginEffect) => void;
 }

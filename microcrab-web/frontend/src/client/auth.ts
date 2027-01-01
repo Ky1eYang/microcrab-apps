@@ -1,11 +1,15 @@
 import { reportDiagnostic } from "./diagnostics";
 import { normalizeBaseUrl, resolveApiBase } from "./api/routes";
 import { pluginsDisabled } from "./build-identity";
+import { dashboardHash, parseDashboardPath } from "./dashboard-route";
 import { t } from "../i18n";
 
 export interface BrowserAuthSession {
   authenticated: boolean;
   dev_oidc?: boolean;
+  effective_role?: {
+    role: "admin" | "personal";
+  };
   principal?: {
     owner: string;
     subject: string;
@@ -49,6 +53,49 @@ export function rememberAuthReturn(
     reportDiagnostic("storage", "rememberAuthReturn", error, undefined, "warn");
   }
 }
+function parseValidAuthReturn(
+  raw: string | null,
+  owner: string,
+  apiBase: string,
+  now = Date.now(),
+): AuthReturnContext | null {
+  if (!raw || raw.length > MAX_RETURN_RECORD) return null;
+  const value: unknown = JSON.parse(raw);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const currentBase = normalizeBaseUrl(apiBase);
+  if (
+    record.owner !== owner ||
+    record.apiBase !== currentBase ||
+    typeof record.expires !== "number" ||
+    !Number.isFinite(record.expires) ||
+    record.expires <= now ||
+    record.expires > now + 20 * 60 * 1000 ||
+    !validAuthReturnRoute(record.route) ||
+    typeof record.composer !== "string" ||
+    record.composer.length > MAX_RETURN_COMPOSER
+  ) {
+    return null;
+  }
+  return record as unknown as AuthReturnContext;
+}
+
+export function hasAuthReturn(
+  owner: string,
+  apiBase = resolveApiBase(),
+): boolean {
+  try {
+    return (
+      parseValidAuthReturn(sessionStorage.getItem(RETURN_CONTEXT), owner, apiBase) !==
+      null
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function takeAuthReturn(
   owner: string,
   apiBase = resolveApiBase(),
@@ -56,25 +103,34 @@ export function takeAuthReturn(
   try {
     const raw = sessionStorage.getItem(RETURN_CONTEXT);
     sessionStorage.removeItem(RETURN_CONTEXT);
-    if (!raw || raw.length > MAX_RETURN_RECORD) return null;
-    const value = JSON.parse(raw);
-    const currentBase = normalizeBaseUrl(apiBase);
-    if (
-      value.owner !== owner ||
-      value.apiBase !== currentBase ||
-      !Number.isFinite(value.expires) ||
-      value.expires <= Date.now() ||
-      value.expires > Date.now() + 20 * 60 * 1000 ||
-      !validAuthReturnRoute(value.route) ||
-      typeof value.composer !== "string" ||
-      value.composer.length > MAX_RETURN_COMPOSER
-    )
-      return null;
-    return value;
+    return parseValidAuthReturn(raw, owner, apiBase);
   } catch (error) {
     reportDiagnostic("storage", "takeAuthReturn", error, undefined, "warn");
     return null;
   }
+}
+
+const DASHBOARD_RETURN_ALIASES = new Set([
+  "dashboard",
+  "admin",
+  "dashboard/overview",
+  "dashboard/cache",
+  "dashboard/instance",
+  "dashboard/settings",
+  "dashboard/settings/agents",
+]);
+
+function validDashboardReturnSegment(segment: string): boolean {
+  const clean = segment.replace(/\/$/, "");
+  if (DASHBOARD_RETURN_ALIASES.has(clean)) return true;
+  if (!clean.startsWith("dashboard/")) return false;
+  const parsed = parseDashboardPath(clean);
+  if (!parsed) return false;
+  const canonical = dashboardHash(parsed.tab, {
+    subTab: parsed.subTab,
+    settings: parsed.settings,
+  }).slice(2);
+  return clean === canonical;
 }
 
 /** Only application routes can be restored; never OAuth callbacks or external URLs. */
@@ -88,10 +144,14 @@ export function validAuthReturnRoute(value: unknown): value is string {
   )
     return false;
   const route =
-    /^(?:\/?|dashboard|admin|(?:session|s)\/[^/?#]+(?:\/sub\/[^/?#]+)?|(?:session\/[^/?#]+\/)?plugins(?:\/[^/?#]+)?)\/?$/;
+    /^(?:\/?|(?:session|s)\/[^/?#]+(?:\/sub\/[^/?#]+)?|(?:session\/[^/?#]+\/)?plugins(?:\/[^/?#]+)?)\/?$/;
   const [pathname, hash, extra] = value.split("#");
-  if (extra !== undefined || !route.test(pathname.slice(1))) return false;
-  return hash === undefined || route.test(hash.replace(/^\//, ""));
+  if (extra !== undefined) return false;
+  const pathSeg = pathname.slice(1);
+  if (!route.test(pathSeg) && !validDashboardReturnSegment(pathSeg)) return false;
+  if (hash === undefined) return true;
+  const hashSeg = hash.replace(/^\//, "");
+  return route.test(hashSeg) || validDashboardReturnSegment(hashSeg);
 }
 
 /** The dedicated page owns probes, automatic OAuth attempts and retry UI. */

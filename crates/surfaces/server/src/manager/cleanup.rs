@@ -324,10 +324,11 @@ impl Manager {
             let sid = managed.record.lock().await.id.clone();
             self.purge_caller_vault_key_by_session(&sid);
         }
-        result.retain(
-            CleanupStage::ClientTools,
-            managed.client_tools.settle_all("session_closed").await,
-        );
+        if let Err(error) = managed.client_tools.settle_all("session_closed").await
+            && !(discard_snapshot && matches!(error, Error::Closed))
+        {
+            result.retain(CleanupStage::ClientTools, Err(error));
+        }
         if let Err(error) = managed.ledger.close().await
             && !(discard_snapshot && matches!(error, Error::Closed))
         {
@@ -366,7 +367,7 @@ impl Manager {
             managed.hub.session(view::session(
                 self,
                 &record,
-                &self.config.provider.model,
+                self.config.legacy_model(),
                 "closed",
             ));
         }

@@ -254,6 +254,13 @@ pub(crate) fn scan_shared_root_blocking(config: &Config) -> Vec<SharedRootAgent>
         }
     }
 
+    // Managed instances serve shared Agents strictly from `config.live_agents` (`shared_agents`).
+    // Skip raw `<data_dir>/agents/*.wasm` drop-in scanning so rejected uploads or unreferenced
+    // blobs can never enter live user selection.
+    if config.live_agents.is_some() {
+        return result;
+    }
+
     // Non-recursive scan of direct `<data_dir>/agents/*.wasm` files (excludes user subdirs & symlinks).
     let root_dir = shared_agents_root(config);
     if let Ok(entries) = fs::read_dir(&root_dir) {

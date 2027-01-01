@@ -1084,6 +1084,24 @@ impl ServerExtensionPort for MemoryAppStorage {
             .read_dashboard_events(owner, cutoff_ms, limit))
     }
 
+    async fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow>> {
+        Ok(self
+            .lock()
+            .kernel
+            .server
+            .read_all_dashboard_events(cutoff_ms, limit))
+    }
+
+    async fn count_sessions_aggregate(
+        &self,
+    ) -> StoreResult<crate::storage::domain::server_rows::SessionAggregateCounts> {
+        Ok(self.lock().kernel.server.count_sessions_aggregate())
+    }
+
     async fn prune_dashboard_events(&self, cutoff_ms: u64) -> StoreResult<u64> {
         let mut g = self.lock();
         let prepared = g.kernel.server.prepare_prune_dashboard_events(cutoff_ms);

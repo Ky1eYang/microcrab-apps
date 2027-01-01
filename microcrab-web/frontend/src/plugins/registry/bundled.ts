@@ -35,16 +35,10 @@ export async function readBundledIndex(
       !/^[a-f0-9]{64}$/.test(item.sha256) ||
       item.file !== `${item.id}/${item.sha256}/plugin.wasm` ||
       typeof item.default_enabled !== "boolean" ||
-      (item.supersedes !== undefined &&
-        (!Array.isArray(item.supersedes) ||
-          item.supersedes.length > 16 ||
-          item.supersedes.some(
-            (hash: unknown) =>
-              typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash),
-          )))
+      Object.hasOwn(item, "supersedes")
     )
       throw new Error(
-        "invalid bundled component path/hash, default_enabled or supersedes hashes",
+        "invalid bundled component path/hash or default_enabled (supersedes is unsupported)",
       );
     if (ids.has(item.id))
       throw new Error(`duplicate bundled plugin id: ${item.id}`);

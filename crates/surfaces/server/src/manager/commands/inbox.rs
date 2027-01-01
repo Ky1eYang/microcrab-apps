@@ -151,7 +151,7 @@ async fn insert_with_source(
         super::super::naming::start_admitted(
             managed.clone(),
             manager.directory.clone(),
-            manager.config.provider.model.clone(),
+            manager.config.legacy_model().map(str::to_owned),
             naming_input,
             manager.instance.clone(),
         )

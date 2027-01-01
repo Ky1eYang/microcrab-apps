@@ -78,13 +78,16 @@ async fn exact_model_overrides_resolve_defaults_and_discovered_models_without_pr
         }),
     );
     assert_catalog_gets(&gateway, &["/gateway/v1/models"]);
-    assert_eq!(config.provider.model, "messages-wire");
-    assert_eq!(config.provider.protocol, Protocol::Anthropic);
+    assert_eq!(config.provider.as_ref().unwrap().model, "messages-wire");
     assert_eq!(
-        config.provider.endpoint,
+        config.provider.as_ref().unwrap().protocol,
+        Protocol::Anthropic
+    );
+    assert_eq!(
+        config.provider.as_ref().unwrap().endpoint,
         format!("{}/gateway/v1/messages", gateway.base)
     );
-    assert_eq!(config.provider.auth, AuthMode::Bearer);
+    assert_eq!(config.provider.as_ref().unwrap().auth, AuthMode::Bearer);
     let cases = [
         (
             "messages-wire",
@@ -219,8 +222,14 @@ async fn fixed_endpoints_require_explicit_cross_protocol_routes_but_allow_same_p
                 }
             }),
         );
-        assert_eq!(config.provider.endpoint, format!("{}/custom", gateway.base));
-        assert_eq!(config.provider.protocol.as_str(), protocol);
+        assert_eq!(
+            config.provider.as_ref().unwrap().endpoint,
+            format!("{}/custom", gateway.base)
+        );
+        assert_eq!(
+            config.provider.as_ref().unwrap().protocol.as_str(),
+            protocol
+        );
     }
 }
 
@@ -282,8 +291,8 @@ async fn google_cross_family_routes_require_explicit_endpoints_and_validate_ever
             }
         }),
     );
-    assert_eq!(config.provider.model, "gemini");
-    assert_eq!(config.provider.protocol, Protocol::Google);
+    assert_eq!(config.provider.as_ref().unwrap().model, "gemini");
+    assert_eq!(config.provider.as_ref().unwrap().protocol, Protocol::Google);
     assert_eq!(
         config.provider_catalog.as_ref().unwrap().warnings[0].1.code,
         "invalid_endpoint"
@@ -690,7 +699,13 @@ fn retained_catalog_preserves_provider_identity_and_explicit_default_model_metad
     let mut config: super::super::Config =
         serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
     config.provider_catalog = Some(std::sync::Arc::new(resolved));
-    assert_eq!(config.default_provider_id(), "grok");
+    assert_eq!(
+        config
+            .default_provider_and_model()
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some("grok")
+    );
     let selected = config.resolve_selection("other", "grok", None).unwrap();
     assert_eq!(selected.provider.api_key.as_deref(), Some("other-key"));
     assert!(selected.options.reasoning_effort.is_none());
@@ -1010,14 +1025,15 @@ fn legacy_direct_choices_do_not_authorize_unresolved_display_models() {
             .resolve_selection("configured", "invented", None)
             .is_err()
     );
+    let model = config.provider.as_ref().unwrap().model.clone();
     assert!(
         config
-            .resolve_selection("configured", &config.provider.model, Some("high"))
+            .resolve_selection("configured", &model, Some("high"))
             .is_err()
     );
     assert!(
         config
-            .resolve_selection("configured", &config.provider.model, Some("default"))
+            .resolve_selection("configured", &model, Some("default"))
             .is_ok()
     );
 }
@@ -1353,7 +1369,7 @@ async fn discovery_failures_and_google_empty_do_not_abort_selected_healthy_provi
         ],
     );
     assert_eq!(resolved.providers.len(), 4);
-    assert_eq!(config.provider.model, "shared");
+    assert_eq!(config.provider.as_ref().unwrap().model, "shared");
     assert_eq!(config.model_choices().len(), 1);
     assert!(config.resolve_selection("healthy", "shared", None).is_ok());
     for id in ["status", "invalid", "empty"] {
@@ -1422,7 +1438,7 @@ async fn discovery_errors_preserve_configured_and_options_model_fallbacks() {
         ],
     );
     assert_eq!(config.model_choices().len(), 2);
-    assert_eq!(config.provider.model, "shared");
+    assert_eq!(config.provider.as_ref().unwrap().model, "shared");
     let configured = config
         .resolve_selection("configured", "shared", Some("high"))
         .unwrap();
@@ -1480,9 +1496,10 @@ async fn selected_empty_provider_starts_and_keeps_other_provider_choices() {
         }),
     );
     assert_catalog_gets(&gateway, &["/empty/models", "/healthy/models"]);
-    assert_eq!(config.default_provider_id(), "empty");
-    assert_eq!(config.provider.model, "");
+    assert!(config.default_provider_and_model().is_none());
+    assert_eq!(config.provider.as_ref().unwrap().model, "");
     let resolved = config.provider_catalog.as_ref().unwrap();
+    assert_eq!(resolved.default_provider_id, "empty");
     assert_eq!(resolved.providers.len(), 2);
     assert_discovery_warnings(resolved, &[("empty", "models_empty")]);
     assert_eq!(config.model_choices().len(), 1);
@@ -1524,7 +1541,7 @@ async fn all_empty_provider_catalog_starts_without_inventing_model_choices() {
         }),
     );
     assert_catalog_gets(&gateway, &["/google/models", "/openai/models"]);
-    assert_eq!(config.provider.model, "");
+    assert_eq!(config.provider.as_ref().unwrap().model, "");
     assert!(config.model_choices().is_empty());
     assert!(config.available_models.is_empty());
     let resolved = config.provider_catalog.as_ref().unwrap();

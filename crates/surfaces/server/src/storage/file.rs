@@ -15,6 +15,7 @@
 
 mod leases;
 
+use super::binding::{TargetReceipt, verify_open_binding};
 use super::content::DEFAULT_CHUNK_BYTES;
 use super::domain::client_tools::{ClientCallRow, ClientCatalogRow, InteractionReceiptRow};
 use super::domain::configuration::ConfigurationEntry;
@@ -41,21 +42,27 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Independent format version for `FileStorageInstance` (decoupled from SQLite/PG v3).
-pub(crate) const FILE_STORE_FORMAT_VERSION: i64 = 2;
+/// Independent format version for `FileStorageInstance` (decoupled from SQLite/PG v4).
+pub(crate) const FILE_STORE_FORMAT_VERSION: i64 = 3;
 const WAL_MAGIC: &[u8; 8] = b"MCF3WAL\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FileMeta {
-    format: i64,
-    namespace: String,
-    writer_epoch: u64,
-    generation: u64,
-    dashboard_since_ms: Option<u64>,
+pub(crate) struct FileMeta {
+    pub(crate) format: i64,
+    pub(crate) namespace: String,
+    pub(crate) writer_epoch: u64,
+    pub(crate) generation: u64,
+    pub(crate) dashboard_since_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) binding: Option<TargetReceipt>,
 }
 
 impl FileMeta {
-    fn read_checked(path: &Path, namespace: &str) -> StoreResult<Self> {
+    fn read_checked(
+        path: &Path,
+        namespace: &str,
+        expected_binding: Option<&TargetReceipt>,
+    ) -> StoreResult<Self> {
         let bytes = std::fs::read(path)
             .map_err(|e| StoreError::Unavailable(format!("read meta.json: {e}")))?;
         let meta: Self = serde_json::from_slice(&bytes)
@@ -66,6 +73,10 @@ impl FileMeta {
                 meta.format
             )));
         }
+        if let Some(binding) = meta.binding {
+            binding.validate()?;
+        }
+        verify_open_binding(meta.binding, expected_binding)?;
         if meta.namespace != namespace {
             return Err(StoreError::DeniedScope(
                 "file store namespace mismatch".into(),
@@ -375,6 +386,34 @@ impl FileStorageInstance {
         namespace: impl Into<String>,
         frame_cap: usize,
     ) -> StoreResult<Self> {
+        Self::open_with_binding(root, namespace, frame_cap, None, false)
+    }
+
+    pub fn open_managed(
+        root: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: &TargetReceipt,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(root, namespace, frame_cap, Some(expected_binding), false)
+    }
+
+    pub(crate) fn open_managed_bind(
+        root: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        receipt: &TargetReceipt,
+    ) -> StoreResult<Self> {
+        Self::open_with_binding(root, namespace, frame_cap, Some(receipt), true)
+    }
+
+    fn open_with_binding(
+        root: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: Option<&TargetReceipt>,
+        allow_managed_create: bool,
+    ) -> StoreResult<Self> {
         let root = root.as_ref().to_path_buf();
         let namespace = namespace.into();
         if namespace.is_empty() || namespace.contains('\0') {
@@ -392,34 +431,43 @@ impl FileStorageInstance {
             .try_exists()
             .map_err(|e| StoreError::Unavailable(format!("inspect meta.json: {e}")))?
         {
-            FileMeta::read_checked(&meta_path, &namespace)?;
+            FileMeta::read_checked(&meta_path, &namespace, expected_binding)?;
+        } else if expected_binding.is_some() && !allow_managed_create {
+            return Err(StoreError::NotFound(
+                "managed file store meta.json missing".into(),
+            ));
         }
         let lease = leases::writer(&root)?;
         let mut meta = if meta_path
             .try_exists()
             .map_err(|e| StoreError::Unavailable(format!("inspect meta.json: {e}")))?
         {
-            let mut m = FileMeta::read_checked(&meta_path, &namespace)?;
-            m.writer_epoch = m
-                .writer_epoch
-                .checked_add(1)
-                .ok_or_else(|| StoreError::ExhaustedBudget("File writer epoch exhausted".into()))?;
-            write_atomic(
-                &meta_path,
-                &serde_json::to_vec(&m).map_err(|e| StoreError::InvalidInput(e.to_string()))?,
-            )?;
+            let mut m = FileMeta::read_checked(&meta_path, &namespace, expected_binding)?;
+            if !allow_managed_create {
+                m.writer_epoch = m.writer_epoch.checked_add(1).ok_or_else(|| {
+                    StoreError::ExhaustedBudget("File writer epoch exhausted".into())
+                })?;
+                write_atomic(
+                    &meta_path,
+                    &serde_json::to_vec(&m).map_err(|e| StoreError::InvalidInput(e.to_string()))?,
+                )?;
+            }
             m
         } else {
-            std::fs::create_dir_all(root.join("generations"))
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-            std::fs::create_dir_all(root.join("contents"))
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            if expected_binding.is_some() && !allow_managed_create {
+                return Err(StoreError::NotFound(
+                    "managed file business store meta.json disappeared before open".into(),
+                ));
+            }
+            // Persist meta.json atomically before creating subdirectories so a crash
+            // never leaves an unowned non-empty directory that looks foreign.
             let m = FileMeta {
                 format: FILE_STORE_FORMAT_VERSION,
                 namespace,
                 writer_epoch: 1,
                 generation: 0,
                 dashboard_since_ms: None,
+                binding: expected_binding.copied(),
             };
             write_atomic(
                 &meta_path,
@@ -427,6 +475,10 @@ impl FileStorageInstance {
             )?;
             m
         };
+        std::fs::create_dir_all(root.join("generations"))
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        std::fs::create_dir_all(root.join("contents"))
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
         let kernel = load_kernel(&root, &mut meta, true)?;
         Ok(Self {
             root,
@@ -463,9 +515,9 @@ impl FileStorageInstance {
         if !meta_path.exists() {
             return Err(StoreError::NotFound("file store meta.json missing".into()));
         }
-        FileMeta::read_checked(&meta_path, &namespace)?;
+        FileMeta::read_checked(&meta_path, &namespace, None)?;
         let lease = leases::reader(&root)?;
-        let mut meta = FileMeta::read_checked(&meta_path, &namespace)?;
+        let mut meta = FileMeta::read_checked(&meta_path, &namespace, None)?;
         let kernel = load_kernel(&root, &mut meta, false)?;
         Ok(Self {
             root,
@@ -1573,6 +1625,24 @@ impl ServerExtensionPort for FileStorageInstance {
             .kernel
             .server
             .read_dashboard_events(owner, cutoff_ms, limit))
+    }
+
+    async fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow>> {
+        Ok(self
+            .lock()
+            .kernel
+            .server
+            .read_all_dashboard_events(cutoff_ms, limit))
+    }
+
+    async fn count_sessions_aggregate(
+        &self,
+    ) -> StoreResult<crate::storage::domain::server_rows::SessionAggregateCounts> {
+        Ok(self.lock().kernel.server.count_sessions_aggregate())
     }
 
     async fn prune_dashboard_events(&self, cutoff_ms: u64) -> StoreResult<u64> {

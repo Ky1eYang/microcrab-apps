@@ -72,8 +72,8 @@ pub struct TableDef {
     pub pg_checks: &'static [&'static str],
 }
 
-/// Format version written into `store_meta.format` for the fresh 30-table SQLite/PostgreSQL v3 schema.
-pub const SCHEMA_FORMAT_VERSION: i64 = 3;
+/// Format version written into `store_meta.format` for the fresh 30-table SQLite/PostgreSQL v4 schema.
+pub const SCHEMA_FORMAT_VERSION: i64 = 4;
 
 const fn col(name: &'static str, ty: ColType, nullable: bool) -> ColumnDef {
     ColumnDef { name, ty, nullable }
@@ -116,12 +116,25 @@ pub const TABLES: &[TableDef] = &[
             col("format", ColType::Num, false),
             col("writer_epoch", ColType::Num, false),
             col("dashboard_since", ColType::Millis, true),
+            col("installation_id", ColType::Blob, true),
+            col("binding_id", ColType::Blob, true),
+            col("binding_operation_id", ColType::Blob, true),
         ],
         pk: &["singleton"],
         uniques: &[&["namespace"]],
         fks: &[],
-        sqlite_checks: &["singleton = 1", "length(namespace) > 0", "format > 0"],
-        pg_checks: &["singleton = 1", "octet_length(namespace) > 0", "format > 0"],
+        sqlite_checks: &[
+            "singleton = 1",
+            "length(namespace) > 0",
+            "format > 0",
+            "(installation_id IS NULL AND binding_id IS NULL AND binding_operation_id IS NULL) OR (typeof(installation_id) = 'blob' AND length(installation_id) = 16 AND installation_id != zeroblob(16) AND typeof(binding_id) = 'blob' AND length(binding_id) = 16 AND binding_id != zeroblob(16) AND typeof(binding_operation_id) = 'blob' AND length(binding_operation_id) = 16 AND binding_operation_id != zeroblob(16))",
+        ],
+        pg_checks: &[
+            "singleton = 1",
+            "octet_length(namespace) > 0",
+            "format > 0",
+            "(installation_id IS NULL AND binding_id IS NULL AND binding_operation_id IS NULL) OR (octet_length(installation_id) = 16 AND installation_id <> decode('00000000000000000000000000000000', 'hex') AND octet_length(binding_id) = 16 AND binding_id <> decode('00000000000000000000000000000000', 'hex') AND octet_length(binding_operation_id) = 16 AND binding_operation_id <> decode('00000000000000000000000000000000', 'hex'))",
+        ],
     },
     // 3.2 owners
     TableDef {

@@ -4,10 +4,24 @@ import { failureText } from "../client/failure";
 import { parseStateInspection } from "../client/state-inspection";
 import { isPluginSettingsLocation } from "../client/plugin-settings-location";
 import { isPluginDrawerViewport } from "../client/viewport";
-import { parseToolRequest, supportsShortPluginArtifacts } from "../plugins/tool-hub";
+import {
+  isTreePluginToolSchema,
+  parseToolRequest,
+  PLUGIN_META_TOOL_DEFINITION,
+  PLUGIN_TREE_TOOL_DEFINITION,
+  supportsShortPluginArtifacts,
+} from "../plugins/tool-hub";
+import { ToolTreePublicError } from "../plugins/tool-tree-path";
+import type { PluginInventoryEntry } from "../plugins/inventory";
+import { PluginsStatePublisher } from "./plugins-state-publisher";
 import type { ClientToolDefinition } from "../client/client-tools";
 import type { ClientInvocation } from "../client/client-tool-controller";
-import type { HostEffect, Json, PluginRegistryAPI } from "../plugins/types";
+import type {
+  HostEffect,
+  Json,
+  PluginRegistryAPI,
+  ToolTreeLeaseNotice,
+} from "../plugins/types";
 import type { AppState, NativePart } from "../client/types";
 import type { VariablesChange } from "../plugins/types";
 export interface PluginInput {
@@ -26,6 +40,13 @@ export class ClientPlugins {
   private visibilityState?: AppState;
   private summaries = "";
   private shortArtifactReferences = true;
+  private executionLease: ToolTreeLeaseNotice = {
+    role: null,
+    leaseId: null,
+    leaseGeneration: 0,
+    sessionId: null,
+    catalogDigest: null,
+  };
   private settledPending = new Map<string, Json>();
   private settledQueued = false;
   private decorationGeneration = 0;
@@ -36,8 +57,19 @@ export class ClientPlugins {
   private revision = 0;
   private listeners = new Set<() => void>();
   private unsubscribe?: () => void;
+  private unsubscribeToolChanges?: () => void;
   private ready: Promise<void> = Promise.resolve();
   private seen = new Map<string, string>();
+  legacyToolUpgradeNotice: string | null = null;
+  private readonly statePublisher = new PluginsStatePublisher({
+    getApi: () => this.api(),
+    getSessionId: () => this.session ?? null,
+    getLease: () => this.executionLease,
+    getScopeGeneration: () => this.generation,
+    buildInventory: (hints) => this.currentInventoryEntries(hints),
+    onStatePublished: (values, sessionId) =>
+      this.onStateRead?.(values, sessionId),
+  });
   initializing = false;
   syncedSession: string | null | undefined;
   private syncRevision = 0;
@@ -92,9 +124,22 @@ export class ClientPlugins {
               effectHandler: (effect) => this.effect(effect, generation),
             });
             this.registry = registry;
-            this.unsubscribe = registry.subscribe(this.publish);
+            this.unsubscribe = registry.subscribe(() => {
+              this.statePublisher.onInventoryOrLeaseChanged();
+              this.publish();
+            });
+            this.unsubscribeToolChanges = registry.subscribeToolChanges(
+              (event) => {
+                this.statePublisher.recordSemanticChange(
+                  event.pluginId,
+                  event.resourceId,
+                );
+              },
+            );
             await registry.initialize();
             if (generation === this.generation) {
+              registry.syncToolTreeLease(this.executionLease);
+              this.statePublisher.onInventoryOrLeaseChanged();
               this.publish();
               if (this.visibilityState) this.sync(this.visibilityState);
             }
@@ -140,6 +185,7 @@ export class ClientPlugins {
         this.decorationGeneration++;
         this.settledPending.clear();
         this.seen.clear();
+        this.statePublisher.reset();
         this.bypass = false;
         this.error = null;
       }
@@ -513,63 +559,159 @@ export class ClientPlugins {
     this.bypass = true;
     this.publish();
   }
+  onToolLeaseChanged(lease: ToolTreeLeaseNotice) {
+    this.executionLease = { ...lease };
+    this.registry?.syncToolTreeLease(lease);
+    this.statePublisher.onInventoryOrLeaseChanged();
+  }
+  onObservedState(values: unknown, sessionId: string) {
+    if (!values || typeof values !== "object" || Array.isArray(values)) return;
+    if (!Object.hasOwn(values, "plugins")) return;
+    this.statePublisher.onObservedStatePlugins(
+      (values as Record<string, unknown>).plugins,
+      sessionId,
+    );
+  }
+  /** Selects the `plugin` catalog definition strictly at `session.create`. */
+  selectPluginToolDefinition(): {
+    definition: ClientToolDefinition;
+    mode: "tree" | "legacy";
+    legacyOnlyProviderIds: string[];
+  } {
+    const legacyOnlyProviderIds = (this.registry?.getSnapshot() ?? [])
+      .filter(
+        (p) =>
+          p.enabledByDefault &&
+          Boolean(p.providesLegacyTools ?? p.providesTools) &&
+          !p.providesToolTree,
+      )
+      .map((p) => p.manifest.id)
+      .sort();
+    if (legacyOnlyProviderIds.length > 0) {
+      this.legacyToolUpgradeNotice = `Legacy plugin catalog retained because enabled tool provider(s) lack tool-tree@0.4.1 support: ${legacyOnlyProviderIds.join(", ")}. Upgrade them to enable the path-tree catalog.`;
+      return {
+        definition: PLUGIN_META_TOOL_DEFINITION,
+        mode: "legacy",
+        legacyOnlyProviderIds,
+      };
+    }
+    this.legacyToolUpgradeNotice = null;
+    return {
+      definition: PLUGIN_TREE_TOOL_DEFINITION,
+      mode: "tree",
+      legacyOnlyProviderIds: [],
+    };
+  }
+  private activeInventoryMode(): "tree" | "legacy" {
+    const state = this.visibilityState;
+    if (state?.sessionId && state.clientTools?.definitions) {
+      const pluginDef = state.clientTools.definitions.find(
+        (definition) => definition.name === "plugin",
+      );
+      return isTreePluginToolSchema(pluginDef?.parameters) ? "tree" : "legacy";
+    }
+    return this.selectPluginToolDefinition().mode;
+  }
+  private currentInventoryEntries(
+    hints: ReadonlyMap<string, { count: number; scopePath?: string }>,
+  ): PluginInventoryEntry[] {
+    if (!this.registry) return [];
+    return this.registry.buildToolInventory({
+      mode: this.activeInventoryMode(),
+      shortArtifacts: this.shortArtifactReferences,
+      hints,
+    }) as unknown as PluginInventoryEntry[];
+  }
+  onToolInvocationSettled(
+    call: Readonly<ClientInvocation>,
+    lease: { leaseId: string | null; leaseGeneration: number },
+  ) {
+    if (call.tool !== "plugin") return;
+    this.registry?.settleToolTreeInvocation(call, lease);
+  }
   async execute(
     name: string,
     args: unknown,
     signal: AbortSignal,
     invocation: Readonly<ClientInvocation>,
+    meta?: {
+      leaseId: string;
+      leaseGeneration: number;
+      definitions: readonly ClientToolDefinition[];
+    },
   ): Promise<Json> {
     if (name !== "plugin") throw Error(`Unknown client tool: ${name}`);
+    const definitions =
+      meta?.definitions ?? this.visibilityState?.clientTools?.definitions ?? [];
+    const pluginDef = definitions.find(
+      (definition) => definition.name === "plugin",
+    );
+    const useTree = isTreePluginToolSchema(pluginDef?.parameters);
     const generation = this.generation;
     await this.awaitReady(generation);
     const registry = this.registry;
-    if (!registry || generation !== this.generation || signal.aborted)
+    if (!registry || generation !== this.generation || signal.aborted) {
+      if (useTree) {
+        throw new ToolTreePublicError({
+          code: signal.aborted ? "cancelled" : "scope_expired",
+          outcome: "not_dispatched",
+          cause: signal.aborted
+            ? "Tool invocation was cancelled before dispatch"
+            : "Plugin owner scope expired",
+        });
+      }
       throw Error("Plugin owner scope expired");
-    return registry.executeTool(
-      parseToolRequest(args),
-      {
-        invocation_id: invocation.invocation_id,
-        session_id: invocation.session_id,
-        parent_session_id: invocation.parent_session_id,
-        call_id: invocation.call_id,
-        catalog_digest: invocation.catalog_digest,
-        epoch: invocation.epoch,
-        turn_id: invocation.turn_id,
-        round_id: invocation.round_id,
-        history_anchor: invocation.history_anchor,
-        deadline_ms: invocation.deadline_ms,
-      },
-      signal,
-    );
+    }
+    const identity = {
+      invocation_id: invocation.invocation_id,
+      session_id: invocation.session_id,
+      parent_session_id: invocation.parent_session_id,
+      call_id: invocation.call_id,
+      catalog_digest: invocation.catalog_digest,
+      epoch: invocation.epoch,
+      turn_id: invocation.turn_id,
+      round_id: invocation.round_id,
+      history_anchor: invocation.history_anchor,
+      deadline_ms: invocation.deadline_ms,
+    };
+    if (useTree) {
+      const leaseId = meta?.leaseId ?? this.executionLease.leaseId;
+      const leaseGeneration =
+        meta?.leaseGeneration ?? this.executionLease.leaseGeneration;
+      if (!leaseId) {
+        throw new ToolTreePublicError({
+          code: "lease_required",
+          outcome: "not_dispatched",
+          cause: "An active executor lease is required for tool-tree dispatch",
+        });
+      }
+      try {
+        return await registry.executeTreeTool(
+          args,
+          identity,
+          { leaseId, leaseGeneration },
+          signal,
+        );
+      } catch (error) {
+        if (error instanceof ToolTreePublicError) throw error;
+        throw new ToolTreePublicError({
+          code: "dispatch_failed",
+          outcome: "not_dispatched",
+          cause: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return registry.executeTool(parseToolRequest(args), identity, signal);
   }
   private inventory(variables?: VariablesChange): VariablesChange {
-    const observed = this.registry?.toolInventory() ?? [];
-    const inventory = this.shortArtifactReferences
-      ? observed
-      : observed.map((entry) => {
-          if (!entry || typeof entry !== "object" || Array.isArray(entry))
-            throw Error("Invalid plugin inventory entry");
-          const installed = this.registry
-            ?.getSnapshot()
-            .find(
-              (plugin) =>
-                plugin.manifest.id === entry.id &&
-                plugin.artifact &&
-                /^[a-f0-9]{64}$/.test(plugin.artifact) &&
-                (entry.artifact === plugin.artifact ||
-                  entry.artifact === plugin.artifact.slice(0, 16)),
-            );
-          if (!installed?.artifact)
-            throw Error(
-              "Canonical plugin artifact is unavailable for the frozen catalog",
-            );
-          return { ...entry, artifact: installed.artifact };
-        });
+    const inventory = this.currentInventoryEntries(
+      this.statePublisher.getHints(),
+    );
     return mergeVariables(variables, {
       scoped_set: [
         {
           name: "plugins",
-          value: inventory,
+          value: inventory as unknown as Json[],
           visibility: "visible",
           persistence: "persisted",
           editors: ["client"],
@@ -668,6 +810,17 @@ export class ClientPlugins {
     this.generation++;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.unsubscribeToolChanges?.();
+    this.unsubscribeToolChanges = undefined;
+    this.statePublisher.reset();
+    this.executionLease = {
+      role: null,
+      leaseId: null,
+      leaseGeneration: 0,
+      sessionId: null,
+      catalogDigest: null,
+    };
+    this.legacyToolUpgradeNotice = null;
     this.registry?.dispose();
     this.registry = null;
     this.scope = "";

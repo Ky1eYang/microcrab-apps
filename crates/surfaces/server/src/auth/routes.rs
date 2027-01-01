@@ -16,12 +16,264 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub fn router(auth: Auth) -> Router {
-    Router::new()
+    let base = Router::new()
         .route("/api/auth/login", get(login))
         .route("/api/auth/callback", get(callback))
         .route("/api/auth/logout", post(logout))
-        .route("/api/auth/session", get(session))
-        .with_state(auth)
+        .route("/api/auth/session", get(session));
+    let local_routes = Router::new()
+        .route("/api/auth/local/login", post(local_login))
+        .route("/api/auth/local/password", post(local_password))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_LOCAL_BODY_BYTES));
+    base.merge(local_routes).with_state(auth)
+}
+const MAX_LOCAL_BODY_BYTES: usize = 4096;
+#[cfg(feature = "storage-sqlite")]
+const VERIFY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(feature = "storage-sqlite")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalLoginRequest {
+    username: String,
+    password: String,
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl std::fmt::Debug for LocalLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalLoginRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalPasswordChangeRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[cfg(feature = "storage-sqlite")]
+impl std::fmt::Debug for LocalPasswordChangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalPasswordChangeRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn read_local_json<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<T, AuthError> {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let is_json = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json || types.next().is_some() {
+        return Err(AuthError::UnsupportedMediaType);
+    }
+    if body.len() > MAX_LOCAL_BODY_BYTES {
+        return Err(AuthError::InvalidRequest);
+    }
+    serde_json::from_slice(&body).map_err(|_| AuthError::InvalidRequest)
+}
+
+async fn local_login(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, AuthError> {
+    #[cfg(not(feature = "storage-sqlite"))]
+    {
+        let _ = (auth, headers, body);
+        Err(AuthError::NotFound)
+    }
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let Some(local) = &auth.inner.local else {
+            return Err(AuthError::NotFound);
+        };
+        auth.check_origin(&headers)?;
+        let req: LocalLoginRequest = read_local_json(&headers, body).await?;
+        let username = super::local::validate_username(&req.username)?.to_owned();
+        if req.password.is_empty() || req.password.len() > 256 || req.password.contains('\0') {
+            return Err(AuthError::InvalidRequest);
+        }
+        let permit = tokio::time::timeout(
+            VERIFY_ACQUIRE_TIMEOUT,
+            local.verify_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| AuthError::TooManyRequests(1))?
+        .map_err(|_| AuthError::Unavailable)?;
+        let store = local.store.clone();
+        let account = tokio::task::spawn_blocking(move || store.load_local_account())
+            .await
+            .map_err(|_| AuthError::Unavailable)?
+            .map_err(|_| AuthError::UnavailableReason("local account read failed"))?;
+        let (candidate_hash, matched_account, fixed_slot) = match account {
+            Some(acc) if acc.username == username => (acc.password_hash.clone(), Some(acc), true),
+            _ => (local.dummy_hash.clone(), None, false),
+        };
+        let throttle_key = format!("user:{username}");
+        let guard = local.login_begin(&throttle_key, fixed_slot)?;
+        let password = req.password;
+        let min_params = local.params;
+        let verified = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            super::local::verify_password(&password, &candidate_hash, min_params)
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+        let Some(account) = matched_account.filter(|_| verified) else {
+            guard.finish(false);
+            return Err(AuthError::InvalidCredentials);
+        };
+        let auth_bg = auth.clone();
+        let issued = tokio::task::spawn_blocking(move || {
+            auth_bg.issue_local(
+                account.subject,
+                account.display_name,
+                account.credential_version,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+        let (token, principal) = match issued {
+            Ok(pair) => {
+                guard.finish(true);
+                pair
+            }
+            Err(e) => {
+                guard.finish(false);
+                return Err(e);
+            }
+        };
+        let mut response =
+            Json(json!({"authenticated": true, "principal": principal})).into_response();
+        add_cookie(
+            &mut response,
+            &auth,
+            SESSION_COOKIE,
+            &token,
+            "/",
+            COOKIE_RETENTION_SECONDS,
+        )?;
+        secure_response(&mut response);
+        Ok(response)
+    }
+}
+
+async fn local_password(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, AuthError> {
+    #[cfg(not(feature = "storage-sqlite"))]
+    {
+        let _ = (auth, headers, body);
+        Err(AuthError::NotFound)
+    }
+    #[cfg(feature = "storage-sqlite")]
+    {
+        let Some(local) = &auth.inner.local else {
+            return Err(AuthError::NotFound);
+        };
+        auth.check_origin(&headers)?;
+        let principal = auth.authenticate(&headers)?;
+        let req: LocalPasswordChangeRequest = read_local_json(&headers, body).await?;
+        super::local::validate_password(&req.new_password)?;
+        if req.current_password.is_empty()
+            || req.current_password.len() > 256
+            || req.current_password.contains('\0')
+        {
+            return Err(AuthError::InvalidRequest);
+        }
+        let guard = local.password_begin(&principal.owner)?;
+        let permit = tokio::time::timeout(
+            VERIFY_ACQUIRE_TIMEOUT,
+            local.verify_semaphore.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| AuthError::TooManyRequests(1))?
+        .map_err(|_| AuthError::Unavailable)?;
+        let store = local.store.clone();
+        let current_pw = req.current_password;
+        let new_pw = req.new_password;
+        let params = local.params;
+        let owner_id = principal.owner.clone();
+        let auth_bg = auth.clone();
+        let outcome = tokio::task::spawn_blocking(
+            move || -> Result<(String, super::Principal), AuthError> {
+                let _permit = permit;
+                let account = store
+                    .load_local_account()
+                    .map_err(|_| AuthError::UnavailableReason("local account read failed"))?
+                    .ok_or(AuthError::Unauthorized)?;
+                let expected_owner = super::session::owner(
+                    &crate::instance::store::local_issuer(store.installation_id()),
+                    &account.subject,
+                )?;
+                if owner_id != expected_owner {
+                    return Err(AuthError::AccessDenied);
+                }
+                if !super::local::verify_password(&current_pw, &account.password_hash, params) {
+                    return Err(AuthError::InvalidCredentials);
+                }
+                let new_hash = super::local::hash_password(&new_pw, params)?;
+                let now_ms = i64::try_from(now()?.saturating_mul(1000))
+                    .map_err(|_| AuthError::Unavailable)?;
+                let updated = store
+                    .change_local_password(&owner_id, account.credential_version, &new_hash, now_ms)
+                    .map_err(|e| {
+                        if e.code == "credential_version_conflict" {
+                            AuthError::Unauthorized
+                        } else {
+                            AuthError::UnavailableReason("local password update failed")
+                        }
+                    })?;
+                auth_bg.issue_local(
+                    updated.subject,
+                    updated.display_name,
+                    updated.credential_version,
+                )
+            },
+        )
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+        let (token, fresh_principal) = match outcome {
+            Ok(pair) => {
+                guard.finish(true);
+                pair
+            }
+            Err(e) => {
+                let is_denied = matches!(e, AuthError::AccessDenied);
+                guard.finish(is_denied);
+                return Err(e);
+            }
+        };
+        let mut response =
+            Json(json!({"authenticated": true, "principal": fresh_principal})).into_response();
+        add_cookie(
+            &mut response,
+            &auth,
+            SESSION_COOKIE,
+            &token,
+            "/",
+            COOKIE_RETENTION_SECONDS,
+        )?;
+        secure_response(&mut response);
+        Ok(response)
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +308,9 @@ async fn login(
     State(auth): State<Auth>,
     query: Result<Query<LoginQuery>, QueryRejection>,
 ) -> Result<Response, AuthError> {
+    if auth.is_local() {
+        return Err(AuthError::NotFound);
+    }
     let Query(query) = query.map_err(|_| AuthError::InvalidRequest)?;
     if query
         .login_hint
@@ -86,6 +341,16 @@ async fn login(
         request = request.add_extra_param("login_hint", hint);
     }
     let (url, state) = request.url();
+    #[cfg(feature = "storage-sqlite")]
+    let started_policy_revision = if let Some(store) = auth.inner.oidc_store.clone() {
+        tokio::task::spawn_blocking(move || store.active_oidc_group_policy())
+            .await
+            .map_err(|_| AuthError::Unavailable)?
+            .map_err(|_| AuthError::UnavailableReason("oidc policy lookup failed"))?
+            .map(|p| p.revision)
+    } else {
+        None
+    };
     let current = now()?;
     {
         let mut pending = auth
@@ -105,6 +370,10 @@ async fn login(
                 binding: binding.clone(),
                 return_origin,
                 expires: current.checked_add(300).ok_or(AuthError::Unavailable)?,
+                #[cfg(feature = "storage-sqlite")]
+                test_candidate: None,
+                #[cfg(feature = "storage-sqlite")]
+                started_policy_revision,
             },
         );
     }
@@ -125,6 +394,9 @@ async fn callback(
     headers: HeaderMap,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Result<Response, AuthError> {
+    if auth.is_local() {
+        return Err(AuthError::NotFound);
+    }
     let Query(query) = query.map_err(|_| AuthError::InvalidRequest)?;
     // Mix-up defence (RFC 9207): a present issuer must match exactly, also on
     // error responses; providers advertising support must send it.
@@ -205,7 +477,89 @@ async fn callback(
     let identity = auth
         .exchange(code, pending.verifier, &pending.nonce)
         .await?;
-    let token = auth.issue_identity(identity)?;
+    #[cfg(feature = "storage-sqlite")]
+    if let Some(candidate) = pending.test_candidate {
+        // Draft policy test login produces evidence only: never issues a session cookie
+        // or modifies any existing login grant. Always clear LOGIN_COOKIE on completion.
+        let fail_clear = |err: AuthError| -> Result<Response, AuthError> {
+            let mut resp = err.into_response();
+            add_cookie(&mut resp, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
+            secure_response(&mut resp);
+            Ok(resp)
+        };
+        if candidate.issuer != auth.inner.config.issuer {
+            return fail_clear(AuthError::AccessDenied);
+        }
+        let store = auth.inner.oidc_store.clone().ok_or(AuthError::NotFound)?;
+        let matched_group = match super::groups::evaluate_groups(
+            &identity.raw_claims,
+            &candidate.claim_name,
+            &candidate.admin_groups,
+        ) {
+            super::groups::GroupEvaluation::Admin { matched_group } => matched_group,
+            super::groups::GroupEvaluation::PersonalOnly { .. } => {
+                return fail_clear(AuthError::AccessDenied);
+            }
+        };
+        let evidence_id = uuid::Uuid::new_v4();
+        let owner_id = super::session::owner(&auth.inner.config.issuer, &identity.subject)?;
+        let now_ms =
+            i64::try_from(now()?.saturating_mul(1000)).map_err(|_| AuthError::Unavailable)?;
+        let expires_ms = now_ms.saturating_add(300_000);
+        let issuer = auth.inner.config.issuer.clone();
+        let subject = identity.subject;
+        let claim_name = candidate.claim_name;
+        let admin_groups_json = candidate.admin_groups_json;
+        let base_rev = pending.started_policy_revision;
+        let matched_group_bg = matched_group.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            store.record_oidc_test_evidence(
+                evidence_id,
+                &issuer,
+                &subject,
+                &owner_id,
+                &claim_name,
+                &admin_groups_json,
+                &matched_group_bg,
+                base_rev,
+                now_ms,
+                expires_ms,
+            )
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+        if let Err(e) = saved {
+            return fail_clear(if e.code == "policy_revision_changed" {
+                AuthError::UnauthorizedReason(
+                    "authentication policy changed during test sign-in; retry",
+                )
+            } else {
+                AuthError::UnavailableReason("oidc test evidence write failed")
+            });
+        }
+        let mut response = Json(json!({
+            "verified": true,
+            "evidence_id": evidence_id,
+            "matched_group": matched_group,
+            "expires_at_ms": expires_ms,
+        }))
+        .into_response();
+        add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
+        secure_response(&mut response);
+        return Ok(response);
+    }
+    #[cfg(feature = "storage-sqlite")]
+    let token = if auth.is_managed_oidc() {
+        let auth_bg = auth.clone();
+        let expected_rev = pending.started_policy_revision;
+        tokio::task::spawn_blocking(move || auth_bg.issue_identity(identity, expected_rev))
+            .await
+            .map_err(|_| AuthError::Unavailable)??
+    } else {
+        auth.issue_identity(identity, pending.started_policy_revision)?
+    };
+    #[cfg(not(feature = "storage-sqlite"))]
+    let token = auth.issue_identity(identity, None)?;
     let success_target = match pending.return_origin.as_deref() {
         Some(origin) => format!("{origin}{}", auth.inner.config.post_login_redirect),
         None => auth.inner.config.post_login_redirect.clone(),
@@ -227,13 +581,28 @@ async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response
     auth.check_origin(&headers)?;
     // Missing/expired credentials still allow cookie cleanup, but a live token
     // is revoked before reporting success so existing sockets stop being valid.
-    let id_token = match auth.authenticate(&headers) {
-        Ok(principal) => {
-            auth.revoke(&principal)?;
-            auth.take_id_token(&principal)
+    let id_token = if auth.is_local() || auth.is_managed_oidc() {
+        let auth_bg = auth.clone();
+        let headers_bg = headers.clone();
+        tokio::task::spawn_blocking(move || match auth_bg.authenticate(&headers_bg) {
+            Ok(principal) => {
+                auth_bg.revoke(&principal)?;
+                Ok(auth_bg.take_id_token(&principal))
+            }
+            Err(AuthError::Unauthorized | AuthError::UnauthorizedReason(_)) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)??
+    } else {
+        match auth.authenticate(&headers) {
+            Ok(principal) => {
+                auth.revoke(&principal)?;
+                auth.take_id_token(&principal)
+            }
+            Err(AuthError::Unauthorized | AuthError::UnauthorizedReason(_)) => None,
+            Err(error) => return Err(error),
         }
-        Err(AuthError::Unauthorized | AuthError::UnauthorizedReason(_)) => None,
-        Err(error) => return Err(error),
     };
     // RP-Initiated Logout: the browser must visit the IdP so its SSO session
     // cookie is cleared; otherwise the next login silently signs back in.
@@ -270,30 +639,39 @@ async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response
 }
 async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<Response, AuthError> {
     let dev_oidc = auth.is_dev_oidc();
-    let principal = match auth.authenticate(&headers) {
-        Ok(principal) => principal,
-        Err(error @ (AuthError::Unauthorized | AuthError::UnauthorizedReason(_))) if dev_oidc => {
-            let mut response = (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "authenticated": false,
-                    "dev_oidc": true,
-                    "error": {
-                        "code": "unauthenticated",
-                        "message": error.to_string(),
-                        "retryable": false
-                    }
-                })),
-            )
-                .into_response();
-            secure_response(&mut response);
-            return Ok(response);
-        }
-        Err(error) => return Err(error),
-    };
     let payload = if dev_oidc {
+        let principal = match auth.authenticate(&headers) {
+            Ok(principal) => principal,
+            Err(error @ (AuthError::Unauthorized | AuthError::UnauthorizedReason(_))) => {
+                let mut response = (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "authenticated": false,
+                        "dev_oidc": true,
+                        "error": {
+                            "code": "unauthenticated",
+                            "message": error.to_string(),
+                            "retryable": false
+                        }
+                    })),
+                )
+                    .into_response();
+                secure_response(&mut response);
+                return Ok(response);
+            }
+            Err(error) => return Err(error),
+        };
         json!({"authenticated":true,"dev_oidc":true,"principal":principal})
+    } else if auth.is_local() || auth.is_managed_oidc() {
+        let auth_bg = auth.clone();
+        let headers_bg = headers.clone();
+        let (principal, effective_role) =
+            tokio::task::spawn_blocking(move || auth_bg.authenticate_with_role(&headers_bg))
+                .await
+                .map_err(|_| AuthError::Unavailable)??;
+        json!({"authenticated":true,"principal":principal,"effective_role":effective_role})
     } else {
+        let principal = auth.authenticate(&headers)?;
         json!({"authenticated":true,"principal":principal})
     };
     let mut response = Json(payload).into_response();
@@ -333,6 +711,89 @@ fn end_session_url_with_target(
     }
     Ok(Some(url.into()))
 }
+#[cfg(feature = "storage-sqlite")]
+pub(crate) fn issue_local_session_cookie(
+    auth: &Auth,
+    account: &crate::instance::store::LocalAccountRecord,
+) -> Result<HeaderValue, AuthError> {
+    let (token, _principal) = auth.issue_local(
+        account.subject.clone(),
+        account.display_name.clone(),
+        account.credential_version,
+    )?;
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    add_cookie(
+        &mut resp,
+        auth,
+        SESSION_COOKIE,
+        &token,
+        "/",
+        COOKIE_RETENTION_SECONDS,
+    )?;
+    resp.headers()
+        .get(header::SET_COOKIE)
+        .cloned()
+        .ok_or(AuthError::Unavailable)
+}
+
+#[cfg(feature = "storage-sqlite")]
+pub(crate) fn begin_draft_oidc_test(
+    auth: &Auth,
+    candidate: super::groups::OidcPolicyCandidate,
+) -> Result<(String, HeaderValue), AuthError> {
+    begin_oidc_policy_test(auth, candidate, None)
+}
+
+#[cfg(feature = "storage-sqlite")]
+pub(crate) fn begin_oidc_policy_test(
+    auth: &Auth,
+    candidate: super::groups::OidcPolicyCandidate,
+    base_policy_revision: Option<i64>,
+) -> Result<(String, HeaderValue), AuthError> {
+    let client = auth.oauth_client()?;
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let nonce = CsrfToken::new_random().secret().to_owned();
+    let binding = CsrfToken::new_random().secret().to_owned();
+    let (url, state) = client
+        .authorize_url(CsrfToken::new_random)
+        .add_scopes(auth.inner.config.scopes.iter().cloned().map(Scope::new))
+        .set_pkce_challenge(challenge)
+        .add_extra_param("nonce", nonce.clone())
+        .url();
+    let current = now()?;
+    {
+        let mut pending = auth
+            .inner
+            .pending
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?;
+        pending.retain(|_, login| login.expires > current);
+        if pending.len() >= MAX_PENDING {
+            return Err(AuthError::Unavailable);
+        }
+        pending.insert(
+            state.secret().to_owned(),
+            PendingLogin {
+                verifier: verifier.secret().to_owned(),
+                nonce,
+                binding: binding.clone(),
+                return_origin: None,
+                expires: current.saturating_add(300),
+                test_candidate: Some(candidate),
+                started_policy_revision: base_policy_revision,
+            },
+        );
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    add_cookie(&mut resp, auth, LOGIN_COOKIE, &binding, "/api/auth", 300)?;
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .cloned()
+        .ok_or(AuthError::Unavailable)?;
+    Ok((url.to_string(), set_cookie))
+}
+
 fn add_cookie(
     response: &mut Response,
     auth: &Auth,

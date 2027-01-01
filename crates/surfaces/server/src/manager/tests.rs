@@ -430,7 +430,7 @@ async fn naming_token_cancels_admitted_naming_and_keeps_the_claim_nonrepeatable(
         super::naming::run(
             owner,
             directory,
-            "mock-model".into(),
+            Some("mock-model".into()),
             microcrab_session::SessionInput::text("title"),
             instance,
         )
@@ -459,7 +459,7 @@ async fn naming_token_cancels_admitted_naming_and_keeps_the_claim_nonrepeatable(
     super::naming::run(
         managed,
         manager.directory.clone(),
-        "mock-model".into(),
+        Some("mock-model".into()),
         microcrab_session::SessionInput::text("again"),
         manager.instance.clone(),
     )
@@ -492,7 +492,7 @@ async fn foreground_turn_and_naming_complete_independently() {
                 serde_json::json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}))).await.unwrap();
             let id = created["id"].as_str().unwrap();
             let managed = manager.active(manager.record("owner", id).await.unwrap(), true).await.unwrap();
-            super::naming::start(managed.clone(), manager.directory.clone(), "test".into(),
+            super::naming::start(managed.clone(), manager.directory.clone(), Some("test".into()),
                 microcrab_session::SessionInput::text("title"), manager.instance.clone()).await;
             model.entered.notified().await;
             let claim = microcrab_storage::history::content_hash(&format!("{id}:auto-rename")).unwrap();
@@ -531,7 +531,7 @@ async fn foreground_turn_and_naming_complete_independently() {
             assert_eq!(managed.hub.snapshot()["session"]["status"], "idle");
             let receipt = manager.directory.get_operation("owner", &claim).await.unwrap().unwrap();
             assert_eq!(receipt.status, if fail_rename { "failed" } else { "completed" });
-            super::naming::run(managed.clone(), manager.directory.clone(), "test".into(),
+            super::naming::run(managed.clone(), manager.directory.clone(), Some("test".into()),
                 microcrab_session::SessionInput::text("again"), manager.instance.clone()).await;
             assert_eq!(model.calls.load(Ordering::SeqCst), 2);
             assert_eq!(manager.directory.get_operation("owner", &claim).await.unwrap().unwrap(), receipt);
@@ -582,7 +582,7 @@ async fn manual_default_title_suppresses_late_naming_before_task_registration() 
     super::naming::start(
         managed.clone(),
         manager.directory.clone(),
-        "test".into(),
+        Some("test".into()),
         microcrab_session::SessionInput::text("delayed admission"),
         manager.instance.clone(),
     )
@@ -601,7 +601,7 @@ async fn manual_default_title_suppresses_late_naming_before_task_registration() 
     super::naming::run(
         restored,
         reopened.directory.clone(),
-        "test".into(),
+        Some("test".into()),
         microcrab_session::SessionInput::text("after restart"),
         reopened.instance.clone(),
     )
@@ -632,7 +632,7 @@ async fn naming_waiting_for_command_gate_can_be_joined_by_its_holder() {
             serde_json::json!({"project_id":"project","operation_id":uuid::Uuid::new_v4().to_string()}))).await.unwrap();
         let id = created["id"].as_str().unwrap();
         let managed = manager.active(manager.record("owner", id).await.unwrap(), true).await.unwrap();
-        super::naming::start(managed.clone(), manager.directory.clone(), "test".into(),
+        super::naming::start(managed.clone(), manager.directory.clone(), Some("test".into()),
             microcrab_session::SessionInput::text("title"), manager.instance.clone()).await;
         model.entered.notified().await;
         let gate = managed.commands.lock().await;

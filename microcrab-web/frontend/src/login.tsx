@@ -1,5 +1,5 @@
 import { diagnosticMessage, reportDiagnostic } from "./client/diagnostics";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
   ApiClient,
   isCrossOriginApiBase,
@@ -15,11 +15,22 @@ import {
   navigateAuth,
   recordOAuthLoginAttempt,
 } from "./client/auth";
+import {
+  fetchSetupStatus,
+  isAdminSetupResumable,
+  isPlainLanHttp,
+  localLogin,
+  type SetupStatusResponse,
+} from "./client/setup";
 import { BackendServerControl } from "./features/BackendServerControl";
 import { pluginsDisabled } from "./client/build-identity";
 import { t } from "./i18n";
 import "./styles/auth-transition.css";
 export { authErrorMessage } from "./client/auth";
+
+const SetupWizard = lazy(() =>
+  import("./setup").then((m) => ({ default: m.SetupWizard })),
+);
 
 /** Shared pure form for the dedicated route and effect-free fixture. */
 export function LoginPageView({
@@ -28,32 +39,67 @@ export function LoginPageView({
   devOidc = false,
   apiBase = resolveApiBase(),
   backendOpen = false,
+  localMode = false,
+  lanHttp = false,
+  setupNotice = "",
   onToggleBackend,
   onSaveBackend,
   onResetBackend,
   onSubmit,
+  onLocalSubmit,
 }: {
   checking: boolean;
   error: string;
   devOidc?: boolean;
   apiBase?: string;
   backendOpen?: boolean;
+  localMode?: boolean;
+  lanHttp?: boolean;
+  setupNotice?: string;
   onToggleBackend?: (open: boolean) => void;
   onSaveBackend?: (normalizedBase: string) => Promise<unknown> | void;
   onResetBackend?: () => Promise<unknown> | void;
   onSubmit?: (event: FormEvent<HTMLFormElement>) => void;
+  onLocalSubmit?: (username: string, password: string) => Promise<void> | void;
 }) {
+  const formId = useId();
+  const [username, setUsername] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (passwordRef.current) passwordRef.current.value = "";
+    };
+  }, []);
+
   return (
     <main
       className="auth-page"
       data-testid="auth-login-page"
       data-status={checking ? "checking" : "ready"}
+      data-mode={localMode ? "local" : "oidc"}
       aria-labelledby="auth-login-heading"
     >
       <section className="auth-content">
         <div className="auth-wordmark">microcrab</div>
         <h1 id="auth-login-heading">{t("auth.login.title")}</h1>
         <p className="auth-description">{t("auth.login.body")}</p>
+        {setupNotice ? (
+          <p className="inline-notice" role="status" data-testid="auth-setup-notice">
+            {setupNotice}
+          </p>
+        ) : null}
+        {lanHttp ? (
+          <p
+            className="inline-notice"
+            role="note"
+            data-tone="warn"
+            data-testid="auth-lan-http-warning"
+          >
+            {t("auth.lanHttpNotice")}
+          </p>
+        ) : null}
         {devOidc ? (
           <p
             className="inline-notice"
@@ -69,23 +115,85 @@ export function LoginPageView({
             {error}
           </p>
         ) : null}
-        <form
-          action={loginUrl(apiBase)}
-          method="get"
-          className="auth-login-form"
-          onSubmit={onSubmit}
-        >
-          <div className="auth-actions">
-            <button
-              className="primary-btn"
-              data-testid="auth-login-submit"
-              disabled={checking}
-              type="submit"
-            >
-              {checking ? t("auth.login.checking") : t("settingsDlg.login")}
-            </button>
-          </div>
-        </form>
+        {localMode ? (
+          <form
+            method="post"
+            className="auth-login-form setup-form"
+            data-testid="auth-local-login-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const pw = passwordRef.current?.value ?? "";
+              if (passwordRef.current) passwordRef.current.value = "";
+              setShowPassword(false);
+              void onLocalSubmit?.(username.trim(), pw);
+            }}
+          >
+            <div className="setup-field">
+              <label htmlFor={`${formId}-user`}>{t("auth.local.username")}</label>
+              <input
+                id={`${formId}-user`}
+                name="username"
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                required
+              />
+            </div>
+            <div className="setup-field">
+              <label htmlFor={`${formId}-pw`}>{t("auth.local.password")}</label>
+              <div className="setup-password-row">
+                <input
+                  ref={passwordRef}
+                  id={`${formId}-pw`}
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  required
+                />
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((v) => !v)}
+                >
+                  {showPassword ? t("setup.secret.hide") : t("setup.secret.show")}
+                </button>
+              </div>
+            </div>
+            <div className="auth-actions">
+              <button
+                className="primary-btn"
+                data-testid="auth-login-submit"
+                disabled={checking}
+                type="submit"
+              >
+                {checking ? t("auth.login.checking") : t("settingsDlg.login")}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form
+            action={loginUrl(apiBase)}
+            method="get"
+            className="auth-login-form"
+            onSubmit={onSubmit}
+          >
+            <div className="auth-actions">
+              <button
+                className="primary-btn"
+                data-testid="auth-login-submit"
+                disabled={checking}
+                type="submit"
+              >
+                {checking ? t("auth.login.checking") : t("settingsDlg.login")}
+              </button>
+            </div>
+          </form>
+        )}
         <details
           className="auth-backend-details"
           open={backendOpen}
@@ -124,6 +232,9 @@ export function LoginPage() {
   );
   const [checking, setChecking] = useState(true);
   const [devOidc, setDevOidc] = useState(false);
+  const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
+  const [showWizard, setShowWizard] = useState(false);
+  const [setupNotice, setSetupNotice] = useState("");
   const [error, setError] = useState(() => authErrorMessage(location.search));
   const alive = useRef(false);
   const probeTicket = useRef(0);
@@ -135,18 +246,68 @@ export function LoginPage() {
     const ticket = ++probeTicket.current;
     setChecking(true);
     try {
+      const params = new URLSearchParams(location.search);
+      const signedOutHold = params.has("signed_out") && !manual;
+      // Explicit managed setup check: only an explicit 200 JSON draft/configuring/applying
+      // response activates SetupWizard. Errors, 404s, and outages keep normal login.
+      const managed = await fetchSetupStatus(client.base);
+      if (!alive.current || ticket !== probeTicket.current || client !== api.current)
+        return false;
+      setSetupStatus(managed);
+      if (managed?.phase === "draft") {
+        setShowWizard(true);
+        setChecking(false);
+        return true;
+      }
+      if (!signedOutHold && isAdminSetupResumable(managed)) {
+        setShowWizard(true);
+        setChecking(false);
+        return true;
+      }
+      setShowWizard(false);
+      if (
+        managed &&
+        (managed.phase === "configuring" || managed.phase === "applying") &&
+        !managed.draft
+      ) {
+        setSetupNotice(t("auth.login.resumeSetupRequired"));
+      } else {
+        setSetupNotice("");
+      }
+
+      const isLocalAuthority = managed?.authority_kind === "local";
       const session = await client.browserSession();
       if (!alive.current || ticket !== probeTicket.current || client !== api.current)
         return false;
       setDevOidc(session.dev_oidc === true);
-      const params = new URLSearchParams(location.search);
       if (session.authenticated) {
         clearAutomaticLogin(client.base);
         // Explicit logout must never silently sign back in, even if IdP logout
         // returned before another tab's cookie changed.
-        if (!params.has("signed_out") || manual)
-          location.replace(pluginsDisabled ? location.pathname : "/");
-        else setChecking(false);
+        if (signedOutHold) {
+          setChecking(false);
+          return true;
+        }
+        if (
+          session.effective_role?.role === "admin" &&
+          managed &&
+          (managed.phase === "configuring" || managed.phase === "applying") &&
+          !managed.draft
+        ) {
+          const refreshed = await fetchSetupStatus(client.base);
+          if (!alive.current || ticket !== probeTicket.current || client !== api.current)
+            return false;
+          if (isAdminSetupResumable(refreshed)) {
+            setSetupStatus(refreshed);
+            setShowWizard(true);
+            setChecking(false);
+            return true;
+          }
+        }
+        location.replace(pluginsDisabled ? location.pathname : "/");
+        return true;
+      } else if (isLocalAuthority) {
+        setChecking(false);
         return true;
       } else if (
         manual ||
@@ -215,6 +376,54 @@ export function LoginPage() {
       window.removeEventListener("pageshow", restored);
     };
   }, []);
+  const handleLocalLogin = async (username: string, password: string) => {
+    setChecking(true);
+    setError("");
+    try {
+      const res = await localLogin(apiBase, username, password);
+      if (!res.ok) {
+        setError(res.error.message || t("auth.local.invalidCredentials"));
+        setChecking(false);
+        return;
+      }
+      clearAutomaticLogin(apiBase);
+      const managed = await fetchSetupStatus(apiBase);
+      if (isAdminSetupResumable(managed)) {
+        setSetupStatus(managed);
+        setShowWizard(true);
+        setChecking(false);
+        return;
+      }
+      location.replace(pluginsDisabled ? location.pathname : "/");
+    } catch {
+      setError(t("auth.login.unavailable"));
+      setChecking(false);
+    }
+  };
+
+  if (showWizard && setupStatus) {
+    return (
+      <Suspense fallback={null}>
+        <SetupWizard
+          apiBase={apiBase}
+          initialStatus={setupStatus}
+          onRequireLogin={(reason) => {
+            setShowWizard(false);
+            setSetupNotice(
+              reason === "oidc_requires_login"
+                ? t("setup.oidc.committedLoginNotice")
+                : t("auth.login.resumeSetupRequired"),
+            );
+            void probe(false, false);
+          }}
+          onComplete={() => {
+            location.replace(pluginsDisabled ? location.pathname : "/");
+          }}
+        />
+      </Suspense>
+    );
+  }
+
   return (
     <LoginPageView
       checking={checking}
@@ -222,6 +431,9 @@ export function LoginPage() {
       devOidc={devOidc}
       apiBase={apiBase}
       backendOpen={backendOpen}
+      localMode={setupStatus?.authority_kind === "local"}
+      lanHttp={isPlainLanHttp(apiBase)}
+      setupNotice={setupNotice}
       onToggleBackend={setBackendOpen}
       onSaveBackend={(next) => applyBackend(next)}
       onResetBackend={() => applyBackend(null)}
@@ -229,6 +441,7 @@ export function LoginPage() {
         event.preventDefault();
         void probe(true, false);
       }}
+      onLocalSubmit={handleLocalLogin}
     />
   );
 }

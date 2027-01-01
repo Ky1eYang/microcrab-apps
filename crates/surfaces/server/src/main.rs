@@ -1,6 +1,6 @@
 use microcrab_app_bootstrap::logging::{ConsoleSink, FlushGuard, LogConfig, PersistentWriter};
 use microcrab_server::{
-    application_at,
+    ServerStartup,
     config::{Config, DEFAULT_CONFIG_PATH},
 };
 
@@ -120,6 +120,12 @@ fn startup_diagnostic(error: &(dyn std::error::Error + 'static)) -> String {
 }
 enum CliAction {
     Help,
+    PrepareInstance(microcrab_server::ManagedPaths),
+    Managed {
+        paths: microcrab_server::ManagedPaths,
+        listen: String,
+        agents: Vec<std::path::PathBuf>,
+    },
     Run {
         work_dir: Option<std::path::PathBuf>,
         config_path: Option<std::path::PathBuf>,
@@ -132,31 +138,97 @@ where
 {
     let mut work_dir: Option<std::path::PathBuf> = None;
     let mut config_path: Option<std::path::PathBuf> = None;
+    let mut data_dir: Option<std::path::PathBuf> = None;
+    let mut frontend_dir: Option<std::path::PathBuf> = None;
+    let mut listen: Option<String> = None;
+    let mut agents: Vec<std::path::PathBuf> = Vec::new();
+    let mut prepare = false;
+    let mut managed = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(CliAction::Help),
+            "--prepare-instance" if !prepare => prepare = true,
+            "--managed" if !managed => managed = true,
+            "--listen" => {
+                let value = iter.next().ok_or("missing address after --listen")?;
+                if value.trim().is_empty() || value.starts_with("--") || listen.is_some() {
+                    return Err("invalid or duplicate --listen".into());
+                }
+                listen = Some(value);
+            }
+            "--agent" => {
+                let value = iter.next().ok_or("missing path after --agent")?;
+                if value.trim().is_empty() || value.starts_with("--") {
+                    return Err("invalid --agent path".into());
+                }
+                agents.push(std::path::PathBuf::from(value));
+            }
             "--work-dir" => {
                 let value = iter.next().ok_or("missing path after --work-dir")?;
-                if value.trim().is_empty() || work_dir.is_some() {
+                if value.trim().is_empty() || value.starts_with("--") || work_dir.is_some() {
                     return Err("invalid or duplicate --work-dir".into());
                 }
                 work_dir = Some(std::path::PathBuf::from(value));
             }
+            "--data-dir" => {
+                let value = iter.next().ok_or("missing path after --data-dir")?;
+                if value.trim().is_empty() || value.starts_with("--") || data_dir.is_some() {
+                    return Err("invalid or duplicate --data-dir".into());
+                }
+                data_dir = Some(std::path::PathBuf::from(value));
+            }
+            "--frontend-dir" => {
+                let value = iter.next().ok_or("missing path after --frontend-dir")?;
+                if value.trim().is_empty() || value.starts_with("--") || frontend_dir.is_some() {
+                    return Err("invalid or duplicate --frontend-dir".into());
+                }
+                frontend_dir = Some(std::path::PathBuf::from(value));
+            }
             "--config" => {
                 let value = iter.next().ok_or("missing path after --config")?;
-                if value.trim().is_empty() || config_path.is_some() {
+                if value.trim().is_empty() || value.starts_with("--") || config_path.is_some() {
                     return Err("invalid or duplicate --config".into());
                 }
                 config_path = Some(std::path::PathBuf::from(value));
             }
             _ => {
                 eprintln!(
-                    "usage: microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc>]"
+                    "usage: microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc> | --prepare-instance [--data-dir <DIR>] [--frontend-dir <DIR>] | --managed [--listen <ADDR>] [--data-dir <DIR>] [--frontend-dir <DIR>] [--agent <PATH>]]"
                 );
                 return Err("invalid startup arguments".into());
             }
         }
+    }
+    if prepare && managed {
+        return Err("--prepare-instance conflicts with --managed".into());
+    }
+    if managed {
+        if config_path.is_some() {
+            return Err("--managed conflicts with --config".into());
+        }
+        return Ok(CliAction::Managed {
+            paths: microcrab_server::ManagedPaths {
+                work_dir: work_dir.unwrap_or_else(|| std::path::PathBuf::from(".")),
+                data_dir,
+                frontend_dir,
+            },
+            listen: listen.unwrap_or_else(|| "127.0.0.1:4096".into()),
+            agents,
+        });
+    }
+    if prepare {
+        if config_path.is_some() || listen.is_some() || !agents.is_empty() {
+            return Err("--prepare-instance conflicts with --config/--listen/--agent".into());
+        }
+        return Ok(CliAction::PrepareInstance(microcrab_server::ManagedPaths {
+            work_dir: work_dir.unwrap_or_else(|| std::path::PathBuf::from(".")),
+            data_dir,
+            frontend_dir,
+        }));
+    }
+    if data_dir.is_some() || frontend_dir.is_some() || listen.is_some() || !agents.is_empty() {
+        return Err("--data-dir, --frontend-dir, --listen, and --agent require --managed or --prepare-instance".into());
     }
     Ok(CliAction::Run {
         work_dir,
@@ -168,9 +240,85 @@ async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::E
     let config = match parse_cli_args(std::env::args().skip(1))? {
         CliAction::Help => {
             println!(
-                "microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc>]\nDefault: {DEFAULT_CONFIG_PATH} relative to --work-dir or the startup directory\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API."
+                "microcrab-server [--work-dir <DIR>] [--config <private configuration.jsonc> | --prepare-instance [--data-dir <DIR>] [--frontend-dir <DIR>] | --managed [--listen <ADDR>] [--data-dir <DIR>] [--frontend-dir <DIR>] [--agent <PATH>]]\nDefault: {DEFAULT_CONFIG_PATH} relative to --work-dir or the startup directory\nJSONC supports // and /* */ comments and trailing commas. Projects are managed through the project API.\n--prepare-instance creates or validates a managed instance without listening or opening business storage.\n--managed serves first-visit setup and managed instance lifecycle."
             );
             return Ok(());
+        }
+        CliAction::PrepareInstance(paths) => {
+            let phase = microcrab_server::prepare_instance_paths(&paths)?;
+            println!("managed instance phase={phase}");
+            return Ok(());
+        }
+        CliAction::Managed {
+            paths,
+            listen,
+            agents,
+        } => {
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = (paths, listen, agents);
+                return Err("managed mode requires the storage-sqlite feature".into());
+            }
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let data_log_dir = paths
+                    .data_dir
+                    .clone()
+                    .unwrap_or_else(|| paths.work_dir.join(".microcrab"));
+                let listener = tokio::net::TcpListener::bind(&listen).await?;
+                let address = listener.local_addr()?;
+                let launch = microcrab_server::ManagedLaunchConfig {
+                    paths,
+                    listen: address.to_string(),
+                    public_origin: None,
+                    profile: microcrab_server::DeploymentProfile::default(),
+                    agent_sources: agents
+                        .into_iter()
+                        .map(|path| microcrab_server::config::Agent {
+                            path,
+                            name: None,
+                            mode: None,
+                            restore_only: false,
+                        })
+                        .collect(),
+                    host_override: None,
+                };
+                // Open/create `instance.sqlite` and `.managed` BEFORE creating `<data_dir>/logs/`
+                // so a fresh empty managed root never fails `unexpected_private_state`.
+                let (router, runtime) = microcrab_server::managed_application(launch).await?;
+                if let Err(err) = std::fs::create_dir_all(&data_log_dir) {
+                    let _ = runtime.close().await;
+                    return Err(err.into());
+                }
+                let writer = match PersistentWriter::open(&data_log_dir, LOG_CONFIG) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        let _ = runtime.close().await;
+                        return Err(err.into());
+                    }
+                };
+                *flush = Some(writer.guard());
+                tracing_subscriber::fmt()
+                    .with_env_filter(
+                        tracing_subscriber::EnvFilter::try_from_default_env()
+                            .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
+                    )
+                    .with_target(true)
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .init();
+                tracing::info!(%address, phase = %runtime.phase(), "microcrab managed server listening");
+                let stop_ref = runtime.clone();
+                let service = axum::serve(listener, router).with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    stop_ref.stop_relay();
+                });
+                let result = service.await;
+                let cleanup = runtime.close().await;
+                result?;
+                cleanup?;
+                return Ok(());
+            }
         }
         CliAction::Run {
             work_dir: Some(work_dir),
@@ -189,6 +337,8 @@ async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::E
             config_path: None,
         } => Config::read_default()?,
     };
+    let startup = ServerStartup::acquire(config)?;
+    let config = startup.config();
     let writer = PersistentWriter::open(&config.data_dir, LOG_CONFIG)?;
     *flush = Some(writer.guard());
     tracing_subscriber::fmt()
@@ -203,11 +353,11 @@ async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::E
     config.log_provider_discovery_warnings();
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     let address = listener.local_addr()?;
-    let (router, state) = application_at(config, address).await?;
+    let (router, state) = startup.application_at(address).await?;
     tracing::info!(%address,"microcrab server listening");
     let relay = state.manager.clone();
     let service = axum::serve(listener, router).with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         relay.stop_relay();
         relay.stop_external_reply_reads();
     });
@@ -216,6 +366,28 @@ async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::E
     result?;
     cleanup?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install SIGTERM handler; falling back to SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]

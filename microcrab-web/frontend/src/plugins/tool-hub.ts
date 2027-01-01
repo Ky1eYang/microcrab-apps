@@ -3,8 +3,33 @@ import { sameToolSchema } from "../client/tool-schema";
 import type { Json, PluginToolRequest, PluginToolIdentity } from "./types";
 
 export function supportsShortPluginArtifacts(parameters: unknown): boolean {
-  return sameToolSchema(parameters, PLUGIN_META_TOOL_DEFINITION.parameters);
+  return (
+    sameToolSchema(parameters, PLUGIN_META_TOOL_DEFINITION.parameters) ||
+    sameToolSchema(parameters, PLUGIN_TREE_TOOL_DEFINITION.parameters)
+  );
 }
+export function isTreePluginToolSchema(parameters: unknown): boolean {
+  return sameToolSchema(parameters, PLUGIN_TREE_TOOL_DEFINITION.parameters);
+}
+export const PLUGIN_TREE_TOOL_DEFINITION: ClientToolDefinition = {
+  name: "plugin",
+  description:
+    "Browse, describe, and call enabled browser plugin tools using canonical absolute paths. Root '/' lists enabled tool providers. Directory paths end with '/'; tool leaf paths do not. Copy returned paths verbatim without guessing, normalizing, or rewriting segments; skip known directories. Call 'describe' on the exact tool leaf before its first 'call' in an earlier round (a same-round 'describe' cannot authorize a parallel 'call'). Explicitly rediscover when a tool or target changes. Actions: 'list' {path, optional cursor, optional limit 1..32 default 20}; 'describe' {path}; 'call' {path, arguments object including {}}. Omit unused optional fields and never send top-level null. Nested JSON and nulls inside 'arguments' are preserved verbatim. Never auto-retry an invocation whose outcome is 'unknown'.",
+  permissions: [{ tool: { kind: "exact", value: "plugin" }, action: "allow" }],
+  reclaimable: false,
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["action", "path"],
+    properties: {
+      action: { type: "string", enum: ["list", "describe", "call"] },
+      path: { type: "string", maxLength: 4096 },
+      cursor: { type: "string", maxLength: 4096 },
+      limit: { type: "integer", minimum: 1, maximum: 32 },
+      arguments: { type: "object" },
+    },
+  },
+};
 export const PLUGIN_META_TOOL_DEFINITION: ClientToolDefinition = {
   name: "plugin",
   description:

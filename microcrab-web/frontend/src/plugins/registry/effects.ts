@@ -99,6 +99,27 @@ export async function dispatchPluginEffect(
       throw Error(
         "Model plugin networking requires an exact configured resource grant",
       );
+    if (effect.kind === "http" && effect.payload && typeof effect.payload === "object" && !Array.isArray(effect.payload)) {
+      const allowed = context.tool_cleanup
+        ? ctx.getCleanupTool(context.tool_invocation.invocation_id)
+            ?.allowedResources
+        : ctx.getToolTree(context.tool_invocation.invocation_id)
+            ?.allowedResources;
+      if (allowed) {
+        const resourceId = effect.payload.resource;
+        const configPin = effect.payload.config_pin;
+        if (
+          typeof resourceId !== "string" ||
+          typeof configPin !== "string" ||
+          allowed.get(resourceId) !== configPin
+        )
+          throw Error(
+            context.tool_cleanup
+              ? "Cancellation HTTP request is outside the admitted tool target grants"
+              : "HTTP request resource is outside the admitted tool target grants",
+          );
+      }
+    }
   }
   const requestId =
     effect.request_id ?? 0x80000000 + ++instance.effectSequence;
@@ -108,16 +129,25 @@ export async function dispatchPluginEffect(
     );
   if (instance.effectIds.has(requestId))
     throw new Error(`duplicate plugin request identity: ${requestId}`);
-  instance.effectIds.add(requestId);
   if (instance.controllers.size >= LIMITS.pending)
     throw new Error("plugin exceeds 128 pending asynchronous requests");
+  instance.effectIds.add(requestId);
+  if (context.tool_invocation && !context.tool_cleanup) {
+    ctx.registerToolTreeRequest(
+      context.tool_invocation.invocation_id,
+      requestId,
+    );
+  }
   const controller = new AbortController();
   instance.controllers.set(controller, context.surface?.surface_id);
   const toolSignal = context.tool_invocation
     ? context.tool_cleanup
       ? ctx.getCleanupTool(context.tool_invocation.invocation_id)?.controller
           .signal
-      : ctx.getTool(context.tool_invocation.invocation_id)?.controller.signal
+      : (ctx.getTool(context.tool_invocation.invocation_id)?.controller
+          .signal ??
+        ctx.getToolTree(context.tool_invocation.invocation_id)?.controller
+          .signal)
     : undefined;
   const cancelToolEffect = () => controller.abort();
   toolSignal?.addEventListener("abort", cancelToolEffect, { once: true });
@@ -142,7 +172,17 @@ export async function dispatchPluginEffect(
     )
       return;
     completed = true;
-    ctx.completion(id, instance, requestId, ok, value, error, context);
+    ctx.completion(
+      id,
+      instance,
+      requestId,
+      ok,
+      value,
+      error,
+      context,
+      undefined,
+      true,
+    );
   };
   // The invocation's trusted host context is the shared guest/host snapshot.
   // Changing a preference never shortens an already admitted request.
@@ -248,7 +288,7 @@ export async function dispatchPluginEffect(
         {
           isCurrent: () =>
             ctx.isLive(id, instance) && ctx.currentContext(instance, context),
-          event: (requestId, value, current) =>
+          event: (requestId, value, current, terminal = false) =>
             ctx.completion(
               id,
               instance,
@@ -258,6 +298,7 @@ export async function dispatchPluginEffect(
               undefined,
               context,
               current,
+              terminal,
             ),
         },
       );

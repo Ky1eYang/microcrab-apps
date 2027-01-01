@@ -4,11 +4,20 @@ import {
 } from "./http-deadline";
 import {
   authorizeKind,
-  CLIENT_PLUGIN_ABI,
-  binaryImports,
+  hasCapabilityImport,
   PluginImportError,
   wasmSourceKind,
 } from "./component";
+import {
+  validateToolTreePath,
+  type ToolTreeDescriptor,
+  type ToolTreeExecution,
+  type ToolTreeHostEvent,
+  type ToolTreeOperationKind,
+  type ToolTreePage,
+  type ToolTreeRequest,
+} from "./tool-tree-schema";
+import { buildPluginsInventory, type PluginChangeHint, type PluginInventoryMode } from "./inventory";
 import { PluginNetwork } from "./network";
 import { PluginResources } from "./resources";
 import { identityKey } from "./tool-hub";
@@ -39,8 +48,12 @@ import {
   type PluginEffect,
   type PluginRegistryAPI,
   type PluginResult,
+  type PluginToolChangeEvent,
   type PluginView,
   type PluginSurfaceDescriptor,
+  type ToolTreeExecutionLease,
+  type ToolTreeLeaseNotice,
+  type ToolTreeSettledNotice,
   type ViewTarget,
   type RuntimeOptions,
   type SubmitResult,
@@ -54,8 +67,24 @@ import {
 } from "./registry/bundled";
 import { dispatchPluginEffect } from "./registry/effects";
 import {
+  applyToolTreeCancelPatch,
+  applyValidatedToolTreeVars,
+  clearToolTreeTimers,
+  retireToolTreeEntry,
+  settleToolTreeStep,
+} from "./registry/tool-tree";
+import {
+  ToolTreeBindingState,
+} from "./registry/tool-tree-bindings";
+import {
+  dispatchTreeTool,
+  verifyToolTreeLiveGuards,
+  type ToolTreeDispatchHost,
+} from "./registry/tool-tree-dispatch";
+import {
   StalePluginCall,
   type ActiveToolEntry,
+  type ActiveToolTreeEntry,
   type BundledPlugin,
   type CleanupToolEntry,
   type Live,
@@ -77,6 +106,7 @@ export class PluginRegistry implements PluginRegistryAPI {
   private live = new Map<string, Live>();
   private artifactReferences = new Map<string, string | null>();
   private listeners = new Set<() => void>();
+  private toolChangeListeners = new Set<(event: PluginToolChangeEvent) => void>();
   private snapshot: readonly InstalledPlugin[] = [];
   private preferences: Preferences = { sessions: {}, tombstones: [] };
   private preferenceWrites: Promise<void> = Promise.resolve();
@@ -101,6 +131,15 @@ export class PluginRegistry implements PluginRegistryAPI {
   private cleanupTools = new Map<string, CleanupToolEntry>();
   private toolSeen = new Set<string>();
   private tools = new Map<string, ActiveToolEntry>();
+  private toolTreeOps = new Map<string, ActiveToolTreeEntry>();
+  private readonly toolTreeState = new ToolTreeBindingState();
+  private currentTreeLease: ToolTreeLeaseNotice = {
+    role: null,
+    leaseId: null,
+    leaseGeneration: 0,
+    sessionId: null,
+    catalogDigest: null,
+  };
   private generation = 0;
   private callId = 0;
   private sessionId: string | null = null;
@@ -185,17 +224,16 @@ export class PluginRegistry implements PluginRegistryAPI {
   }
   private async installBundled(
     item: BundledPlugin,
-    replace: boolean,
     invocation?: { sessionId: string | null; transition: number },
   ): Promise<boolean> {
     const bytes = await fetchValidatedBundledBytes(item, () =>
       this.assertActive(),
     );
-    if (!replace && this.plugins.has(item.id)) return false;
+    if (this.plugins.has(item.id)) return false;
     await this.importComponent(
       bytes,
       {
-        replace,
+        replace: false,
         expectedId: item.id,
         enabledByDefault: item.default_enabled,
       },
@@ -214,7 +252,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     for (const item of index) {
       this.assertActive();
       if (this.plugins.has(item.id)) continue;
-      if (await this.installBundled(item, false, invocation)) restored++;
+      if (await this.installBundled(item, invocation)) restored++;
     }
     return restored;
   }
@@ -237,27 +275,13 @@ export class PluginRegistry implements PluginRegistryAPI {
       this.plugins.set(p.manifest.id, { ...p, artifact, status: "disabled" });
     }
     this.publish();
-    // Normal startup honors removals. Only an explicit action restores tombstones.
+    // Normal startup seeds fresh browsers once and never overwrites installed
+    // plugins or tombstones. Only an explicit action restores tombstones.
     try {
       for (const item of await readBundledIndex(() => this.assertActive())) {
         if (this.preferences.tombstones.includes(item.id)) continue;
-        const existing = this.plugins.get(item.id);
-        if (existing) {
-          // An obsolete/unsupported installed ABI requires explicit replacement.
-          // Inspect its bytes before considering bundled repair; persisted metadata
-          // never authorizes an implicit ABI upgrade or rewrites retained choices.
-          try {
-            if (wasmSourceKind(existing.bytes) !== "component") continue;
-            binaryImports(existing.bytes);
-          } catch {
-            continue;
-          }
-          const hash = await sha256Hex(existing.bytes);
-          // Only a declared predecessor authorizes automatic bundled repair.
-          if (hash === item.sha256 || !item.supersedes?.includes(hash))
-            continue;
-        }
-        await this.installBundled(item, existing !== undefined);
+        if (this.plugins.has(item.id)) continue;
+        await this.installBundled(item);
       }
     } catch (error) {
       console.warn(
@@ -343,7 +367,29 @@ export class PluginRegistry implements PluginRegistryAPI {
               return;
             }
             void this.effect(id, instance, data.effect, pending.context).catch(
-              (e) => this.fault(id, e),
+              (e) => {
+                const invId = pending.context.tool_invocation?.invocation_id;
+                if (
+                  invId &&
+                  pending.context.tool_cleanup &&
+                  this.cleanupTools.get(invId)?.isToolTree
+                )
+                  return;
+                if (
+                  pending.isToolTree ||
+                  (invId && this.toolTreeOps.has(invId))
+                ) {
+                  if (invId) {
+                    retireToolTreeEntry(
+                      this.toolTreeOps,
+                      invId,
+                      e instanceof Error ? e : new Error(String(e)),
+                    );
+                  }
+                  return;
+                }
+                this.fault(id, e);
+              },
             );
           }
         }
@@ -513,8 +559,11 @@ export class PluginRegistry implements PluginRegistryAPI {
       manifest: reply.manifest,
       imports: reply.imports,
       bytes: storedBytes.slice(),
+      abi: reply.abi,
       importFormat: reply.sourceKind,
       providesTools: reply.providesTools,
+      providesLegacyTools: reply.providesLegacyTools,
+      providesToolTree: reply.providesToolTree,
       artifact,
       priority: old?.priority ?? this.plugins.size,
       enabledByDefault:
@@ -675,6 +724,7 @@ export class PluginRegistry implements PluginRegistryAPI {
       return;
     }
     const transition = ++this.sessionTransition;
+    this.toolTreeState.retireAll();
     for (const id of this.live.keys()) this.stop(id);
     this.sessionId = sessionId;
     if (sessionId && !ownRecordValue(this.preferences.sessions, sessionId)) {
@@ -744,6 +794,20 @@ export class PluginRegistry implements PluginRegistryAPI {
       this.options.ownerId,
       id,
       p.artifact,
+      (event) => {
+        if (this.live.get(id) !== instance) return;
+        this.toolTreeState.invalidateProvider(
+          id,
+          event.all ? undefined : event.resourceId,
+        );
+        this.emitToolChange({
+          kind: "resource-changed",
+          pluginId: id,
+          ...(!event.all && event.resourceId
+            ? { resourceId: event.resourceId }
+            : {}),
+        });
+      },
     );
     const worker = this.createWorker(),
       generation = ++this.generation;
@@ -801,7 +865,10 @@ export class PluginRegistry implements PluginRegistryAPI {
             "installed Component inspection differs from persisted manifest/imports",
           );
         if (this.live.get(id) !== instance) return;
+        p.abi = reply.abi;
         p.providesTools = reply.providesTools;
+        p.providesLegacyTools = reply.providesLegacyTools;
+        p.providesToolTree = reply.providesToolTree;
         const artifact = await sha256Hex(p.bytes);
         const referenceAvailable = await this.store.registerArtifactReference(
           id,
@@ -885,6 +952,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     return instance.queue.then(() => {});
   }
   private stop(id: string): void {
+    this.toolTreeState.invalidateProvider(id);
     const instance = this.live.get(id);
     if (instance) {
       this.live.delete(id);
@@ -893,6 +961,7 @@ export class PluginRegistry implements PluginRegistryAPI {
       instance.resources.close();
       for (const [key, cleanup] of this.cleanupTools)
         if (cleanup.instance === instance) {
+          if (cleanup.timer !== undefined) clearTimeout(cleanup.timer);
           this.cleanupTools.delete(key);
           cleanup.controller.abort();
         }
@@ -904,6 +973,13 @@ export class PluginRegistry implements PluginRegistryAPI {
             new Error("Plugin authority retired; outcome may be unknown"),
           );
         }
+      for (const [key, entry] of this.toolTreeOps)
+        if (entry.instance === instance)
+          retireToolTreeEntry(
+            this.toolTreeOps,
+            key,
+            new Error("Plugin authority retired; outcome may be unknown"),
+          );
       for (const controller of instance.controllers.keys()) controller.abort();
       for (const [key, p] of this.pending)
         if (p.worker === instance.worker) {
@@ -970,7 +1046,7 @@ export class PluginRegistry implements PluginRegistryAPI {
             instance.surfaces.get(surface.surface_id)?.visible === false))
       ) throw new StalePluginCall("stale plugin call result discarded");
     };
-    if (this.require(id).imports.includes(`microcrab:client-plugin/conversation@${CLIENT_PLUGIN_ABI}`)) {
+    if (hasCapabilityImport(this.require(id).imports, "conversation")) {
       const snapshot: DecorationSnapshot = {
         settledBlocks: this.retention.settledIdentities(),
         ownedVariants: this.retention.ownedIdentities(id),
@@ -1613,6 +1689,7 @@ export class PluginRegistry implements PluginRegistryAPI {
       assertJson(payload);
       if (phase === "history-reset") {
         this.historyGeneration++;
+        this.toolTreeState.retireAll();
         for (const instance of this.live.values()) {
           for (const controller of instance.controllers.keys())
             controller.abort(new Error("history replaced"));
@@ -1620,6 +1697,7 @@ export class PluginRegistry implements PluginRegistryAPI {
           instance.resources.retireRequests();
           for (const [key, cleanup] of this.cleanupTools)
             if (cleanup.instance === instance) {
+              if (cleanup.timer !== undefined) clearTimeout(cleanup.timer);
               this.cleanupTools.delete(key);
               cleanup.controller.abort();
             }
@@ -1631,6 +1709,13 @@ export class PluginRegistry implements PluginRegistryAPI {
                 new Error("Plugin authority retired; outcome may be unknown"),
               );
             }
+          for (const [key, entry] of this.toolTreeOps)
+            if (entry.instance === instance)
+              retireToolTreeEntry(
+                this.toolTreeOps,
+                key,
+                new Error("Plugin authority retired; outcome may be unknown"),
+              );
           instance.trees.clear();
           for (const [key, mount] of instance.surfaces) {
             if (mount.descriptor.target === "block-slot")
@@ -1684,24 +1769,32 @@ export class PluginRegistry implements PluginRegistryAPI {
   ): readonly (BlockSlot & { pluginId: string })[] {
     return [...this.slots.values()].filter((s) => s.block_id === blockId);
   }
+  subscribeToolChanges(
+    listener: (event: PluginToolChangeEvent) => void,
+  ): () => void {
+    this.toolChangeListeners.add(listener);
+    return () => this.toolChangeListeners.delete(listener);
+  }
+  private emitToolChange(event: PluginToolChangeEvent): void {
+    for (const listener of this.toolChangeListeners) listener(event);
+  }
+  buildToolInventory(options: {
+    mode: PluginInventoryMode;
+    shortArtifacts: boolean;
+    hints?: ReadonlyMap<string, PluginChangeHint>;
+  }): Json[] {
+    return buildPluginsInventory({
+      snapshot: this.snapshot,
+      isEnabled: (id) => this.isEnabled(id),
+      isShortRefAvailable: (id, artifact) =>
+        this.artifactReferences.get(id) === artifact,
+      mode: options.mode,
+      shortArtifacts: options.shortArtifacts,
+      hints: options.hints,
+    }) as unknown as Json[];
+  }
   toolInventory(): Json[] {
-    return this.snapshot
-      .filter(
-        (p) =>
-          p.providesTools &&
-          p.artifact &&
-          this.artifactReferences.get(p.manifest.id) === p.artifact &&
-          p.status === "ready" &&
-          this.isEnabled(p.manifest.id),
-      )
-      .slice(0, 32)
-      .map((p) => ({
-        id: p.manifest.id,
-        name: p.manifest.name.slice(0, 128),
-        version: p.manifest.version,
-        artifact: p.artifact!.slice(0, 16),
-        description: (p.manifest.description ?? "").slice(0, 256),
-      }));
+    return this.buildToolInventory({ mode: "legacy", shortArtifacts: true });
   }
   async executeTool(
     request: PluginToolRequest,
@@ -1721,7 +1814,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     if (
       !instance?.ready ||
       p.status !== "ready" ||
-      !p.providesTools ||
+      !(p.providesLegacyTools ?? p.providesTools) ||
       !this.isEnabled(id) ||
       !p.artifact ||
       !/^(?:[a-f0-9]{16}|[a-f0-9]{64})$/.test(request.artifact)
@@ -1756,7 +1849,7 @@ export class PluginRegistry implements PluginRegistryAPI {
       history !== this.historyGeneration ||
       !instance.ready ||
       p.status !== "ready" ||
-      !p.providesTools ||
+      !(p.providesLegacyTools ?? p.providesTools) ||
       !this.isEnabled(id) ||
       p.artifact !== artifact
     )
@@ -1780,7 +1873,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     if (
       this.toolSeen.has(invocation.invocation_id) ||
       this.toolSeen.size >= 8192 ||
-      this.tools.size >= 32
+      this.tools.size + this.toolTreeOps.size >= 32
     )
       throw Error("Plugin invocation is duplicate or pending budget exceeded");
     const identity: PluginToolIdentity = {
@@ -1909,7 +2002,9 @@ export class PluginRegistry implements PluginRegistryAPI {
                 identityKey(context.tool_invocation)
             );
           }
-          const tool = this.tools.get(context.tool_invocation.invocation_id);
+          const tool =
+            this.tools.get(context.tool_invocation.invocation_id) ??
+            this.toolTreeOps.get(context.tool_invocation.invocation_id);
           return (
             !!tool &&
             tool.instance === instance &&
@@ -1925,6 +2020,516 @@ export class PluginRegistry implements PluginRegistryAPI {
             context.surface_generation))
     );
   }
+  private sendToolTree(
+    instance: Live,
+    data: Omit<
+      Extract<WorkerRequest, { type: "toolTreeCall" }>,
+      "generation" | "callId"
+    >,
+    timeout: number,
+    isCurrent?: () => boolean,
+  ): Promise<WorkerReply> {
+    if (this.pending.size >= LIMITS.pending)
+      return Promise.reject(new Error("plugin exceeds 128 pending calls"));
+    const callId = ++this.callId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => {
+          this.pending.delete(callId);
+          instance.worker.terminate();
+          const error = new Error(
+            `plugin tool-tree ${data.method} exceeded main-thread deadline ${timeout}ms`,
+          );
+          for (const [pid, live] of this.live)
+            if (live.worker === instance.worker) this.fault(pid, error);
+          reject(error);
+        },
+        Math.max(1, timeout),
+      );
+      this.pending.set(callId, {
+        worker: instance.worker,
+        generation: instance.generation,
+        historyGeneration: this.historyGeneration,
+        sessionId: data.context.session_id,
+        context: structuredClone(data.context),
+        isCurrent,
+        isToolTree: true,
+        resolve,
+        reject,
+        timer,
+      });
+      instance.worker.postMessage({
+        ...data,
+        generation: instance.generation,
+        callId,
+      } satisfies WorkerRequest);
+    });
+  }
+  private triggerInstanceRerender(id: string, instance: Live): void {
+    for (const name of [...instance.trees.keys()]) {
+      const mounted = instance.surfaces.get(name);
+      if (mounted?.visible)
+        void this.render(
+          id,
+          mounted.descriptor.target,
+          true,
+          mounted.descriptor,
+        ).catch(() => {});
+    }
+  }
+  cancelToolTree(invocationId: string): void {
+    const retired = retireToolTreeEntry(
+      this.toolTreeOps,
+      invocationId,
+      new Error(
+        "Plugin tool-tree invocation cancelled or deadline exceeded; outcome may be unknown; do not retry automatically",
+      ),
+    );
+    if (!retired) return;
+    const { pluginId, instance, identity, context } = retired;
+    if (this.live.get(pluginId) !== instance) return;
+    const cleanup: CleanupToolEntry = {
+      instance,
+      identity,
+      controller: new AbortController(),
+      expires: Date.now() + 1000,
+      used: false,
+      isToolTree: true,
+      allowedResources: retired.allowedResources,
+    };
+    cleanup.timer = setTimeout(() => {
+      if (this.cleanupTools.get(invocationId) === cleanup)
+        this.cleanupTools.delete(invocationId);
+      cleanup.controller.abort();
+    }, 1000);
+    this.cleanupTools.set(invocationId, cleanup);
+    const cleanupContext: PluginContext = { ...context, tool_cleanup: true };
+    void this.enqueue(pluginId, async (live) => {
+      if (
+        live !== instance ||
+        this.cleanupTools.get(invocationId) !== cleanup ||
+        Date.now() >= cleanup.expires
+      )
+        return;
+      const remaining = Math.max(1, Math.min(1000, cleanup.expires - Date.now()));
+      const reply = await this.sendToolTree(
+        live,
+        { type: "toolTreeCall", method: "cancel", context: cleanupContext },
+        remaining,
+      );
+      if (
+        this.live.get(pluginId) !== live ||
+        this.cleanupTools.get(invocationId) !== cleanup ||
+        Date.now() >= cleanup.expires ||
+        cleanupContext.session_id !== this.sessionId ||
+        cleanupContext.history_generation !== this.historyGeneration
+      )
+        return;
+      if (reply.type === "toolTreeCancel" && reply.patch) {
+        applyToolTreeCancelPatch(
+          pluginId,
+          live,
+          this.slots,
+          reply.patch,
+          () => this.triggerInstanceRerender(pluginId, live),
+          () => this.publish(),
+        );
+      }
+    }).catch(() => {});
+  }
+  private async startToolTreeOp<T>(
+    pluginId: string,
+    opKind: ToolTreeOperationKind,
+    request: ToolTreeRequest,
+    invocation: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    signal: AbortSignal,
+    allowedResources?: ReadonlyMap<string, string>,
+  ): Promise<T> {
+    this.assertActive();
+    const p = this.require(pluginId);
+    const instance = this.live.get(pluginId);
+    if (
+      !instance?.ready ||
+      p.status !== "ready" ||
+      !p.providesToolTree ||
+      !this.isEnabled(pluginId) ||
+      !p.artifact
+    )
+      throw new Error(
+        `Plugin ${pluginId} does not provide an active tool-tree@0.4.1 export`,
+      );
+    if (
+      invocation.session_id !== this.sessionId ||
+      invocation.parent_session_id !== this.sessionId
+    )
+      throw new Error("Plugin authority is unavailable for this delegated Session");
+    if (
+      signal.aborted ||
+      (invocation.deadline_ms > 0 && invocation.deadline_ms <= Date.now())
+    )
+      throw new Error("Plugin invocation was cancelled or expired before dispatch");
+    if (
+      this.toolSeen.has(invocation.invocation_id) ||
+      this.toolSeen.size >= 8192 ||
+      this.tools.size + this.toolTreeOps.size >= 32
+    )
+      throw new Error("Plugin invocation is duplicate or pending budget exceeded");
+
+    const identity: PluginToolIdentity = {
+      ...invocation,
+      artifact: p.artifact,
+      generation: instance.generation,
+      history_generation: this.historyGeneration,
+    };
+    const context: PluginContext = {
+      ...this.context(instance.generation),
+      invocation_id: invocation.invocation_id,
+      tool_invocation: identity,
+    };
+    this.toolSeen.add(invocation.invocation_id);
+    const controller = new AbortController();
+    const cancelListener = () => this.cancelToolTree(identity.invocation_id);
+    return await new Promise<T>((resolve, reject) => {
+      const entry: ActiveToolTreeEntry = {
+        pluginId,
+        instance,
+        identity,
+        context,
+        signal,
+        activeOp: opKind,
+        phase: "running",
+        pendingRequests: new Set(),
+        steps: 0,
+        controller,
+        preparedPath:
+          request.tag === "prepare" ? [...request.val] : undefined,
+        allowedResources,
+        resolveCurrent: (value) => resolve(value as T),
+        rejectCurrent: reject,
+        cancelListener,
+      };
+      this.toolTreeOps.set(identity.invocation_id, entry);
+      signal.addEventListener("abort", cancelListener, { once: true });
+      if (identity.deadline_ms > 0) {
+        entry.timer = setTimeout(
+          cancelListener,
+          Math.max(1, Math.min(2147483647, identity.deadline_ms - Date.now())),
+        );
+      }
+      void this.enqueue(pluginId, async (live) => {
+        if (
+          this.toolTreeOps.get(identity.invocation_id) !== entry ||
+          live !== instance ||
+          !this.currentContext(live, entry.context)
+        )
+          return;
+        const callTimeout =
+          entry.identity.deadline_ms > 0
+            ? Math.min(
+                LIMITS.callMs,
+                Math.max(1, entry.identity.deadline_ms - Date.now()),
+              )
+            : LIMITS.callMs;
+        const reply = await this.sendToolTree(
+          live,
+          { type: "toolTreeCall", method: "start", op: request, context },
+          callTimeout,
+        );
+        if (
+          this.toolTreeOps.get(identity.invocation_id) !== entry ||
+          live !== instance ||
+          !this.currentContext(live, entry.context)
+        )
+          return;
+        if (reply.type !== "toolTreeStep")
+          throw new Error("unexpected tool-tree start response");
+        settleToolTreeStep(
+          this.toolTreeOps,
+          entry,
+          reply.step,
+          (patch, rerender) =>
+            applyValidatedToolTreeVars(
+              pluginId,
+              live,
+              this.slots,
+              patch,
+              rerender,
+              () => this.triggerInstanceRerender(pluginId, live),
+              () => this.publish(),
+            ),
+        );
+      }).catch((error) => {
+        if (this.toolTreeOps.get(identity.invocation_id) === entry) {
+          retireToolTreeEntry(
+            this.toolTreeOps,
+            identity.invocation_id,
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        }
+      });
+    });
+  }
+  toolTreeBrowse(
+    pluginId: string,
+    browse: { at: string[]; cursor?: string; limit?: number },
+    invocation: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    signal: AbortSignal,
+  ): Promise<ToolTreePage> {
+    const at = validateToolTreePath(browse.at);
+    const limit = browse.limit ?? 20;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32)
+      return Promise.reject(new Error("tool-tree browse limit must be 1..32"));
+    return this.startToolTreeOp<ToolTreePage>(
+      pluginId,
+      "browse-directory",
+      {
+        tag: "browse-directory",
+        val: {
+          at,
+          ...(browse.cursor !== undefined ? { cursor: browse.cursor } : {}),
+          limit,
+        },
+      },
+      invocation,
+      signal,
+    );
+  }
+  toolTreeDescribe(
+    pluginId: string,
+    path: string[],
+    invocation: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    signal: AbortSignal,
+  ): Promise<ToolTreeDescriptor> {
+    const at = validateToolTreePath(path);
+    return this.startToolTreeOp<ToolTreeDescriptor>(
+      pluginId,
+      "describe",
+      { tag: "describe", val: at },
+      invocation,
+      signal,
+    );
+  }
+  toolTreePrepare(
+    pluginId: string,
+    path: string[],
+    invocation: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    signal: AbortSignal,
+    allowedResources?: ReadonlyMap<string, string>,
+  ): Promise<ToolTreeDescriptor> {
+    const at = validateToolTreePath(path);
+    return this.startToolTreeOp<ToolTreeDescriptor>(
+      pluginId,
+      "prepare",
+      { tag: "prepare", val: at },
+      invocation,
+      signal,
+      allowedResources,
+    );
+  }
+  private toolTreeDispatchHost(): ToolTreeDispatchHost {
+    return {
+      state: this.toolTreeState,
+      assertActive: () => this.assertActive(),
+      getServerOrigin: () => this.options.serverOrigin,
+      getOwnerId: () => this.options.ownerId,
+      getSessionId: () => this.sessionId,
+      getHistoryGeneration: () => this.historyGeneration,
+      getReadyTreeProviders: () =>
+        this.snapshot.filter(
+          (p) =>
+            p.providesToolTree === true &&
+            p.status === "ready" &&
+            this.isEnabled(p.manifest.id) &&
+            !!this.live.get(p.manifest.id)?.ready &&
+            !!p.artifact,
+        ),
+      getLiveProvider: (pluginId) => {
+        const plugin = this.plugins.get(pluginId);
+        const instance = this.live.get(pluginId);
+        if (
+          !plugin ||
+          !instance?.ready ||
+          plugin.status !== "ready" ||
+          !plugin.providesToolTree ||
+          !this.isEnabled(pluginId) ||
+          !plugin.artifact
+        )
+          return null;
+        return {
+          plugin,
+          workerGeneration: instance.generation,
+          getEnabledResourceRevision: (resourceId) =>
+            instance.resources.getEnabledRevision(resourceId),
+        };
+      },
+      browse: (pluginId, req, invocation, signal) =>
+        this.toolTreeBrowse(pluginId, req, invocation, signal),
+      describe: (pluginId, path, invocation, signal) =>
+        this.toolTreeDescribe(pluginId, path, invocation, signal),
+      prepare: (pluginId, path, invocation, signal, allowedResources) =>
+        this.toolTreePrepare(
+          pluginId,
+          path,
+          invocation,
+          signal,
+          allowedResources,
+        ),
+      execute: (pluginId, invocationId, execution) =>
+        this.toolTreeExecute(pluginId, invocationId, execution),
+      cancel: (invocationId) => this.cancelToolTree(invocationId),
+      onSemanticChange: (event) => this.emitToolChange(event),
+    };
+  }
+  executeTreeTool(
+    rawArgs: unknown,
+    invocation: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    lease: ToolTreeExecutionLease,
+    signal: AbortSignal,
+  ): Promise<Json> {
+    return dispatchTreeTool(
+      this.toolTreeDispatchHost(),
+      rawArgs,
+      invocation,
+      lease,
+      signal,
+    );
+  }
+  settleToolTreeInvocation(
+    settled: ToolTreeSettledNotice,
+    lease: { leaseId: string | null; leaseGeneration: number },
+  ): void {
+    const host = this.toolTreeDispatchHost();
+    this.toolTreeState.settleInvocation(settled, lease, (binding) =>
+      verifyToolTreeLiveGuards(host, binding),
+    );
+  }
+  syncToolTreeLease(lease: ToolTreeLeaseNotice): void {
+    const prev = this.currentTreeLease;
+    this.currentTreeLease = { ...lease };
+    if (
+      prev.role !== lease.role ||
+      prev.leaseId !== lease.leaseId ||
+      prev.leaseGeneration !== lease.leaseGeneration ||
+      prev.sessionId !== lease.sessionId ||
+      prev.catalogDigest !== lease.catalogDigest
+    ) {
+      this.toolTreeState.retireForLeaseChange(lease);
+    }
+  }
+  async toolTreeExecute(
+    pluginId: string,
+    invocationId: string,
+    execution: ToolTreeExecution,
+  ): Promise<string> {
+    this.assertActive();
+    const entry = this.toolTreeOps.get(invocationId);
+    if (!entry || entry.pluginId !== pluginId || entry.phase !== "prepared")
+      throw new Error("no active prepared tool-tree continuation for this invocation");
+    const instance = this.live.get(pluginId);
+    if (
+      !instance ||
+      entry.instance !== instance ||
+      !this.currentContext(instance, entry.context)
+    ) {
+      retireToolTreeEntry(
+        this.toolTreeOps,
+        invocationId,
+        new Error("prepared tool-tree continuation expired or scope changed"),
+      );
+      throw new Error("prepared tool-tree continuation expired or scope changed");
+    }
+    const at = validateToolTreePath(execution.at);
+    if (
+      !entry.preparedPath ||
+      at.length !== entry.preparedPath.length ||
+      at.some((seg, i) => seg !== entry.preparedPath![i])
+    )
+      throw new Error("tool-tree execute path does not match prepared continuation");
+    if (new TextEncoder().encode(execution.argumentsJson).length > 64 * 1024)
+      throw new Error("tool-tree execute arguments exceed 64 KiB");
+    // Consume the prepared phase and release prepared metadata before dispatching
+    // so concurrent execute calls fail immediately without retaining old descriptors.
+    entry.phase = "running";
+    entry.activeOp = "execute";
+    entry.preparedDescriptor = undefined;
+    entry.preparedPath = undefined;
+    entry.pendingRequests.clear();
+    return await new Promise<string>((resolve, reject) => {
+      entry.resolveCurrent = (value) => resolve(value as string);
+      entry.rejectCurrent = reject;
+      void this.enqueue(pluginId, async (live) => {
+        if (
+          this.toolTreeOps.get(invocationId) !== entry ||
+          live !== instance ||
+          !this.currentContext(live, entry.context)
+        )
+          return;
+        const callTimeout =
+          entry.identity.deadline_ms > 0
+            ? Math.min(
+                LIMITS.callMs,
+                Math.max(1, entry.identity.deadline_ms - Date.now()),
+              )
+            : LIMITS.callMs;
+        const reply = await this.sendToolTree(
+          live,
+          {
+            type: "toolTreeCall",
+            method: "execute",
+            op: { at, argumentsJson: execution.argumentsJson },
+            context: entry.context,
+          },
+          callTimeout,
+        );
+        if (
+          this.toolTreeOps.get(invocationId) !== entry ||
+          live !== instance ||
+          !this.currentContext(live, entry.context)
+        )
+          return;
+        if (reply.type !== "toolTreeStep")
+          throw new Error("unexpected tool-tree execute response");
+        settleToolTreeStep(
+          this.toolTreeOps,
+          entry,
+          reply.step,
+          (patch, rerender) =>
+            applyValidatedToolTreeVars(
+              pluginId,
+              live,
+              this.slots,
+              patch,
+              rerender,
+              () => this.triggerInstanceRerender(pluginId, live),
+              () => this.publish(),
+            ),
+        );
+      }).catch((error) => {
+        if (this.toolTreeOps.get(invocationId) === entry) {
+          retireToolTreeEntry(
+            this.toolTreeOps,
+            invocationId,
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        }
+      });
+    });
+  }
   private completion(
     id: string,
     instance: Live,
@@ -1934,6 +2539,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     error?: string,
     origin?: PluginContext,
     current?: () => boolean,
+    terminal = true,
   ): void | Promise<void> {
     if (
       this.live.get(id) !== instance ||
@@ -1941,6 +2547,101 @@ export class PluginRegistry implements PluginRegistryAPI {
       (origin && !this.currentContext(instance, origin))
     )
       return;
+    // Suppress terminal callbacks for tool-tree cleanup notifications so they
+    // never leak into legacy onPhase("event-result", ...) without tool context.
+    if (
+      origin?.tool_invocation &&
+      origin.tool_cleanup &&
+      this.cleanupTools.get(origin.tool_invocation.invocation_id)?.isToolTree
+    )
+      return;
+    const treeInvId =
+      origin?.tool_invocation && !origin.tool_cleanup
+        ? origin.tool_invocation.invocation_id
+        : undefined;
+    if (treeInvId && this.toolTreeOps.has(treeInvId)) {
+      const entry = this.toolTreeOps.get(treeInvId)!;
+      if (
+        entry.pluginId !== id ||
+        entry.instance !== instance ||
+        entry.phase !== "running" ||
+        !entry.pendingRequests.has(requestId)
+      )
+        return;
+      if (terminal) entry.pendingRequests.delete(requestId);
+      const event: ToolTreeHostEvent = {
+        requestId,
+        terminal,
+        response: ok
+          ? { tag: "ok", val: JSON.stringify(value ?? null) }
+          : { tag: "err", val: error ?? "plugin host effect failed" },
+      };
+      const history = this.historyGeneration,
+        session = this.sessionId;
+      return this.enqueue(id, async (live) => {
+        if (
+          live !== instance ||
+          this.toolTreeOps.get(treeInvId) !== entry ||
+          entry.phase !== "running" ||
+          (current && !current()) ||
+          !this.currentContext(instance, entry.context) ||
+          history !== this.historyGeneration ||
+          session !== this.sessionId
+        )
+          throw new StalePluginCall("stale tool-tree event dropped");
+        const callTimeout =
+          entry.identity.deadline_ms > 0
+            ? Math.min(
+                LIMITS.callMs,
+                Math.max(1, entry.identity.deadline_ms - Date.now()),
+              )
+            : LIMITS.callMs;
+        const reply = await this.sendToolTree(
+          live,
+          {
+            type: "toolTreeCall",
+            method: "resume",
+            event,
+            context: entry.context,
+          },
+          callTimeout,
+          current,
+        );
+        if (
+          this.toolTreeOps.get(treeInvId) !== entry ||
+          live !== instance ||
+          !this.currentContext(live, entry.context) ||
+          (current && !current())
+        )
+          return;
+        if (reply.type !== "toolTreeStep")
+          throw new Error("unexpected tool-tree resume response");
+        settleToolTreeStep(
+          this.toolTreeOps,
+          entry,
+          reply.step,
+          (patch, rerender) =>
+            applyValidatedToolTreeVars(
+              id,
+              live,
+              this.slots,
+              patch,
+              rerender,
+              () => this.triggerInstanceRerender(id, live),
+              () => this.publish(),
+            ),
+        );
+      }).catch((e) => {
+        if (e instanceof StalePluginCall) return;
+        if (this.toolTreeOps.get(treeInvId) === entry) {
+          retireToolTreeEntry(
+            this.toolTreeOps,
+            treeInvId,
+            e instanceof Error ? e : new Error(String(e)),
+          );
+        }
+      });
+    }
     const history = this.historyGeneration,
       session = this.sessionId;
     const originRevision = origin?.surface_generation;
@@ -2000,6 +2701,12 @@ export class PluginRegistry implements PluginRegistryAPI {
       require: (pluginId) => this.require(pluginId),
       getCleanupTool: (invocationId) => this.cleanupTools.get(invocationId),
       getTool: (invocationId) => this.tools.get(invocationId),
+      getToolTree: (invocationId) => this.toolTreeOps.get(invocationId),
+      registerToolTreeRequest: (invocationId, requestId) => {
+        const entry = this.toolTreeOps.get(invocationId);
+        if (entry && entry.phase === "running")
+          entry.pendingRequests.add(requestId);
+      },
       getHistoryGeneration: () => this.historyGeneration,
       getSessionId: () => this.sessionId,
       markCancelOnSurfaceHide: (controller) => {
@@ -2025,6 +2732,7 @@ export class PluginRegistry implements PluginRegistryAPI {
         error,
         origin,
         current,
+        terminal,
       ) =>
         this.completion(
           pluginId,
@@ -2035,6 +2743,7 @@ export class PluginRegistry implements PluginRegistryAPI {
           error,
           origin,
           current,
+          terminal,
         ),
     };
   }
@@ -2054,7 +2763,10 @@ export class PluginRegistry implements PluginRegistryAPI {
   }
   dispose(): void {
     this.disposed = true;
+    this.toolTreeState.retireAll();
     for (const id of this.live.keys()) this.stop(id);
+    for (const entry of this.toolTreeOps.values()) clearToolTreeTimers(entry);
+    this.toolTreeOps.clear();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.worker.terminate();
@@ -2062,6 +2774,7 @@ export class PluginRegistry implements PluginRegistryAPI {
     }
     this.pending.clear();
     this.listeners.clear();
+    this.toolChangeListeners.clear();
     this.store.close();
   }
 }

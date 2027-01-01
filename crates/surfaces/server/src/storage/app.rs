@@ -103,6 +103,23 @@ impl AppStorage {
         Ok(Self::from_backend(Arc::new(inst), ns, true))
     }
 
+    #[cfg(feature = "storage-file")]
+    pub fn open_file_managed(
+        root: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: &super::binding::TargetReceipt,
+    ) -> StoreResult<Self> {
+        let ns = namespace.into();
+        let inst = super::file::FileStorageInstance::open_managed(
+            root,
+            ns.clone(),
+            frame_cap,
+            expected_binding,
+        )?;
+        Ok(Self::from_backend(Arc::new(inst), ns, false))
+    }
+
     #[cfg(feature = "storage-sqlite")]
     pub fn open_sqlite(
         db_path: impl AsRef<Path>,
@@ -111,6 +128,23 @@ impl AppStorage {
     ) -> StoreResult<Self> {
         let ns = namespace.into();
         let inst = super::sqlite::SqliteStorageInstance::open(db_path, ns.clone(), frame_cap)?;
+        Ok(Self::from_backend(Arc::new(inst), ns, false))
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub fn open_sqlite_managed(
+        db_path: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        frame_cap: usize,
+        expected_binding: &super::binding::TargetReceipt,
+    ) -> StoreResult<Self> {
+        let ns = namespace.into();
+        let inst = super::sqlite::SqliteStorageInstance::open_managed(
+            db_path,
+            ns.clone(),
+            frame_cap,
+            expected_binding,
+        )?;
         Ok(Self::from_backend(Arc::new(inst), ns, false))
     }
 
@@ -149,6 +183,29 @@ impl AppStorage {
             .await?
         };
         Ok(Self::from_backend(Arc::new(inst), ns, ro))
+    }
+
+    #[cfg(feature = "storage-postgres")]
+    pub async fn open_postgres_managed(
+        options: PostgresOpenOptions,
+        expected_binding: &super::binding::TargetReceipt,
+    ) -> StoreResult<Self> {
+        if options.read_only {
+            return Err(microcrab_storage::ir::StoreError::InvalidInput(
+                "managed postgres open requires read_only = false".into(),
+            ));
+        }
+        let ns = options.namespace.clone();
+        let inst = super::postgres::PostgresStorageInstance::open_managed(
+            options.url,
+            options.schema,
+            options.namespace,
+            options.frame_cap,
+            options.max_conns,
+            expected_binding,
+        )
+        .await?;
+        Ok(Self::from_backend(Arc::new(inst), ns, false))
     }
 
     pub async fn drain(&self) -> StoreResult<()> {

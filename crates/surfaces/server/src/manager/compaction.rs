@@ -86,7 +86,7 @@ pub(super) async fn start(
         .operation_cancellation()
         .expect("operation admission installs its cancellation token under the command gate");
     let directory = manager.directory.clone();
-    let model = manager.config.provider.model.clone();
+    let model = manager.config.legacy_model().map(str::to_owned);
     let owned = managed.clone();
     let worker = tokio::spawn(async move {
         owned.hub.publish(super::SessionRuntimeEvent::Compaction(
@@ -104,7 +104,14 @@ pub(super) async fn start(
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::lifecycle("compaction worker panicked")));
-        settle(&owned, directory.as_ref(), &model, operation, result).await;
+        settle(
+            &owned,
+            directory.as_ref(),
+            model.as_deref(),
+            operation,
+            result,
+        )
+        .await;
     });
     *managed.worker.lock().await = Some(worker);
     // The operation and worker already have owners. A failed response is an
@@ -115,7 +122,7 @@ pub(super) async fn start(
 async fn settle(
     managed: &Managed,
     directory: &dyn crate::storage::domain::Directory,
-    model: &str,
+    model: Option<&str>,
     mut operation: OperationRecord,
     result: Result<microcrab_protocol::Response, Error>,
 ) {

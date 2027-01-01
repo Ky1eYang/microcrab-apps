@@ -68,11 +68,11 @@ pub struct AuthConfig {
     pub cookie_secure: bool,
     // Accept existing deployments' setting while upgrading to persistent logins.
     #[serde(default, rename = "session_ttl_seconds")]
-    pub(super) _legacy_session_ttl_seconds: Option<u64>,
+    pub(crate) _legacy_session_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub allow_http_loopback: bool,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenAuthMethod {
     #[default]

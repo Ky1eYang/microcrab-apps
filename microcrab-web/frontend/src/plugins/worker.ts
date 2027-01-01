@@ -3,11 +3,22 @@ import {
   PluginImportError,
   authorizeKind,
   capabilityForKind,
+  hasCapabilityImport,
   inspectComponent,
   instantiate,
+  type ClientPluginAbi,
   type Guest,
 } from "./component";
-import { assertJson, parseBoundedPluginJson, result, renderOutput } from "./schema";
+import {
+  assertJson,
+  parseBoundedPluginJson,
+  result,
+  renderOutput,
+} from "./schema";
+import {
+  parseToolTreeCancelPatch,
+  parseToolTreeStep,
+} from "./tool-tree-schema";
 import { LIMITS, type Json, type PluginContext } from "./types";
 import type { WorkerReply, WorkerRequest } from "./protocol";
 const port = globalThis as unknown as {
@@ -15,6 +26,7 @@ const port = globalThis as unknown as {
   onmessage: ((e: MessageEvent<WorkerRequest>) => void) | null;
 };
 let guest: Guest | undefined,
+  abi: ClientPluginAbi = CLIENT_PLUGIN_ABI,
   imports: string[] = [],
   cache: Record<string, string> = {},
   sessions: Json[] = [],
@@ -25,7 +37,7 @@ let current: WorkerRequest | undefined,
   callEffects = 0;
 const post = (message: WorkerReply) => port.postMessage(message);
 function request(
-  capability: string,
+  capability: Parameters<typeof hasCapabilityImport>[1],
   kind: string,
   payloadText: string,
 ): number {
@@ -37,11 +49,7 @@ function request(
     throw new Error(`request kind ${kind} is not part of ${capability}`);
   if (++callEffects > LIMITS.effects)
     throw new Error("plugin exceeds 64 host requests per call");
-  if (
-    !imports.includes(
-      `microcrab:client-plugin/${capability}@${CLIENT_PLUGIN_ABI}`,
-    )
-  )
+  if (!hasCapabilityImport(imports, capability))
     throw new Error(`missing actual ${capability} import`);
   authorizeKind(imports, kind);
   const payload = parseBoundedPluginJson<Json>(payloadText);
@@ -77,10 +85,11 @@ port.onmessage = async ({ data }) => {
       sessions = data.sessions;
       projects = data.projects;
       const inspection = await inspectComponent(data.bytes);
+      abi = inspection.abi;
       imports = inspection.imports;
       const host: Record<string, unknown> = {};
       {
-        const version = CLIENT_PLUGIN_ABI;
+        const version = abi;
         host[`microcrab:client-plugin/view-types@${version}`] = {};
         for (const capability of [
           "session-state",
@@ -88,7 +97,7 @@ port.onmessage = async ({ data }) => {
           "net",
           "conversation",
           "resources",
-        ])
+        ] as const)
           host[`microcrab:client-plugin/${capability}@${version}`] = {
             request: (kind: string, payload: string) =>
               request(capability, kind, payload),
@@ -130,13 +139,51 @@ port.onmessage = async ({ data }) => {
         type: "loaded",
         generation: data.generation,
         callId: data.callId,
+        abi,
         manifest: loaded.manifest,
         imports,
         providesTools: inspection.providesTools,
+        providesLegacyTools: inspection.providesLegacyTools,
+        providesToolTree: inspection.providesToolTree,
         sourceKind: inspection.sourceKind,
         ...(inspection.normalizedBytes
           ? { normalizedBytes: inspection.normalizedBytes }
           : {}),
+      });
+    } else if (data.type === "toolTreeCall") {
+      if (!guest) throw new Error("plugin is not loaded");
+      const tree = guest.toolTree;
+      if (!tree) throw new Error("plugin does not export tool-tree@0.4.1");
+      const ctxJson = JSON.stringify(data.context);
+      if (data.method === "cancel") {
+        const raw = tree.cancel(ctxJson);
+        const patch = parseToolTreeCancelPatch(raw);
+        post({
+          type: "toolTreeCancel",
+          generation: data.generation,
+          callId: data.callId,
+          ...(patch ? { patch } : {}),
+        });
+        return;
+      }
+      let raw: unknown;
+      if (data.method === "start") {
+        if (!data.op || !("tag" in data.op))
+          throw new Error("tool-tree start requires a tagged request");
+        raw = tree.start(data.op, ctxJson);
+      } else if (data.method === "resume") {
+        if (!data.event) throw new Error("tool-tree resume requires host event");
+        raw = tree.resume(data.event, ctxJson);
+      } else {
+        if (!data.op || !("argumentsJson" in data.op))
+          throw new Error("tool-tree execute requires execution payload");
+        raw = tree.execute(data.op, ctxJson);
+      }
+      post({
+        type: "toolTreeStep",
+        generation: data.generation,
+        callId: data.callId,
+        step: parseToolTreeStep(raw),
       });
     } else {
       if (!guest) throw new Error("plugin is not loaded");

@@ -437,7 +437,10 @@ impl Store {
             .backend()
             .commit_client_batch(rows, receipts)
             .await
-            .map_err(map_store_error)?;
+            .map_err(|err| match err {
+                microcrab_storage::ir::StoreError::SessionRetired(_) => Error::Closed,
+                other => map_store_error(other),
+            })?;
         revisions.extend(changed);
         Ok(())
     }

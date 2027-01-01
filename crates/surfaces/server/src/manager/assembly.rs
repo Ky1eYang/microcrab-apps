@@ -68,7 +68,7 @@ impl ComponentCatalog {
     }
 }
 
-pub(super) struct MainComponent {
+pub(crate) struct MainComponent {
     pub digest: String,
     pub source: Agent,
     pub catalog: microcrab_agent_types::catalog::StaticCatalog,
@@ -165,7 +165,7 @@ impl PreparedAgent {
 
 /// The visible list and create admission must agree on which components can
 /// supply a main Agent. This scan never instantiates a Guest or needs a Host.
-pub(super) fn main_components(sources: Vec<Agent>) -> (Vec<MainComponent>, usize) {
+pub(crate) fn main_components(sources: Vec<Agent>) -> (Vec<MainComponent>, usize) {
     let mut seen = std::collections::BTreeSet::new();
     let mut components = Vec::new();
     let mut unavailable = 0;
@@ -229,8 +229,8 @@ pub(super) async fn component_catalog(
 ) -> Result<CatalogOutcome, Error> {
     let candidates: Vec<_> = config
         .configured_agents()
+        .into_iter()
         .filter(|source| restore || !source.restore_only)
-        .cloned()
         .collect();
     component_catalog_for_candidates(candidates, host).await
 }
@@ -454,7 +454,8 @@ fn check_retained_limits(
     limits: &microcrab_session::Limits,
 ) -> Result<(), Error> {
     let saved = crate::config::settings::encoded_limits(limits)?;
-    let ceilings = crate::config::settings::encoded_limits(&manager.config.limit_ceilings)?;
+    let ceilings =
+        crate::config::settings::encoded_limits(&manager.config.active_limit_ceilings())?;
     for (field, value) in saved.as_object().expect("Limits serialize as object") {
         if value
             .as_u64()
@@ -859,10 +860,10 @@ async fn create_admitted_inner(
         }
         tool_change.notify_one();
     }));
-    let selection = record
-        .model_selection
-        .as_ref()
-        .ok_or_else(|| Error::config("session model selection is missing"))?;
+    let selection = record.model_selection.as_ref().ok_or_else(|| {
+        let err = super::model::selection_required();
+        Error::Config(format!("{}: {}", err.code, err.message).into())
+    })?;
     let selected_route = journal.model_selection().await;
     let legacy_cursor = if selected_route.is_none() {
         journal.cursor().await
@@ -1001,15 +1002,21 @@ async fn create_admitted_inner(
     };
     let limits = match saved_settings.as_ref() {
         Some(settings) => {
-            crate::config::settings::limits(&settings.limits, &manager.config.limit_ceilings)
+            let ceilings = manager.config.active_limit_ceilings();
+            crate::config::settings::limits(&settings.limits, &ceilings)
                 .map_err(|e| Error::Config(e.into()))?
         }
-        None => crate::config::settings::default_limits(),
+        None => {
+            let ceilings = manager.config.active_limit_ceilings();
+            crate::config::settings::limits(&Default::default(), &ceilings)
+                .map_err(|e| Error::Config(e.into()))?
+        }
     };
     // The approved legacy-default projection applies only when this Session did
     // not explicitly configure that field. Mutate the in-memory restore input,
     // never the selected content-addressed node or its frozen Context/State bytes.
     if let Some(recover) = recover.as_mut() {
+        let ceilings = manager.config.active_limit_ceilings();
         let explicit = |field: &str| {
             saved_settings
                 .as_ref()
@@ -1018,7 +1025,7 @@ async fn create_admitted_inner(
         if !explicit("max_rounds") && recover.state.limits.max_rounds == 16 {
             recover.state.limits.max_rounds = crate::config::settings::default_limits()
                 .max_rounds
-                .min(manager.config.limit_ceilings.max_rounds);
+                .min(ceilings.max_rounds);
         }
         const LEGACY_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
         if !explicit("max_context_bytes")
@@ -1027,7 +1034,7 @@ async fn create_admitted_inner(
         {
             let current = crate::config::settings::default_limits()
                 .max_context_bytes
-                .min(manager.config.limit_ceilings.max_context_bytes);
+                .min(ceilings.max_context_bytes);
             recover.state.limits.max_context_bytes = current;
             recover.context.max_bytes = current;
         }
@@ -1532,7 +1539,7 @@ async fn create_admitted_inner(
             let refreshed = tokio::select! {
                 biased;
                 _ = task_close.cancelled() => break,
-                result = view::refresh_for_observer(manager.directory.as_ref(), &owner, &manager.config.provider.model) => result,
+                result = view::refresh_for_observer(manager.directory.as_ref(), &owner, manager.config.legacy_model()) => result,
             };
             let resync = projection.finished(
                 generation,
@@ -1623,7 +1630,7 @@ async fn create_admitted_inner(
         view::refresh(
             manager.directory.as_ref(),
             &managed,
-            &manager.config.provider.model,
+            manager.config.legacy_model(),
         )
         .await?;
         Ok::<_, Error>(())

@@ -89,6 +89,22 @@ test("logout follows the AuthPortal end-session redirect from the server", async
   await expect(page).toHaveURL(target);
 });
 
+async function mockFixtureIdp(page: import("@playwright/test").Page, expireSession = false) {
+  if (expireSession)
+    await page.route("**/api/auth/session", (route) =>
+      route.fulfill({
+        status: 401,
+        json: { error: { code: "unauthenticated", message: "Sign in" } },
+      }),
+    );
+  await page.route("**/api/auth/login", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: "<h1>Fixture identity provider</h1>",
+    }),
+  );
+}
+
 test("session deadline alone shows sign-in feedback without replaying mutations", async ({
   page,
 }) => {
@@ -129,12 +145,7 @@ test("session deadline alone shows sign-in feedback without replaying mutations"
   const sent = backend.commands.length;
   const checked = checks;
   expired = true;
-  await page.route("**/api/auth/login", (route) =>
-    route.fulfill({
-      contentType: "text/html",
-      body: "<h1>Fixture identity provider</h1>",
-    }),
-  );
+  await mockFixtureIdp(page);
   await page.clock.fastForward(61000);
   await expect(
     page.getByRole("heading", { name: "Fixture identity provider" }),
@@ -161,18 +172,7 @@ test("foreground expiry preserves the conversation and draft with immediate sign
   await connectHostUI(page);
   const composer = page.locator('[data-testid="composer"] textarea');
   await composer.fill("keep my unsent draft");
-  await page.route("**/api/auth/session", (route) =>
-    route.fulfill({
-      status: 401,
-      json: { error: { code: "unauthenticated", message: "Sign in" } },
-    }),
-  );
-  await page.route("**/api/auth/login", (route) =>
-    route.fulfill({
-      contentType: "text/html",
-      body: "<h1>Fixture identity provider</h1>",
-    }),
-  );
+  await mockFixtureIdp(page, true);
   await page.evaluate(() => {
     window.dispatchEvent(new Event("focus"));
     window.dispatchEvent(new Event("focus"));
@@ -210,14 +210,7 @@ test("same-owner authentication return restores the Session manager and draft", 
   const management = page.getByRole("tab", { name: "插件管理", exact: true });
   await management.click();
   await expect(page).toHaveURL(/\/session\/s1\/plugins$/);
-  await page.route("**/api/auth/session", (route) => route.fulfill({
-    status: 401,
-    json: { error: { code: "unauthenticated", message: "Sign in" } },
-  }));
-  await page.route("**/api/auth/login", (route) => route.fulfill({
-    contentType: "text/html",
-    body: "<h1>Fixture identity provider</h1>",
-  }));
+  await mockFixtureIdp(page, true);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByRole("heading", { name: "Fixture identity provider" })).toBeVisible();
   await page.unroute("**/api/auth/session");
@@ -316,65 +309,6 @@ test("HTTP 401 keeps an admitted mutation receipt while auth suspension stops th
     required: 1,
   });
   expect(sent).toBe(1);
-});
-
-test("login return context is one-use and isolated by verified owner", async ({
-  page,
-}) => {
-  await nativeBackend(page);
-  await page.goto("/");
-  const result = await page.evaluate(async () => {
-    const path = "/src/client/auth.ts";
-    const { rememberAuthReturn, takeAuthReturn } = await import(path);
-    rememberAuthReturn("owner-a", "#session/s1", "unsent");
-    const foreign = takeAuthReturn("owner-b");
-    const consumed = takeAuthReturn("owner-a");
-    rememberAuthReturn("owner-a", "#session/s1", "unsent");
-    const own = takeAuthReturn("owner-a");
-    return {
-      foreign,
-      consumed,
-      route: own?.route,
-      composer: own?.composer,
-      replay: takeAuthReturn("owner-a"),
-    };
-  });
-  expect(result).toEqual({
-    foreign: null,
-    consumed: null,
-    route: "/#session/s1",
-    composer: "unsent",
-    replay: null,
-  });
-});
-
-test("login return preserves bounded drafts after worst-case JSON escaping", async ({
-  page,
-}) => {
-  await nativeBackend(page);
-  await page.goto("/");
-  const result = await page.evaluate(async () => {
-    const path = "/src/client/auth.ts";
-    const { rememberAuthReturn, takeAuthReturn } = await import(path);
-    const drafts = ['"\\'.repeat(131072), "\u0000".repeat(262144)];
-    return drafts.map((draft) => {
-      rememberAuthReturn("owner-a", "#/session/s1", draft + "overflow");
-      const raw = sessionStorage.getItem("microcrab.auth-return.v1")!;
-      const own = takeAuthReturn("owner-a");
-      return {
-        encoded: raw.length,
-        exact: own?.composer === draft,
-        route: own?.route,
-        replay: takeAuthReturn("owner-a"),
-      };
-    });
-  });
-  for (const item of result) {
-    expect(item.encoded).toBeGreaterThan(300000);
-    expect(item.exact).toBe(true);
-    expect(item.route).toBe("/#/session/s1");
-    expect(item.replay).toBeNull();
-  }
 });
 
 test("login page explains an identity-provider error", async ({ page }) => {
@@ -501,18 +435,44 @@ test("auth navigation barrier waits for the complete received401 operation recei
   });
 });
 
-test("return context permits existing local routes and rejects external or auth destinations", async ({
+test("A1: return context validates routes, owner/apiBase one-use isolation, malformed records, and worst-case draft escaping", async ({
   page,
 }) => {
   await nativeBackend(page);
   await page.goto("/");
   const result = await page.evaluate(async () => {
-    const { validAuthReturnRoute, rememberAuthReturn, takeAuthReturn } =
-      await import("/src/client/auth.ts");
+    const {
+      hasAuthReturn,
+      rememberAuthReturn,
+      takeAuthReturn,
+      validAuthReturnRoute,
+    } = await import("/src/client/auth.ts");
     const valid = [
       "/",
       "/#dashboard",
       "/dashboard",
+      "/admin",
+      "/#/admin",
+      "/#/dashboard/overview",
+      "/#/dashboard/cache",
+      "/#/dashboard/library",
+      "/#/dashboard/keys",
+      "/#/dashboard/logs",
+      "/#/dashboard/plugins",
+      "/#/dashboard/agents",
+      "/#/dashboard/settings",
+      "/#/dashboard/settings/providers",
+      "/#/dashboard/settings/defaults",
+      "/#/dashboard/settings/preferences",
+      "/#/dashboard/settings/agents",
+      "/#/dashboard/instance",
+      "/#/dashboard/instance/overview",
+      "/#/dashboard/instance/settings",
+      "/#/dashboard/instance/providers",
+      "/#/dashboard/instance/agents",
+      "/#/dashboard/instance/limits",
+      "/#/dashboard/instance/history",
+      "/dashboard/instance/providers/",
       "/session/s1",
       "/#session/s1/sub/c1",
       "/plugins",
@@ -528,25 +488,97 @@ test("return context permits existing local routes and rejects external or auth 
       "/#session/s1#other",
       "/\\\\evil",
       "/#session/s1\n",
+      "/#/dashboard/unknown",
+      "/#/dashboard/instance/unknown",
+      "/#/dashboard/settings/unknown",
+      "/#/dashboard/library/extra",
+      "/#/dashboard/dashboard",
+      "/#/dashboard/instance/providers//",
+      "/#/dashboard/instance/providers?x=1",
     ];
-    rememberAuthReturn("u1", "/session/s1/plugins/state", "draft");
-    const own = takeAuthReturn("u1");
-    rememberAuthReturn("u1", "/#session/s1", "private draft");
-    const foreign = takeAuthReturn("u2");
+
+    // One-use owner isolation (failed foreign read clears stored record).
+    rememberAuthReturn("owner-a", "#session/s1", "unsent");
+    const foreign = takeAuthReturn("owner-b");
+    const consumed = takeAuthReturn("owner-a");
+
+    // Peek + consume scoped by owner and apiBase.
+    const api = "http://127.0.0.1:18080";
+    rememberAuthReturn("u1", "/#/dashboard/instance/providers", "draft", api);
+    const peekOwn = hasAuthReturn("u1", api);
+    const peekWrongOwner = hasAuthReturn("u2", api);
+    const peekWrongBase = hasAuthReturn("u1", "http://127.0.0.1:19999");
+    const takeWrongBase = takeAuthReturn("u1", "http://127.0.0.1:19999");
+    const wrongBaseCleared = sessionStorage.getItem("microcrab.auth-return.v1");
+    rememberAuthReturn("u1", "/#/dashboard/instance/providers", "draft", api);
+    const taken = takeAuthReturn("u1", api);
+    const replay = takeAuthReturn("u1", api);
+
+    // Malformed / expired / future-skewed / missing-apiBase records fail closed and clear storage.
+    const badRecords = [
+      JSON.stringify({ owner: "u1", route: "/#/dashboard/instance/providers", composer: "", expires: Date.now() - 1000, apiBase: api }),
+      JSON.stringify({ owner: "u1", route: "/#/dashboard/instance/providers", composer: "", expires: Date.now() + 30 * 60 * 1000, apiBase: api }),
+      JSON.stringify({ owner: "u1", route: "/#/dashboard/instance/providers", composer: "", expires: Date.now() + 60000 }),
+      "null",
+      "{bad-json",
+    ];
+    const badResults = badRecords.map((raw) => {
+      sessionStorage.setItem("microcrab.auth-return.v1", raw);
+      const peek = hasAuthReturn("u1", api);
+      const take = takeAuthReturn("u1", api);
+      const cleared = sessionStorage.getItem("microcrab.auth-return.v1");
+      return { peek, take, cleared };
+    });
+
+    // Bounded drafts survive worst-case JSON escaping.
+    const drafts = ['"\\'.repeat(131072), "\u0000".repeat(262144)];
+    const escaping = drafts.map((draft) => {
+      rememberAuthReturn("owner-a", "#/session/s1", draft + "overflow");
+      const raw = sessionStorage.getItem("microcrab.auth-return.v1")!;
+      const own = takeAuthReturn("owner-a");
+      return {
+        encodedGt300k: raw.length > 300000,
+        exact: own?.composer === draft,
+        route: own?.route,
+        replay: takeAuthReturn("owner-a"),
+      };
+    });
+
     return {
-      valid: valid.map(validAuthReturnRoute),
-      invalid: invalid.map(validAuthReturnRoute),
-      route: own?.route,
+      validAll: valid.every(validAuthReturnRoute),
+      invalidRejected: invalid.filter((r) => validAuthReturnRoute(r)),
       foreign,
-      replay: takeAuthReturn("u1"),
+      consumed,
+      peekOwn,
+      peekWrongOwner,
+      peekWrongBase,
+      takeWrongBase,
+      wrongBaseCleared,
+      takenRoute: taken?.route ?? null,
+      takenComposer: taken?.composer ?? null,
+      replay,
+      badResults,
+      escaping,
     };
   });
   expect(result).toEqual({
-    valid: Array(8).fill(true),
-    invalid: Array(8).fill(false),
-    route: "/session/s1/plugins/state",
+    validAll: true,
+    invalidRejected: [],
     foreign: null,
+    consumed: null,
+    peekOwn: true,
+    peekWrongOwner: false,
+    peekWrongBase: false,
+    takeWrongBase: null,
+    wrongBaseCleared: null,
+    takenRoute: "/#/dashboard/instance/providers",
+    takenComposer: "draft",
     replay: null,
+    badResults: Array(5).fill({ peek: false, take: null, cleared: null }),
+    escaping: [
+      { encodedGt300k: true, exact: true, route: "/#/session/s1", replay: null },
+      { encodedGt300k: true, exact: true, route: "/#/session/s1", replay: null },
+    ],
   });
 });
 
@@ -1358,7 +1390,7 @@ test("late browserSession responses from a superseded backend do not overwrite t
   });
 });
 
-test("takeAuthReturn rejects mismatched or missing apiBase and switchApiBase clears transient composer/session locks", async ({
+test("A2: switchApiBase clears transient composer and session locks across backend switch", async ({
   page,
   baseURL,
 }) => {
@@ -1390,24 +1422,7 @@ test("takeAuthReturn rejects mismatched or missing apiBase and switchApiBase cle
   });
   await page.goto("/login?signed_out=1");
   const result = await page.evaluate(async () => {
-    const { rememberAuthReturn, takeAuthReturn } = await import(
-      "/src/client/auth.ts"
-    );
     const { AppStore } = await import("/src/state/store.ts");
-
-    rememberAuthReturn("u1", "/#session/s1", "cross backend draft", "http://127.0.0.1:4096/");
-    const mismatched = takeAuthReturn("u1", "http://127.0.0.1:4108/");
-
-    sessionStorage.setItem(
-      "microcrab.auth-return.v1",
-      JSON.stringify({
-        owner: "u1",
-        route: "/#session/s1",
-        composer: "missing apiBase draft",
-        expires: Date.now() + 60000,
-      }),
-    );
-    const missingBase = takeAuthReturn("u1", "http://127.0.0.1:4108/");
 
     const store: any = new AppStore();
     store.started = true;
@@ -1430,37 +1445,29 @@ test("takeAuthReturn rejects mismatched or missing apiBase and switchApiBase cle
     localStorage.removeItem("microcrab.backend-origin.v1");
     store.api.stop();
     return {
-      mismatched,
-      missingBase,
-      cleared: {
-        compactInflight: snapshot.compactInflight,
-        compactOperation: snapshot.compactOperation,
-        autoCompactionRetryAvailable: snapshot.autoCompactionRetryAvailable,
-        sessionRecoveryPending: snapshot.sessionRecoveryPending,
-        sessionRecoveryUnknown: snapshot.sessionRecoveryUnknown,
-        sessionTransportRecovery: snapshot.sessionTransportRecovery,
-        modeSelectionPending: snapshot.modeSelectionPending,
-        modelSelectionPending: snapshot.modelSelectionPending,
-        imageIntakePending: snapshot.imageIntakePending,
-        conversationIds: snapshot.conversationIds,
-      },
+      compactInflight: snapshot.compactInflight,
+      compactOperation: snapshot.compactOperation,
+      autoCompactionRetryAvailable: snapshot.autoCompactionRetryAvailable,
+      sessionRecoveryPending: snapshot.sessionRecoveryPending,
+      sessionRecoveryUnknown: snapshot.sessionRecoveryUnknown,
+      sessionTransportRecovery: snapshot.sessionTransportRecovery,
+      modeSelectionPending: snapshot.modeSelectionPending,
+      modelSelectionPending: snapshot.modelSelectionPending,
+      imageIntakePending: snapshot.imageIntakePending,
+      conversationIds: snapshot.conversationIds,
     };
   });
   expect(result).toEqual({
-    mismatched: null,
-    missingBase: null,
-    cleared: {
-      compactInflight: false,
-      compactOperation: null,
-      autoCompactionRetryAvailable: false,
-      sessionRecoveryPending: false,
-      sessionRecoveryUnknown: false,
-      sessionTransportRecovery: null,
-      modeSelectionPending: false,
-      modelSelectionPending: false,
-      imageIntakePending: false,
-      conversationIds: [],
-    },
+    compactInflight: false,
+    compactOperation: null,
+    autoCompactionRetryAvailable: false,
+    sessionRecoveryPending: false,
+    sessionRecoveryUnknown: false,
+    sessionTransportRecovery: null,
+    modeSelectionPending: false,
+    modelSelectionPending: false,
+    imageIntakePending: false,
+    conversationIds: [],
   });
 });
 

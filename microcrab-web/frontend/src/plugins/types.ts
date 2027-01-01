@@ -232,8 +232,11 @@ export interface InstalledPlugin {
   manifest: PluginManifest;
   imports: string[];
   bytes: Uint8Array;
+  abi?: "0.4.0" | "0.4.1";
   importFormat?: "core" | "component";
   providesTools?: boolean;
+  providesLegacyTools?: boolean;
+  providesToolTree?: boolean;
   artifact?: string;
   enabledByDefault: boolean;
   priority: number;
@@ -264,8 +267,38 @@ export interface RuntimeOptions {
   effectHandler?: HostEffectHandler;
   workerFactory?: () => Worker;
 }
+export interface ToolTreeExecutionLease {
+  leaseId: string;
+  leaseGeneration: number;
+}
+export interface ToolTreeLeaseNotice {
+  role: string | null;
+  leaseId: string | null;
+  leaseGeneration: number;
+  sessionId: string | null;
+  catalogDigest: string | null;
+}
+export interface ToolTreeSettledNotice {
+  invocation_id: string;
+  call_id: string;
+  session_id: string;
+  parent_session_id: string;
+  catalog_digest: string;
+  epoch: number;
+  turn_id: number | null;
+  round_id: number | null;
+  history_anchor?: string | null;
+  status: string;
+  error?: string | null;
+}
+export interface PluginToolChangeEvent {
+  kind: "resource-changed" | "definition-changed";
+  pluginId: string;
+  resourceId?: string;
+}
 export interface PluginRegistryAPI {
   subscribe(listener: () => void): () => void;
+  subscribeToolChanges(listener: (event: PluginToolChangeEvent) => void): () => void;
   getSnapshot(): readonly InstalledPlugin[];
   initialize(): Promise<void>;
   importPlugin(
@@ -333,6 +366,11 @@ export interface PluginRegistryAPI {
     surface?: PluginSurfaceDescriptor,
   ): void;
   toolInventory(): Json[];
+  buildToolInventory(options: {
+    mode: "tree" | "legacy";
+    shortArtifacts: boolean;
+    hints?: ReadonlyMap<string, { count: number; scopePath?: string }>;
+  }): Json[];
   executeTool(
     request: PluginToolRequest,
     identity: Omit<
@@ -341,6 +379,20 @@ export interface PluginRegistryAPI {
     >,
     signal: AbortSignal,
   ): Promise<Json>;
+  executeTreeTool(
+    rawArgs: unknown,
+    identity: Omit<
+      PluginToolIdentity,
+      "artifact" | "generation" | "history_generation"
+    >,
+    lease: ToolTreeExecutionLease,
+    signal: AbortSignal,
+  ): Promise<Json>;
+  settleToolTreeInvocation(
+    settled: ToolTreeSettledNotice,
+    lease: { leaseId: string | null; leaseGeneration: number },
+  ): void;
+  syncToolTreeLease(lease: ToolTreeLeaseNotice): void;
   beforeSubmit(
     input: string,
     options?: { sessionId?: string; deadlineMs?: number },
@@ -371,4 +423,14 @@ export const LIMITS = {
   rendersPerSecond: 12,
   networkBytes: 2 * 1024 * 1024,
   sockets: 4,
+  toolTreeDepth: 16,
+  toolTreeSegmentBytes: 512,
+  toolTreePathBytes: 4096,
+  toolTreeTargetKeyBytes: 1024,
+  toolTreeResources: 32,
+  toolTreeEntries: 128,
+  toolTreeMaxSteps: 256,
+  toolTreeBindings: 256,
+  toolTreeCursors: 256,
+  toolTreePublicOutputBytes: 60 * 1024,
 } as const;

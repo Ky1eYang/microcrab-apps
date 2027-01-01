@@ -1573,7 +1573,7 @@ async fn grpc_project_session_cold_open_restores_exact_pins_without_provider_tra
     });
 
     let provider_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    configuration.provider.endpoint = format!(
+    configuration.provider.as_mut().unwrap().endpoint = format!(
         "http://{}/v1/chat/completions",
         provider_listener.local_addr().unwrap()
     );

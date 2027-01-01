@@ -9,7 +9,9 @@ use crate::storage::domain::directory::{DirectoryPayload, DirectoryPort, Operati
 use crate::storage::domain::execution::{ExecutionPinEntry, ExecutionPinKind, ExecutionPinPort};
 use crate::storage::domain::library::{LibraryMountEntry, LibraryObjectEntry, MountTargetKind};
 use crate::storage::domain::operations::{OperationPhase, OwnerReceipt, RequestBinding};
-use crate::storage::domain::server_rows::{DashboardEventRow, RelayKeyRow};
+use crate::storage::domain::server_rows::{
+    AggregateDashboardEventRow, DashboardEventRow, RelayKeyRow, SessionAggregateCounts,
+};
 use crate::storage::domain::teamwork::TeamworkEntry;
 use async_trait::async_trait;
 use microcrab_storage::ir::{
@@ -100,6 +102,14 @@ pub trait ServerExtensionPort: Send + Sync {
         cutoff_ms: u64,
         limit: usize,
     ) -> StoreResult<Vec<DashboardEventRow>>;
+    /// Bounded cross-owner aggregate read for instance administration (never returns owner, session_ref, or source_id).
+    async fn read_all_dashboard_events(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<AggregateDashboardEventRow>>;
+    /// Aggregate non-retired session counts across all owners (no owner or session identifiers).
+    async fn count_sessions_aggregate(&self) -> StoreResult<SessionAggregateCounts>;
     async fn prune_dashboard_events(&self, cutoff_ms: u64) -> StoreResult<u64>;
 
     async fn lookup_relay_key(&self, digest: Digest32) -> StoreResult<Option<RelayKeyRow>>;

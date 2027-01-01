@@ -9,7 +9,7 @@ pub(super) async fn archived_view(
     manager: &Manager,
     record: &crate::storage::domain::SessionRecord,
 ) -> Result<Value, WireError> {
-    let mut value = view::session(manager, record, &manager.config.provider.model, "closed");
+    let mut value = view::session(manager, record, manager.config.legacy_model(), "closed");
     view::project_pending_resolution(manager, record, &mut value).await?;
     let path = manager.config.data_dir.join("sessions").join(&record.id);
     let point = manager.child_checkpoint(&path, &record.id).await?;

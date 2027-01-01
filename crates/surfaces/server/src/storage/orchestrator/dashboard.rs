@@ -305,6 +305,28 @@ impl AppDashboardStore {
             .map_err(map_store_error)
     }
 
+    pub async fn read_all(
+        &self,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<crate::storage::domain::server_rows::AggregateDashboardEventRow>, Error> {
+        self.storage
+            .backend()
+            .read_all_dashboard_events(cutoff_ms, limit)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn count_sessions_aggregate(
+        &self,
+    ) -> Result<crate::storage::domain::server_rows::SessionAggregateCounts, Error> {
+        self.storage
+            .backend()
+            .count_sessions_aggregate()
+            .await
+            .map_err(map_store_error)
+    }
+
     pub async fn prune(&self, cutoff_ms: u64) -> Result<u64, Error> {
         self.storage
             .backend()

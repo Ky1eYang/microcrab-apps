@@ -76,7 +76,7 @@ impl Manager {
     ) -> Result<(u32, &'static str), WireError> {
         const KEY: &str = "max_output_tokens";
         let mut cap = (
-            self.config.limit_ceilings.max_output_tokens,
+            self.config.active_limit_ceilings().max_output_tokens,
             "administrator_ceiling",
         );
         let mut restrict = |settings: &SettingsOverrides, source| {
@@ -184,7 +184,7 @@ impl Manager {
             }
         }
         result
-            .validate(&self.config.limit_ceilings)
+            .validate(&self.config.active_limit_ceilings())
             .map_err(invalid)?;
         Ok((result, sources))
     }
@@ -236,11 +236,11 @@ fn has_prompt_overrides(settings: &SettingsOverrides) -> bool {
 fn model_selection(
     manager: &Manager,
     settings: &SettingsOverrides,
-) -> microcrab_storage::ModelSelection {
+) -> Option<microcrab_storage::ModelSelection> {
     settings
         .model_selection
         .clone()
-        .unwrap_or_else(|| super::model::default_selection(&manager.config))
+        .or_else(|| super::model::default_selection(&manager.config))
 }
 fn resolve_mode(settings: &mut SettingsOverrides, managed: &Managed) -> Result<(), WireError> {
     if settings.mode.is_none() {
@@ -265,7 +265,7 @@ fn values(manager: &Manager, settings: &SettingsOverrides) -> Result<Value, Wire
     value["agent"] = json!(settings.agent);
     value["mode"] = json!(settings.mode);
     let resolved_limits =
-        limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
+        limits(&settings.limits, &manager.config.active_limit_ceilings()).map_err(invalid)?;
     value["limits"] =
         projected_limits(&resolved_limits).map_err(|_| invalid("Cannot encode limits"))?;
     value["model_selection"] = json!(model_selection(manager, settings));
@@ -548,7 +548,7 @@ pub(super) async fn command(
         } else {
             (None, None)
         };
-        next.validate(&manager.config.limit_ceilings)
+        next.validate(&manager.config.active_limit_ceilings())
             .map_err(invalid)?;
         let mut candidate = if is_project {
             manager.effective_settings(owner, None, None).await?.0
@@ -575,7 +575,7 @@ pub(super) async fn command(
             freeze_prompts(manager, &mut candidate, record).await?;
         }
         candidate
-            .validate(&manager.config.limit_ceilings)
+            .validate(&manager.config.active_limit_ceilings())
             .map_err(invalid)?;
         if let Some(selection) = &candidate.model_selection {
             let resolved_main = super::providers::resolve(manager, owner, selection).await?;
@@ -846,7 +846,7 @@ pub(super) async fn command(
     } else {
         stored.as_ref().map_or(0, |r| r.revision)
     };
-    let ceilings = projected_limits(&manager.config.limit_ceilings)
+    let ceilings = projected_limits(&manager.config.active_limit_ceilings())
         .map_err(|_| invalid("Cannot encode limit constraints"))?;
     let mut payload = json!({"revision":stored.as_ref().map_or(0,|r|r.revision),"overrides":overrides(stored.as_ref())?,"effective":actual,"desired_effective":desired,"sources":sources,"constraints":{"limits":ceilings},"applied_revision":applied,"application":application,"reason":reason});
     if let Some(provenance) = prompt_provenance {
@@ -960,7 +960,7 @@ async fn apply(
     .map_err(configuration_error)?;
     let before = managed.session.state().limits;
     let mut desired_limits =
-        limits(&settings.limits, &manager.config.limit_ceilings).map_err(invalid)?;
+        limits(&settings.limits, &manager.config.active_limit_ceilings()).map_err(invalid)?;
     // A save only changes exposed limits. Frozen runtime capacities may differ
     // from the defaults used when assembling new Sessions.
     desired_limits.max_tool_calls_per_round = before.max_tool_calls_per_round;
@@ -1011,13 +1011,9 @@ async fn apply_after_limits(
         .map_err(configuration_error)?;
     drop(cached);
     let record = managed.record.lock().await.clone();
-    super::model::select(
-        manager,
-        managed,
-        record.revision,
-        model_selection(manager, settings),
-    )
-    .await?;
+    if let Some(selection) = model_selection(manager, settings) {
+        super::model::select(manager, managed, record.revision, selection).await?;
+    }
     let record = managed.record.lock().await.clone();
     let command = Command {
         v: 1,

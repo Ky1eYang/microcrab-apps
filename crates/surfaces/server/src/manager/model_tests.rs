@@ -3,6 +3,7 @@
 mod context_budget;
 mod display;
 mod gateway;
+mod optional_provider;
 mod retry;
 mod review;
 mod settings;
@@ -245,7 +246,7 @@ async fn actual_provider_switch_preserves_context_and_restores_selected_wire_mod
     let preview = view::refresh(
         manager.directory.as_ref(),
         &managed,
-        &manager.config.provider.model,
+        manager.config.legacy_model(),
     )
     .await
     .unwrap();
@@ -395,7 +396,7 @@ async fn google_selection_streams_native_wire_and_restores_selected_protocol() {
     std::fs::write(&server_path, serde_json::to_vec(&server_json).unwrap()).unwrap();
     let config = Config::read(&server_path).unwrap();
     assert_eq!(
-        config.provider.protocol,
+        config.provider.as_ref().unwrap().protocol,
         microcrab_generate_transport::Protocol::OpenaiCompatible
     );
     assert!(

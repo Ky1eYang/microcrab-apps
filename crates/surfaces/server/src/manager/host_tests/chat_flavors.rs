@@ -392,7 +392,7 @@ async fn android_sandbox_binding_attach_metadata_and_restart_immutability() {
         created_at_ms: 1,
         updated_at_ms: 2,
     };
-    let meta = super::super::super::view::session(&manager, &record, "test", "idle");
+    let meta = super::super::super::view::session(&manager, &record, Some("test"), "idle");
     assert_eq!(meta["host_flavor"], "android_sandbox");
 
     manager.close().await.unwrap();
@@ -416,7 +416,7 @@ async fn android_sandbox_binding_attach_metadata_and_restart_immutability() {
             .code,
         "binding_mismatch"
     );
-    let meta_after = super::super::super::view::session(&reopened, &record, "test", "idle");
+    let meta_after = super::super::super::view::session(&reopened, &record, Some("test"), "idle");
     assert_eq!(meta_after["host_flavor"], "android_sandbox");
     reopened.close().await.unwrap();
 }

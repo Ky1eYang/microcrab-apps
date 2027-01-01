@@ -247,7 +247,7 @@ impl TokenTotal {
 }
 
 #[derive(Default)]
-struct Aggregate {
+struct UsageAggregate {
     requests: usize,
     usage: BTreeMap<&'static str, TokenTotal>,
     attempted: u64,
@@ -256,6 +256,11 @@ struct Aggregate {
     cache_read: TokenTotal,
     latency: (u128, usize),
     ttft: (u128, usize),
+}
+
+#[derive(Default)]
+struct Aggregate {
+    usage: UsageAggregate,
     cost: f64,
     saved: f64,
     priced: usize,
@@ -283,8 +288,8 @@ fn tokens(usage: Option<&Counters>) -> [(&'static str, Option<u64>); 8] {
         ("total_tokens", usage.and_then(|u| u.total_tokens)),
     ]
 }
-impl Aggregate {
-    fn add(&mut self, row: &Event, price: &Price) {
+impl UsageAggregate {
+    fn add(&mut self, row: &Event) {
         self.requests += 1;
         let samples = row.usage.as_ref().map_or(1, |u| u.samples);
         self.attempted = self.attempted.saturating_add(samples);
@@ -305,17 +310,6 @@ impl Aggregate {
                 metric.1 += 1;
             }
         }
-        if let Some(cost) = price.estimated_cost_usd {
-            self.cost += cost;
-            self.priced += 1;
-        }
-        if let Some(saved) = price.estimated_saved_usd {
-            self.saved += saved;
-            self.savings_covered += 1;
-        }
-        if price.rough_input_estimate {
-            self.rough += 1;
-        }
     }
     fn cache(&self) -> ReportedCacheUsage {
         let pair = self
@@ -331,7 +325,7 @@ impl Aggregate {
             cache_hit_rate: hit_rate(pair),
         }
     }
-    fn json(mut self) -> Value {
+    fn into_json(mut self) -> Value {
         for (name, _) in tokens(None) {
             self.usage.entry(name).or_default();
         }
@@ -341,12 +335,52 @@ impl Aggregate {
             "requests": self.requests, "usage": self.usage, "reported_cache": cache,
             "average_latency_ms": avg(self.latency), "latency_samples": self.latency.1,
             "average_ttft_ms": avg(self.ttft), "ttft_samples": self.ttft.1,
-            "estimated_cost_usd": (self.priced > 0 && self.cost.is_finite()).then_some(self.cost),
-            "estimated_saved_usd": (self.savings_covered > 0 && self.saved.is_finite()).then_some(self.saved),
-            "priced_requests": self.priced, "unpriced_requests": self.requests - self.priced,
-            "pricing_coverage": (self.requests > 0).then(|| self.priced as f64 / self.requests as f64),
-            "rough_priced_requests": self.rough, "savings_covered_requests": self.savings_covered,
         })
+    }
+}
+impl Aggregate {
+    fn add(&mut self, row: &Event, price: &Price) {
+        self.usage.add(row);
+        if let Some(cost) = price.estimated_cost_usd {
+            self.cost += cost;
+            self.priced += 1;
+        }
+        if let Some(saved) = price.estimated_saved_usd {
+            self.saved += saved;
+            self.savings_covered += 1;
+        }
+        if price.rough_input_estimate {
+            self.rough += 1;
+        }
+    }
+    fn cache(&self) -> ReportedCacheUsage {
+        self.usage.cache()
+    }
+    fn json(self) -> Value {
+        let requests = self.usage.requests;
+        let mut out = self.usage.into_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "estimated_cost_usd".into(),
+                json!((self.priced > 0 && self.cost.is_finite()).then_some(self.cost)),
+            );
+            obj.insert(
+                "estimated_saved_usd".into(),
+                json!((self.savings_covered > 0 && self.saved.is_finite()).then_some(self.saved)),
+            );
+            obj.insert("priced_requests".into(), json!(self.priced));
+            obj.insert("unpriced_requests".into(), json!(requests - self.priced));
+            obj.insert(
+                "pricing_coverage".into(),
+                json!((requests > 0).then(|| self.priced as f64 / requests as f64)),
+            );
+            obj.insert("rough_priced_requests".into(), json!(self.rough));
+            obj.insert(
+                "savings_covered_requests".into(),
+                json!(self.savings_covered),
+            );
+        }
+        out
     }
 }
 
@@ -456,11 +490,16 @@ fn estimate(price: Option<&ModelPricing>, usage: Option<&Counters>) -> Price {
     }
 }
 
-fn coverage(snapshot: &Snapshot, window: &Window) -> Value {
+fn base_coverage(snapshot: &Snapshot, window: &Window) -> Value {
     json!({"state":"observed_only", "backfilled":false, "completeness":"unknown", "activated_at_ms":snapshot.observed_since_ms,
         "retention_cutoff_ms":window.ends_at_ms.saturating_sub(RETENTION_MS), "capacity":CAPACITY, "capacity_reached":snapshot.capacity_reached,
-        "oldest_retained_event_ms": snapshot.rows.last().map(|r|r.ts_ms),
-        "pricing_source":"openrouter_public_token_rates"})
+        "oldest_retained_event_ms": snapshot.rows.last().map(|r|r.ts_ms)})
+}
+
+fn coverage(snapshot: &Snapshot, window: &Window) -> Value {
+    let mut out = base_coverage(snapshot, window);
+    out["pricing_source"] = json!("openrouter_public_token_rates");
+    out
 }
 
 fn event_price<'a>(catalog: &'a MetadataSnapshot, row: &Event) -> Option<&'a ModelPricing> {
@@ -579,6 +618,78 @@ impl super::super::Manager {
         let csv = export_csv(rows.by_ref().take(CSV_LIMIT), &catalog);
         Ok((csv, rows.next().is_some()))
     }
+
+    /// Cross-owner non-identifying aggregate overview for instance administrators.
+    /// Excludes per-user breakdowns, named sessions, raw logs, and pricing estimates.
+    #[cfg(feature = "storage-sqlite")]
+    pub(crate) async fn instance_dashboard_overview(
+        &self,
+        window: &Window,
+    ) -> Result<Value, Error> {
+        let snapshot = self.dashboard.snapshot_all().await?;
+        let usage = instance_overview_usage(&snapshot, window);
+        let sessions = self.storage.backend().count_sessions_aggregate().await.ok();
+        Ok(json!({
+            "sessions": sessions.map(|counts| json!({
+                "available": true,
+                "total": counts.total,
+                "active": counts.active,
+                "archived": counts.archived,
+            })).unwrap_or_else(|| json!({
+                "available": false,
+                "total": null,
+                "active": null,
+                "archived": null,
+            })),
+            "usage": usage,
+        }))
+    }
+}
+
+#[cfg(any(feature = "storage-sqlite", test))]
+fn instance_overview_usage(snapshot: &Snapshot, window: &Window) -> Value {
+    let mut total = UsageAggregate::default();
+    let mut series: Vec<UsageAggregate> = (0..window.bucket_starts_ms.len())
+        .map(|_| UsageAggregate::default())
+        .collect();
+    let mut today_requests: usize = 0;
+    let mut retained_requests: usize = 0;
+    for row in &snapshot.rows {
+        if row.ts_ms <= window.ends_at_ms {
+            retained_requests += 1;
+            if row.ts_ms >= window.today_start_ms {
+                today_requests += 1;
+            }
+        }
+        if window.contains(row.ts_ms) {
+            total.add(row);
+            let index = window
+                .bucket_starts_ms
+                .partition_point(|start| *start <= row.ts_ms)
+                - 1;
+            series[index].add(row);
+        }
+    }
+    let mut kpi = total.into_json();
+    kpi["today_requests"] = json!(today_requests);
+    kpi["retained_requests"] = json!(retained_requests);
+    let series: Vec<_> = series
+        .into_iter()
+        .zip(&window.bucket_starts_ms)
+        .map(|(bucket, start)| {
+            let mut bucket = bucket.into_json();
+            bucket["start_ms"] = json!(start);
+            bucket
+        })
+        .collect();
+    json!({
+        "available": true,
+        "range": window.range,
+        "window": window,
+        "coverage": base_coverage(snapshot, window),
+        "kpi": kpi,
+        "series": series,
+    })
 }
 
 #[derive(Default)]
@@ -813,5 +924,291 @@ mod tests {
         assert!((price.estimated_cost_usd.unwrap() - 0.14).abs() < 1e-10);
         usage.output_tokens = None;
         assert_eq!(estimate(Some(exact), Some(&usage)).estimated_cost_usd, None);
+    }
+
+    fn sample_event(ts_ms: u64, i: usize, partial: bool, missing_usage: bool) -> Event {
+        use microcrab_generate_transport::Protocol;
+        let usage = if missing_usage {
+            None
+        } else {
+            Some(Counters {
+                input_tokens: Some(100 + i as u64),
+                output_tokens: if partial {
+                    None
+                } else {
+                    Some(25 + (i % 7) as u64)
+                },
+                cache_read_tokens: if partial { None } else { Some((i % 20) as u64) },
+                cache_write_tokens: Some(0),
+                reasoning_tokens: None,
+                uncached_input_tokens: Some(80),
+                non_reasoning_output_tokens: if partial { None } else { Some(20) },
+                total_tokens: if partial { None } else { Some(125 + i as u64) },
+                samples: 1,
+            })
+        };
+        Event {
+            event_id: Uuid::from_u128((i + 1) as u128),
+            ts_ms,
+            request_id: None,
+            source: if i % 2 == 0 {
+                super::super::Source::Session
+            } else {
+                super::super::Source::Relay
+            },
+            source_id: String::new(),
+            source_label: None,
+            provider_id: Some(format!("p-{}", i % 4)),
+            model: Some(format!("m-{}", i % 6)),
+            protocol: Some(if i % 3 == 0 {
+                Protocol::Google
+            } else {
+                Protocol::OpenaiCompatible
+            }),
+            outcome: super::super::Outcome::Accepted,
+            status_code: Some(200),
+            latency_ms: Some(100 + (i % 50) as u64),
+            ttft_ms: if partial {
+                None
+            } else {
+                Some(20 + (i % 10) as u64)
+            },
+            usage,
+        }
+    }
+
+    #[test]
+    fn instance_overview_usage_projects_fixed_windows_without_pricing_and_keeps_personal_parity() {
+        let now = 200 * DAY_MS + 3 * HOUR_MS;
+        let forbidden = [
+            "estimated_cost_usd",
+            "estimated_saved_usd",
+            "priced_requests",
+            "unpriced_requests",
+            "pricing_coverage",
+            "rough_priced_requests",
+            "savings_covered_requests",
+            "pricing_source",
+        ];
+
+        let mixed_rows = vec![
+            sample_event(now - 5_000, 0, false, false),
+            sample_event(now - 2 * HOUR_MS, 1, true, false),
+            sample_event(now - 3 * DAY_MS, 2, false, true),
+            // Pre-window row still within retention/ends_at_ms
+            sample_event(now - 10 * DAY_MS, 3, false, false),
+            // Future row outside ends_at_ms
+            sample_event(now + 10_000, 4, false, false),
+        ];
+        let mut exact_cap: Vec<Event> = (0..CAPACITY)
+            .map(|i| {
+                sample_event(
+                    now - (i as u64 % (24 * HOUR_MS / 1000)) * 1000,
+                    i,
+                    i % 5 == 0,
+                    i % 11 == 0,
+                )
+            })
+            .collect();
+        exact_cap.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+        let mut overflow_cap = exact_cap.clone();
+        overflow_cap.push(sample_event(now - 20 * DAY_MS, CAPACITY, false, false));
+
+        let dst_starts = [
+            194 * DAY_MS,
+            195 * DAY_MS,
+            196 * DAY_MS,
+            197 * DAY_MS - HOUR_MS,
+            198 * DAY_MS - HOUR_MS,
+            199 * DAY_MS,
+            200 * DAY_MS,
+        ];
+        let dst_str = dst_starts.map(|v| v.to_string()).join(",");
+
+        let windows = [
+            ("24h", Window::new(Range::Hours24, now, None, None).unwrap()),
+            ("7d", Window::new(Range::Days7, now, None, None).unwrap()),
+            (
+                "7d-dst",
+                Window::new(Range::Days7, now, Some(&dst_str), Some(dst_starts[6])).unwrap(),
+            ),
+            ("30d", Window::new(Range::Days30, now, None, None).unwrap()),
+        ];
+
+        for (case, rows, cap_reached) in [
+            ("empty", Vec::new(), false),
+            ("mixed", mixed_rows.clone(), false),
+            ("exact_capacity", exact_cap.clone(), true),
+            ("overflow", overflow_cap, true),
+        ] {
+            let snap = Snapshot {
+                rows,
+                observed_since_ms: 150 * DAY_MS,
+                capacity_reached: cap_reached,
+            };
+            for (wname, window) in &windows {
+                let actual = instance_overview_usage(&snap, window);
+                assert_eq!(actual["available"], true, "case={case} window={wname}");
+                assert_eq!(
+                    actual["range"],
+                    json!(window.range),
+                    "case={case} window={wname}"
+                );
+                assert_eq!(
+                    actual["series"].as_array().unwrap().len(),
+                    window.bucket_starts_ms.len(),
+                    "case={case} window={wname}"
+                );
+                assert_eq!(
+                    actual["series"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|b| b["requests"].as_u64().unwrap())
+                        .sum::<u64>(),
+                    actual["kpi"]["requests"].as_u64().unwrap(),
+                    "case={case} window={wname}"
+                );
+                for key in forbidden {
+                    assert!(
+                        actual["coverage"].get(key).is_none(),
+                        "forbidden coverage.{key}"
+                    );
+                    assert!(actual["kpi"].get(key).is_none(), "forbidden kpi.{key}");
+                    for bucket in actual["series"].as_array().unwrap() {
+                        assert!(bucket.get(key).is_none(), "forbidden series.{key}");
+                    }
+                }
+                if case == "empty" {
+                    assert_eq!(actual["kpi"]["requests"], 0);
+                    assert_eq!(actual["kpi"]["today_requests"], 0);
+                    assert_eq!(actual["kpi"]["retained_requests"], 0);
+                    assert_eq!(actual["coverage"]["capacity_reached"], false);
+                } else if case == "exact_capacity" {
+                    assert_eq!(actual["coverage"]["capacity_reached"], true);
+                    assert_eq!(actual["kpi"]["retained_requests"], CAPACITY);
+                } else if case == "overflow" {
+                    assert_eq!(actual["coverage"]["capacity_reached"], true);
+                    assert_eq!(actual["kpi"]["retained_requests"], CAPACITY + 1);
+                }
+            }
+        }
+
+        // Fixed literal expectations for `mixed` across 24h, 7d, 7d-dst, and 30d windows.
+        let mixed_snap = Snapshot {
+            rows: mixed_rows.clone(),
+            observed_since_ms: 150 * DAY_MS,
+            capacity_reached: false,
+        };
+        let mixed_24h = instance_overview_usage(&mixed_snap, &windows[0].1);
+        assert_eq!(mixed_24h["kpi"]["requests"], 2);
+        assert_eq!(mixed_24h["kpi"]["today_requests"], 2);
+        assert_eq!(mixed_24h["kpi"]["retained_requests"], 4);
+
+        let mixed_7d = instance_overview_usage(&mixed_snap, &windows[1].1);
+        assert_eq!(mixed_7d["kpi"]["requests"], 3);
+        assert_eq!(mixed_7d["kpi"]["today_requests"], 2);
+        assert_eq!(mixed_7d["kpi"]["retained_requests"], 4);
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["input_tokens"]["reported_total"],
+            201
+        );
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["input_tokens"]["reported_samples"],
+            2
+        );
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["input_tokens"]["unreported_samples"],
+            1
+        );
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["output_tokens"]["reported_total"],
+            25
+        );
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["output_tokens"]["reported_samples"],
+            1
+        );
+        assert_eq!(
+            mixed_7d["kpi"]["usage"]["output_tokens"]["unreported_samples"],
+            2
+        );
+
+        let mixed_dst = instance_overview_usage(&mixed_snap, &windows[2].1);
+        assert_eq!(mixed_dst["kpi"]["requests"], 3);
+        assert_eq!(mixed_dst["series"][6]["start_ms"], dst_starts[6]);
+        assert_eq!(mixed_dst["series"][6]["requests"], 2);
+        assert_eq!(mixed_dst["series"][3]["start_ms"], dst_starts[3]);
+        assert_eq!(mixed_dst["series"][3]["requests"], 1);
+
+        let mixed_30d = instance_overview_usage(&mixed_snap, &windows[3].1);
+        assert_eq!(mixed_30d["kpi"]["requests"], 4);
+        assert_eq!(mixed_30d["kpi"]["today_requests"], 2);
+        assert_eq!(mixed_30d["kpi"]["retained_requests"], 4);
+
+        let w24 = &windows[0].1;
+        let mut edge_row_multi = sample_event(w24.bucket_starts_ms[0], 9001, false, false);
+        if let Some(u) = edge_row_multi.usage.as_mut() {
+            u.samples = 2;
+            u.input_tokens = Some(10);
+            u.cache_read_tokens = Some(20); // read > input -> unpaired
+        }
+        let mut edge_row_overflow = sample_event(w24.today_start_ms, 9002, false, false);
+        if let Some(u) = edge_row_overflow.usage.as_mut() {
+            u.total_tokens = Some(u64::MAX);
+        }
+        let mut edge_row_end = sample_event(w24.ends_at_ms, 9003, false, false);
+        if let Some(u) = edge_row_end.usage.as_mut() {
+            u.total_tokens = Some(1);
+        }
+        let edge_row_old = sample_event(
+            w24.ends_at_ms.saturating_sub(RETENTION_MS + 1),
+            9004,
+            false,
+            false,
+        );
+        let edge_snap = Snapshot {
+            rows: vec![
+                edge_row_end,
+                edge_row_overflow,
+                edge_row_multi,
+                edge_row_old,
+            ],
+            observed_since_ms: 150 * DAY_MS,
+            capacity_reached: false,
+        };
+        let edge_out = instance_overview_usage(&edge_snap, w24);
+        assert_eq!(edge_out["kpi"]["requests"], 3);
+        assert_eq!(edge_out["kpi"]["today_requests"], 2);
+        assert_eq!(edge_out["kpi"]["retained_requests"], 4);
+        assert_eq!(edge_out["kpi"]["usage"]["total_tokens"]["overflow"], true);
+        assert_eq!(
+            edge_out["kpi"]["usage"]["total_tokens"]["reported_samples"],
+            4
+        );
+        assert_eq!(edge_out["kpi"]["reported_cache"]["attempted_samples"], 4);
+        assert_eq!(edge_out["kpi"]["reported_cache"]["paired_samples"], 2);
+
+        // Personal summary keeps pricing_source and pricing keys intact.
+        let catalog: MetadataSnapshot = serde_json::from_value(json!({
+            "version": 1,
+            "source": "https://openrouter.ai/api/v1/models",
+            "fetched_at_ms": 1,
+            "models": [{"id": "p-0/m-0", "pricing": {"prompt": "0.01", "completion": "0.02"}}]
+        }))
+        .unwrap();
+        let personal_snap = Snapshot {
+            rows: mixed_rows,
+            observed_since_ms: 150 * DAY_MS,
+            capacity_reached: false,
+        };
+        let personal = summary(&personal_snap, &catalog, &Filter::default(), &windows[1].1);
+        assert_eq!(
+            personal["coverage"]["pricing_source"],
+            "openrouter_public_token_rates"
+        );
+        assert!(personal["kpi"].get("estimated_cost_usd").is_some());
+        assert!(personal.get("platforms").is_some());
+        assert!(personal.get("models").is_some());
     }
 }

@@ -19,20 +19,41 @@ fn open_guard(root: &Path, name: &str, create: bool) -> StoreResult<File> {
 }
 
 pub(super) fn writer(root: &Path) -> StoreResult<File> {
-    // Reject a foreign nonempty directory before creating any sidecar there.
+    // Reject a symlink/non-directory root or foreign nonempty directory before creating any sidecar.
     // An interrupted lock acquisition may leave just our two guard files.
-    if !root.join("meta.json").exists() && root.exists() {
-        let io = |e| StoreError::Unavailable(format!("inspect File storage root: {e}"));
-        for item in std::fs::read_dir(root).map_err(io)? {
-            let entry = item.map_err(io)?;
-            if !matches!(entry.file_name().to_str(), Some(WRITER | READERS))
-                || !entry.file_type().map_err(io)?.is_file()
-            {
-                return Err(StoreError::Unsupported(
-                    "non-empty directory without meta.json; refusing to overwrite".into(),
-                ));
+    let io = |e: std::io::Error| StoreError::Unavailable(format!("inspect File storage root: {e}"));
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if !m.is_dir() => {
+            return Err(StoreError::Unsupported(
+                "file storage root is not a directory".into(),
+            ));
+        }
+        Ok(_) => {
+            let has_meta = match std::fs::symlink_metadata(root.join("meta.json")) {
+                Ok(m) if m.is_file() => true,
+                Ok(_) => {
+                    return Err(StoreError::Unsupported(
+                        "file storage meta.json is not a regular file".into(),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(io(e)),
+            };
+            if !has_meta {
+                for item in std::fs::read_dir(root).map_err(io)? {
+                    let entry = item.map_err(io)?;
+                    if !matches!(entry.file_name().to_str(), Some(WRITER | READERS))
+                        || !entry.file_type().map_err(io)?.is_file()
+                    {
+                        return Err(StoreError::Unsupported(
+                            "non-empty directory without meta.json; refusing to overwrite".into(),
+                        ));
+                    }
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
     }
     std::fs::create_dir_all(root)
         .map_err(|e| StoreError::Unavailable(format!("create File storage root: {e}")))?;
