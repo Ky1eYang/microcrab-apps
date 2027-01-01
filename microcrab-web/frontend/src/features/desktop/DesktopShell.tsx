@@ -280,11 +280,14 @@ export function DesktopShell({
       } else if (key === "k" && !e.shiftKey) {
         e.preventDefault();
         navigate("search");
-      } else if (key === "t" && e.shiftKey) {
+      } else if ((key === "o" || key === "t") && e.shiftKey && !e.altKey) {
         e.preventDefault();
         setView("workspace");
         setShowTaskOverview((v) => !v);
-      } else if (key === "b" && !e.shiftKey) {
+      } else if (e.code === "KeyB" && e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        toggleInspector();
+      } else if (key === "b" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         toggleSidebar();
       } else if ((key === "i" || e.key === "\\") && !e.shiftKey) {
@@ -611,7 +614,7 @@ export function DesktopShell({
                   className="mc-desk-btn"
                   data-active={inspectorOpen ? "true" : "false"}
                   onClick={() => toggleInspector()}
-                  title="展开 / 收起检查器 (Mod+I)"
+                  title="展开 / 收起检查器 (Mod+Alt+B)"
                 >
                   检查器
                 </button>

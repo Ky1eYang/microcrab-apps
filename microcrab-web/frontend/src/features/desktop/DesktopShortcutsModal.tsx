@@ -1,9 +1,9 @@
 const SHORTCUT_ITEMS: { action: string; keys: string }[] = [
   { action: "新建会话", keys: "Mod + N" },
   { action: "搜索会话与内容", keys: "Mod + K" },
-  { action: "打开任务总览", keys: "Mod + Shift + T" },
+  { action: "打开任务总览", keys: "Mod + Shift + O" },
   { action: "展开 / 收起左侧栏", keys: "Mod + B" },
-  { action: "展开 / 收起检查器", keys: "Mod + I / Mod + \\" },
+  { action: "展开 / 收起检查器", keys: "Mod + Alt + B" },
   { action: "切换检查器标签（1–5）", keys: "Mod + 1 … Mod + 5" },
   { action: "聚焦输入框", keys: "Mod + L" },
   { action: "停止当前会话", keys: "Mod + ." },
