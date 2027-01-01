@@ -455,6 +455,7 @@ mod tests {
             id: "s1".into(),
             label: "Local Test".into(),
             origin: origin.clone(),
+            custom_origin: None,
             cert_sha256_pin: None,
         });
         state.set_bearer_token("s1", Some("jwt-123".into()));

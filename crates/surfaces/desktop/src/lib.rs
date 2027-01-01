@@ -1,16 +1,70 @@
 //! MicroCrab Desktop (Tauri 2) host library.
 
+pub mod keychain;
 pub mod oauth;
 pub mod state;
 pub mod stdio_frame;
 pub mod transport;
 
-use state::{DesktopState, ServerProfile, WorkMode};
+use serde::Serialize;
+use state::{DesktopSnapshot, DesktopState, ServerAuthState, ServerProfile, WorkMode};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{State, ipc::Channel};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use transport::{
     HttpRequestPayload, HttpResponsePayload, TransportManager, WsEvent, WsOpenPayload,
     WsOutboundFrame,
 };
+
+#[derive(Default)]
+struct OAuthCancels {
+    inner: Mutex<HashMap<String, oneshot::Sender<()>>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionTestResult {
+    reachable: bool,
+    status: Option<u16>,
+    latency_ms: u64,
+    error_kind: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OAuthStartPayload {
+    authorize_url: String,
+    redirect_uri: String,
+    started_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn open_system_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+#[tauri::command]
+fn desktop_get_snapshot(state: State<'_, DesktopState>) -> DesktopSnapshot {
+    state.snapshot()
+}
 
 #[tauri::command]
 fn desktop_get_work_mode(state: State<'_, DesktopState>) -> WorkMode {
@@ -20,6 +74,11 @@ fn desktop_get_work_mode(state: State<'_, DesktopState>) -> WorkMode {
 #[tauri::command]
 fn desktop_set_work_mode(state: State<'_, DesktopState>, mode: WorkMode) {
     state.set_work_mode(mode);
+}
+
+#[tauri::command]
+fn desktop_set_active_server(state: State<'_, DesktopState>, server_id: Option<String>) {
+    state.set_active_server(server_id);
 }
 
 #[tauri::command]
@@ -33,12 +92,287 @@ fn desktop_upsert_server(state: State<'_, DesktopState>, profile: ServerProfile)
 }
 
 #[tauri::command]
+fn desktop_delete_server(state: State<'_, DesktopState>, server_id: String) {
+    state.delete_server(&server_id);
+}
+
+#[tauri::command]
+fn desktop_accept_memory_only_secrets(state: State<'_, DesktopState>) -> DesktopSnapshot {
+    state.secret_store().accept_memory_only_consent();
+    state.snapshot()
+}
+
+#[tauri::command]
+async fn desktop_test_server_connection(origin: String) -> ConnectionTestResult {
+    let start = Instant::now();
+    let health_url = format!("{}/api/health", origin.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ConnectionTestResult {
+                reachable: false,
+                status: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error_kind: Some("network".into()),
+                message: e.to_string(),
+            };
+        }
+    };
+    match client.get(&health_url).header("Origin", &origin).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            ConnectionTestResult {
+                reachable: resp.status().is_success(),
+                status: Some(status),
+                latency_ms: start.elapsed().as_millis() as u64,
+                error_kind: if resp.status().is_success() {
+                    None
+                } else if status == 401 || status == 403 {
+                    Some("permission".into())
+                } else {
+                    Some("network".into())
+                },
+                message: if resp.status().is_success() {
+                    "ok".into()
+                } else {
+                    format!("HTTP {status}")
+                },
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let kind = if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+                "certificate"
+            } else {
+                "network"
+            };
+            ConnectionTestResult {
+                reachable: false,
+                status: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error_kind: Some(kind.into()),
+                message: msg,
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn desktop_oauth_start(
+    server_id: String,
+    open_browser: bool,
+    state: State<'_, DesktopState>,
+    cancels: State<'_, OAuthCancels>,
+) -> Result<OAuthStartPayload, String> {
+    let profile = state
+        .get_server(Some(&server_id))
+        .ok_or_else(|| "server profile not found".to_owned())?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind loopback listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read loopback port: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let code_verifier = oauth::generate_random_base64url(32)?;
+    let code_challenge = oauth::pkce_s256_challenge(&code_verifier);
+    let oauth_state = oauth::generate_random_base64url(24)?;
+    let authorize_url = oauth::build_desktop_authorize_url(
+        &profile.origin,
+        &redirect_uri,
+        &code_challenge,
+        &oauth_state,
+        None,
+    )?;
+
+    let started = now_ms();
+    let expires = started + 300_000;
+    state.set_auth_state(
+        &server_id,
+        ServerAuthState::WaitingBrowser {
+            authorize_url: authorize_url.clone(),
+            started_at_ms: started,
+            expires_at_ms: expires,
+        },
+    );
+
+    if open_browser {
+        open_system_browser(&authorize_url);
+    }
+
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    if let Ok(mut map) = cancels.inner.lock() {
+        if let Some(prev) = map.insert(server_id.clone(), cancel_tx) {
+            let _ = prev.send(());
+        }
+    }
+
+    let state_bg = state.inner().clone();
+    let server_origin = profile.origin.clone();
+    let sid_bg = server_id.clone();
+    let redirect_bg = redirect_uri.clone();
+    tokio::spawn(async move {
+        let outcome = tokio::select! {
+            _ = cancel_rx => {
+                state_bg.set_auth_state(&sid_bg, ServerAuthState::SignedOut);
+                return;
+            }
+            res = tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                oauth::await_loopback_callback(listener, &oauth_state),
+            ) => res,
+        };
+        let code = match outcome {
+            Ok(Ok(code)) => code,
+            Ok(Err(reason)) => {
+                state_bg.set_auth_state(&sid_bg, ServerAuthState::Failed { reason });
+                return;
+            }
+            Err(_) => {
+                state_bg.set_auth_state(
+                    &sid_bg,
+                    ServerAuthState::Failed {
+                        reason: "Sign-in timed out waiting for browser callback".into(),
+                    },
+                );
+                return;
+            }
+        };
+
+        let exchange_url = format!("{}/api/auth/desktop/exchange", server_origin.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        let client = match client {
+            Ok(c) => c,
+            Err(e) => {
+                state_bg.set_auth_state(&sid_bg, ServerAuthState::Failed { reason: e.to_string() });
+                return;
+            }
+        };
+        let resp = client
+            .post(&exchange_url)
+            .header("Origin", &server_origin)
+            .json(&serde_json::json!({
+                "code": code,
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_bg,
+            }))
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                match r.json::<oauth::DesktopExchangeResponse>().await {
+                    Ok(ex) => {
+                        let owner = ex.principal["owner"].as_str().unwrap_or("").to_owned();
+                        let display_name = ex.principal["display_name"]
+                            .as_str()
+                            .unwrap_or("User")
+                            .to_owned();
+                        let expires_at = ex.principal["expires_at"].as_u64().unwrap_or(0);
+                        if let Err(err) = state_bg.persist_bearer_token(&sid_bg, &ex.access_token) {
+                            state_bg.set_auth_state(
+                                &sid_bg,
+                                ServerAuthState::Failed {
+                                    reason: err.to_string(),
+                                },
+                            );
+                            return;
+                        }
+                        let _ = state_bg.ensure_vault_key(&sid_bg, &owner);
+                        state_bg.set_auth_state(
+                            &sid_bg,
+                            ServerAuthState::SignedIn {
+                                display_name,
+                                owner,
+                                expires_at,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        state_bg.set_auth_state(
+                            &sid_bg,
+                            ServerAuthState::Failed {
+                                reason: format!("invalid token exchange payload: {e}"),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(r) => {
+                state_bg.set_auth_state(
+                    &sid_bg,
+                    ServerAuthState::Failed {
+                        reason: format!("token exchange failed (HTTP {})", r.status().as_u16()),
+                    },
+                );
+            }
+            Err(e) => {
+                state_bg.set_auth_state(&sid_bg, ServerAuthState::Failed { reason: e.to_string() });
+            }
+        }
+    });
+
+    Ok(OAuthStartPayload {
+        authorize_url,
+        redirect_uri,
+        started_at_ms: started,
+        expires_at_ms: expires,
+    })
+}
+
+#[tauri::command]
+fn desktop_oauth_cancel(
+    server_id: String,
+    state: State<'_, DesktopState>,
+    cancels: State<'_, OAuthCancels>,
+) {
+    if let Ok(mut map) = cancels.inner.lock() {
+        if let Some(tx) = map.remove(&server_id) {
+            let _ = tx.send(());
+        }
+    }
+    state.set_auth_state(&server_id, ServerAuthState::SignedOut);
+}
+
+#[tauri::command]
+async fn desktop_oauth_logout(
+    server_id: String,
+    state: State<'_, DesktopState>,
+    transport: State<'_, TransportManager>,
+) -> Result<(), String> {
+    let _ = transport
+        .execute_http(
+            HttpRequestPayload {
+                url: "/api/auth/logout".into(),
+                method: "POST".into(),
+                headers: vec![],
+                body_base64: None,
+                server_id: Some(server_id.clone()),
+            },
+            &state,
+        )
+        .await;
+    state.set_bearer_token(&server_id, None);
+    state.set_auth_state(&server_id, ServerAuthState::SignedOut);
+    Ok(())
+}
+
+#[tauri::command]
 async fn transport_http(
     request: HttpRequestPayload,
     state: State<'_, DesktopState>,
     transport: State<'_, TransportManager>,
 ) -> Result<HttpResponsePayload, String> {
-    transport.execute_http(request, &state).await
+    let resp = transport.execute_http(request, &state).await?;
+    Ok(resp)
 }
 
 #[tauri::command]
@@ -82,11 +416,20 @@ pub fn run() {
     tauri::Builder::default()
         .manage(DesktopState::default())
         .manage(TransportManager::new())
+        .manage(OAuthCancels::default())
         .invoke_handler(tauri::generate_handler![
+            desktop_get_snapshot,
             desktop_get_work_mode,
             desktop_set_work_mode,
+            desktop_set_active_server,
             desktop_list_servers,
             desktop_upsert_server,
+            desktop_delete_server,
+            desktop_accept_memory_only_secrets,
+            desktop_test_server_connection,
+            desktop_oauth_start,
+            desktop_oauth_cancel,
+            desktop_oauth_logout,
             transport_http,
             transport_ws_open,
             transport_ws_send,
