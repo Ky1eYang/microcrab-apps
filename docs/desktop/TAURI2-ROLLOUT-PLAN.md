@@ -264,7 +264,7 @@ export interface ClientTransport {
 
 ---
 
-## 12. 实施进度（desktop 0.1.1，2027-01-02 UTC+8）
+## 12. 实施进度（desktop 0.1.2，2027-01-02 UTC+8）
 
 ### 已完成：P0 与 P1
 - **P0**：Tauri 2 桌面骨架、可替换 `ClientTransport`、v3 桌面主题，以及服务端桌面登录与 Bearer 认证。
@@ -276,7 +276,15 @@ export interface ClientTransport {
 - **运行端到端测试**：启动配置了 `auth.dev_oidc=true` 和 Agent 的 `microcrab-server`，然后在仓库根目录执行 `cargo run --manifest-path crates/surfaces/desktop/Cargo.toml --example desktop_e2e -- http://127.0.0.1:18580`（需要 Node.js）。
 - **发布产物**：Linux x86_64 的 `microcrab-desktop_0.1.1_amd64.deb`、独立二进制及 SHA256 校验文件；GUI 在 Xvfb 下截图验证主窗口、设置页和登录界面。
 
+### 已完成：P2 本机守护进程生命周期（desktop 0.1.2）
+- 服务端新增 `microcrab-server --stdio-daemon --data-dir ... --work-dir ... [--config ...]`。HTTP 直接进入现有 Axum 路由，WebSocket 通过内存双工流接入同一路由，不监听 TCP。stdout 只输出 NDJSON 协议帧，日志写 stderr。守护进程使用仅由父进程管道信任的内部本地身份，认证端点使用回环地址。
+- 桌面端 `DaemonSupervisor` 负责启动并等待 `daemon.ready`（10 秒）、每 15 秒心跳且连续 3 次无响应判定失败、stderr 环形日志（2000 行 / 1 MiB）、停止时依次发送 `daemon.shutdown`（等待 3 秒）、SIGTERM（等待 2 秒）和强制结束。意外退出会记录退出码和末尾 stderr，状态变为失败，不自动重启，界面提供重试、查看日志和检查可执行文件。
+- 首次启动默认本机守护进程模式，不要求登录。有运行中任务时，切换工作方式、停止或重启守护进程、关闭窗口都需要确认。切换失败时停留在新方式，可重试或切回。
+- 通知：窗口在前台时使用应用内提示条（查看、关闭）；窗口在后台时使用系统通知。通知只包含类别和会话标识。
+- Linux 发布包把 `microcrab-server` 和 `agents/coding.wasm` 放入 `/usr/lib/microcrab-desktop/`。便携压缩包把二者放在桌面程序旁边。
+- 验证：桌面单元测试 10 项、守护进程生命周期测试 6 项、真实 stdio 守护进程集成测试 2 项、服务端 stdio 单元测试 2 项均通过。打包后的 0.1.2 在 Xvfb 首次启动时拉起了随包安装的守护进程，侧栏和状态栏显示“运行中”。
+
 ### 尚未完成
-- **P2**：按第 5 节实现 `microcrab-server --stdio-daemon`，桌面端只通过子进程 stdin/stdout 的 NDJSON 与本机守护进程通信，stderr 用于日志；不使用本机回环 HTTP 服务。还包括启动、健康检查、优雅停止、崩溃恢复，以及将本机守护进程接入完整对话和工具流程。
+- **P2 剩余**：桌面主窗口的对话区仍是占位界面，尚未把本机守护进程接入完整对话、工具调用和审批流程。
 - **P3**：三栏响应式布局与窗口状态、完整检查器与差异视图、任务总览、系统通知、插件隔离验证、快捷键和无障碍；证书指纹等自定义 TLS 校验的完整落实。
 - **P4**：Linux、macOS、Windows 的 CI 打包与签名、自动更新及性能优化。
