@@ -389,7 +389,11 @@ export async function localLogin(
   apiBase: string,
   username: string,
   password: string,
-): Promise<{ ok: true } | { ok: false; error: SetupApiError }> {
+  desktopState?: string,
+): Promise<{ ok: true; desktopRedirect?: string } | { ok: false; error: SetupApiError }> {
+  const payload = desktopState
+    ? { username, password, desktop_state: desktopState }
+    : { username, password };
   const response = await transportFetch(apiUrl(apiBase, "/api/auth/local/login"), {
     method: "POST",
     credentials: "include",
@@ -398,7 +402,7 @@ export async function localLogin(
       "Content-Type": "application/json",
       Accept: "application/json",
     },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(12000),
   });
   const body = await parseJsonSafe(response);
@@ -408,5 +412,7 @@ export async function localLogin(
       error: extractApiError(response.status, body, `Sign in failed (${response.status})`),
     };
   }
-  return { ok: true };
+  const desktopRedirect =
+    body && typeof body.desktop_redirect === "string" ? body.desktop_redirect : undefined;
+  return { ok: true, desktopRedirect };
 }

@@ -39,6 +39,8 @@ const VERIFY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 struct LocalLoginRequest {
     username: String,
     password: String,
+    #[serde(default)]
+    desktop_state: Option<String>,
 }
 
 #[cfg(feature = "storage-sqlite")]
@@ -106,6 +108,34 @@ async fn local_login(
         };
         auth.check_origin(&headers)?;
         let req: LocalLoginRequest = read_local_json(&headers, body).await?;
+        let desktop_binding = if let Some(ds) = req.desktop_state.as_deref() {
+            if ds.is_empty() || ds.len() > 512 || ds.chars().any(char::is_control) {
+                return Err(AuthError::InvalidRequest);
+            }
+            let binding = cookie(&headers, LOGIN_COOKIE)?.ok_or(AuthError::UnauthorizedReason(
+                "authentication login cookie is missing or expired",
+            ))?;
+            let current = now()?;
+            let logins = auth
+                .inner
+                .pending
+                .lock()
+                .map_err(|_| AuthError::Unavailable)?;
+            let login = logins.get(ds).ok_or(AuthError::UnauthorizedReason(
+                "authentication state is unknown or expired",
+            ))?;
+            if login.expires <= current
+                || login.desktop_flow.is_none()
+                || !same_secret(&binding, &login.binding)
+            {
+                return Err(AuthError::UnauthorizedReason(
+                    "authentication login cookie does not match state binding",
+                ));
+            }
+            Some((ds.to_owned(), binding))
+        } else {
+            None
+        };
         let username = super::local::validate_username(&req.username)?.to_owned();
         if req.password.is_empty() || req.password.len() > 256 || req.password.contains('\0') {
             return Err(AuthError::InvalidRequest);
@@ -160,6 +190,58 @@ async fn local_login(
                 return Err(e);
             }
         };
+        if let Some((ds, binding)) = desktop_binding {
+            let current = now()?;
+            let pending = {
+                let mut logins = auth
+                    .inner
+                    .pending
+                    .lock()
+                    .map_err(|_| AuthError::Unavailable)?;
+                let login = logins.get(&ds).ok_or(AuthError::Unauthorized)?;
+                if login.expires <= current || !same_secret(&binding, &login.binding) {
+                    return Err(AuthError::Unauthorized);
+                }
+                logins.remove(&ds).ok_or(AuthError::Unauthorized)?
+            };
+            let flow = pending.desktop_flow.ok_or(AuthError::Unauthorized)?;
+            let desktop_code = CsrfToken::new_random().secret().to_owned();
+            {
+                let mut codes = auth
+                    .inner
+                    .desktop_codes
+                    .lock()
+                    .map_err(|_| AuthError::Unavailable)?;
+                codes.retain(|_, item| item.expires > current);
+                if codes.len() >= MAX_PENDING {
+                    return Err(AuthError::Unavailable);
+                }
+                codes.insert(
+                    desktop_code.clone(),
+                    DesktopAuthCode {
+                        redirect_uri: flow.redirect_uri.clone(),
+                        code_challenge: flow.code_challenge,
+                        token,
+                        expires: current
+                            .checked_add(DESKTOP_CODE_TTL_SECONDS)
+                            .ok_or(AuthError::Unavailable)?,
+                    },
+                );
+            }
+            let desktop_redirect = append_query_params(
+                &flow.redirect_uri,
+                &[("code", &desktop_code), ("state", &flow.state)],
+            )?;
+            let mut response = Json(json!({
+                "authenticated": true,
+                "principal": principal,
+                "desktop_redirect": desktop_redirect,
+            }))
+            .into_response();
+            add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
+            secure_response(&mut response);
+            return Ok(response);
+        }
         let mut response =
             Json(json!({"authenticated": true, "principal": principal})).into_response();
         add_cookie(
@@ -466,9 +548,6 @@ async fn desktop_login(
     State(auth): State<Auth>,
     query: Result<Query<DesktopLoginQuery>, QueryRejection>,
 ) -> Result<Response, AuthError> {
-    if auth.is_local() {
-        return Err(AuthError::NotFound);
-    }
     let Query(query) = query.map_err(|_| AuthError::InvalidRequest)?;
     if query
         .login_hint
@@ -486,6 +565,53 @@ async fn desktop_login(
         return Err(AuthError::InvalidRequest);
     }
     let redirect_url = validate_desktop_loopback_redirect(&query.redirect_uri)?;
+    if auth.is_local() {
+        let server_state = CsrfToken::new_random().secret().to_owned();
+        let binding = CsrfToken::new_random().secret().to_owned();
+        let current = now()?;
+        {
+            let mut pending = auth
+                .inner
+                .pending
+                .lock()
+                .map_err(|_| AuthError::Unavailable)?;
+            pending.retain(|_, login| login.expires > current);
+            if pending.len() >= MAX_PENDING {
+                return Err(AuthError::Unavailable);
+            }
+            pending.insert(
+                server_state.clone(),
+                PendingLogin {
+                    verifier: String::new(),
+                    nonce: String::new(),
+                    binding: binding.clone(),
+                    return_origin: None,
+                    desktop_flow: Some(DesktopPendingFlow {
+                        redirect_uri: redirect_url.to_string(),
+                        code_challenge: query.code_challenge,
+                        state: query.state,
+                    }),
+                    expires: current.checked_add(300).ok_or(AuthError::Unavailable)?,
+                    #[cfg(feature = "storage-sqlite")]
+                    test_candidate: None,
+                    #[cfg(feature = "storage-sqlite")]
+                    started_policy_revision: None,
+                },
+            );
+        }
+        let target = format!("/login?desktop_state={server_state}");
+        let mut response = Redirect::temporary(&target).into_response();
+        add_cookie(
+            &mut response,
+            &auth,
+            LOGIN_COOKIE,
+            &binding,
+            "/api/auth",
+            300,
+        )?;
+        secure_response(&mut response);
+        return Ok(response);
+    }
     let client = auth.oauth_client()?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let nonce = CsrfToken::new_random().secret().to_owned();
@@ -558,9 +684,6 @@ async fn desktop_exchange(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, AuthError> {
-    if auth.is_local() {
-        return Err(AuthError::NotFound);
-    }
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let is_json = types
         .next()
@@ -605,7 +728,7 @@ async fn desktop_exchange(
     let header_val = HeaderValue::from_str(&format!("Bearer {}", entry.token))
         .map_err(|_| AuthError::Unavailable)?;
     bearer_headers.insert(header::AUTHORIZATION, header_val);
-    let payload = if auth.is_managed_oidc() {
+    let payload = if auth.is_local() || auth.is_managed_oidc() {
         let auth_bg = auth.clone();
         let (principal, effective_role) =
             tokio::task::spawn_blocking(move || auth_bg.authenticate_with_role(&bearer_headers))

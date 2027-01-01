@@ -380,10 +380,15 @@ export function LoginPage() {
     setChecking(true);
     setError("");
     try {
-      const res = await localLogin(apiBase, username, password);
+      const desktopState = new URLSearchParams(location.search).get("desktop_state") ?? undefined;
+      const res = await localLogin(apiBase, username, password, desktopState);
       if (!res.ok) {
         setError(res.error.message || t("auth.local.invalidCredentials"));
         setChecking(false);
+        return;
+      }
+      if (res.desktopRedirect) {
+        location.assign(res.desktopRedirect);
         return;
       }
       clearAutomaticLogin(apiBase);

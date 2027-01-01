@@ -735,3 +735,140 @@ async fn https_local_auth_sets_secure_cookie_and_oidc_mode_hides_local_routes() 
     .await;
     assert_eq!(r2.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn desktop_loopback_login_and_pkce_exchange_in_local_mode() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let origin = "http://127.0.0.1:18581";
+    let hash = hash_password("desktop-local-pw", LocalPasswordParams::FAST_FOR_TEST).unwrap();
+    let _account = claim_local(&store, Uuid::new_v4(), "admin", "Local Admin", &hash, 1_000).unwrap();
+    let auth = Auth::local_with_params(
+        local_config(store.installation_id(), origin, false),
+        store,
+        LocalPasswordParams::FAST_FOR_TEST,
+    )
+    .unwrap();
+    let app = router(auth);
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+
+    // Step 1: GET /api/auth/desktop/login redirects to /login?desktop_state=... and sets LOGIN_COOKIE.
+    let start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/auth/desktop/login?redirect_uri=http://127.0.0.1:49999/callback&code_challenge={challenge}&code_challenge_method=S256&state=desk-local-1"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::TEMPORARY_REDIRECT);
+    let loc = start.headers().get(header::LOCATION).unwrap().to_str().unwrap().to_owned();
+    let desktop_state = loc
+        .strip_prefix("/login?desktop_state=")
+        .expect("expected /login?desktop_state= redirect")
+        .to_owned();
+    let login_cookie_header = start
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Step 2: Browser /login posts credentials + desktop_state with LOGIN_COOKIE.
+    let login_resp = send_json(
+        &app,
+        "/api/auth/local/login",
+        origin,
+        Some(&login_cookie_header),
+        "application/json",
+        json!({
+            "username": "admin",
+            "password": "desktop-local-pw",
+            "desktop_state": desktop_state,
+        }),
+    )
+    .await;
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(login_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let redirect = body["desktop_redirect"].as_str().unwrap();
+    let parsed = url::Url::parse(redirect).unwrap();
+    let mut code = None;
+    let mut state = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "code" { code = Some(v.into_owned()); } else if k == "state" { state = Some(v.into_owned()); }
+    }
+    assert_eq!(state.as_deref(), Some("desk-local-1"));
+    let code = code.expect("desktop_code in redirect");
+
+    // Step 3: Desktop exchanges desktop_code + PKCE verifier for Bearer token.
+    let ex_resp = send_json(
+        &app,
+        "/api/auth/desktop/exchange",
+        origin,
+        None,
+        "application/json",
+        json!({
+            "code": code,
+            "code_verifier": verifier,
+            "redirect_uri": "http://127.0.0.1:49999/callback",
+        }),
+    )
+    .await;
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let ex_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ex_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let token = ex_json["access_token"].as_str().unwrap();
+    assert_eq!(ex_json["token_type"], "Bearer");
+    assert_eq!(ex_json["effective_role"]["role"], "admin");
+
+    // Step 4: Bearer token authenticates /api/auth/session and /api/auth/logout.
+    let sess = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/session")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess.status(), StatusCode::OK);
+
+    let out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::ORIGIN, origin)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status(), StatusCode::NO_CONTENT);
+}
