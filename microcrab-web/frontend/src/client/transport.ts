@@ -196,6 +196,54 @@ class WebClientTransport implements ClientTransport {
   }
 }
 
+
+/**
+ * Tauri 2 delivers Channel messages to a raw transformCallback handler as
+ * { message, index }, or { end: true, index } when the channel closes.
+ * Large messages arrive the same way after an internal fetch, where message
+ * may be a parsed object, a JSON string, or an ArrayBuffer. Bare events are
+ * accepted as well for compatibility.
+ */
+function unwrapChannelEnvelope(
+  raw: unknown,
+): { event: TauriWsEvent | null; index?: number; end?: boolean } | null {
+  const value = decodeChannelValue(raw);
+  if (value === null || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.index === "number" && ("message" in record || "end" in record)) {
+    if (record.end === true) return { event: null, index: record.index, end: true };
+    const inner = decodeChannelValue(record.message);
+    const event =
+      inner !== null && typeof inner === "object" && typeof (inner as { kind?: unknown }).kind === "string"
+        ? (inner as TauriWsEvent)
+        : null;
+    return { event, index: record.index };
+  }
+  return typeof record.kind === "string" ? { event: record as TauriWsEvent } : null;
+}
+
+function decodeChannelValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    const bytes =
+      value instanceof ArrayBuffer
+        ? new Uint8Array(value)
+        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    try {
+      return JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return null;
+    }
+  }
+  return value;
+}
+
 class TauriWebSocketAdapter extends EventTarget {
   static readonly CONNECTING = 0;
   static readonly OPEN = 1;
@@ -223,6 +271,9 @@ class TauriWebSocketAdapter extends EventTarget {
   private socketId: number | null = null;
   private pendingSends: Array<{ kind: "text"; data: string } | { kind: "binary"; dataBase64: string }> = [];
   private pendingClose: { code?: number; reason?: string } | null = null;
+  private channelNext = 0;
+  private channelEnd: number | null = null;
+  private readonly channelPending = new Map<number, TauriWsEvent>();
 
   constructor(
     internals: TauriInternals,
@@ -283,7 +334,29 @@ class TauriWebSocketAdapter extends EventTarget {
       });
   }
 
-  private handleNativeEvent(event: TauriWsEvent): void {
+  private handleNativeEvent(raw: unknown): void {
+    const envelope = unwrapChannelEnvelope(raw);
+    if (envelope === null) return;
+    if (envelope.index === undefined) {
+      if (envelope.event) this.dispatchNativeEvent(envelope.event);
+      return;
+    }
+    // Large channel messages are fetched asynchronously and can arrive out of order.
+    if (envelope.end) this.channelEnd = envelope.index;
+    else if (envelope.event) this.channelPending.set(envelope.index, envelope.event);
+    while (this.channelPending.has(this.channelNext)) {
+      const event = this.channelPending.get(this.channelNext);
+      this.channelPending.delete(this.channelNext);
+      if (event === undefined) break;
+      this.channelNext += 1;
+      this.dispatchNativeEvent(event);
+    }
+    if (this.channelEnd !== null && this.channelNext >= this.channelEnd) {
+      this.channelPending.clear();
+    }
+  }
+
+  private dispatchNativeEvent(event: TauriWsEvent): void {
     switch (event.kind) {
       case "open": {
         this.readyState = TauriWebSocketAdapter.OPEN;

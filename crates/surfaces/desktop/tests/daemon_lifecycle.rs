@@ -212,6 +212,13 @@ async fn starts_multiplexes_restarts_and_stops_gracefully() {
         )
         .await
         .unwrap();
+
+    // Serialize through the same numeric representation used by the WebView.
+    let webview_id = id as f64;
+    assert!(id <= 9_007_199_254_740_991, "WebSocket id must be a JavaScript safe integer");
+    assert_eq!(webview_id as u64, id);
+    assert!(microcrab_desktop_lib::daemon::is_local_ws(webview_id as u64));
+    assert!(!microcrab_desktop_lib::daemon::is_local_ws(1));
     let mut next = async || {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -220,7 +227,7 @@ async fn starts_multiplexes_restarts_and_stops_gracefully() {
     };
     assert!(matches!(next().await, WsEvent::Open { .. }));
     f.d.send_ws(
-        id,
+        webview_id as u64,
         WsOutboundFrame::Text {
             data: "hello".into(),
         },

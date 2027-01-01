@@ -963,7 +963,8 @@ impl DaemonSupervisor {
     pub async fn open_ws(&self, path: &str, sink: EventSink) -> Result<u64, String> {
         let p = self.process()?;
         let path = local_path(path)?;
-        let id = (1u64 << 62) | self.next.fetch_add(1, Ordering::SeqCst);
+        // WebView IPC represents this identifier as a JavaScript number.
+        let id = (1u64 << 52) | self.next.fetch_add(1, Ordering::SeqCst);
         p.streams.lock().unwrap().insert(id, sink);
         if let Err(e) = p
             .send(json!({"type":"ws.open","stream_id":id,"path":path,"headers":[]}))
@@ -1016,7 +1017,7 @@ impl DaemonSupervisor {
 }
 
 pub fn is_local_ws(id: u64) -> bool {
-    id & (1u64 << 62) != 0
+    id & (1u64 << 52) != 0
 }
 
 #[derive(Debug, PartialEq, Eq)]

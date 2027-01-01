@@ -2,11 +2,13 @@
 """Package the Linux desktop client and its stdio daemon."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -30,6 +32,15 @@ def main():
     for path in (args.desktop, args.server, args.agent):
         if not path.is_file():
             raise SystemExit(f"missing build input: {path}")
+
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("microcrab_desktop_frontend", desktop / "build-frontend.py")
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    try:
+        builder.verify_dist()
+    except builder.BrowserHostError as error:
+        raise SystemExit(str(error))
 
     args.output.mkdir(parents=True, exist_ok=True)
     binary = args.output / f"microcrab-desktop-{version}-linux-x86_64"
