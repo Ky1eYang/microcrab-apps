@@ -64,6 +64,30 @@ export interface ConnectionTestResult {
   message: string;
 }
 
+
+export type InspectorTabId = "changes" | "trace" | "artifacts" | "subagents" | "plugins";
+
+export interface WindowLayoutState {
+  width: number;
+  height: number;
+  x: number | null;
+  y: number | null;
+  maximized: boolean;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  inspectorWidth: number;
+  inspectorOpen: boolean;
+  inspectorTab: InspectorTabId;
+}
+
+export interface PaneLayoutPatch {
+  sidebarWidth?: number;
+  sidebarCollapsed?: boolean;
+  inspectorWidth?: number;
+  inspectorOpen?: boolean;
+  inspectorTab?: InspectorTabId;
+}
+
 export interface OAuthStartPayload {
   authorizeUrl: string;
   redirectUri: string;
@@ -117,4 +141,9 @@ export const desktopBridge = {
     invokeDesktop<void>("desktop_oauth_cancel", { serverId }),
   logoutServer: (serverId: string) =>
     invokeDesktop<void>("desktop_oauth_logout", { serverId }),
+  getLayoutState: () => invokeDesktop<WindowLayoutState>("desktop_get_layout_state"),
+  saveLayoutState: (patch: PaneLayoutPatch) =>
+    invokeDesktop<WindowLayoutState>("desktop_save_layout_state", { patch }),
+  notifyEvent: (sessionId: string, kind: "approval" | "question" | "failed" | "completed") =>
+    invokeDesktop<void>("desktop_notify_event", { sessionId, kind }),
 };

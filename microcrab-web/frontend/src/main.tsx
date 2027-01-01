@@ -26,9 +26,11 @@ import { syncLocaleFromPreference, t } from "./i18n";
 import { RecoveredDrafts } from "./features/RecoveredDrafts";
 import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { AppProvider, useAppFields, useAppSelector, useAppStore } from "./state";
-import { useAppDispatch } from "./state/context";
+import { AppProvider, useApp, useAppFields, useAppSelector, useAppStore } from "./state";
 import type { DesktopWorkspaceProps } from "./features/desktop/navigation";
+import { desktopBridge } from "./features/desktop/bridge";
+import { DesktopInspector } from "./features/desktop/DesktopInspector";
+import { DesktopTaskOverview } from "./features/desktop/DesktopTaskOverview";
 import { Icon, useMenuEscape } from "./features/shared";
 import { SessionRail } from "./shell/SessionRail";
 import { Header } from "./shell/Header";
@@ -474,9 +476,14 @@ class ErrorBoundary extends Component<
     return this.props.children;
   }
 }
-function DesktopWebNavigation({ navigation }: DesktopWorkspaceProps) {
-  const dispatch = useAppDispatch();
+function DesktopWebNavigation({
+  navigation,
+  onSessionStats,
+}: Pick<DesktopWorkspaceProps, "navigation" | "onSessionStats">) {
+  const { state, dispatch } = useApp();
   const handled = useRef(0);
+  const prevSessionStates = useRef<Map<string, { status: string; awaiting: boolean }>>(new Map());
+
   useEffect(() => {
     if (!navigation || handled.current === navigation.seq) return;
     handled.current = navigation.seq;
@@ -495,17 +502,78 @@ function DesktopWebNavigation({ navigation }: DesktopWorkspaceProps) {
           void dispatch({ type: "Attach", value: navigation.sessionId });
         }
         break;
+      case "stop":
+        void dispatch({ type: "Interrupt" });
+        break;
     }
   }, [dispatch, navigation]);
+
+  useEffect(() => {
+    const active = state.sessions.find((s) => s.id === state.sessionId);
+    let runningCount = 0;
+    let pendingApprovalCount = 0;
+    const prev = prevSessionStates.current;
+    for (const s of state.sessions) {
+      const isRunning = s.status === "busy" || s.status === "running";
+      const isAwaiting = Boolean(s.awaitingInteraction);
+      if (isRunning) runningCount++;
+      if (isAwaiting) pendingApprovalCount++;
+      const before = prev.get(s.id);
+      if (before) {
+        if (!before.awaiting && isAwaiting) {
+          void desktopBridge.notifyEvent(s.id, "approval").catch(() => {});
+        } else if (
+          (before.status === "busy" || before.status === "running") &&
+          s.status === "idle"
+        ) {
+          void desktopBridge.notifyEvent(s.id, "completed").catch(() => {});
+        } else if (
+          (before.status === "busy" || before.status === "running") &&
+          (s.status === "faulted" || s.status === "failed")
+        ) {
+          void desktopBridge.notifyEvent(s.id, "failed").catch(() => {});
+        }
+      }
+      prev.set(s.id, { status: s.status, awaiting: isAwaiting });
+    }
+    onSessionStats?.({
+      activeSessionTitle: active?.title || null,
+      runningCount,
+      pendingApprovalCount,
+      totalSessions: state.sessions.length,
+    });
+  }, [onSessionStats, state.sessionId, state.sessions]);
+
   return null;
 }
 
-function DesktopWebWorkspace({ navigation }: DesktopWorkspaceProps) {
+function DesktopWebWorkspace(props: DesktopWorkspaceProps) {
   return (
     <ErrorBoundary>
       <AppProvider>
-        <DesktopWebNavigation navigation={navigation} />
-        <Layout />
+        <DesktopWebNavigation
+          navigation={props.navigation}
+          onSessionStats={props.onSessionStats}
+        />
+        <div className="mc-desk-workspace-split">
+          <div className="mc-desk-workspace-center">
+            {props.showTaskOverview ? (
+              <DesktopTaskOverview onClose={props.onCloseTaskOverview} />
+            ) : (
+              <Layout />
+            )}
+          </div>
+          <DesktopInspector
+            open={props.inspectorOpen}
+            tab={props.inspectorTab}
+            width={props.inspectorWidth}
+            overlay={props.inspectorOverlay}
+            onClose={props.onCloseInspector}
+            onSelectTab={props.onSelectInspectorTab}
+            onResize={props.onResizeInspector}
+            onPluginHealth={props.onPluginHealth}
+          />
+        </div>
         <RecoveredDrafts />
       </AppProvider>
     </ErrorBoundary>
