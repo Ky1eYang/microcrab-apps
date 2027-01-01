@@ -8,6 +8,7 @@ pub mod state;
 pub mod stdio_frame;
 pub mod tls;
 pub mod transport;
+pub mod window_state;
 
 use serde::Serialize;
 use state::{DesktopSnapshot, DesktopState, ServerAuthState, ServerProfile, WorkMode};
@@ -479,6 +480,7 @@ pub fn run() {
         .manage(TransportManager::new())
         .manage(OAuthCancels::default())
         .manage(std::sync::Arc::new(daemon::DaemonSupervisor::default()))
+        .manage(window_state::WindowStateStore::default())
         .setup(|app| {
             daemon_commands::setup(app.handle())?;
             if let Ok(hash) = std::env::var("MICROCRAB_DESKTOP_INITIAL_HASH") {
@@ -503,6 +505,9 @@ pub fn run() {
             daemon_commands::desktop_daemon_dismiss_notification,
             daemon_commands::desktop_exit,
             daemon_commands::desktop_focus_window,
+            daemon_commands::desktop_notify_event,
+            window_state::desktop_get_layout_state,
+            window_state::desktop_save_layout_state,
             desktop_get_work_mode,
             desktop_set_work_mode,
             desktop_set_active_server,

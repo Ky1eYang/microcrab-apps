@@ -1020,15 +1020,31 @@ pub fn is_local_ws(id: u64) -> bool {
     id & (1u64 << 52) != 0
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationRoute {
     InApp,
     System,
+    Suppress,
 }
 
 pub fn notification_route(focused: bool) -> NotificationRoute {
     if focused {
         NotificationRoute::InApp
+    } else {
+        NotificationRoute::System
+    }
+}
+
+/// Apply the desktop notification rule:
+/// - foreground: in-app banner, EXCEPT task completion which is background-only
+/// - background: OS system notification
+pub fn notification_route_for(focused: bool, kind: &str) -> NotificationRoute {
+    if focused {
+        if kind == "completed" {
+            NotificationRoute::Suppress
+        } else {
+            NotificationRoute::InApp
+        }
     } else {
         NotificationRoute::System
     }
@@ -1053,6 +1069,9 @@ mod tests {
     fn notification_routing_depends_on_window_focus() {
         assert_eq!(notification_route(true), NotificationRoute::InApp);
         assert_eq!(notification_route(false), NotificationRoute::System);
+        assert_eq!(notification_route_for(true, "approval"), NotificationRoute::InApp);
+        assert_eq!(notification_route_for(true, "completed"), NotificationRoute::Suppress);
+        assert_eq!(notification_route_for(false, "completed"), NotificationRoute::System);
     }
     #[test]
     fn local_paths_only_allow_api() {
