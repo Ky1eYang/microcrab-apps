@@ -16,11 +16,16 @@ class WebViewLoginPage extends StatefulWidget {
     required this.profile,
     required this.cookieExtractor,
     required this.verifyIdentity,
+    this.localAccountLogin = false,
   });
 
   final ServerProfile profile;
   final CookieExtractor cookieExtractor;
   final Future<IdentityInfo> Function(String cookieToken) verifyIdentity;
+
+  /// Managed instances with a Local Account have no /api/auth/login redirect
+  /// (404); their sign-in form lives on the Web login page /login.
+  final bool localAccountLogin;
 
   @override
   State<WebViewLoginPage> createState() => _WebViewLoginPageState();
@@ -33,7 +38,9 @@ class _WebViewLoginPageState extends State<WebViewLoginPage> {
   String? _errorBanner;
   InAppWebViewController? _controller;
 
-  Uri get _loginUri => widget.profile.endpointUri('/api/auth/login');
+  Uri get _loginUri => widget.profile.endpointUri(
+        widget.localAccountLogin ? '/login' : '/api/auth/login',
+      );
 
   Future<void> _checkCookieAndFinish(Uri? currentUri) async {
     if (_checking || _completed) return;

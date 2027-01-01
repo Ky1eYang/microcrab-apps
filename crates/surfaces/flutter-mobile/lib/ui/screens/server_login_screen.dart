@@ -5,6 +5,7 @@ import '../../auth/cookie_extractor.dart';
 import '../../auth/server_profile.dart';
 import '../../auth/tls_pin.dart';
 import '../../auth/webview_login_page.dart';
+import '../../connected/api_client.dart';
 import '../../connected/app_controller.dart';
 import '../theme.dart';
 import 'error_banner.dart';
@@ -135,14 +136,25 @@ class _ServerLoginScreenState extends State<ServerLoginScreen> {
   Future<VerifiedWebViewLogin?> _defaultWebViewLauncher(
     BuildContext context,
     ServerProfile profile,
-  ) {
+  ) async {
     final controller = widget.controller;
+    // Managed self-hosting instances with a Local Account: open the Web login
+    // page (/login) instead of the OIDC redirect (/api/auth/login, 404).
+    final probe = MicrocrabApiClient(profile: profile);
+    bool localAccountLogin;
+    try {
+      localAccountLogin = await probe.usesLocalAccountLogin();
+    } finally {
+      probe.close();
+    }
+    if (!context.mounted) return null;
     return Navigator.of(context).push<VerifiedWebViewLogin>(
       MaterialPageRoute(
         builder: (_) => WebViewLoginPage(
           profile: profile,
           cookieExtractor: controller.cookieExtractor,
           verifyIdentity: (token) => controller.verifyCookieForProfile(profile, token),
+          localAccountLogin: localAccountLogin,
         ),
       ),
     );

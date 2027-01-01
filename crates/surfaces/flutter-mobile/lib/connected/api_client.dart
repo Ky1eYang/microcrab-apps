@@ -334,6 +334,28 @@ class MicrocrabApiClient {
     );
   }
 
+  /// Detects a managed self-hosting instance that signs in with a Local Account
+  /// (GET /api/v1/setup/status -> authority_kind == "local"). Such servers
+  /// answer GET /api/auth/login with 404 and expect the Web login page at
+  /// /login, which posts to /api/auth/local/login.
+  ///
+  /// Returns false for classic servers (404), non-managed deployments, managed
+  /// OIDC instances, and any probe failure, so the existing WebView flow is kept.
+  Future<bool> usesLocalAccountLogin() async {
+    try {
+      final response = await _sendRaw(
+        'GET',
+        '/api/v1/setup/status',
+        timeout: const Duration(seconds: 8),
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) return false;
+      final decoded = jsonDecode(response.body);
+      return decoded is Map && decoded['authority_kind'] == 'local';
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Lists available models and default model selection (GET /api/v1/models).
   Future<ModelCatalogResponse> listModels() async {
     final data = await _requestJson('GET', '/api/v1/models');
