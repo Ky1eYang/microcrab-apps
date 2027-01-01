@@ -9,7 +9,7 @@ members = [
     "crates/hosts/host",
     "crates/surfaces/server",
 ]
-exclude = ["microcrab-web", "crates/surfaces/flutter-mobile/native/android_l2_host"]
+exclude = ["microcrab-web", "crates/surfaces/flutter-mobile/native/android_l2_host", "crates/surfaces/desktop"]
 
 [workspace.package]
 version = "0.6.21"

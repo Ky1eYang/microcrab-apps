@@ -188,8 +188,8 @@ class TauriWebSocketAdapter extends EventTarget {
           url,
           protocols: protocolList,
           serverId: serverId ?? null,
-          onEvent: `__CHANNEL__:${callbackId}`,
         },
+        onEvent: `__CHANNEL__:${callbackId}`,
       })
       .then((id) => {
         this.socketId = id;
