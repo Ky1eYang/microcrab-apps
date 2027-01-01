@@ -124,7 +124,10 @@ impl Auth {
         headers: &HeaderMap,
         include_role: bool,
     ) -> Result<(Principal, super::groups::EffectiveRole), AuthError> {
-        let token = cookie(headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
+        let token = match super::bearer_token(headers)? {
+            Some(token) => token,
+            None => cookie(headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?,
+        };
         let header = super::jwt::header(&token)?;
         if header.alg != "HS256" || header.typ.as_deref() != Some("JWT") {
             return Err(AuthError::Unauthorized);

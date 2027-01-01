@@ -54,6 +54,7 @@ struct Inner {
     /// through the browser as the standard RP-Initiated Logout `id_token_hint`.
     id_tokens: Mutex<HashMap<String, (String, u64)>>,
     pending: Mutex<HashMap<String, PendingLogin>>,
+    desktop_codes: Mutex<HashMap<String, DesktopAuthCode>>,
     browser_sessions: Mutex<session::BrowserSessions>,
     jwks: AsyncMutex<JwksCache>,
     #[cfg(feature = "dev")]
@@ -63,11 +64,23 @@ struct Inner {
     #[cfg(feature = "storage-sqlite")]
     oidc_store: Option<Arc<crate::instance::store::InstanceStore>>,
 }
+struct DesktopPendingFlow {
+    redirect_uri: String,
+    code_challenge: String,
+    state: String,
+}
+struct DesktopAuthCode {
+    redirect_uri: String,
+    code_challenge: String,
+    token: String,
+    expires: u64,
+}
 struct PendingLogin {
     verifier: String,
     nonce: String,
     binding: String,
     return_origin: Option<String>,
+    desktop_flow: Option<DesktopPendingFlow>,
     expires: u64,
     #[cfg(feature = "storage-sqlite")]
     test_candidate: Option<groups::OidcPolicyCandidate>,
@@ -250,6 +263,7 @@ impl Auth {
                 http,
                 id_tokens: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                desktop_codes: Mutex::new(HashMap::new()),
                 browser_sessions: Mutex::new(session::BrowserSessions::default()),
                 jwks: AsyncMutex::new(JwksCache::default()),
                 #[cfg(feature = "dev")]
@@ -353,6 +367,7 @@ impl Auth {
                 http: http_client()?,
                 id_tokens: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                desktop_codes: Mutex::new(HashMap::new()),
                 browser_sessions: Mutex::new(session::BrowserSessions::default()),
                 jwks: AsyncMutex::new(JwksCache::default()),
                 #[cfg(feature = "dev")]
@@ -526,6 +541,27 @@ fn same_secret(left: &str, right: &str) -> bool {
 }
 pub(crate) fn has_session_cookie(headers: &HeaderMap) -> Result<bool, AuthError> {
     cookie(headers, SESSION_COOKIE).map(|value| value.is_some())
+}
+
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(AuthError::Unauthorized);
+    }
+    let raw = value.to_str().map_err(|_| AuthError::Unauthorized)?;
+    let token = raw
+        .strip_prefix("Bearer ")
+        .ok_or(AuthError::Unauthorized)?;
+    if token.is_empty()
+        || token.len() > MAX_TOKEN_BYTES
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AuthError::Unauthorized);
+    }
+    Ok(Some(token.to_owned()))
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Result<Option<String>, AuthError> {

@@ -1,8 +1,8 @@
 //! HTTP exceptions for the browser OAuth redirect flow; business APIs remain WS.
 use super::session::COOKIE_RETENTION_SECONDS;
 use super::{
-    Auth, AuthError, LOGIN_COOKIE, MAX_PENDING, PendingLogin, SESSION_COOKIE, cookie, now,
-    same_secret,
+    Auth, AuthError, DesktopAuthCode, DesktopPendingFlow, LOGIN_COOKIE, MAX_PENDING, PendingLogin,
+    SESSION_COOKIE, bearer_token, cookie, now, same_secret,
 };
 use axum::{
     Json, Router,
@@ -18,14 +18,16 @@ use serde_json::json;
 pub fn router(auth: Auth) -> Router {
     let base = Router::new()
         .route("/api/auth/login", get(login))
+        .route("/api/auth/desktop/login", get(desktop_login))
         .route("/api/auth/callback", get(callback))
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/session", get(session));
-    let local_routes = Router::new()
+    let bounded_post_routes = Router::new()
+        .route("/api/auth/desktop/exchange", post(desktop_exchange))
         .route("/api/auth/local/login", post(local_login))
         .route("/api/auth/local/password", post(local_password))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_LOCAL_BODY_BYTES));
-    base.merge(local_routes).with_state(auth)
+    base.merge(bounded_post_routes).with_state(auth)
 }
 const MAX_LOCAL_BODY_BYTES: usize = 4096;
 #[cfg(feature = "storage-sqlite")]
@@ -282,6 +284,76 @@ struct LoginQuery {
     return_origin: Option<String>,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopLoginQuery {
+    redirect_uri: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    state: String,
+    login_hint: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopExchangeRequest {
+    code: String,
+    code_verifier: String,
+    redirect_uri: String,
+}
+const DESKTOP_CODE_TTL_SECONDS: u64 = 60;
+
+fn validate_desktop_loopback_redirect(raw: &str) -> Result<url::Url, AuthError> {
+    if raw.is_empty() || raw.len() > 512 || raw.chars().any(char::is_control) {
+        return Err(AuthError::InvalidRequest);
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| AuthError::InvalidRequest)?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AuthError::InvalidRequest);
+    }
+    let port = parsed.port().ok_or(AuthError::InvalidRequest)?;
+    if port == 0 {
+        return Err(AuthError::InvalidRequest);
+    }
+    let is_loopback = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+    ) || matches!(
+        parsed.host(),
+        Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+    );
+    if !is_loopback {
+        return Err(AuthError::InvalidRequest);
+    }
+    Ok(parsed)
+}
+
+fn is_valid_pkce_token(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn pkce_s256_challenge(verifier: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn append_query_params(base: &str, params: &[(&str, &str)]) -> Result<String, AuthError> {
+    let mut url = url::Url::parse(base).map_err(|_| AuthError::Unavailable)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in params {
+            pairs.append_pair(k, v);
+        }
+    }
+    Ok(url.into())
+}
+#[derive(Deserialize)]
 struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
@@ -369,6 +441,7 @@ async fn login(
                 nonce,
                 binding: binding.clone(),
                 return_origin,
+                desktop_flow: None,
                 expires: current.checked_add(300).ok_or(AuthError::Unavailable)?,
                 #[cfg(feature = "storage-sqlite")]
                 test_candidate: None,
@@ -389,6 +462,174 @@ async fn login(
     secure_response(&mut response);
     Ok(response)
 }
+async fn desktop_login(
+    State(auth): State<Auth>,
+    query: Result<Query<DesktopLoginQuery>, QueryRejection>,
+) -> Result<Response, AuthError> {
+    if auth.is_local() {
+        return Err(AuthError::NotFound);
+    }
+    let Query(query) = query.map_err(|_| AuthError::InvalidRequest)?;
+    if query
+        .login_hint
+        .as_ref()
+        .is_some_and(|hint| hint.len() > 256 || hint.chars().any(char::is_control))
+    {
+        return Err(AuthError::InvalidRequest);
+    }
+    if query.code_challenge_method != "S256"
+        || !is_valid_pkce_token(&query.code_challenge)
+        || query.state.is_empty()
+        || query.state.len() > 512
+        || query.state.chars().any(char::is_control)
+    {
+        return Err(AuthError::InvalidRequest);
+    }
+    let redirect_url = validate_desktop_loopback_redirect(&query.redirect_uri)?;
+    let client = auth.oauth_client()?;
+    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+    let nonce = CsrfToken::new_random().secret().to_owned();
+    let binding = CsrfToken::new_random().secret().to_owned();
+    let mut request = client
+        .authorize_url(CsrfToken::new_random)
+        .add_scopes(auth.inner.config.scopes.iter().cloned().map(Scope::new))
+        .set_pkce_challenge(challenge)
+        .add_extra_param("nonce", nonce.clone());
+    if let Some(hint) = query.login_hint {
+        request = request.add_extra_param("login_hint", hint);
+    }
+    let (url, state) = request.url();
+    #[cfg(feature = "storage-sqlite")]
+    let started_policy_revision = if let Some(store) = auth.inner.oidc_store.clone() {
+        tokio::task::spawn_blocking(move || store.active_oidc_group_policy())
+            .await
+            .map_err(|_| AuthError::Unavailable)?
+            .map_err(|_| AuthError::UnavailableReason("oidc policy lookup failed"))?
+            .map(|p| p.revision)
+    } else {
+        None
+    };
+    let current = now()?;
+    {
+        let mut pending = auth
+            .inner
+            .pending
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?;
+        pending.retain(|_, login| login.expires > current);
+        if pending.len() >= MAX_PENDING {
+            return Err(AuthError::Unavailable);
+        }
+        pending.insert(
+            state.secret().to_owned(),
+            PendingLogin {
+                verifier: verifier.secret().to_owned(),
+                nonce,
+                binding: binding.clone(),
+                return_origin: None,
+                desktop_flow: Some(DesktopPendingFlow {
+                    redirect_uri: redirect_url.to_string(),
+                    code_challenge: query.code_challenge,
+                    state: query.state,
+                }),
+                expires: current.checked_add(300).ok_or(AuthError::Unavailable)?,
+                #[cfg(feature = "storage-sqlite")]
+                test_candidate: None,
+                #[cfg(feature = "storage-sqlite")]
+                started_policy_revision,
+            },
+        );
+    }
+    let mut response = Redirect::temporary(url.as_str()).into_response();
+    add_cookie(
+        &mut response,
+        &auth,
+        LOGIN_COOKIE,
+        &binding,
+        "/api/auth",
+        300,
+    )?;
+    secure_response(&mut response);
+    Ok(response)
+}
+
+async fn desktop_exchange(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, AuthError> {
+    if auth.is_local() {
+        return Err(AuthError::NotFound);
+    }
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let is_json = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json || types.next().is_some() {
+        return Err(AuthError::UnsupportedMediaType);
+    }
+    if body.len() > MAX_LOCAL_BODY_BYTES {
+        return Err(AuthError::InvalidRequest);
+    }
+    let req: DesktopExchangeRequest =
+        serde_json::from_slice(&body).map_err(|_| AuthError::InvalidRequest)?;
+    if req.code.is_empty()
+        || req.code.len() > 512
+        || !is_valid_pkce_token(&req.code_verifier)
+        || req.redirect_uri.is_empty()
+        || req.redirect_uri.len() > 512
+    {
+        return Err(AuthError::InvalidRequest);
+    }
+    let normalized_redirect = validate_desktop_loopback_redirect(&req.redirect_uri)?.to_string();
+    let current = now()?;
+    let entry = {
+        let mut codes = auth
+            .inner
+            .desktop_codes
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?;
+        codes.retain(|_, item| item.expires > current);
+        codes.remove(&req.code).ok_or(AuthError::Unauthorized)?
+    };
+    if entry.expires <= current || entry.redirect_uri != normalized_redirect {
+        return Err(AuthError::Unauthorized);
+    }
+    let computed_challenge = pkce_s256_challenge(&req.code_verifier);
+    if !same_secret(&computed_challenge, &entry.code_challenge) {
+        return Err(AuthError::Unauthorized);
+    }
+    let mut bearer_headers = HeaderMap::new();
+    let header_val = HeaderValue::from_str(&format!("Bearer {}", entry.token))
+        .map_err(|_| AuthError::Unavailable)?;
+    bearer_headers.insert(header::AUTHORIZATION, header_val);
+    let payload = if auth.is_managed_oidc() {
+        let auth_bg = auth.clone();
+        let (principal, effective_role) =
+            tokio::task::spawn_blocking(move || auth_bg.authenticate_with_role(&bearer_headers))
+                .await
+                .map_err(|_| AuthError::Unavailable)??;
+        json!({
+            "access_token": entry.token,
+            "token_type": "Bearer",
+            "principal": principal,
+            "effective_role": effective_role,
+        })
+    } else {
+        let principal = auth.authenticate(&bearer_headers)?;
+        json!({
+            "access_token": entry.token,
+            "token_type": "Bearer",
+            "principal": principal,
+        })
+    };
+    let mut response = Json(payload).into_response();
+    secure_response(&mut response);
+    Ok(response)
+}
+
 async fn callback(
     State(auth): State<Auth>,
     headers: HeaderMap,
@@ -462,9 +703,16 @@ async fn callback(
         } else {
             "authentication_failed"
         };
-        let target = match pending.return_origin.as_deref() {
-            Some(origin) => format!("{origin}/login?auth_error={reason}"),
-            None => format!("/login?auth_error={reason}"),
+        let target = if let Some(flow) = &pending.desktop_flow {
+            append_query_params(
+                &flow.redirect_uri,
+                &[("error", reason), ("state", &flow.state)],
+            )?
+        } else {
+            match pending.return_origin.as_deref() {
+                Some(origin) => format!("{origin}/login?auth_error={reason}"),
+                None => format!("/login?auth_error={reason}"),
+            }
         };
         let mut response = Redirect::to(&target).into_response();
         add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
@@ -560,6 +808,40 @@ async fn callback(
     };
     #[cfg(not(feature = "storage-sqlite"))]
     let token = auth.issue_identity(identity, None)?;
+    if let Some(flow) = pending.desktop_flow {
+        let desktop_code = CsrfToken::new_random().secret().to_owned();
+        let current = now()?;
+        {
+            let mut codes = auth
+                .inner
+                .desktop_codes
+                .lock()
+                .map_err(|_| AuthError::Unavailable)?;
+            codes.retain(|_, item| item.expires > current);
+            if codes.len() >= MAX_PENDING {
+                return Err(AuthError::Unavailable);
+            }
+            codes.insert(
+                desktop_code.clone(),
+                DesktopAuthCode {
+                    redirect_uri: flow.redirect_uri.clone(),
+                    code_challenge: flow.code_challenge,
+                    token,
+                    expires: current
+                        .checked_add(DESKTOP_CODE_TTL_SECONDS)
+                        .ok_or(AuthError::Unavailable)?,
+                },
+            );
+        }
+        let target = append_query_params(
+            &flow.redirect_uri,
+            &[("code", &desktop_code), ("state", &flow.state)],
+        )?;
+        let mut response = Redirect::to(&target).into_response();
+        add_cookie(&mut response, &auth, LOGIN_COOKIE, "", "/api/auth", 0)?;
+        secure_response(&mut response);
+        return Ok(response);
+    }
     let success_target = match pending.return_origin.as_deref() {
         Some(origin) => format!("{origin}{}", auth.inner.config.post_login_redirect),
         None => auth.inner.config.post_login_redirect.clone(),
@@ -675,15 +957,17 @@ async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<Respons
         json!({"authenticated":true,"principal":principal})
     };
     let mut response = Json(payload).into_response();
-    let token = cookie(&headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
-    add_cookie(
-        &mut response,
-        &auth,
-        SESSION_COOKIE,
-        &token,
-        "/",
-        COOKIE_RETENTION_SECONDS,
-    )?;
+    if bearer_token(&headers)?.is_none() {
+        let token = cookie(&headers, SESSION_COOKIE)?.ok_or(AuthError::Unauthorized)?;
+        add_cookie(
+            &mut response,
+            &auth,
+            SESSION_COOKIE,
+            &token,
+            "/",
+            COOKIE_RETENTION_SECONDS,
+        )?;
+    }
     secure_response(&mut response);
     Ok(response)
 }
@@ -778,6 +1062,7 @@ pub(crate) fn begin_oidc_policy_test(
                 nonce,
                 binding: binding.clone(),
                 return_origin: None,
+                desktop_flow: None,
                 expires: current.saturating_add(300),
                 test_candidate: Some(candidate),
                 started_policy_revision: base_policy_revision,

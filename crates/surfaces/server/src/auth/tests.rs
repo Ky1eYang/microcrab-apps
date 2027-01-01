@@ -510,3 +510,222 @@ async fn external_token_endpoint_connection_failure_returns_unavailable() {
     let response = err.into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[test]
+fn bearer_token_authenticates_and_malformed_authorization_is_rejected() {
+    let auth = Auth::new(config()).unwrap();
+    let token = auth.issue("alice".into(), "Alice".into()).unwrap();
+
+    let mut ok_headers = HeaderMap::new();
+    ok_headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let principal = auth.authenticate(&ok_headers).unwrap();
+    assert_eq!(principal.subject, "alice");
+
+    // Malformed Authorization must NOT silently fall back to a valid cookie.
+    let mut mixed = headers(&token);
+    mixed.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+    result_is_unauthorized(auth.authenticate(&mixed));
+
+    let mut empty = HeaderMap::new();
+    empty.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+    result_is_unauthorized(auth.authenticate(&empty));
+}
+
+#[tokio::test]
+async fn desktop_login_validation_and_exchange_pkce_contract() {
+    use tower::ServiceExt;
+
+    let auth = Auth::new(config()).unwrap();
+    let app = router(auth.clone());
+
+    // Non-loopback redirect_uri must be rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/desktop/login?redirect_uri=https://evil.example/cb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&state=st1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // Non-S256 code_challenge_method must be rejected.
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/desktop/login?redirect_uri=http://127.0.0.1:45678/cb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=plain&state=st1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // Valid loopback desktop_login redirects to IdP and sets LOGIN_COOKIE.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = {
+        use sha2::{Digest, Sha256};
+        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!(
+                    "/api/auth/desktop/login?redirect_uri=http://127.0.0.1:45678/callback&code_challenge={challenge}&code_challenge_method=S256&state=desk-state-1"
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
+    let loc = resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.starts_with("http://127.0.0.1:19091/authorize"));
+    assert!(resp.headers().get(header::SET_COOKIE).is_some());
+
+    // Simulate a desktop_code minted after callback and verify PKCE exchange + single-use + Bearer session & logout.
+    let issued_jwt = auth.issue("desktop-user".into(), "Desktop User".into()).unwrap();
+    {
+        let mut codes = auth.inner.desktop_codes.lock().unwrap();
+        codes.insert(
+            "code-good".into(),
+            DesktopAuthCode {
+                redirect_uri: "http://127.0.0.1:45678/callback".into(),
+                code_challenge: challenge.clone(),
+                token: issued_jwt.clone(),
+                expires: now().unwrap() + 60,
+            },
+        );
+        codes.insert(
+            "code-bad-verifier".into(),
+            DesktopAuthCode {
+                redirect_uri: "http://127.0.0.1:45678/callback".into(),
+                code_challenge: challenge,
+                token: issued_jwt,
+                expires: now().unwrap() + 60,
+            },
+        );
+    }
+
+    // Wrong verifier fails and consumes the code.
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "code": "code-bad-verifier",
+                        "code_verifier": "wrong_verifier_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "redirect_uri": "http://127.0.0.1:45678/callback"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    // Valid exchange succeeds and returns Bearer access_token + principal.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "code": "code-good",
+                        "code_verifier": verifier,
+                        "redirect_uri": "http://127.0.0.1:45678/callback"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), axum::http::StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 16 * 1024).await.unwrap();
+    let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+    let access_token = ok_json["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(ok_json["token_type"], "Bearer");
+    assert_eq!(ok_json["principal"]["subject"], "desktop-user");
+
+    // Replaying the same code must fail.
+    let replay = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "code": "code-good",
+                        "code_verifier": verifier,
+                        "redirect_uri": "http://127.0.0.1:45678/callback"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    // GET /api/auth/session works with Authorization: Bearer and sets no Set-Cookie.
+    let sess_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/session")
+                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_resp.status(), axum::http::StatusCode::OK);
+    assert!(sess_resp.headers().get(header::SET_COOKIE).is_none());
+
+    // POST /api/auth/logout with Origin + Bearer revokes the grant.
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::ORIGIN, "http://127.0.0.1:19090")
+                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), axum::http::StatusCode::NO_CONTENT);
+
+    // Revoked Bearer token is now rejected.
+    let after_logout = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/auth/session")
+                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), axum::http::StatusCode::UNAUTHORIZED);
+}
