@@ -237,6 +237,21 @@ where
 }
 
 async fn run(flush: &mut Option<FlushGuard>) -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--stdio-daemon") {
+        let options = microcrab_server::stdio_daemon::parse_options(args.into_iter().skip(1).collect())?;
+        let config = microcrab_server::stdio_daemon::load_config(&options)?;
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
+            )
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
+        return microcrab_server::stdio_daemon::serve(config).await;
+    }
     let config = match parse_cli_args(std::env::args().skip(1))? {
         CliAction::Help => {
             println!(

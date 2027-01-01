@@ -21,6 +21,7 @@ mod compaction;
 mod conversation_flavors;
 pub(crate) mod conversations;
 pub(crate) mod dashboard;
+mod desktop_daemon;
 mod deletion;
 mod detached;
 pub(crate) mod direct;

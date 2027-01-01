@@ -387,6 +387,12 @@ impl Auth {
         self.issue_claims(subject, display_name)
             .map(|(token, _)| token)
     }
+    /// Issue the internal session used only by the parent-owned stdio daemon.
+    pub(crate) fn issue_desktop_daemon(&self) -> Result<String, AuthError> {
+        self.issue_claims_with_raw("desktop-local-user".into(), "Local".into(), None, None)
+            .map(|(token, _)| token)
+    }
+
     /// Keep the IdP token server-side for logout hints while it remains useful.
     pub(super) fn issue_identity(
         &self,
