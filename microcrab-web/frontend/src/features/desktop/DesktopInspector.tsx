@@ -530,7 +530,7 @@ export function DesktopInspector({
                 </div>
               ) : (
                 <Suspense fallback={<div className="mc-desk-empty">正在加载插件…</div>}>
-                  <PluginSidebar />
+                  <PluginSidebar desktopInspector />
                 </Suspense>
               )}
             </div>

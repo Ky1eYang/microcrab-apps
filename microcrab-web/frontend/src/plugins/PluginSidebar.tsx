@@ -29,6 +29,10 @@ import {
 import { requestDocumentLeave } from "../client/document-leave";
 import { sessionTabPlugins, selectedSessionPlugin } from "./session-tabs";
 import { isPluginSettingsLocation } from "../client/plugin-settings-location";
+import {
+  isDesktopPluginInspectorOpen,
+  openDesktopPluginInspector,
+} from "./desktop-inspector";
 
 /** Generic runtime view host; plugin business semantics stay inside the component. */
 export function PluginSurface({
@@ -37,12 +41,14 @@ export function PluginSurface({
   surface,
   slot,
   visible: requestedVisible = true,
+  desktopInspector = false,
 }: {
   pluginId: string;
   target: ViewTarget;
   surface?: PluginSurfaceDescriptor;
   slot?: BlockSlot;
   visible?: boolean;
+  desktopInspector?: boolean;
 }) {
   const plugins = useClientPlugins();
   const registry = plugins.registry;
@@ -232,6 +238,11 @@ export function PluginSurface({
       snapshot.popup.type === "subagentDetail" &&
       snapshot.popup.parentId === snapshot.sessionId;
     if (settingsMount) return isPluginSettingsLocation(snapshot);
+    if (target === "sidebar" && desktopInspector)
+      return (
+        snapshot.page === "conversation" &&
+        isDesktopPluginInspectorOpen()
+      );
     if (target === "sidebar")
       return (
         snapshot.page === "conversation" &&
@@ -566,7 +577,13 @@ export function PluginSubmitNotice() {
   );
 }
 
-export function PluginSidebar({ children }: { children?: ReactNode }) {
+export function PluginSidebar({
+  children,
+  desktopInspector = false,
+}: {
+  children?: ReactNode;
+  desktopInspector?: boolean;
+}) {
   const plugins = useClientPlugins();
   const store = useAppStore();
   const { state, dispatch } = useAppFields([
@@ -577,7 +594,20 @@ export function PluginSidebar({ children }: { children?: ReactNode }) {
   ]);
   const ready = plugins.isReadyFor(state.sessionId);
   const narrow = usePluginDrawerViewport();
-  const visible = narrow ? state.rightOverlayOpen : !state.rightRailCollapsed;
+  const visible = desktopInspector
+    ? true
+    : narrow
+      ? state.rightOverlayOpen
+      : !state.rightRailCollapsed;
+  useLayoutEffect(() => {
+    if (!desktopInspector) return;
+    const close = openDesktopPluginInspector();
+    plugins.refreshVisibility();
+    return () => {
+      close();
+      plugins.refreshVisibility();
+    };
+  }, [desktopInspector, plugins]);
   const registry = plugins.registry;
   const installed =
     registry
@@ -759,6 +789,7 @@ export function PluginSidebar({ children }: { children?: ReactNode }) {
             pluginId={active.manifest.id}
             target="sidebar"
             visible={visible}
+            desktopInspector={desktopInspector}
           />
         </section>
       ) : (

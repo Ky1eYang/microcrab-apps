@@ -1,3 +1,6 @@
+import {
+  isDesktopPluginInspectorOpen,
+} from "../plugins/desktop-inspector";
 import { sha256Hex } from "../client/crypto";
 import { CommandError } from "../client/errors";
 import { failureText } from "../client/failure";
@@ -234,6 +237,10 @@ export class ClientPlugins {
     }
     this.syncVisibility(state);
   }
+  refreshVisibility() {
+    if (this.visibilityState) this.syncVisibility(this.visibilityState);
+  }
+
   private syncVisibility(state: AppState) {
     const selectedTab = state.sessionPluginTab;
     const tabVisible =
@@ -268,6 +275,7 @@ export class ClientPlugins {
       state.pluginWorkspace?.type === "view" ||
       state.page === "plugin" ||
       (isPluginSettingsLocation(state) && this.isReadyFor(state.sessionId)) ||
+      (state.page === "conversation" && isDesktopPluginInspectorOpen()) ||
       (rightRailActive &&
         (isPluginDrawerViewport()
           ? state.rightOverlayOpen
