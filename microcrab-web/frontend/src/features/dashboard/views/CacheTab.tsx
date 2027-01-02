@@ -151,7 +151,7 @@ export const CacheTab: React.FC<{
             max={99}
             className="sb-input w-20"
             value={warnInput}
-            placeholder="60"
+            placeholder={t("usage.cache.warnPlaceholder")}
             onChange={(e) => setWarnInput(e.target.value)}
           />
           <button type="submit" className="sb-btn sb-btn-secondary sb-btn-sm">

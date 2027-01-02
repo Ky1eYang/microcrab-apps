@@ -64,10 +64,6 @@
   font-size: var(--fs-lg);
 }
 
-.home-page-container .home-composer-textarea::placeholder {
-  opacity: 1;
-}
-
 .home-page-container .home-disconnected-hint {
   margin: 0;
   padding-inline-start: var(--sp-3);

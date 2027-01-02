@@ -164,7 +164,6 @@ export const ApiKeysView: React.FC<{
   };
 
   const relayBaseUrl = new URL("/v1", state.apiBase || window.location.origin).toString();
-  const distinctProviders = [...new Set(relayModels.map((m) => m.provider_id))];
 
   const counts = useMemo(() => {
     let active = 0;
@@ -607,11 +606,7 @@ export const ApiKeysView: React.FC<{
               id="relay-key-form-providers"
               type="text"
               className="sb-input w-full"
-              placeholder={
-                distinctProviders.length
-                  ? distinctProviders.join(", ")
-                  : "configured, user:myproxy"
-              }
+              placeholder={t("relayKeys.providersPlaceholder")}
               value={formProviders}
               onChange={(e) => setFormProviders(e.target.value)}
             />
@@ -629,7 +624,7 @@ export const ApiKeysView: React.FC<{
               type="text"
               list="relay-key-model-suggestions"
               className="sb-input w-full"
-              placeholder="provider_id/model"
+              placeholder={t("relayKeys.modelPlaceholder")}
               value={formModel}
               onChange={(e) => setFormModel(e.target.value)}
             />

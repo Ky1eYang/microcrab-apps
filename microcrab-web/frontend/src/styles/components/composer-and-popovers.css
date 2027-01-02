@@ -136,9 +136,12 @@
   font-family: inherit;
 }
 
-.home-composer-textarea::placeholder {
-  color: var(--text-2);
+.home-composer-textarea:disabled {
   opacity: 1;
+}
+
+.home-composer-textarea:disabled::placeholder {
+  color: var(--text-3);
 }
 
 .composer-editor > .home-composer-textarea {

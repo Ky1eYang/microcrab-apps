@@ -180,7 +180,7 @@ export function BackendServerControl({
           type="url"
           inputMode="url"
           spellCheck={false}
-          placeholder="http://127.0.0.1:4096/"
+          placeholder={t("settingsDlg.apiUrlPlaceholder")}
           value={draft}
           disabled={disabled}
           aria-invalid={status?.kind === "error" || undefined}

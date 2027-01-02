@@ -198,7 +198,7 @@
 
 .ssh-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(72px, 0.55fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.4fr) minmax(96px, 0.55fr) minmax(0, 1fr);
   gap: var(--sp-2);
 }
 
@@ -208,7 +208,7 @@
 
 .ssh-hop-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 0.85fr) minmax(68px, 0.5fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.85fr) minmax(96px, 0.55fr) minmax(0, 1fr) auto;
   gap: var(--sp-2);
   align-items: center;
 }

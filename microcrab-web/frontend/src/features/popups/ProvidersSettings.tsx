@@ -560,7 +560,7 @@ export function ProvidersSettings() {
                 {t("ownerSettings.headerName")}
                 <input
                   className="settings-input"
-                  placeholder="User-Agent"
+                  placeholder={t("ownerSettings.headerNamePlaceholder")}
                   value={row.key}
                   data-testid={`provider-header-name-${idx}`}
                   data-validation-path="provider.headers"
@@ -991,7 +991,14 @@ export function ProvidersSettings() {
                                   type="number"
                                   min="1"
                                   max="4294967295"
-                                  placeholder={String(model.max_output_tokens ?? 32_768)}
+                                  placeholder={t(
+                                    "ownerSettings.defaultValuePlaceholder",
+                                    {
+                                      value: String(
+                                        model.max_output_tokens ?? 32_768,
+                                      ),
+                                    },
+                                  )}
                                   disabled={busy}
                                   value={overlay.max_output_tokens ?? ""}
                                   data-validation-path={

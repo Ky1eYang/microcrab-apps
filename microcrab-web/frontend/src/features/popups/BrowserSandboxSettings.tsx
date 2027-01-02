@@ -14,8 +14,6 @@ import {
 } from "../../client/browser-host";
 import { readWispConfig } from "../../client/wisp-config";
 import {
-  DEFAULT_PYODIDE_BASE_URL,
-  DEFAULT_PYPI_INDEX_URL,
   readPythonRepoConfig,
   resetPythonRepoConfig,
   savePythonRepoConfig,
@@ -697,7 +695,7 @@ function PythonEnvPanel({
             type="url"
             className="settings-input"
             data-testid="python-repo-pyodide-url"
-            placeholder={DEFAULT_PYODIDE_BASE_URL}
+            placeholder={t("browserSandbox.repoPyodidePlaceholder")}
             value={pyodideBaseUrl}
             onChange={(event) => {
               setPyodideBaseUrl(event.target.value);
@@ -727,7 +725,7 @@ function PythonEnvPanel({
             type="url"
             className="settings-input"
             data-testid="python-repo-pypi-url"
-            placeholder={DEFAULT_PYPI_INDEX_URL}
+            placeholder={t("browserSandbox.repoPypiPlaceholder")}
             value={pypiIndexUrl}
             onChange={(event) => {
               setPypiIndexUrl(event.target.value);

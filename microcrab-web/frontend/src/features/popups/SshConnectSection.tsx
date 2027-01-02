@@ -625,7 +625,7 @@ export function SshConnectSection({
                     setForm((prev) => ({ ...prev, port: e.target.value }))
                   }
                   disabled={busy}
-                  placeholder="22"
+                  placeholder={t("hostDlg.ssh.portPlaceholder")}
                   inputMode="numeric"
                 />
               </div>
@@ -958,7 +958,7 @@ export function SshConnectSection({
                     }))
                   }
                   disabled={busy}
-                  placeholder="22"
+                  placeholder={t("hostDlg.ssh.portPlaceholder")}
                   inputMode="numeric"
                 />
                 {form.storageMode === "server_vault" && ownerKeys.length > 0 ? (
@@ -1028,7 +1028,7 @@ export function SshConnectSection({
                   }))
                 }
                 disabled={busy}
-                placeholder="~/.microcrab/host-daemons/<workspace>"
+                placeholder={t("hostDlg.ssh.stateDirPlaceholder")}
                 spellCheck={false}
               />
             </div>

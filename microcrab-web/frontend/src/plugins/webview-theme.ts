@@ -9,6 +9,7 @@ export const WEBVIEW_THEME_TOKENS = {
   text: "--text",
   "text-muted": "--text-2",
   "text-faint": "--text-3",
+  "text-placeholder": "--text-placeholder",
   border: "--border",
   "border-strong": "--border-strong",
   "control-border": "--control-border",

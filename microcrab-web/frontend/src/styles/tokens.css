@@ -19,6 +19,7 @@
   --text: #f4f4f5;
   --text-2: #a1a1aa;
   --text-3: #8a8a96;
+  --text-placeholder: #82828f;
   --ink: #ffffff;
   --ink-contrast: #09090b;
   /* Restrained source syntax only; never interface/status chrome. */
@@ -89,6 +90,7 @@
   --text: #1a1916;
   --text-2: #524d45;
   --text-3: #686258;
+  --text-placeholder: #6b655b;
   --ink: #1a1916;
   --ink-contrast: #fbfaf6;
   /* Document structure stays neutral; values carry restrained type cues.
@@ -252,6 +254,7 @@
   :root,
   [data-theme] {
     --control-border: ButtonText;
+    --text-placeholder: GrayText;
     --focus: Highlight;
     --accent: Highlight;
     --plugin-focus: Highlight;

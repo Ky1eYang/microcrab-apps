@@ -188,10 +188,6 @@
   border-color: var(--border-strong);
 }
 
-.client-plugins-search-input::placeholder {
-  color: var(--text-3);
-}
-
 .client-plugins-search-clear {
   position: absolute;
   right: 6px;

@@ -545,7 +545,11 @@ export const PersonalLibraryView: React.FC<{ refreshSignal?: number }> = ({
             <input
               type="url"
               className="sb-input w-full font-mono"
-              placeholder="https://example.com/resource"
+              placeholder={t(
+                shortcutType === "directory_url"
+                  ? "project.settings.refs.dirUrlPlaceholder"
+                  : "project.settings.refs.urlPlaceholder",
+              )}
               value={shortcutUrl}
               onChange={(e) => setShortcutUrl(e.target.value)}
             />

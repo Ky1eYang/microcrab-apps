@@ -54,6 +54,12 @@ select {
   color: inherit;
 }
 
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
+}
+
 small {
   font-size: var(--fs-xs);
 }

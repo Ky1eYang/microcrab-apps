@@ -111,10 +111,6 @@
   line-height: var(--lh-body);
 }
 
-.plugin-node-field > input::placeholder {
-  color: var(--text-2);
-}
-
 .plugin-node-field > input:disabled,
 .plugin-node-field > select:disabled,
 .plugin-node-button:disabled,
@@ -260,9 +256,6 @@
   outline-offset: 2px;
 }
 
-.plugin-node-input-wrap > input::placeholder {
-  color: var(--text-2);
-}
 .plugin-node-input-wrap > input:disabled {
   opacity: 0.5;
   cursor: default;

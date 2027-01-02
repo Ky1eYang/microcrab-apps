@@ -352,5 +352,5 @@ export function webviewDocument(
     "default-src 'none'; script-src 'unsafe-inline'; script-src-attr 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'";
   const argument = JSON.stringify(nonce).replace(/</g, "\\u003c");
   const themeArgument = JSON.stringify(theme ?? null).replace(/</g, "\\u003c");
-  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta charset="utf-8"><meta name="referrer" content="no-referrer"><script>(${bootstrap.toString()})(${argument},${themeArgument},${fitContent});</script></head><body>${html}</body></html>`;
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy}"><meta charset="utf-8"><meta name="referrer" content="no-referrer"><style>input::placeholder,textarea::placeholder{color:var(--microcrab-text-placeholder);opacity:1}@media (forced-colors:active){input::placeholder,textarea::placeholder{color:GrayText}}</style><script>(${bootstrap.toString()})(${argument},${themeArgument},${fitContent});</script></head><body>${html}</body></html>`;
 }

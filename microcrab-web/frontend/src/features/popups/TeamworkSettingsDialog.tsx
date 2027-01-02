@@ -660,7 +660,7 @@ function TeamworkSettingsContent({
                             id="tw-pick-alias"
                             className="teamwork-input"
                             value={pickerAlias}
-                            placeholder="core-orch"
+                            placeholder={t("teamwork.members.aliasPlaceholder")}
                             onChange={(e) => setPickerAlias(e.target.value)}
                           />
                         </div>

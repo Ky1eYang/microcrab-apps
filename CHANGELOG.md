@@ -16,6 +16,10 @@ matching `## <unit> v<ver>` section (falling back to path-scoped Git commits if 
 
 ## Unreleased
 
+## web v0.7.35 (2027-01-02)
+
+- Generalized domain-specific and default-impersonating input placeholders across `microcrab-web` (`zh-CN`/`en`), removed redundant component-level `::placeholder` overrides, and added a WCAG AA-compliant `--text-placeholder` design token (`--microcrab-text-placeholder` in sandboxed plugin webviews with an explicit `@media (forced-colors: active)` `GrayText` override) for clearer visual separation from typed values (`270102-2`).
+
 ## server v0.9.20 (2027-01-01)
 
 - Verified stored shared provider header values after edits and simplified catalog assertions in existing instance tests (261230-29).
@@ -94,11 +98,6 @@ matching `## <unit> v<ver>` section (falling back to path-scoped Git commits if 
 
 - Added isolated Android L2 sandbox host (`android_l2_host`, `IsolatedL2Service`) over `android_sandbox` flavor with profile/owner-scoped identity storage.
 - Added per-Server SHA-256 TLS certificate pinning, cookieless HTTP-to-HTTPS upgrade probes, session WebSocket v2 (`?protocol=2`), and consistent trace pagination.
-
-## web v0.7.1 (2026-12-25)
-
-- Added read-only view and status banner for remote `android_sandbox` mobile sessions alongside projectless Browser Sandbox and native Host Project workflows.
-- Updated frontend lockfile and architecture checks for `microcrab-apps` mainline integration.
 
 ## host v0.6.20 (2026-12-25)
 
