@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isTauriDesktop } from "../client/transport";
 import { t } from "../i18n";
 import type { Json, PluginView } from "./types";
 import {
@@ -67,6 +68,9 @@ export function PluginWebview({
   const projection = useRef(view.viewState);
   projection.current = view.viewState;
   const frame = useRef<HTMLIFrameElement>(null);
+  // A separately served, sandboxed document avoids inheriting the main
+  // desktop document's CSP while retaining the plugin's own restrictive CSP.
+  const desktopFrame = isTauriDesktop();
   const connection = useRef<{ push: () => void } | null>(null);
   const [status, setStatus] = useState("loading");
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -336,6 +340,12 @@ export function PluginWebview({
       port.start();
       timer = setTimeout(() => reject("handshake-timeout"), 5000);
       try {
+        if (desktopFrame) {
+          element.contentWindow.postMessage(
+            { type: "microcrab-desktop-plugin", html: document.html },
+            "*",
+          );
+        }
         element.contentWindow.postMessage(
           { type: "microcrab-connect", nonce: document.nonce },
           "*",
@@ -350,12 +360,25 @@ export function PluginWebview({
       attributes: true,
       attributeFilter: ["data-theme"],
     });
+    const desktopNavigation = (event: MessageEvent) => {
+      if (
+        desktopFrame &&
+        active() &&
+        event.source === element.contentWindow &&
+        exactKeys(event.data, ["type"]) &&
+        event.data.type === "microcrab-desktop-plugin-navigation"
+      ) {
+        reject("navigation");
+      }
+    };
     element.addEventListener("load", load);
+    window.addEventListener("message", desktopNavigation);
     return () => {
+      window.removeEventListener("message", desktopNavigation);
       retire();
       connection.current = null;
     };
-  }, [identity, enabled, document]);
+  }, [identity, enabled, document, desktopFrame]);
 
   useLayoutEffect(() => {
     connection.current?.push();
@@ -391,7 +414,12 @@ export function PluginWebview({
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
           allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
-          srcDoc={document.html}
+          srcDoc={desktopFrame ? undefined : document.html}
+          src={
+            desktopFrame
+              ? new URL("/desktop-plugin-frame.html", window.location.href).href
+              : undefined
+          }
         />
       )}
     </>
