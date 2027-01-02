@@ -125,6 +125,14 @@ class DraftRunTarget {
   }
 }
 
+/// Server error code returned when a session has no model and the server has
+/// no default model (server 0.9.20+ optional provider).
+const String kModelSelectionRequiredCode = 'model_selection_required';
+
+/// Composer prompt shown instead of the raw server error.
+const String kModelSelectionRequiredMessage =
+    'No model is selected. Choose a model to continue.';
+
 const String kProjectHostOfflineMessage =
     'Project host is offline/disconnected. Reconnect the gRPC host to continue this session.';
 
@@ -144,6 +152,9 @@ bool _isHostOfflineError(ApiException e) {
 /// messages without exposing raw `ApiException(...)` strings.
 String friendlyErrorMessage(Object error, {String? fallback}) {
   if (error is ApiException) {
+    if (error.code == kModelSelectionRequiredCode) {
+      return kModelSelectionRequiredMessage;
+    }
     if (error.code == 'vault_locked') {
       return "Secrets in this session are locked on this device. Secrets saved by another client, such as a web browser, can't be unlocked here.";
     }
@@ -258,6 +269,19 @@ class AppController extends ChangeNotifier {
 
   final Map<String, AgentCatalog> _projectAgentCatalogs = {};
   DraftRunTarget _draftTarget = const DraftRunTarget();
+
+  /// Last model the user picked or that a session on this server used; only
+  /// consulted when the server reports no default model.
+  ModelSelection? _rememberedModelSelection;
+
+  /// Incremented to ask the UI to open the model picker.
+  int _modelPickerRequestSeq = 0;
+
+  /// Action deferred until the user chooses a model.
+  _ModelSelectionRetry? _modelSelectionRetry;
+
+  /// Full draft text currently being sent (the session title is truncated).
+  String? _draftSendText;
 
   List<NativeProject> _projects = const [];
   List<NativeSession> _sessions = const [];
@@ -597,6 +621,119 @@ class AppController extends ChangeNotifier {
     });
   }
 
+  int get modelPickerRequestSeq => _modelPickerRequestSeq;
+
+  bool get awaitingModelSelection => _modelSelectionRetry != null;
+
+  /// Model to send when creating a session: the user's draft pick, else the
+  /// server-reported default for the target (settings / model catalog), else
+  /// the remembered selection. Null lets the server apply its own default.
+  Future<ModelSelection?> _creationModelSelection(
+    MicrocrabApiClient client, {
+    String? projectId,
+  }) async {
+    final picked = _draftTarget.modelSelection;
+    if (picked != null) return picked;
+    try {
+      final defaults = projectId != null
+          ? await client.getProjectSessionDefaults(projectId)
+          : await client.getUserSessionDefaults();
+      if (defaults.modelSelection != null) return defaults.modelSelection;
+    } catch (_) {
+      // Defaults are optional.
+    }
+    final catalog = _modelCatalog ?? await loadModels();
+    return catalog?.defaultModelSelection ?? _rememberedModelSelection;
+  }
+
+  void _rememberModel(ModelSelection? selection) {
+    if (selection != null) _rememberedModelSelection = selection;
+  }
+
+  bool _isModelSelectionRequired(Object e) =>
+      e is ApiException && e.code == kModelSelectionRequiredCode;
+
+  /// Records a clear prompt and asks the UI to open the model picker.
+  void _promptModelSelection(_ModelSelectionRetry retry, {required String? sessionId}) {
+    _modelSelectionRetry = retry;
+    _setUiError(
+      UiErrorScope.composer,
+      kModelSelectionRequiredMessage,
+      code: kModelSelectionRequiredCode,
+      sessionId: sessionId,
+    );
+    _modelPickerRequestSeq++;
+    notifyListeners();
+  }
+
+  /// Called after the user picks a model; retries the deferred action once.
+  void _retryAfterModelSelection() {
+    final retry = _modelSelectionRetry;
+    if (retry == null) return;
+    _modelSelectionRetry = null;
+    scheduleMicrotask(() async {
+      if (_disposed) return;
+      if (retry.sessionId == null) {
+        if (_selectedSessionId != null) return;
+        if (retry.text.trim().isEmpty) return;
+        await sendDraftMessage(retry.text);
+      } else {
+        if (_selectedSessionId != retry.sessionId) return;
+        await sendMessage(retry.text);
+      }
+    });
+  }
+
+  /// Ensures a session without a model gets one before a model-dependent
+  /// command. Returns false when no selection is known (caller proceeds and
+  /// handles the server's model_selection_required).
+  Future<bool> _ensureSessionModel(String sessionId) async {
+    final client = _apiClient;
+    if (client == null) return false;
+    final session = _sessions.where((s) => s.id == sessionId).firstOrNull ??
+        (_transcript.sessionId == sessionId ? _transcript.sessionMeta : null);
+    if (session == null || session.modelSelection != null) return true;
+    if (session.model != null && session.model!.trim().isNotEmpty) return true;
+    ModelSelection? candidate = _draftTarget.modelSelection;
+    if (candidate == null) {
+      final catalog = _modelCatalog ?? await loadModels();
+      candidate = catalog?.defaultModelSelection ?? _rememberedModelSelection;
+    }
+    if (candidate == null) return false;
+    try {
+      var revision = session.revision;
+      try {
+        final updated = await client.setSessionModel(
+          sessionId,
+          expectedRevision: revision,
+          selection: candidate,
+        );
+        _applyUpdatedSession(updated);
+      } on ApiException catch (e) {
+        if (e.statusCode != 409 && e.code != 'revision_conflict') rethrow;
+        final latest = await client.listSessions();
+        final refreshed = latest.where((s) => s.id == sessionId).firstOrNull;
+        if (refreshed == null) return false;
+        if (refreshed.modelSelection != null) {
+          _sessions = latest;
+          notifyListeners();
+          return true;
+        }
+        revision = refreshed.revision;
+        final updated = await client.setSessionModel(
+          sessionId,
+          expectedRevision: revision,
+          selection: candidate,
+        );
+        _applyUpdatedSession(updated);
+      }
+      _rememberModel(candidate);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   void setDraftTarget(DraftRunTarget target) {
     _draftTarget = target;
     notifyListeners();
@@ -607,7 +744,11 @@ class AppController extends ChangeNotifier {
       modelSelection: selection,
       clearModelSelection: selection == null,
     );
+    _rememberModel(selection);
     notifyListeners();
+    if (selection != null && _selectedSessionId == null) {
+      _retryAfterModelSelection();
+    }
   }
 
   Future<ModelCatalogResponse?> loadModels({bool force = false}) async {
@@ -652,6 +793,8 @@ class AppController extends ChangeNotifier {
     try {
       final updated = await applyWithRevision(session.revision);
       _applyUpdatedSession(updated);
+      _rememberModel(selection);
+      _retryAfterModelSelection();
       return null;
     } on ApiException catch (e) {
       if (e.statusCode == 409 || e.code == 'revision_conflict') {
@@ -663,6 +806,8 @@ class AppController extends ChangeNotifier {
           if (refreshed != null) {
             final updated = await applyWithRevision(refreshed.revision);
             _applyUpdatedSession(updated);
+            _rememberModel(selection);
+            _retryAfterModelSelection();
             return null;
           }
         } on ApiException catch (retryErr) {
@@ -890,6 +1035,8 @@ class AppController extends ChangeNotifier {
       _selectedSessionId = null;
       _transcript = const SessionTranscriptState();
       _modelCatalog = null;
+      _rememberedModelSelection = null;
+      _modelSelectionRetry = null;
       _errors.clear();
       _canReturnToWorkspace = false;
       _authStage = AppAuthStage.signedOut;
@@ -1479,14 +1626,20 @@ class AppController extends ChangeNotifier {
         component: selection.component,
         agent: selection.agent,
         mode: selection.mode,
-        modelSelection: _draftTarget.modelSelection,
+        modelSelection: await _creationModelSelection(client),
       );
+      _rememberModel(created.modelSelection);
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
       return created;
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
-      if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
+      if (_isModelSelectionRequired(e)) {
+        _promptModelSelection(
+          _ModelSelectionRetry(sessionId: null, text: _draftSendText ?? title ?? ''),
+          sessionId: null,
+        );
+      } else if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
         _setUiError(
           UiErrorScope.composer,
           'Could not start chat: ${friendlyErrorMessage(e)}',
@@ -1537,14 +1690,20 @@ class AppController extends ChangeNotifier {
         component: selection.component,
         agent: selection.agent,
         mode: selection.mode,
-        modelSelection: _draftTarget.modelSelection,
+        modelSelection: await _creationModelSelection(client, projectId: projectId),
       );
+      _rememberModel(created.modelSelection);
       _sessions = [created, ..._sessions.where((s) => s.id != created.id)];
       await selectSession(created.id);
       return created;
     } on ApiException catch (e) {
       _handleRuntimeApiError(e);
-      if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
+      if (_isModelSelectionRequired(e)) {
+        _promptModelSelection(
+          _ModelSelectionRetry(sessionId: null, text: _draftSendText ?? title ?? ''),
+          sessionId: null,
+        );
+      } else if (!(e.isUnauthenticated || e.isOriginNotAllowed)) {
         _setUiError(
           UiErrorScope.composer,
           'Could not start project chat: ${friendlyErrorMessage(e)}',
@@ -1572,6 +1731,7 @@ class AppController extends ChangeNotifier {
   Future<void> sendDraftMessage(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty || _sendingDraft) return;
+    _draftSendText = trimmed;
     _sendingDraft = true;
     _errors.remove(UiErrorScope.composer);
     notifyListeners();
@@ -1603,6 +1763,7 @@ class AppController extends ChangeNotifier {
       await updateDraftNewSession('');
       await sendMessage(trimmed);
     } finally {
+      _draftSendText = null;
       _sendingDraft = false;
       notifyListeners();
     }
@@ -1952,6 +2113,17 @@ class AppController extends ChangeNotifier {
     }
     if (text.trim().isEmpty) return;
     final activeMeta = selectedSession ?? _transcript.sessionMeta;
+    // Sessions without a model on a server with no default model reject
+    // model-dependent commands with model_selection_required; apply the
+    // effective selection first when one is known.
+    final modelMeta = _sessions.where((s) => s.id == sessionId).firstOrNull ?? activeMeta;
+    if (modelMeta != null &&
+        modelMeta.modelSelection == null &&
+        (modelMeta.model == null || modelMeta.model!.trim().isEmpty)) {
+      await _ensureSessionModel(sessionId);
+      if (_selectedSessionId != sessionId) return;
+    }
+
     final client = _apiClient;
     if (client != null && activeMeta != null && activeMeta.requiresRuntimeOpen) {
       var canOpen = activeMeta.isProjectSession;
@@ -2092,6 +2264,15 @@ class AppController extends ChangeNotifier {
           sessionId: sessionId,
         );
         notifyListeners();
+        return;
+      }
+      if (_isModelSelectionRequired(e)) {
+        _pendingOperations.remove(opKey);
+        await updateDraft(sessionId, text);
+        _promptModelSelection(
+          _ModelSelectionRetry(sessionId: sessionId, text: trimmed),
+          sessionId: sessionId,
+        );
         return;
       }
       // Retain operationId on uncertain/retryable failures so retries are idempotent.
@@ -2271,6 +2452,8 @@ class AppController extends ChangeNotifier {
     _sessions = const [];
     _projectAgentCatalogs.clear();
     _modelCatalog = null;
+    _rememberedModelSelection = null;
+    _modelSelectionRetry = null;
     _selectedSessionId = null;
     _transcript = const SessionTranscriptState();
     _errors.clear();
@@ -2403,4 +2586,13 @@ String? formatSlashFeedback(String command, Map<String, dynamic> receipt) {
   }
   if (lines.isEmpty) return null;
   return lines.join('\n');
+}
+
+/// Action deferred until the user chooses a model after
+/// model_selection_required. [sessionId] null means the draft-first home.
+class _ModelSelectionRetry {
+  const _ModelSelectionRetry({required this.sessionId, required this.text});
+
+  final String? sessionId;
+  final String text;
 }

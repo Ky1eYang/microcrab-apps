@@ -68,6 +68,24 @@ class _ChatPaneState extends State<ChatPane> {
   double? _dragStartPixels;
   Timer? _stallCheckTimer;
   bool _isStreamStalled = false;
+  int _seenModelPickerRequest = 0;
+  bool _modelPickerOpen = false;
+
+  void _openModelPicker() {
+    if (_modelPickerOpen || !mounted) return;
+    _modelPickerOpen = true;
+    showModelPickerSheet(context, controller: widget.controller)
+        .whenComplete(() => _modelPickerOpen = false);
+  }
+
+  /// Opens the model picker when the controller reports that the server
+  /// requires a model selection (model_selection_required).
+  void _maybeOpenRequestedModelPicker() {
+    final seq = widget.controller.modelPickerRequestSeq;
+    if (seq == _seenModelPickerRequest) return;
+    _seenModelPickerRequest = seq;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openModelPicker());
+  }
 
   @override
   void initState() {
@@ -75,11 +93,17 @@ class _ChatPaneState extends State<ChatPane> {
     _syncComposerDraft();
     _scrollController.addListener(_onScroll);
     widget.controller.addListener(_onControllerChanged);
+    _seenModelPickerRequest = widget.controller.modelPickerRequestSeq;
   }
 
   @override
   void didUpdateWidget(covariant ChatPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _seenModelPickerRequest = widget.controller.modelPickerRequestSeq;
+    }
     _syncComposerDraft();
   }
 
@@ -119,6 +143,7 @@ class _ChatPaneState extends State<ChatPane> {
   }
 
   void _onControllerChanged() {
+    _maybeOpenRequestedModelPicker();
     _syncComposerDraft();
     final toast = widget.controller.consumePendingToast();
     if (toast != null && mounted) {
@@ -412,13 +437,23 @@ class _ChatPaneState extends State<ChatPane> {
             : session.displayTitle;
 
         final vaultLocked = l1ComposerError?.code == 'vault_locked';
-        final canRetrySend = !vaultLocked && widget.controller.failedSendText != null;
+        final needsModel = l1ComposerError?.code == kModelSelectionRequiredCode;
+        final canRetrySend =
+            !vaultLocked && !needsModel && widget.controller.failedSendText != null;
         final Widget? inlineNotice = l1ComposerError != null
             ? InlineErrorStrip(
                 message: l1ComposerError.message,
                 maxLines: vaultLocked ? 4 : 2,
-                actionLabel: canRetrySend ? 'Retry' : null,
-                onAction: canRetrySend ? widget.controller.retryFailedSend : null,
+                actionLabel: needsModel
+                    ? 'Choose model'
+                    : canRetrySend
+                        ? 'Retry'
+                        : null,
+                onAction: needsModel
+                    ? _openModelPicker
+                    : canRetrySend
+                        ? widget.controller.retryFailedSend
+                        : null,
                 onDismiss: () => widget.controller.clearUiError(UiErrorScope.composer),
               )
             : null;
